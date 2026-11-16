@@ -1,12 +1,11 @@
-%title: Proof-Gated Live Updates: Admitting a Code Change into a Running Native Program Only With a Certificate It Re-Checks Itself
-%author: Tunjay Akbarli (Omnira CJSC) -- author list and affiliations to be confirmed
-%date: Draft of 2026-10-15. Results marked TODO have not been measured yet.
+# Proof-Gated Live Updates: Admitting a Code Change into a Running Native Program Only With a Certificate It Re-Checks Itself
+### Tunjay Akbarli (Omnira) 
 
 # Abstract
 
 Production services are patched under time pressure, and increasingly with changes proposed by automated tools. Dynamic software updating (DSU) lets a running process take a new version without restarting, but the systems that exist either trust the patch or prove only that it is type safe. Offline tools can prove two versions equivalent, but they are not part of the decision a running process makes about whether to accept a change. We present *proof-gated live updates*, implemented in Codira, an ahead-of-time compiled, garbage-collected language whose compiler already proves contracts and effect annotations with an SMT solver. An update is a new version, a declaration of intent, and a certificate. The certificate shows three things: every function the patch did not mean to change still computes the same results and performs the same effects, every changed function still meets its published contract and effect guarantees, and the live heap migrates to the new layouts without losing or reinterpreting data. The running process re-checks the certificate with an SMT solver alone, so it does not have to trust whoever produced the update. It then parks every task at a safe point at which no affected function is active, snapshots the heap, swaps the code through a dispatch table, and restores the snapshot if the new version faults. We describe the definition of a safe update and its soundness argument, a relational verifier that handles straight-line code, calls, loops, memory and effects in increasing levels, and the runtime protocol. {{TODO: evaluation summary, written last: number of updates in the corpus, fraction admitted automatically by level, proof and re-check times, pause times, steady-state overhead, and how many faulty updates were rejected or rolled back and how many were admitted and wrong.}}
 
-# Introduction {#sec-intro}
+# Introduction
 
 A service that has to stay up is patched while it runs. The patch is written in a hurry, by someone who did not write the code it touches, and, more and more often, by a tool: a fuzzer-driven repair system or a language model proposes a change to a vulnerability, and an operator has to decide whether to deploy it. Restarting is expensive for stateful services, so dynamic software updating (DSU) systems let the running process take the new version in place [@hicks2001dsu; @neamtiu2006ginseng; @hayden2012kitsune; @arnold2009ksplice; @pina2014rubah]. What those systems check before they apply a change is little. Ginseng and Proteus analyse that an update is type safe and representation consistent [@neamtiu2006ginseng; @stoyle2005proteus]; the first system to make patches verifiable native code did so to establish type safety [@hicks2001dsu]; Linux livepatch checks that no task is inside a function being replaced [@livepatch]. None of them checks that the patched program still *means* what the old one did where the change was not meant to reach, or that it still meets the properties a service promises its callers.
 
@@ -26,7 +25,7 @@ Verification of such differences exists, but it is run *beside* the update rathe
 
 **What the certificate does not establish.** It does not show that the *intent* is the right one: if the author declares a function changed and replaces its contract with a weaker one, the certificate faithfully proves the weaker thing. It does not remove the compiler from the trusted base: a certificate is about source semantics and about the bytes of a library by hash, and the compiler that turned source into those bytes is trusted except where translation validation covers a transformation ({ref:sec-threat}). What it removes from the trusted base is the *producer of the update*.
 
-# Background: the parts of Codira an update touches {#sec-bg}
+# Background: the parts of Codira an update touches
 
 Codira is an ahead-of-time compiled, statically typed, garbage-collected language. We describe only what the rest of the paper uses.
 
@@ -40,7 +39,7 @@ Codira is an ahead-of-time compiled, statically typed, garbage-collected languag
 
 **Closures and generics.** Function values are runtime-owned code cells that are repointed on every reload, and each instantiation of a generic function is compiled separately. Both matter for the *affected set* ({ref:sec-safe}), because a closure body and a generic instance are functions in their own right.
 
-# Threat model and trusted base {#sec-threat}
+# Threat model and trusted base
 
 **Who is untrusted.** The producer of the update: a human who made a mistake, a tool that proposes patches, or an attacker who can submit a candidate update to the process. The producer controls the new source, the new library bytes, the intent file and the certificate.
 
@@ -53,7 +52,7 @@ Codira is an ahead-of-time compiled, statically typed, garbage-collected languag
 
 **What is out of scope.** Whether the declared intent is the right one; stack overflow (no stack bound is computed); calls into foreign C code; shifts by the operand width or more, which are undefined in the compiled code; and an update whose old and new libraries disagree with the compiler version that produced the certificate (the certificate records it, and the checker rejects a mismatch).
 
-# Safe updates {#sec-safe}
+# Safe updates
 
 We state what the checker establishes. Let a *version* $V = (F, T, C)$ consist of a set of functions $F$ with bodies, a set of types $T$ with layouts, and the contracts and effect annotations $C$ of its functions.
 
@@ -101,7 +100,7 @@ The compiler's own verifier models wrapping arithmetic exactly, so it refuses th
 
 Under the precondition that the old body does not overflow, the two versions agree: for `rate > 0`, `elapsed > (cap - tokens) / rate` holds exactly when `elapsed * rate > cap - tokens`, which is the old test. The intent therefore says: `refill` is *equal under* "no overflow in the old body" and *refines* the old contract (the new body also proves the postcondition for all inputs). Consider three candidate patches. A cosmetic change from `>` to `>=` in the old test is admitted, because the two return the same value at equality. A patch that replaces the new test by `elapsed >= (cap - tokens) / rate` is rejected with a counterexample: with `tokens = 0, cap = 5, rate = 2, elapsed = 2`, the old body returns 4 and the patch returns 5. An unchecked hot update would apply that patch to a live limiter. {{NOTE: this example was derived by hand; replace the counterexample with the one the prover prints, and add the corpus identifiers of the three patches.}}
 
-# Certificates and the checker {#sec-cert}
+# Certificates and the checker
 
 An update certificate is a self-contained list of obligations plus the facts that bind them to the update.
 
@@ -121,7 +120,7 @@ The certificate builds on the one `codira certify` already writes for a single b
 
 **Migration obligations.** For each retyped type the checker compares the layouts, derives the field mapping, and for each retyped field proves that the conversion is total on the values the type's refinement predicate allows, or reports the failing value class.
 
-# Relational verification {#sec-rel}
+# Relational verification
 
 The checker re-checks obligations; the *prover* produces them. Its core is a relational verifier: given a function $f$ and its new version $f'$, it proves that they agree. We built it on the symbolic executor the compiler uses to prove contracts, because that executor already models integers exactly at every width, handles loops with invariants and measures, and handles `for` loops over ranges and arrays, calls, and contracts. Translation validation of the optimizer (`codira_tv`) covers only loop-free, call-free integer code over unbounded integers, with an explicit overflow caveat, so it is not the foundation here; we use bit-vectors instead.
 
@@ -137,7 +136,7 @@ Anything the levels do not model is `Unsupported`, with a reason, and the update
 
 **Related techniques.** The structure follows regression verification [@godlin2013regression] and relational Hoare logic and product programs [@benton2004relational; @barthe2011product], and shares its goal with SymDiff [@lahiri2012symdiff]. The difference is where it runs and what it is for: it is the first half of an admission decision, and its output is re-checkable by a process that has no part of the prover.
 
-# The runtime protocol {#sec-runtime}
+# The runtime protocol
 
 ![The update pipeline. The producer is untrusted; the process re-checks the certificate with Z3 alone and enforces the swap protocol.](figs/overview.png){#fig-overview}
 
@@ -156,7 +155,7 @@ An update moves through the states of {ref:fig-states}.
 
 **`migrate` blocks.** When a type's layout changes in a way the automatic field mapping cannot express, the author writes a `migrate T v1 -> v2 { ... }` block. The prover treats its result as a value that must satisfy the new type's invariants, and the checker's (M) obligation covers it. {{TODO: syntax, restrictions, and what is proved.}}
 
-# Implementation {#sec-impl}
+# Implementation 
 
 The system is built inside the Codira compiler and runtime, a Rust workspace. {ref:tab-loc} gives the size of the pieces it builds on at the commit of this draft, counting non-test Rust lines.
 
@@ -190,7 +189,7 @@ Table: Status of each part of the design at the time of writing. {#tab-status}
 | Quiescence, `apply_update`, rollback, active-frame rule | {{TODO: status at submission}} |
 | `migrate` blocks | {{TODO: status at submission}} |
 
-# Evaluation {#sec-eval}
+# Evaluation
 
 {{TODO: this whole section is a plan until the harness runs. Nothing below is a measurement.}}
 
@@ -248,7 +247,7 @@ Table: Outcomes of fault injection by approach. {#tab-faults}
 
 **Threats to validity.** The corpus is authored by us, not collected from deployed systems; the workloads are small; the machine is loaded and a single one; the solver's deterministic resource limit makes results reproducible on one build but they can differ across solver versions; and the semantic gap between source and machine code is closed only where translation validation applies. {{TODO: add whatever the evaluation turns up.}}
 
-# Discussion and limitations {#sec-disc}
+# Discussion and limitations
 
 **The intent is trusted.** A wrong intent proves the wrong thing. The checker can only refuse changes the intent does not cover; it cannot know what the operator wanted. For automatically proposed patches the intent can be *derived* from the diff, which puts the proposer's own diff in the trusted base, or *written by a person*; the right default for untrusted proposers is the second.
 
@@ -262,7 +261,7 @@ Table: Outcomes of fault injection by approach. {#tab-faults}
 
 **Generality.** The design depends on a dispatch table, runtime type information for every heap object, and a contract and effect language that a solver understands. It is a result about a language designed for it, not a technique for patching arbitrary C programs.
 
-# Related work {#sec-related}
+# Related work
 
 **Dynamic software updating.** Hicks, Moore and Nettles introduced patches that carry both new code and state-transition code, expressed as verifiable native code, to establish type safety [@hicks2001dsu]. Proteus gives a formal calculus with provable type safety and representation consistency, and an updateability analysis that can prove an update independent of the program's state [@stoyle2005proteus]. Ginseng applies this to C with automatically generated patches [@neamtiu2006ginseng], Kitsune updates a whole program at developer-named update points with generated state transformers [@hayden2012kitsune], and Rubah does so for Java on a stock JVM [@pina2014rubah]. Ksplice and Linux livepatch update kernels, with a consistency model that decides when each task may switch [@arnold2009ksplice; @livepatch]. Erlang provides hot code loading as a language feature [@armstrong2003erlang]; a survey covers the field [@survey2022patching]. These systems establish type safety, state consistency or safe switching times. They do not prove that the new version preserves the old version's behaviour where the change was not meant to reach, and none re-checks a proof at load time.
 
@@ -274,10 +273,10 @@ Table: Outcomes of fault injection by approach. {#tab-faults}
 
 **Automatically proposed patches.** Repair systems and language models propose patches, and recent work asks how to judge them, for example by checking patch equivalence or by machine-checked proofs. {{TODO: do a real literature search of 2023 to 2026 work on checking automatically proposed patches and on verified hot patching, and fix this paragraph; the searches so far found VeriBin and agentic patch-equivalence work but this section has not been surveyed.}}
 
-# Conclusion {#sec-conc}
+# Conclusion
 
 A running program should not have to take a patch on faith. By making the compiler's proofs about contracts, effects and types the vocabulary of an update, and by making the process the party that re-checks them, a live update can be refused for exactly the reasons a build would be refused. {{TODO: one paragraph of results once the evaluation exists.}} The definition, the checker and the protocol are specified here; the relational prover and the evaluation are the work that decides whether the approach covers realistic updates.
 
-# Artifact and reproducibility {#sec-artifact}
+# Artifact and reproducibility 
 
 The compiler, runtime, prover, corpus and harness are in one repository, built with a pinned Rust toolchain; the solver is Z3 at the version recorded in every certificate. {{TODO: repository location, commit, build and run instructions, the corpus manifest, and how to reproduce each table.}}
