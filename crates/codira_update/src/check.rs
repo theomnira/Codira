@@ -28,15 +28,15 @@
 //!    intent here, matches the record, and its guard query is `unsat`;
 //! 6. the affected set recomputed from the recorded facts is the recorded one;
 //! 7. the certificate records no rejection;
-//! 8. every obligation resting on identity (`identical`) is one: the
-//!    function's fingerprint is the same in both versions, it makes no
-//!    indirect call, touches and holds no layout-affected type, and for each
-//!    function it calls or uses as a value assumes that function's
-//!    unconditional equivalence or -- for one the intent declares
-//!    `refines`/`replaces`/`added` -- its contract. Such an obligation says the
-//!    function's *own code* is unchanged: its behaviour differs from the old
-//!    one only through callees declared changed, each of which meets its
-//!    proven contract (Definition 3 (E) of the paper);
+//! 8. every obligation resting on identity (`identical`) is one: the function's
+//!    fingerprint is the same in both versions, it makes no indirect call,
+//!    touches and holds no layout-affected type, and for each function it calls
+//!    or uses as a value assumes that function's unconditional equivalence or
+//!    -- for one the intent declares `refines`/`replaces`/`added` -- its
+//!    contract. Such an obligation says the function's *own code* is unchanged:
+//!    its behaviour differs from the old one only through callees declared
+//!    changed, each of which meets its proven contract (Definition 3 (E) of the
+//!    paper);
 //! 9. every changed type has recorded layouts, and its `migration:<Type>`
 //!    obligation is, character for character, the query the checker builds
 //!    itself from those layouts and the intent ([`crate::layout`]), and Z3

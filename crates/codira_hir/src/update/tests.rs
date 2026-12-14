@@ -7,14 +7,13 @@
 
 use std::collections::BTreeMap;
 
+use codira_hir_input::WithFixture;
 use codira_smt::{CheckOutcome, Context};
 
 use super::{
     contract_refinement, fingerprint, prove_equivalence, CallEnv, CalleeModel, ContractQuery,
     Equivalence, Pred, PredOp,
 };
-use codira_hir_input::WithFixture;
-
 use crate::{mock::MockDatabase, ModuleDef, Package};
 
 const RLIMIT: u32 = codira_smt::DEFAULT_RLIMIT;

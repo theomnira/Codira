@@ -3,14 +3,14 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - The compiler side of proof-gated live updates: what `codira update
-//!   prove` needs from the front end of each version. The relational verifier
-//!   ([`relational`]), the semantic fingerprint that lets an unchanged
-//!   function skip it ([`fingerprint`]), the call-graph and type-use facts the
-//!   affected set is computed from ([`facts`]), the layouts of the declared
-//!   types ([`layouts`]), the contract-refinement queries of a changed
-//!   function ([`contract_refinement`]) and the callers whose call-site
-//!   obligations a changed contract re-opens ([`callers_of`]).
+//! - The compiler side of proof-gated live updates: what `codira update prove`
+//!   needs from the front end of each version. The relational verifier
+//!   ([`relational`]), the semantic fingerprint that lets an unchanged function
+//!   skip it ([`fingerprint`]), the call-graph and type-use facts the affected
+//!   set is computed from ([`facts`]), the layouts of the declared types
+//!   ([`layouts`]), the contract-refinement queries of a changed function
+//!   ([`contract_refinement`]) and the callers whose call-site obligations a
+//!   changed contract re-opens ([`callers_of`]).
 //!
 //! The certificate format and its checker are in `codira_update`, which
 //! depends on nothing here; this module returns plain data that the command
@@ -118,7 +118,8 @@ pub fn fingerprint(db: &dyn HirDatabase, func: Function) -> String {
     out
 }
 
-// ---- facts -------------------------------------------------------------------
+// ---- facts
+// -------------------------------------------------------------------
 
 /// What [`facts`] says about one node of the call graph (mirrors
 /// `codira_update::FnFacts`).
@@ -298,7 +299,8 @@ pub fn facts(
     (nodes, types)
 }
 
-// ---- layouts -----------------------------------------------------------------
+// ---- layouts
+// -----------------------------------------------------------------
 
 /// A field as the runtime's migration sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,7 +338,8 @@ pub fn layouts(db: &dyn HirDatabase, structs: &[Struct]) -> Vec<TypeLayout> {
         .collect()
 }
 
-// ---- contracts -----------------------------------------------------------------
+// ---- contracts
+// -----------------------------------------------------------------
 
 /// One contract-refinement query.
 #[derive(Debug, Clone, PartialEq, Eq)]
