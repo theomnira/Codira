@@ -63,6 +63,8 @@ pub trait InternDatabase: SourceDatabase {
     fn intern_enum(&self, loc: ids::EnumLoc) -> ids::EnumId;
     #[salsa::interned]
     fn intern_trait(&self, loc: ids::TraitLoc) -> ids::TraitId;
+    #[salsa::interned]
+    fn intern_const(&self, loc: ids::ConstLoc) -> ids::ConstId;
 }
 
 #[salsa::query_group(DefDatabaseStorage)]

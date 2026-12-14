@@ -12,7 +12,7 @@ use super::PackageDefs;
 use crate::{
     ids::{
         EffectLoc, EnumLoc, FunctionLoc, ImplLoc, Intern, ItemContainerId, ItemDefinitionId,
-        SessionLoc, StructLoc, TraitLoc, TypeAliasLoc,
+        ConstLoc, SessionLoc, StructLoc, TraitLoc, TypeAliasLoc,
     },
     item_scope::{ImportType, ItemScope, PerNsGlobImports},
     item_tree::{
@@ -572,14 +572,8 @@ impl<'a> ModCollectorContext<'a, '_> {
                     self.collect_impl(id);
                     continue;
                 }
-                // Module-level bindings are lowered into the item tree and
-                // cycle-checked (see `item_tree::lower::detect_const_cycles`),
-                // but are not yet *name-resolvable*: that needs a `ConstId`
-                // interned location and a `ModuleDef::Const` variant, which
-                // is the next step for this milestone. Skipping here keeps
-                // the definition out of the module's resolution map rather
-                // than registering something half-formed.
-                ModItem::Const(_) => continue,
+                // A module-level `let` is a value: its name reads it.
+                ModItem::Const(id) => self.collect_const(id),
             };
 
             self.def_collector.package_defs.modules[self.module_id].add_definition(id);
@@ -704,6 +698,26 @@ impl<'a> ModCollectorContext<'a, '_> {
         let item = &self.item_tree[id];
         DefData {
             id: TraitLoc {
+                module: ModuleId {
+                    package: self.def_collector.package_id,
+                    local_id: self.module_id,
+                },
+                id: ItemTreeId::new(self.file_id, id),
+            }
+            .intern(self.def_collector.db)
+            .into(),
+            name: &item.name,
+            visibility: &self.item_tree[item.visibility],
+            has_constructor: false,
+        }
+    }
+
+    /// Collects the definition data from a module-level `let`, which lives
+    /// in the value namespace.
+    fn collect_const(&self, id: LocalItemTreeId<item_tree::Const>) -> DefData<'a> {
+        let item = &self.item_tree[id];
+        DefData {
+            id: ConstLoc {
                 module: ModuleId {
                     package: self.def_collector.package_id,
                     local_id: self.module_id,

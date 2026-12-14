@@ -390,9 +390,10 @@ impl InferenceResult {
     pub(crate) fn add_diagnostics(
         &self,
         db: &dyn HirDatabase,
-        owner: Function,
+        owner: impl Into<DefWithBodyId>,
         sink: &mut DiagnosticSink<'_>,
     ) {
+        let owner = owner.into();
         self.diagnostics
             .iter()
             .for_each(|it| it.add_to(db, owner, sink));
@@ -408,7 +409,10 @@ pub fn infer_query(db: &dyn HirDatabase, def: DefWithBodyId) -> Arc<InferenceRes
     let mut ctx = InferenceResultBuilder::new(db, &body, resolver);
 
     match def {
-        DefWithBodyId::FunctionId(_) => ctx.infer_signature(),
+        // A module-level `let` has no parameters; its body's result type is
+        // the declared type, which `infer_signature` reads like a return
+        // type.
+        DefWithBodyId::FunctionId(_) | DefWithBodyId::ConstId(_) => ctx.infer_signature(),
     }
 
     ctx.infer_body();
@@ -566,6 +570,7 @@ impl<'a> InferenceResultBuilder<'a> {
             iterator_nexts: FxHashMap::default(),
             bounds: match body.owner() {
                 DefWithBodyId::FunctionId(f) => db.function_bounds(f),
+                DefWithBodyId::ConstId(_) => Arc::default(),
             },
             call_trait_args: FxHashMap::default(),
         }
@@ -575,6 +580,7 @@ impl<'a> InferenceResultBuilder<'a> {
     pub fn module(&self) -> ModuleId {
         match self.body.owner() {
             DefWithBodyId::FunctionId(func) => func.module(self.db),
+            DefWithBodyId::ConstId(c) => c.module(self.db),
         }
     }
 
@@ -2604,6 +2610,8 @@ impl InferenceResultBuilder<'_> {
                         .type_for_def(TypableDef::Function(f.into()), Namespace::Values);
                     Some(ty)
                 }
+                // A module-level `let`: its declared type.
+                ValueNs::ConstId(c) => Some(crate::Const::from(c).ty(self.db)),
                 ValueNs::StructId(s) => {
                     if check_params.is_unit_struct {
                         self.check_unit_struct_lit(id, s.into());
@@ -3219,7 +3227,10 @@ impl InferenceResultBuilder<'_> {
                         return;
                     }
                 };
-                if !self.unify(&literal_ty, &ty) {
+                // A string literal matches a `String` by its bytes.
+                let string_by_literal = matches!(literal, Literal::String(_))
+                    && matches!(self.normalize(&ty).interned(), TyKind::String);
+                if !string_by_literal && !self.unify(&literal_ty, &ty) {
                     self.diagnostics.push(InferenceDiagnostic::ExprError {
                         id: pat.into(),
                         message: format!(
@@ -3947,17 +3958,24 @@ mod diagnostics {
         pub(crate) fn add_to(
             &self,
             db: &dyn HirDatabase,
-            owner: Function,
+            owner: crate::ids::DefWithBodyId,
             sink: &mut DiagnosticSink<'_>,
         ) {
-            let source = owner.source(db);
-            let file = source.file_id;
-            let body = owner.body_source_map(db);
+            let (file, owner_node) = match owner {
+                crate::ids::DefWithBodyId::FunctionId(f) => {
+                    let source = Function::from(f).source(db);
+                    (source.file_id, SyntaxNodePtr::new(source.value.syntax()))
+                }
+                crate::ids::DefWithBodyId::ConstId(c) => {
+                    let source = crate::Const::from(c).source(db);
+                    (source.file_id, SyntaxNodePtr::new(source.value.syntax()))
+                }
+            };
+            let body = db.body_with_source_map(owner).1;
             // An expression or type the compiler made itself (desugaring,
             // `self` types, error recovery after a syntax error) has no
             // syntax of its own. Its diagnostic is still an error, so it is
             // reported on the function rather than dropped (or unwrapped).
-            let owner_node = SyntaxNodePtr::new(source.value.syntax());
             let expr_node = |id: ExprId| -> SyntaxNodePtr {
                 body.expr_syntax(id).map_or_else(
                     || owner_node.clone(),
@@ -4258,7 +4276,7 @@ mod diagnostics {
                     });
                 }
                 InferenceDiagnostic::NoSuchField { id, field } => {
-                    let field = owner.body_source_map(db).field_syntax(*id, *field).into();
+                    let field = body.field_syntax(*id, *field).into();
                     sink.push(NoSuchField { file, field });
                 }
                 InferenceDiagnostic::LiteralOutOfRange { id, literal_ty } => {

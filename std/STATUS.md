@@ -10,15 +10,17 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 40 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 4 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 56 | The module's own file has diagnostics. |
+| importable | 44 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 5 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 51 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 40 importable modules, 38 are run end to end by a program against
-independently computed values; `std.memory.page` and
-`std.builtin.type_aliases` are imported but not run.
+Of the 44 importable modules, 38 are run end to end by a program against
+independently computed values; `std.memory.page`,
+`std.builtin.type_aliases` and the four `std.ai` modules module-level
+constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
+`.raw`, `.shape`) are imported but not run.
 
 ## How the status column is made
 
@@ -102,7 +104,7 @@ path is given.
 | `std.hashlib.hash` | importable | SipHash-1-3 and SipHash-2-4 (`siphash13`, `siphash13_str`, `siphash13_u64`, `siphash24_*`), `HashKey` (`random()` from the runtime's entropy service), `SipHasher13`; `Hashable` with `hash_keyed` (SipHash) and `hash_value` (unkeyed: the MurmurHash3 finalizer for integers, FNV-1a for `str` and `String`); FNV-1a 64 over bytes, integers, floats, bools; combiners (`std_siphash_matches_the_reference` against a reference checked with the authors' vector and Rust's SipHash; `std_hashlib_hash_is_fnv1a`) | — | SipHash is DoS-resistant under a secret key, **not** a cryptographic hash for integrity; FNV-1a and `hash_value` are **not DoS-resistant**. `combine_hash` mixes weakly. Bytes read as little-endian words on little-endian targets only. | L+CI |
 | `std.hashlib.string_hash` | importable | `hash_string`, `hash_string_bytes`: FNV-1a 64, compared with Rust's (`std_string_modules_work`) | — | **Not cryptographic, not DoS-resistant.** | L+CI |
 | `std.json.json` | importable | `Json` (null, bool, `i64` and `f64` numbers, `String`, arrays, insertion-ordered objects), a strict RFC 8259 parser with positions in its errors, compact and pretty printers whose floats round-trip (into a `String` or a reused `[u8]`), a streaming writer (`JsonWriter`, to a buffer or a file) and a pull parser (`JsonReader`) with the parser's rules and limits, and typed decoding over the reader with the JSONPath and byte offset in its errors (`crates/codira/tests/json.rs`: `conformance_with_the_standard`, `random_values_print_like_serde_json_and_round_trip`, `mutated_texts_agree_with_serde_json`, `random_bytes_and_truncations_never_crash`, `nesting_is_limited`, every case also through the reader and the writer; `json_typed.rs`: `random_records_decode_and_encode_like_serde_json`, `decoding_errors_name_the_path_and_the_byte_offset`, `the_writer_refuses_misplaced_calls`, `the_writer_streams_to_a_file`; `std_json_parses_reads_builds_and_prints`) | — | Never panics on input; nesting limited (128 by default, 1000 at most); size not limited. Duplicate keys rejected by default. Object keys hashed with unseeded FNV-1a: **not DoS-resistant** for large objects. Strings without escapes are views that keep the input alive. No derive: typed decoders and encoders are written by hand. | L |
-| `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`) until module-level `let` exists. | L+CI |
+| `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`); module-level `let` constants now exist, and moving to them is an API change left to the module's owner. | L+CI |
 | `std.math.fast` | importable | f32 approximations within their stated error (`std_math_fast_is_within_its_stated_error`) | — | Bounds hold for positive normal inputs only; `fast_pow`, `fast_tan` have none; `fast_ipow_*` is not exact. | L+CI |
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
@@ -113,13 +115,18 @@ path is given.
 | `std.sys.terminate` | importable | `panic` writes `panic: <message>` and aborts; `assert`, `write_stderr` (`std_sys_terminate_panics_with_its_message`) | — | `debug_assert` follows the runtime's build, not the program's. | L+CI |
 | `std.text.ascii` | importable | `is_space`, `is_digit`, `next_word`, `parse_i64` with a `ParseError` naming the offending byte's index, which implements `std.error.error`'s `Error`; all four `@inline`, compiled into their callers (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`; `error_propagation.rs`) | — | ASCII only. `parse_i64` reports overflow as an error, not a wrap. | L+CI |
 | `std.time.time` | importable | `Duration` arithmetic, monotonic `Instant`, sleep, wall clock (`std_time_measures_and_sleeps`) | — | Duration arithmetic wraps on overflow (except `duration_sub`, which saturates). Wall clock is an `f64` of seconds. | L+CI |
+| `std.ai.algorithm.functional` | importable | map/zip/reduce helpers over raw `f32` tensor buffers (imported by the import ratchet; not run) | — | Raw addresses, caller-owned memory. | — |
+| `std.ai.tensor.buffer` | importable | `f32` tensor views over caller memory, sized with `std.ai.tensor.raw`'s module-level constants (imported by the import ratchet; not run) | — | Views over caller memory; no ownership. | — |
+| `std.ai.tensor.raw` | importable | element sizes as module-level constants (`SIZE_F32`, ..), raw loads and stores (imported by the import ratchet; not run) | — | Raw loads and stores. | — |
+| `std.ai.tensor.shape` | importable | tensor shapes up to `MAX_RANK` (a module-level constant) (imported by the import ratchet; not run) | — | — | — |
 
 ## Checks but not importable
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.ai.algorithm.functional` | checks-but-not-importable | — | its import `std.ai.tensor.buffer` fails (module-level `let` `SIZE_F32`) | — | — |
-| `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.ai.tensor.raw` fails (module-level `let`) | — | — |
+| `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
+| `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
+| `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
 | `std.math.sequence` | checks-but-not-importable | — | `std.collections.list` (`Pointer[T]`); *needs: `List` (std.collections.list)* | — | — |
 | `std.prelude` | checks-but-not-importable | — | imports all of `std/` (1051 diagnostics); programs have no prelude by design | — | — |
 
@@ -127,16 +134,11 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.ai.algorithm.reduction` | fails | — | module-level `let` (`PAIRWISE_THRESHOLD`) | — | — |
-| `std.ai.linalg.matmul` | fails | — | module-level `let` (`BLOCK`) | Raw addresses, caller-owned memory. | — |
-| `std.ai.linalg.vector` | fails | — | module-level `let` (`DOT_THRESHOLD`) | Raw addresses. | — |
+| `std.ai.algorithm.reduction` | fails | — | access of private type `src.shape` (its module-level `let`s now check) | — | — |
+| `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
 | `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
 | `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
-| `std.ai.quantize` | fails | — | module-level `let` (`SYMMETRIC_MAX`) | — | — |
-| `std.ai.tensor.buffer` | fails | — | undefined `SIZE_F32` (a module-level `let` of `std.ai.tensor.raw`) | Views over caller memory; no ownership. | — |
-| `std.ai.tensor.raw` | fails | — | module-level `let` (`SIZE_F32`) | Raw loads and stores. | — |
-| `std.ai.tensor.shape` | fails | — | module-level `let` (`MAX_RANK`) | — | — |
-| `std.atomic.atomic` | fails | — | module-level `let` (`RELAXED`); *needs: module-level `let` (its orderings), `String`, and in-place parameters (`mut`), none of which the compiler has: it rejects the first and the last* | No atomic intrinsics are declared to the compiler yet. | — |
+| `std.atomic.atomic` | fails | — | its orderings are module-level `let`s of a struct type (`RELAXED: MemoryOrder`), which are not constants; *needs: struct-typed constants (or orderings as integer constants), `String`, and in-place parameters (`mut`)* | No atomic intrinsics are declared to the compiler yet. | — |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
 | `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
@@ -150,20 +152,20 @@ path is given.
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |
-| `std.collections.bitset` | fails | — | module-level `let` (`BITS_PER_WORD`); *needs: `Pointer[u64]` (std.memory.pointer)* | — | — |
-| `std.collections.dict` | fails | — | module-level `let` (`BUCKET_EMPTY`); *needs: `Pointer[T]` (std.memory.pointer)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
+| `std.collections.bitset` | fails | — | undefined type `Pointer[u64]`; *needs: `Pointer[u64]` (std.memory.pointer)* | — | — |
+| `std.collections.dict` | fails | — | undefined type `Pointer[Entry[K, V]]`; *needs: `Pointer[T]` (std.memory.pointer)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
 | `std.collections.linked_list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
 | `std.collections.list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
 | `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
 | `std.ffi.cstring` | fails | — | undefined type `Array[u8]` | — | — |
 | `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
 | `std.format.repr` | fails | — | *needs: `String`* | — | — |
-| `std.gpu.globals` | fails | — | module-level `let` (`WARP_SIZE`) | No kernel launch exists. | — |
-| `std.gpu.host_info` | fails | — | module-level `let` (`KB`) | — | — |
+| `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
+| `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
-| `std.gpu.intrinsics` | fails | — | 736 diagnostics (module-level `let` first) | — | — |
+| `std.gpu.intrinsics` | fails | — | 638 diagnostics (undefined type `StringLiteral` first) | — | — |
 | `std.gpu.profiler` | fails | — | undefined type `String` | — | — |
-| `std.gpu.warp` | fails | — | 547 diagnostics (module-level `let` first) | — | — |
+| `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
 | `std.hashlib.hasher` | fails | — | undefined type `Array[u8]`; *needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`* | `AHasher` uses fixed seeds: not DoS-resistant. | — |
 | `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
@@ -174,12 +176,12 @@ path is given.
 | `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
 | `std.os.env` | fails | — | undefined type `String`; its `_platform_*` services do not exist in the runtime | — | — |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
-| `std.os.path` | fails | — | module-level `let` (`PATH_SEP`); `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
+| `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
 | `std.os.process` | fails | — | undefined type `Never` (not imported); `_platform_*` services do not exist | — | — |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.assert_compare` | fails | — | `==` on a type parameter; *needs: operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)* | — | — |
-| `std.sys.info` | fails | — | module-level `let` (`os_is_linux`) | — | — |
+| `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
 | `std.testing.suite` | fails | — | undefined type `String` | — | — |
 | `std.testing.testing` | fails | — | undefined type `String` | — | — |

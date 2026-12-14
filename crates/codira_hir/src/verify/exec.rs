@@ -918,12 +918,28 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let frame = &self.frame;
                 Some(self.literal(frame, expr, lit).unwrap_or(Sym::Opaque))
             }
-            Expr::Path(path) => Some(
-                self.frame
-                    .resolve_local(self.db, expr, path)
-                    .and_then(|pat| state.vars.get(&pat).copied())
-                    .unwrap_or(Sym::Opaque),
-            ),
+            Expr::Path(path) => {
+                // A module-level `let` is its compile-time value.
+                let resolver = crate::resolve::resolver_for_expr(self.db, self.frame.owner, expr);
+                if let Some((crate::resolve::ValueNs::ConstId(c), _)) =
+                    resolver.resolve_path_as_value_fully(self.db, path)
+                {
+                    let frame = &self.frame;
+                    return Some(
+                        crate::Const::from(c)
+                            .value(self.db)
+                            .ok()
+                            .and_then(|lit| self.literal(frame, expr, &lit))
+                            .unwrap_or(Sym::Opaque),
+                    );
+                }
+                Some(
+                    self.frame
+                        .resolve_local(self.db, expr, path)
+                        .and_then(|pat| state.vars.get(&pat).copied())
+                        .unwrap_or(Sym::Opaque),
+                )
+            }
             Expr::UnaryOp { expr: inner, op } => {
                 let value = self.eval(state, *inner)?;
                 Some(unary(*op, value))
