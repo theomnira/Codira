@@ -117,7 +117,10 @@ struct Checker<'a> {
 
 /// The errors the rules in the module documentation find in `body`.
 pub(crate) fn session_graph_errors(db: &dyn HirDatabase, body: &Body) -> Vec<(ExprId, String)> {
-    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner();
+    // A constant's initializer opens no session.
+    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner() else {
+        return Vec::new();
+    };
     let function = crate::Function::from(id);
     let mut checker = Checker {
         db,
