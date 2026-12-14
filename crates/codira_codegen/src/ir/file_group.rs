@@ -441,6 +441,8 @@ pub(crate) fn gen_file_group_ir<'ink>(
             // A trait has no runtime representation: its calls are
             // resolved per instantiation (see `codira_hir::traits`).
             | ModuleDef::Trait(_)
+            // A constant has no storage: every read is its value.
+            | ModuleDef::Const(_)
             | ModuleDef::Module(_) => (),
         }
     }

@@ -190,6 +190,7 @@ impl Translator<'_, '_> {
                 let ty = self.infer[id].clone();
                 self.construct(&ty, Vec::new())
             }
+            Some((ValueNs::ConstId(_), _)) => self.unsupported("a module-level constant"),
             _ => self.unsupported("a path that is not a local variable"),
         }
     }

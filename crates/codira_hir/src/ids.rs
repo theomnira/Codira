@@ -10,7 +10,7 @@ use codira_hir_input::ModuleId;
 
 use crate::{
     item_tree::{
-        Effect, Enum, Function, Impl, ItemTreeId, ItemTreeNode, Session, Struct, Trait, TypeAlias,
+        Const, Effect, Enum, Function, Impl, ItemTreeId, ItemTreeNode, Session, Struct, Trait, TypeAlias,
     },
     primitive_type::PrimitiveType,
     DefDatabase,
@@ -169,6 +169,13 @@ pub struct TraitId(salsa::InternId);
 pub(crate) type TraitLoc = ItemLoc<Trait>;
 impl_intern!(TraitId, TraitLoc, intern_trait, lookup_intern_trait);
 
+/// A module-level binding declared with `let NAME: T = expr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct ConstId(salsa::InternId);
+
+pub(crate) type ConstLoc = ItemLoc<Const>;
+impl_intern!(ConstId, ConstLoc, intern_const, lookup_intern_const);
+
 /// An enumeration declared with `enum Name { .. }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct EnumId(salsa::InternId);
@@ -207,6 +214,14 @@ pub enum ItemDefinitionId {
     /// `Resolver::resolve_path_as_trait` accepts it (a bound, or the trait
     /// of an `extend Type: Trait`).
     TraitId(TraitId),
+    /// A module-level `let`: a value, read by name.
+    ConstId(ConstId),
+}
+
+impl From<ConstId> for ItemDefinitionId {
+    fn from(id: ConstId) -> Self {
+        ItemDefinitionId::ConstId(id)
+    }
 }
 
 impl From<TraitId> for ItemDefinitionId {
@@ -273,6 +288,14 @@ pub enum AssocItemId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DefWithBodyId {
     FunctionId(FunctionId),
+    /// The initializer of a module-level `let`.
+    ConstId(ConstId),
+}
+
+impl From<ConstId> for DefWithBodyId {
+    fn from(id: ConstId) -> Self {
+        DefWithBodyId::ConstId(id)
+    }
 }
 
 impl From<FunctionId> for DefWithBodyId {
