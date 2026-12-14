@@ -1019,7 +1019,16 @@ impl Collector<'_> {
         let Some(next) = self.frame.infer.iterator_next(expr) else {
             return;
         };
-        self.call(expr, next);
+        // Through a bound (`I: Iterator[T]`) the `next` that runs is chosen
+        // per instantiation: unknown here.
+        match crate::traits::concrete_target(self.db, next, self.frame.infer.instantiation(expr)) {
+            Some(target) => self.call(expr, target),
+            None => self.source(
+                expr,
+                EffectSet::ALL,
+                "an iterator of a generic type, whose `next` is chosen per instantiation",
+            ),
+        }
         self.source(
             expr,
             EffectSet::of(&[Effect::Unbounded]),

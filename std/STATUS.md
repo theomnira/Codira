@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (100 files, the prelude included)
+its way. One row per module that exists (101 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 44 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 45 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 5 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 51 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 44 importable modules, 38 are run end to end by a program against
+Of the 45 importable modules, 39 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -83,6 +83,7 @@ path is given.
 | `std.builtin.type_aliases` | importable | `Never` = `never` | — | — | L+CI (imported) |
 | `std.cmp.cmp` | importable | traits `Eq` and `Ord` for every integer and float type, `bool` and `str`, `Eq` for `String` (bytes compared inline, eight at a time); `min_of`, `max_of`, `str_equal`, `str_compare` (`std_collections_map_set_deque_heap_and_counter`; `std_collections_map_matches_rust_hash_map`) | — | IEEE floats: a NaN is not equal to itself, so a NaN key is never found again. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |
+| `std.iter.iter` | importable | the generic trait `Iterator[T]` and adapter classes (`Counter`, `Mapped`, `Filtered`, `Taken`, `Elements`): lazy sequences that can be passed and returned, and pipeline and `for` sources through a bound (`crates/codira/tests/pipelines.rs`: `iterator_trait_sources_and_returned_adapters`) | — | An adapter pulls through a function value per element; a loop through a bound counts as every effect. | L+CI |
 | `std.collections.binary_heap` | importable | `BinaryHeap[T: Ord]`, a max-heap: `push`, `pop`, `peek`, `to_sorted_array` (`std_collections_map_set_deque_heap_and_counter`) | — | A class: copies share the heap. | L+CI |
 | `std.collections.counter` | importable | `Counter[T]` on `Map`: `add`, `subtract`, `count`, `total`, `most_common`; `unkeyed` (`std_collections_map_set_deque_heap_and_counter`; `custom_key_types_bring_their_own_hash`) | — | Keyed like `Map` (SipHash-1-3, a key per counter): DoS-resistant; `unkeyed()` is not. | L+CI |
 | `std.collections.deque` | importable | `Deque[T]`, a ring buffer: push and pop at both ends, `get`, `set` (`std_collections_map_set_deque_heap_and_counter`) | — | A class: copies share the queue. `get`/`set` out of range panic. | L+CI |
@@ -206,7 +207,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.cmp` | planned | fundamental: `Eq`, `Ord`, `Ordering`, min/max | operators through traits (`Eq`/`Ord` exist as `std.cmp.cmp`) | `@noalloc @nopanic` | — |
 | `std.ops` | planned | fundamental: operator traits | operators through traits | — | — |
 | `std.convert` | planned | fundamental: `From`/`Into`/`TryFrom` (`From`/`Into` exist as `std.convert.convert`) | `TryFrom` needs nothing more; blanket `Into` needs blanket implementations | — | — |
-| `std.iter` | planned | fundamental: `Iterator`, adapters (`map`, `filter`, `zip`, `enumerate`, `chain`, `take`, `fold`, ...) | generic traits with associated types, for an `Iterator[T]` that can be stored and passed; the built-in lazy pipelines (`xs.iter().map(f).sum()`, `for x in it` over a class with `next(self) -> T?`; see agents/USING_CODIRA.md) cover the adapters within one expression | Adapters `@noalloc`; `collect` allocates | — |
+| `std.iter` | planned | fundamental: `Iterator`, adapters (`map`, `filter`, `zip`, `enumerate`, `chain`, `take`, `fold`, ...) (`Iterator[T]` and a first set of adapters exist as `std.iter.iter`) | associated types (an `Item` type) are not needed with `Iterator[T]`; blanket adapter methods (`it.map(f)` on every iterator) need blanket implementations | Adapters `@noalloc`; `collect` allocates | — |
 | `std.string` | planned | fundamental: owned UTF-8 `String` (replaces `std.collections.string`, `std.builtin.string_literal`) | moving the built-in `String`'s extras into `std.string` | Allocates; byte indices | — |
 | `std.collections` | planned | fundamental: `Array` (growable), `Map`, `Set`, `Deque`, `BinaryHeap`, `BitSet`, ordered map (replaces today's `std.collections.*`) | `BitSet`, ordered map, a keyed hasher; `Map`, `Set`, `Deque`, `BinaryHeap` exist under `std.collections.*` on growable arrays | Keyed default hasher (DoS-resistant) | — |
 | `std.hash` | planned | fundamental: `Hash`/`Hasher` traits, FNV-1a, a keyed default hasher (replaces `std.hashlib.*`) | generic traits, in-place parameters | Default hasher keyed per process | — |
