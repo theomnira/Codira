@@ -3,13 +3,12 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of values crossing between tasks: `String`s on a
-//!   channel, records of nested arrays and frozen objects as `group` task
-//!   arguments (the arrays copied, so the sender's are unchanged), enums with
-//!   array payloads on a channel, a session carrying `String`s and arrays,
-//!   and the diagnostics for a class with a `var` field and for a task that
-//!   would wait for itself. Programs are built and run by the real `codira`
-//!   binary.
+//! - End-to-end tests of values crossing between tasks: `String`s on a channel,
+//!   records of nested arrays and frozen objects as `group` task arguments (the
+//!   arrays copied, so the sender's are unchanged), enums with array payloads
+//!   on a channel, a session carrying `String`s and arrays, and the diagnostics
+//!   for a class with a `var` field and for a task that would wait for itself.
+//!   Programs are built and run by the real `codira` binary.
 
 use std::{
     path::{Path, PathBuf},

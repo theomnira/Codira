@@ -3,9 +3,9 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Which values may cross between tasks -- as a task's argument, on a
-//!   channel or on a session endpoint -- and what crossing one costs. The
-//!   task validator (`expr::validator::tasks`) enforces the judgement; code
+//! - Which values may cross between tasks -- as a task's argument, on a channel
+//!   or on a session endpoint -- and what crossing one costs. The task
+//!   validator (`expr::validator::tasks`) enforces the judgement; code
 //!   generation and the runtime use [`Crossing`] to copy and root what is in
 //!   flight.
 //!
@@ -16,27 +16,27 @@
 //! sender. Each kind of type gets there its own way:
 //!
 //! * **Scalars and `str`** are copied (a `str` is static bytes).
-//! * **`String`** is shared: the bytes a value covers are never written
-//!   again, and only the buffer's owner thread appends in place (see
+//! * **`String`** is shared: the bytes a value covers are never written again,
+//!   and only the buffer's owner thread appends in place (see
 //!   `codira_runtime`'s `string` module; the argument holds for any crossing
 //!   that synchronises, which every crossing here does).
-//! * **Arrays** are mutable and shared by reference, so an array is *copied*
-//!   at the crossing, by the sender, before the value is published: the
-//!   receiver gets an array nobody else can reach. Arrays nested in the value
+//! * **Arrays** are mutable and shared by reference, so an array is *copied* at
+//!   the crossing, by the sender, before the value is published: the receiver
+//!   gets an array nobody else can reach. Arrays nested in the value
 //!   (`[[i64]]`, a record or enum holding an array) are copied too.
 //! * **Records, tuples, optionals and enums** (`Result` included) are values:
 //!   they cross when every field or payload can, and the arrays in them are
 //!   copied as above.
-//! * **Classes** are shared by reference, never copied (that would change
-//!   what `===`-style identity and later writes mean). A class may cross
-//!   only when it is *frozen*: every field is declared `let` -- so nothing
-//!   writes the object after it is built, which the checker enforces -- and
-//!   holds a *shareable* type. Shareable is "crosses without a copy":
-//!   scalars, `str`, `String`, frozen classes, and records, tuples, optionals
-//!   and enums of those. An array is not shareable: a frozen object holding
-//!   one would share a mutable array. A class with a `var` field cannot
-//!   cross at all: moving it would need proof that no other reference to it
-//!   exists, which Codira's types cannot give.
+//! * **Classes** are shared by reference, never copied (that would change what
+//!   `===`-style identity and later writes mean). A class may cross only when
+//!   it is *frozen*: every field is declared `let` -- so nothing writes the
+//!   object after it is built, which the checker enforces -- and holds a
+//!   *shareable* type. Shareable is "crosses without a copy": scalars, `str`,
+//!   `String`, frozen classes, and records, tuples, optionals and enums of
+//!   those. An array is not shareable: a frozen object holding one would share
+//!   a mutable array. A class with a `var` field cannot cross at all: moving it
+//!   would need proof that no other reference to it exists, which Codira's
+//!   types cannot give.
 //!
 //! The data-race rule for frozen objects: every write to the object happens
 //! when it is built, before any reference to it exists; every crossing is a

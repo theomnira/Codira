@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Keeps values that are crossing between tasks where the collector sees
-//!   them: a task's arguments from `spawn` until the task has finished, and
-//!   the elements queued in a channel that carries references.
+//!   them: a task's arguments from `spawn` until the task has finished, and the
+//!   elements queued in a channel that carries references.
 //!
 //! # Why
 //!
