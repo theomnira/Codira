@@ -1934,3 +1934,146 @@ fn a_for_loop_invariant_is_lowered_and_type_checked() {
     );
     assert!(diags.contains("mismatched") || diags.contains("expected"), "{diags}");
 }
+
+// ---- `for` loops with invariants --------------------------------------------
+
+#[test]
+fn a_for_loop_invariant_is_proven_and_used_after_the_loop() {
+    let r = report(
+        "
+    func twice(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            s += 2
+        }
+        s
+    }",
+        "twice",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    assert!(r
+        .obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::InvariantOnEntry));
+    assert!(r
+        .obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::InvariantPreserved));
+}
+
+#[test]
+fn an_inclusive_for_loop_ends_one_past_its_last_index() {
+    let r = report(
+        "
+    func total(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 3 * (n + 1)
+    {
+        var s = 0
+        for i in 0..=n invariant s == 3 * i {
+            s += 3
+        }
+        s
+    }",
+        "total",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn an_empty_range_leaves_the_loop_at_its_start() {
+    let r = report(
+        "
+    func from(a: i64, b: i64) -> i64
+        requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
+        ensures result == 2 * (if a < b { b } else { a })
+    {
+        var s = 2 * a
+        for i in a..b invariant s == 2 * i {
+            s += 2
+        }
+        s
+    }",
+        "from",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_wrong_for_loop_invariant_is_refuted() {
+    // False on entry.
+    let r = report(
+        "
+    func f(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i + 1 {
+            s += 2
+        }
+        s
+    }",
+        "f",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    // Not preserved.
+    let r = report(
+        "
+    func g(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            s += 3
+        }
+        s
+    }",
+        "g",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_for_loop_with_a_break_does_not_get_its_invariant_after_the_loop() {
+    // The `break` leaves with any `i`, so the final value is not `2 * n`.
+    let r = report(
+        "
+    func early(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            if i == 3 { break }
+            s += 2
+        }
+        s
+    }",
+        "early",
+    );
+    assert!(!all_proven(&r), "{r:#?}");
+    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_for_loop_without_invariants_is_as_it_was() {
+    let r = report(
+        "
+    func f(n: i64) -> i64
+        requires n >= 0
+        ensures result >= 0
+    {
+        var s = 0
+        for i in 0..n {
+            s += 1
+        }
+        s
+    }",
+        "f",
+    );
+    // Nothing is known about `s` after an unannotated loop.
+    assert!(!all_proven(&r), "{r:#?}");
+}
