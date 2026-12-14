@@ -49,9 +49,14 @@ fn main() {
     time("fan_in_arrays_64x16k", &|| {
         runtime.invoke("fan_in_arrays", (64i64, 16_384i64)).unwrap()
     });
-    time("par_map_objects_1m", &|| {
+    time("par_map_objects_1m_x10", &|| {
         runtime
-            .invoke("par_map_objects", (1_000_000i64, 64i64))
+            .invoke("par_map_objects", (1_000_000i64, 64i64, 10i64))
+            .unwrap()
+    });
+    time("build_objects_1m", &|| {
+        runtime
+            .invoke("par_map_objects", (1_000_000i64, 64i64, 0i64))
             .unwrap()
     });
 }

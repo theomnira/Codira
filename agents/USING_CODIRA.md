@@ -2909,7 +2909,58 @@ may not hold an array (it would share a mutable array), so a class with
   whose elements hold references, or a task whose arguments do, adds a
   root-region slot (a lock and a copy of the words) per send or spawn.
 
-Not done: moving a mutable object (needs uniqueness types); eliding the
+**Measured** (same machine and method as "Measured" below: Intel Xeon @
+2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
+release compiler and runtime; Rust 1.97 `opt-level = 3` with rayon 1.10,
+crossbeam-channel 0.5.17 and tokio 1.47.1; Go 1.24.7; median of 7
+alternating runs, milliseconds, each a warm call; `examples/fabric_bench`,
+all programs print the same check values):
+
+| workload | workers | Codira | Rust | Go |
+|---|---:|---:|---:|---:|
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 240.3 | 468.5 | 126.8 |
+| | 4 | 263.3 | 454.4 | 126.4 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 915.6 | |
+| | 4 | | 1020.1 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.5 | 3.0 | 11.3 |
+| | 4 | 2.8 | 1.9 | 4.3 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 384.2 | 126.0 | 140.6 |
+| | 4 | 320.6 | 79.2 | 77.6 |
+| building the 1M objects alone | 1 | 56.8 | 55.7 | 42.6 |
+| | 4 | 110.2 | 59.4 | 31.5 |
+
+What the numbers say, losses first:
+
+- **Parallel map over objects: 3-4x slower than Rust and Go**, and it
+  hardly scales (1.20x from 1 to 4 workers). The crossing is not the cost:
+  the objects are shared and the slices are made once. The collector is:
+  with a million objects live, each round's 16 MB of slices and results
+  triggers paced collections that mark all of them -- measured with one
+  worker, 3 collections per call, about 63 ms each, about 190 ms of the
+  340 ms. Pacing on allocated payload with a large live heap is the
+  collector's known weakness (see "String Fabric"); Go paces on the live
+  heap (`GOGC`). Building the objects costs what Rust's boxes cost with one
+  worker, and twice as much with four; the build runs on one thread, and
+  why four idle workers double it is not profiled (no `perf` on the
+  benchmark machine).
+- **Strings through a channel: 1.9-2.1x Go**, and faster than Rust here
+  (0.51-0.58x of crossbeam, 0.26x of tokio). Where Rust's time goes is
+  not profiled; it allocates a `String` per message (glibc's allocator)
+  and frees it on the other thread, where Codira's strings come from its
+  plan buffers and cross as a 24-byte element plus a root-region slot,
+  with no copy. Go's channel is cheaper than Codira's, a mutex-guarded
+  queue (the scalar `pipeline` row in "Measured" shows the same).
+- **Fan-out/fan-in returning arrays: 1.15-1.46x rayon, 0.31-0.66x Go.**
+  Results come back through the group's join, which moves them: nothing
+  is copied.
+- **Tasks and channels of scalars cost what they did.** Against `main`
+  just before this work, on the same machine, the same day: the scalar
+  `pipeline_1m` took 189.7 / 184.5 ms there and 183.5 / 180.3 ms here (1 /
+  4 workers); `spawn_join_100k`, 9 alternating runs each, medians 88.5 /
+  114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
+  88 to 140 ms on both).
+
+
 copy of an array the sender provably never uses again; `Sync`-style traits
 (when generic traits arrive, "frozen" and "crosses" can become traits a
 generic `T` is bounded by, and generic task functions can follow); maps
