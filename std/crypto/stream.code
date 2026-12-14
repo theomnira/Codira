@@ -1,0 +1,105 @@
+// =============================================================================
+// std/crypto/stream.code — Incremental SHA-256, SHA-512, BLAKE3 and HMAC
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - A hash or MAC computed over data that arrives in pieces, over the
+//   runtime's crypto services (codira_runtime::native_crypto): `hasher_new`
+//   starts SHA-256, SHA-512 or BLAKE3, `hmac_new` starts HMAC-SHA-256 or
+//   HMAC-SHA-512 under a key, `stream_update` feeds bytes, `stream_finish`
+//   writes the digest or tag and ends the stream, `stream_free` abandons it.
+//
+// Nothing here, and nothing in the runtime, implements a primitive. The
+// runtime calls the `sha2`, `blake3` and `hmac` crates (RustCrypto and the
+// BLAKE3 authors): widely deployed implementations maintained and reviewed
+// by their own projects. Known-answer tests (FIPS 180-4, the BLAKE3
+// reference vectors, RFC 4231) run in the runtime's unit tests and in a
+// Codira program end to end (crates/codira/tests/crypto_services.rs).
+//
+// A stream is an i64 handle the runtime hands out, positive, like a file
+// handle in std/fs/fs.code: it is generation-checked, so a finished, freed or
+// forged handle is refused (CRYPTO_ERR_BAD_HANDLE) instead of reaching
+// another stream. Every call returns a value or a negative CRYPTO_ERR_*
+// code; nothing panics. `stream_finish` returns the number of bytes written
+// (32 for SHA-256, BLAKE3 and HMAC-SHA-256; 64 for SHA-512 and
+// HMAC-SHA-512) and invalidates the handle. A finish that is refused
+// because the output address is null leaves the stream usable.
+//
+// Data, keys and digests are raw memory (addresses as usize), as in
+// std/crypto/hash.code.
+//
+// Secrets. A key is read from memory the caller owns and is not kept by the
+// caller's value: the stream holds a derived copy, which this module does
+// not promise to wipe when the stream ends. The memory the caller keeps the
+// key in is the caller's to clear. The `secret` type qualifier applies to
+// values the compiler tracks, not to memory behind an address, so the key
+// parameters are plain addresses here.
+//
+// Effects: a call takes the runtime's lock on its stream table and
+// `hasher_new`, `hmac_new` allocate, so none is `@noalloc` or `@noblock`; no
+// assertion is made.
+// =============================================================================
+
+
+extern "C" {
+    func codira_crypto_hasher_new(alg: u32) -> i64;
+    func codira_crypto_hmac_new(alg: u32, key_addr: usize, key_len: usize) -> i64;
+    func codira_crypto_update(st: i64, data_addr: usize, len: usize) -> i32;
+    func codira_crypto_finish(st: i64, dst_addr: usize) -> i32;
+    func codira_crypto_free(st: i64) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+
+// Algorithms.
+public func CRYPTO_SHA256() -> u32 { return 1; }
+public func CRYPTO_SHA512() -> u32 { return 2; }
+// BLAKE3 has `hasher_new` only: there is no HMAC over it.
+public func CRYPTO_BLAKE3() -> u32 { return 3; }
+
+// Errors (negative).
+public func CRYPTO_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+public func CRYPTO_ERR_UNSUPPORTED() -> i32 { return -2; }
+public func CRYPTO_ERR_BAD_HANDLE() -> i32 { return -3; }
+public func CRYPTO_ERR_LIMIT() -> i32 { return -4; }
+public func CRYPTO_ERR_MISMATCH() -> i32 { return -5; }
+
+// Starts an incremental hash: CRYPTO_SHA256(), CRYPTO_SHA512() or
+// CRYPTO_BLAKE3(). Returns a positive handle, or a negative CRYPTO_ERR_*.
+public func hasher_new(alg: u32) -> i64 {
+    return codira_crypto_hasher_new(alg);
+}
+
+// Starts an incremental HMAC (CRYPTO_SHA256() or CRYPTO_SHA512()) under the
+// key at [key, key + key_len); the key may have any length, including 0.
+public func hmac_new(alg: u32, key: usize, key_len: usize) -> i64 {
+    return codira_crypto_hmac_new(alg, key, key_len);
+}
+
+// Feeds [data, data + len) to a stream. Returns 0 or a negative error.
+public func stream_update(st: i64, data: usize, len: usize) -> i32 {
+    return codira_crypto_update(st, data, len);
+}
+
+// Feeds a string's bytes to a stream.
+public func stream_update_str(st: i64, text: str) -> i32 {
+    return codira_crypto_update(st, str_data(text), str_len(text));
+}
+
+// Writes the digest or tag to `dst` (32 or 64 bytes, see above) and ends the
+// stream. Returns the number of bytes written, or a negative error.
+public func stream_finish(st: i64, dst: usize) -> i32 {
+    return codira_crypto_finish(st, dst);
+}
+
+// Ends a stream without finishing it. Returns 0 or CRYPTO_ERR_BAD_HANDLE.
+public func stream_free(st: i64) -> i32 {
+    return codira_crypto_free(st);
+}
