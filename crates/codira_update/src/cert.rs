@@ -202,6 +202,13 @@ pub struct FunctionEntry {
     /// library and is trusted to be the same.
     #[serde(default)]
     pub external: bool,
+    /// The new version has no contract clause and no refined type, so a
+    /// `refines` or `replaces` relation constrains nothing beyond the old
+    /// contract (also empty): the certificate makes no claim about its
+    /// behaviour, and the checker reports that instead of asking for a body
+    /// proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncontracted: bool,
 }
 
 /// The two libraries, the intent and the solver the proofs were made with.
