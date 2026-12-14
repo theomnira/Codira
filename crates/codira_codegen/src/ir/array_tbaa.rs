@@ -79,6 +79,25 @@ pub(crate) fn enabled() -> bool {
 /// Attaches the access tag of `kind` to `instruction` when enabled. The
 /// instruction must already be in a basic block.
 pub(crate) fn tag(instruction: InstructionValue<'_>, kind: ArrayAccess) {
+    let name = match kind {
+        ArrayAccess::Length => "codira array length",
+        ArrayAccess::Element => "codira array element",
+        ArrayAccess::Handle => "codira array handle data pointer",
+    };
+    tag_named(instruction, name);
+}
+
+/// Tags a load or store of field number `index` of the class `class`, where
+/// the access goes through a class instance (a garbage-collected object),
+/// never through an inline value. Every class field is its own alias class.
+pub(crate) fn tag_field(instruction: InstructionValue<'_>, class: &str, index: u32) {
+    if !enabled() {
+        return;
+    }
+    tag_named(instruction, &format!("codira class field {class}.{index}"));
+}
+
+fn tag_named(instruction: InstructionValue<'_>, name: &str) {
     if !enabled() {
         return;
     }
@@ -89,11 +108,6 @@ pub(crate) fn tag(instruction: InstructionValue<'_>, kind: ArrayAccess) {
     let zero = context.i64_type().const_zero();
     let root =
         context.metadata_node(&[context.metadata_string("codira array alias classes").into()]);
-    let name = match kind {
-        ArrayAccess::Length => "codira array length",
-        ArrayAccess::Element => "codira array element",
-        ArrayAccess::Handle => "codira array handle data pointer",
-    };
     let ty = context.metadata_node(&[
         context.metadata_string(name).into(),
         root.into(),
