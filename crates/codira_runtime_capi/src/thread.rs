@@ -86,7 +86,6 @@ mod tests {
 
     #[test]
     fn the_preemption_signal_is_set_validated_and_restored() {
-        use codira_capi_utils::error::codira_error_destroy;
         let before = codira_preemption_signal();
 
         // Off, then a signal other than the default, then back.
@@ -94,6 +93,8 @@ mod tests {
         assert_eq!(codira_preemption_signal(), 0);
         #[cfg(target_os = "linux")]
         {
+            // Used only here: an unused import fails `-D warnings` elsewhere.
+            use codira_capi_utils::error::codira_error_destroy;
             let usr2 = 12;
             assert!(codira_set_preemption_signal(usr2).0.is_null());
             assert_eq!(codira_preemption_signal(), usr2);
