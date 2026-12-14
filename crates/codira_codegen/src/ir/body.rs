@@ -4142,11 +4142,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         // body: bind the element, run the body.
         self.builder.position_at_end(body_block);
-        // With budgets enforced a `for` iteration costs one unit of fuel, as
-        // `@budget` counts it (`--fuel` alone does not meter `for` loops).
-        if self.external_globals.enforce_budgets {
-            self.gen_fuel_check();
-        }
+        // Every iteration costs one unit of fuel (when instrumented), as in
+        // `while` and `loop`.
+        self.gen_fuel_check();
         let value = element(self, index);
         self.bind_pattern_to_value(pat, value);
         let (exit_block, _, value) = self.gen_loop_block_expr(body_expr, exit_block, step_block);

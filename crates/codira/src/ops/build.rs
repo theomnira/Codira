@@ -104,7 +104,7 @@ pub struct Args {
     enforce_budgets: bool,
 
     /// Instrument the generated code with fuel: every function entry and
-    /// loop iteration decrements a counter the runtime owns, so a host can
+    /// iteration of a `while`, `loop` or `for` decrements a counter the runtime owns, so a host can
     /// bound how long a call runs (`codira start --fuel <n>`). Costs a few
     /// percent of speed; see `codira_runtime/benches/fuel.rs`.
     #[clap(long, conflicts_with_all = ["watch", "daemon"])]
