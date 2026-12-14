@@ -64,14 +64,14 @@ pub(crate) fn int_width(int: IntTy) -> u32 {
 }
 
 /// What the verifier knows how to model about `ty`.
-enum Kind {
+pub(crate) enum Kind {
     Int(IntTy),
     Bool,
     Unit,
     Other,
 }
 
-fn kind_of(db: &dyn HirDatabase, ty: &Ty) -> Kind {
+pub(crate) fn kind_of(db: &dyn HirDatabase, ty: &Ty) -> Kind {
     match ty.interned() {
         TyKind::Int(int) => Kind::Int(int.resolve(&db.target_data_layout())),
         TyKind::Bool => Kind::Bool,
@@ -149,7 +149,7 @@ impl Frame {
     }
 
     /// The function a call expression's callee names, if it names one.
-    fn callee(&self, callee: ExprId) -> Option<Function> {
+    pub(crate) fn callee(&self, callee: ExprId) -> Option<Function> {
         match self.infer[callee].interned() {
             TyKind::FnDef(CallableDef::Function(f), _) => Some(*f),
             _ => None,
@@ -551,7 +551,7 @@ pub(crate) fn return_paths<'ctx>(
     })
 }
 
-fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
+pub(crate) fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
     match &body[pat] {
         Pat::Bind { name } => name.to_string(),
         _ => format!("arg{idx}"),
@@ -585,7 +585,7 @@ fn calls_contracted_function(db: &dyn HirDatabase, frame: &Frame) -> bool {
 }
 
 /// Merges two values under a selector: `sel ? a : b`.
-fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
     match (a, b) {
         (Sym::Int(x, ty), Sym::Int(y, _)) if x.is_identical(y) => Sym::Int(x, ty),
         (Sym::Int(x, ty), Sym::Int(y, _)) if x.width() == y.width() => {
@@ -1968,7 +1968,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 }
 
-fn unary(op: UnaryOp, value: Sym<'_>) -> Sym<'_> {
+pub(crate) fn unary(op: UnaryOp, value: Sym<'_>) -> Sym<'_> {
     match (op, value) {
         (UnaryOp::Neg, Sym::Int(bv, ty)) => Sym::Int(bv.neg(), ty),
         (UnaryOp::BitNot, Sym::Int(bv, ty)) => Sym::Int(bv.bitnot(), ty),
@@ -1991,7 +1991,7 @@ fn shift_amount(amount: BvExpr<'_>) -> BvExpr<'_> {
     amount.extract(bits - 1, 0).zero_ext(width - bits)
 }
 
-fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     match (l, r) {
         (Sym::Int(a, ty), Sym::Int(b, rty)) => {
             let b = b.resize(a.width(), rty.signedness.is_signed());
@@ -2025,7 +2025,7 @@ fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     }
 }
 
-fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     match (l, r) {
         (Sym::Int(a, ty), Sym::Int(b, _)) if a.width() == b.width() => {
             let signed = ty.signedness.is_signed();
@@ -2055,7 +2055,7 @@ fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
 
 /// `value as ty`, for the integer conversions (spec section 18.2: truncate
 /// or extend by the source signedness) and `bool as int`.
-fn cast<'ctx>(
+pub(crate) fn cast<'ctx>(
     db: &dyn HirDatabase,
     ctx: &'ctx Context,
     value: Sym<'ctx>,

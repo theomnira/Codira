@@ -89,6 +89,7 @@ mod ty;
 mod type_ref;
 mod unsupported_syntax;
 mod utils;
+pub mod update;
 pub mod verify;
 
 mod has_module;
