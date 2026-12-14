@@ -955,6 +955,7 @@ impl AstNode for Expr {
                 | OFFER_EXPR
                 | HOLE_EXPR
                 | CHOOSE_EXPR
+                | QUANTIFIER_EXPR
         )
     }
     fn cast(syntax: SyntaxNode) -> Option<Self> {
@@ -1009,6 +1010,7 @@ pub enum ExprKind {
     OfferExpr(OfferExpr),
     HoleExpr(HoleExpr),
     ChooseExpr(ChooseExpr),
+    QuantifierExpr(QuantifierExpr),
 }
 impl From<Literal> for Expr {
     fn from(n: Literal) -> Expr {
@@ -1205,6 +1207,11 @@ impl From<ChooseExpr> for Expr {
         Expr { syntax: n.syntax }
     }
 }
+impl From<QuantifierExpr> for Expr {
+    fn from(n: QuantifierExpr) -> Expr {
+        Expr { syntax: n.syntax }
+    }
+}
 
 impl Expr {
     pub fn kind(&self) -> ExprKind {
@@ -1262,6 +1269,9 @@ impl Expr {
             OFFER_EXPR => ExprKind::OfferExpr(OfferExpr::cast(self.syntax.clone()).unwrap()),
             HOLE_EXPR => ExprKind::HoleExpr(HoleExpr::cast(self.syntax.clone()).unwrap()),
             CHOOSE_EXPR => ExprKind::ChooseExpr(ChooseExpr::cast(self.syntax.clone()).unwrap()),
+            QUANTIFIER_EXPR => {
+                ExprKind::QuantifierExpr(QuantifierExpr::cast(self.syntax.clone()).unwrap())
+            }
             _ => unreachable!(),
         }
     }
@@ -1613,6 +1623,10 @@ impl FunctionDef {
         super::children(self)
     }
 
+    pub fn modifies_clauses(&self) -> impl Iterator<Item = ModifiesClause> {
+        super::children(self)
+    }
+
     pub fn param_list(&self) -> Option<ParamList> {
         super::child_opt(self)
     }
@@ -1626,6 +1640,10 @@ impl FunctionDef {
     }
 
     pub fn uses_clause(&self) -> Option<UsesClause> {
+        super::child_opt(self)
+    }
+
+    pub fn decreases_clause(&self) -> Option<DecreasesClause> {
         super::child_opt(self)
     }
 }
@@ -2283,6 +2301,34 @@ impl MethodCallExpr {
 
     pub fn name_ref(&self) -> Option<NameRef> {
         super::child_opt(self)
+    }
+}
+
+// ModifiesClause
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModifiesClause {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for ModifiesClause {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, MODIFIES_CLAUSE)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(ModifiesClause { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ModifiesClause {
+    pub fn exprs(&self) -> impl Iterator<Item = Expr> {
+        super::children(self)
     }
 }
 
@@ -3068,6 +3114,31 @@ impl PropagateExpr {
         super::child_opt(self)
     }
 }
+
+// QuantifierExpr
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QuantifierExpr {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for QuantifierExpr {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, QUANTIFIER_EXPR)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(QuantifierExpr { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ast::NameOwner for QuantifierExpr {}
+impl QuantifierExpr {}
 
 // RangeExpr
 
