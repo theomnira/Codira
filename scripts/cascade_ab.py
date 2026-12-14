@@ -53,6 +53,8 @@ def kernels_of(suite, wanted):
     for w in suite["workload"]:
         for k in w["kernels"]:
             kid = f"{w['name']}.{k['name']}"
+            if "codira" in k.get("expected_failure", {}):
+                continue  # known not to complete (see suite.toml)
             if any(kid == x or (x.endswith(".") and kid.startswith(x)) for x in wanted):
                 out.append({
                     "id": kid, "workload": w["name"],
