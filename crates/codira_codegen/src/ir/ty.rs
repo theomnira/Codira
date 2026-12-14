@@ -426,7 +426,11 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
             // A reference to the function value's GC object (see
             // `ir::body::closures`).
-            TyKind::Function(_) => Some(self.context.ptr_type(AddressSpace::default()).into()),
+            // A function value and a trait object are references to GC
+            // objects (see `ir::body::closures` and `ir::dyn_objects`).
+            TyKind::Function(_) | TyKind::Dyn(..) => {
+                Some(self.context.ptr_type(AddressSpace::default()).into())
+            }
             _ => None,
         }
     }
@@ -479,7 +483,11 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
-            TyKind::Function(_) => Some(self.context.ptr_type(AddressSpace::default()).into()),
+            // A function value and a trait object are references to GC
+            // objects (see `ir::body::closures` and `ir::dyn_objects`).
+            TyKind::Function(_) | TyKind::Dyn(..) => {
+                Some(self.context.ptr_type(AddressSpace::default()).into())
+            }
             _ => None,
         }
     }
@@ -506,7 +514,11 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
-            TyKind::Function(_) => Some(self.context.ptr_type(AddressSpace::default()).into()),
+            // A function value and a trait object are references to GC
+            // objects (see `ir::body::closures` and `ir::dyn_objects`).
+            TyKind::Function(_) | TyKind::Dyn(..) => {
+                Some(self.context.ptr_type(AddressSpace::default()).into())
+            }
             _ => None,
         }
     }
@@ -657,7 +669,11 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // collected struct whose one field locates the code; every
             // function value object starts with that field (see
             // `ir::closures`).
-            TyKind::Function(_) => {
+            // A trait object is identified like a function type: by its
+            // guid string (`dyn mod::Show[..]`). To the runtime it is a
+            // garbage-collected struct of one code cell per method, which
+            // every object of it starts with (see `ir::dyn_objects`).
+            TyKind::Function(_) | TyKind::Dyn(..) => {
                 {
                     let read_only = self.tuple_ty_to_type_id.borrow();
                     if let Some(id) = read_only.get(ty.interned()) {

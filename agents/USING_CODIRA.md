@@ -2386,8 +2386,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   implementations); a `where` clause on a trait; bounds on a struct's own
   parameters (`struct Box[T: Shape]`: bound the `extend` instead); a trait
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
-  trait used as a type (`x: Shape`: there are no trait objects or dynamic
-  dispatch); operators on a type parameter other than the comparisons
+  bare trait used as a type (`x: Shape`: write `dyn Shape` for a trait
+  object, see "Trait objects"); operators on a type parameter other than the comparisons
   (which go through `eq` and `lt`). There are no associated types
   or constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
@@ -2480,6 +2480,80 @@ let w: Wrap[i64] = make(5)       // U = i64: Wrap[T]: From[T] is the one choice
   generic instead, `Iterator[T]`), and choosing between several
   implementations by anything but the types inference finds (a call that
   leaves the arguments open with two implementations is "cannot infer").
+
+#### Trait objects: `dyn Trait`
+
+A `dyn Trait` value holds a value of *any* type implementing the trait,
+and calls its methods through a vtable chosen when the object is made --
+dynamic dispatch, where a bound (`[T: Trait]`) is resolved per
+instantiation at compile time.
+
+```codira
+trait Shape {
+    func area(self) -> i64;
+    func describe(self) -> i64 { self.area() * 10 }   // default
+}
+struct Rect { w: i64, h: i64 }
+class Circle { r: i64 }
+extend Rect: Shape { func area(self) -> i64 { self.w * self.h } }
+extend Circle: Shape { func area(self) -> i64 { 3 * self.r * self.r } }
+
+func total(shapes: [dyn Shape]) -> i64 {            // mixed types, one array
+    var sum: i64 = 0
+    for s in shapes { sum += s.area() + s.describe() }
+    sum
+}
+func pick(big: bool) -> dyn Shape {                 // returned, either type
+    if big { Circle { r: 10 } } else { Rect { w: 1, h: 2 } }
+}
+let shapes: [dyn Shape] = [Rect { w: 2, h: 3 }, Circle { r: 2 }]
+let r: Rect? = shapes[0].downcast()                 // the value inside, if a Rect
+let it: dyn Iterator[i64] = Counter.range(0, 5)     // generic traits too
+```
+
+- **Making one.** A value is made into a trait object where a `dyn Trait`
+  (or `dyn Trait?`) is expected -- a `let` with that type, an argument, a
+  return, a field, an array element -- if its type implements the trait
+  (a type parameter bounded by it does too). Making one copies the value
+  into a new GC object: a struct is copied, a class instance is shared
+  (the object holds the reference, so the instance stays alive while the
+  object does, and changes through either are seen by both).
+- **Calling.** `d.method(..)` calls the implementation of the value's
+  type, an override or the trait's default, for the trait's methods and
+  its supertraits'. A call is three dependent loads (object, code cell,
+  code) and an indirect call. A generic function instantiated at a trait
+  object (`twice[T: Show]` called with a `dyn Show`) calls through the
+  vtable too.
+- **`d.downcast()`** returns the value as `T?`, `T` named by the expected
+  type (`let r: Rect? = d.downcast()`): present when the object was made
+  from a `T`, `nil` otherwise. It compares the object's type tag (a
+  128-bit hash of the value type's full name) and reads the value only
+  when they match.
+- **Object safety.** `dyn Trait` is an error unless every method of the
+  trait and its supertraits takes `self`, mentions `Self` nowhere else in
+  its signature (`func eq(self, other: Self)` could not be called with
+  another object), and has no type parameters of its own, and no two of
+  them share a name. The error names the method and the rule. A generic
+  trait is fine at given arguments (`dyn Conv[i64]`).
+- **Representation, the GC and hot reload.** The object is `{ cell per
+  method, type tag, value }`. Each cell is a runtime-owned code cell, as
+  a function value's is: the vtable is these cells, listed in the
+  dispatch table, linked by the runtime and **repointed by a hot reload**,
+  so an object made before a reload calls the reloaded implementation
+  after it (`crates/codira_runtime/tests/trait_objects.rs`). To the
+  collector a `dyn` field is a reference, and the object it points to is
+  traced by its own type, including the value -- a class instance inside
+  stays alive. An object whose value type changes shape across a reload
+  migrates field by field like any object.
+- **Effects.** Making an object allocates (so not in `@noalloc` code); a
+  call through one reaches code the analysis cannot see and counts as
+  every effect; `downcast` has none. The escape analysis treats a value
+  made into an object as stored in the heap; the verifier knows nothing
+  about a call's result.
+- **Not supported:** comparing objects (`==`), sending one to another task
+  (it may hold a mutable object), and `codira run --jit`, which refuses
+  "a trait object" by name and runs the program on LLVM. `{d:?}` prints
+  `<dyn Shape>`.
 
 ### Optional types
 
@@ -5546,11 +5620,14 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   classes, enums, generic structs and primitive types, bounds
   (`[T: A + B]`, `where`, `extend Box[T: A]`), trait-method calls resolved
   per instantiation (see "Traits and bounds" for the limits: no
-  associated types, trait objects or arithmetic operators on a `T`;
+  associated types or arithmetic operators on a `T`;
   comparisons on a `T` go through its bounds' `eq` and `lt`); generic traits
   (`trait Conv[T]`), implemented by one type at several arguments, with
   bounds at arguments (`T: Conv[i64]`) and generic supertraits (see
   "Generic traits")
+- trait objects (`dyn Trait`): dynamic dispatch through vtables of
+  runtime-owned code cells that a hot reload repoints, `downcast()`, and
+  object-safety checks (see "Trait objects")
 - imports and visibility (`public`/`internal`/`private`)
 - importing standard-library modules, explicitly, with no prelude:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
@@ -5842,7 +5919,7 @@ types").
 
 Parsed but **not yet lowered** -- the compiler stops with "... is not
 supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: trait objects (dynamic dispatch), lazily initialised module-level values (a
+all yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
 design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the

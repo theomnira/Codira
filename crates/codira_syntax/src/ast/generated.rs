@@ -657,6 +657,34 @@ impl DualType {
     }
 }
 
+// DynType
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DynType {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for DynType {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, DYN_TYPE)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(DynType { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl DynType {
+    pub fn type_ref(&self) -> Option<TypeRef> {
+        super::child_opt(self)
+    }
+}
+
 // EffectDef
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4416,6 +4444,7 @@ impl AstNode for TypeRef {
                 | REFINEMENT_TYPE
                 | SECRET_TYPE
                 | DUAL_TYPE
+                | DYN_TYPE
                 | UNIT_TYPE
         )
     }
@@ -4444,6 +4473,7 @@ pub enum TypeRefKind {
     RefinementType(RefinementType),
     SecretType(SecretType),
     DualType(DualType),
+    DynType(DynType),
     UnitType(UnitType),
 }
 impl From<PathType> for TypeRef {
@@ -4506,6 +4536,11 @@ impl From<DualType> for TypeRef {
         TypeRef { syntax: n.syntax }
     }
 }
+impl From<DynType> for TypeRef {
+    fn from(n: DynType) -> TypeRef {
+        TypeRef { syntax: n.syntax }
+    }
+}
 impl From<UnitType> for TypeRef {
     fn from(n: UnitType) -> TypeRef {
         TypeRef { syntax: n.syntax }
@@ -4537,6 +4572,7 @@ impl TypeRef {
             }
             SECRET_TYPE => TypeRefKind::SecretType(SecretType::cast(self.syntax.clone()).unwrap()),
             DUAL_TYPE => TypeRefKind::DualType(DualType::cast(self.syntax.clone()).unwrap()),
+            DYN_TYPE => TypeRefKind::DynType(DynType::cast(self.syntax.clone()).unwrap()),
             UNIT_TYPE => TypeRefKind::UnitType(UnitType::cast(self.syntax.clone()).unwrap()),
             _ => unreachable!(),
         }

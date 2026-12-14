@@ -1210,6 +1210,13 @@ impl Analysis<'_, '_> {
 
     fn eval(&mut self, expr: ExprId) -> Objs {
         let value = self.eval_inner(expr);
+        // A value used as a trait object is copied into a new heap object
+        // the object's methods may keep anything reachable from.
+        if self.frame.infer.dyn_coercion(expr).is_some() {
+            let reachable = self.reach(&value);
+            self.escape(&reachable, Reason::StoredInHeap { field: None });
+            return Objs::from([Obj::Unknown]);
+        }
         // A number, a `bool` or `()` refers to nothing, whatever it was
         // computed from.
         match self.frame.infer[expr].interned() {

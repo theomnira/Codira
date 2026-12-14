@@ -564,6 +564,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                 self.builder.position_at_end(done);
             }
             TyKind::Function(_) => self.debug_text(slot, "<func>"),
+            TyKind::Dyn(..) => {
+                let text = format!("<{}>", codira_hir::HirDisplay::display(ty, self.db));
+                self.debug_text(slot, &text);
+            }
             TyKind::Channel(_) => self.debug_text(slot, "<channel>"),
             TyKind::Session(..) => self.debug_text(slot, "<session>"),
             _ => self.debug_text(slot, "<?>"),

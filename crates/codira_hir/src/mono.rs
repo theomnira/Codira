@@ -205,6 +205,19 @@ fn resolve_trait_calls(db: &dyn HirDatabase, infer: &mut InferenceResult) {
         let Some(trait_args) = infer.instantiations.get(&call).cloned() else {
             continue;
         };
+        // A generic body instantiated at a trait object (`T = dyn Show`):
+        // the call goes through the object's vtable.
+        if let Some(TyKind::Dyn(trait_, args)) = trait_args.first().map(|t| t.interned().clone()) {
+            let object = crate::traits::TraitRef { trait_, args };
+            let name = method.name(db);
+            if let Some(slot) = crate::traits::dyn_methods(db, &object)
+                .ok()
+                .and_then(|methods| methods.iter().position(|m| m.method.name(db) == name))
+            {
+                infer.dyn_calls.insert(call, slot);
+            }
+            continue;
+        }
         let Some((target, args)) = crate::traits::resolve_method(db, method, &trait_args) else {
             continue;
         };
@@ -359,7 +372,8 @@ fn type_depth(ty: &Ty) -> usize {
         | TyKind::Enum(_, args)
         | TyKind::Tuple(_, args)
         | TyKind::FnDef(_, args)
-        | TyKind::Function(args) => args.iter().map(type_depth).max().unwrap_or(0),
+        | TyKind::Function(args)
+        | TyKind::Dyn(_, args) => args.iter().map(type_depth).max().unwrap_or(0),
         _ => 0,
     };
     inner + 1
@@ -430,6 +444,11 @@ pub fn collect_instances(
                     Some(CallableDef::Function(callee)) => callee,
                     _ => return None,
                 },
+                // A call through a trait object's vtable reaches whatever
+                // implementation the object holds; the thunks that call
+                // those are collected with the objects (codegen's
+                // `dyn_objects`).
+                Expr::MethodCall { .. } if infer.dyn_call(expr_id).is_some() => return None,
                 Expr::MethodCall { .. } => Function::from(infer.method_resolution(expr_id)?),
                 // `x?` passing its error on through an `@error_conversion`
                 // calls it (see `ty::infer::propagate`).
@@ -473,7 +492,50 @@ pub fn collect_instances(
             seen.insert(callee_instance.clone());
             queue.push_back(callee_instance);
         }
+        // A value made into a trait object: the object's thunks call the
+        // implementation of every method for the value's type.
+        for (_, (value_ty, object_ty)) in infer.dyn_coercions() {
+            for callee_instance in dyn_method_instances(db, &value_ty, &object_ty)
+                .into_iter()
+                .flatten()
+            {
+                let callee = callee_instance.function();
+                if callee.is_extern(db) || (!callee.is_generic(db) && !follow(callee)) {
+                    continue;
+                }
+                if seen.insert(callee_instance.clone()) {
+                    queue.push_back(callee_instance);
+                }
+            }
+        }
         instances.push((instance, infer));
     }
     Ok(instances)
+}
+
+/// The function each method of the trait object type `object_ty` runs for a
+/// value of type `value_ty`, in vtable order: the implementation, or the
+/// trait's default body, at its arguments. `None` for a slot nothing
+/// implements (which type checking rules out), and an empty list when
+/// `object_ty` is not a trait object or `value_ty` is one itself.
+pub fn dyn_method_instances(db: &dyn HirDatabase, value_ty: &Ty, object_ty: &Ty) -> Vec<Option<Instance>> {
+    let TyKind::Dyn(trait_, args) = object_ty.interned() else {
+        return Vec::new();
+    };
+    if matches!(value_ty.interned(), TyKind::Dyn(..)) {
+        return Vec::new();
+    }
+    let object = crate::traits::TraitRef {
+        trait_: *trait_,
+        args: args.clone(),
+    };
+    crate::traits::dyn_methods(db, &object)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let trait_args = m.trait_ref.environment_args(value_ty);
+            crate::traits::resolve_method(db, m.method, &trait_args)
+                .map(|(target, args)| Instance::new(target, args))
+        })
+        .collect()
 }

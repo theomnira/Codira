@@ -200,6 +200,9 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 None if infer.is_indirect_call(expr_id) => (),
                 None => panic!("expected a callable expression"),
             }
+        } else if infer.dyn_call(expr_id).is_some() {
+            // A call through a trait object's vtable: the thunks' signatures
+            // are collected with the objects.
         } else if matches!(
             expr,
             codira_hir::Expr::MethodCall { .. } | codira_hir::Expr::Propagate { .. }
@@ -343,9 +346,25 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 self.db,
                 self.hir_types,
             ));
-            if let crate::ir::closures::TargetKind::Item(item) = target.kind {
-                self.collect_fn_signature(item);
+            match &target.kind {
+                crate::ir::closures::TargetKind::Item(item) => self.collect_fn_signature(*item),
+                // An instance of a generic function (a default method, an
+                // implementation for a generic type) is always this group's
+                // own code; only a plain function may be called through the
+                // dispatch table.
+                crate::ir::closures::TargetKind::DynMethod { callee, .. }
+                    if callee.args().is_empty() =>
+                {
+                    self.collect_fn_signature(callee.function());
+                }
+                crate::ir::closures::TargetKind::DynMethod { .. } => {}
+                crate::ir::closures::TargetKind::Closure { .. } => {}
             }
+        }
+        // The objects trait objects are made of, and the values they hold.
+        for dyn_impl in fn_values.dyn_impls() {
+            self.collect_type(dyn_impl.object_type_id(self.db));
+            self.collect_type(self.hir_types.type_id(&dyn_impl.value_ty));
         }
     }
 
