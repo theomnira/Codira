@@ -16,7 +16,10 @@
 //! 1. **Fresh.** The binding is `let name = <allocation>`: a class instance or
 //!    an array built right there (a literal, a struct literal, a slice, `copy`,
 //!    `map`, `filter`, `array_filled`), in the function's own code (not a
-//!    closure, handler arm or spawned call).
+//!    closure, handler arm or spawned call) -- or `let name = <-ch` receiving a
+//!    value the receiver owns outright: an array (its sender copied or moved
+//!    it) or an object of a class that crosses only by a move (its sender moved
+//!    it). So a worker can pass on what it received.
 //! 2. **Never copied.** Every other mention is a non-copying use, as in the
 //!    uniqueness analysis (`crate::uniqueness`): the base of a field access or
 //!    an index, the receiver of a builtin array method, a `for` iterable over
@@ -132,7 +135,7 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionMoves {
                         false
                     }
                     Some(Placement::Heap(_)) => true,
-                };
+                } || received_owned(db, &body, &infer, *init);
                 let ty = &infer[*pat];
                 let handle_typed = ty.as_array().is_some()
                     || ty
@@ -213,6 +216,27 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionMoves {
         }
     }
     result
+}
+
+/// Whether `init` is a receive (`<-ch`) of a value the receiver owns
+/// outright: an array (every send copied or moved it) or an object of a class
+/// that crosses only by a move (every send moved it). A frozen object
+/// received is shared, not owned.
+fn received_owned(
+    db: &dyn HirDatabase,
+    body: &crate::Body,
+    infer: &crate::InferenceResult,
+    init: ExprId,
+) -> bool {
+    let Expr::ChannelReceive { channel } = &body[init] else {
+        return false;
+    };
+    let crate::TyKind::Channel(element) = infer[*channel].interned() else {
+        return false; // a session endpoint
+    };
+    element.as_array().is_some()
+        || (crate::send::crossing(db, element).is_err()
+            && crate::send::crossing_moved(db, element).is_ok())
 }
 
 fn statement_expr(statement: &Statement) -> Option<ExprId> {
@@ -540,5 +564,57 @@ mod tests {
             "run",
         );
         assert_eq!(moved, 1);
+    }
+}
+
+#[cfg(test)]
+mod received_tests {
+    use codira_hir_input::WithFixture;
+
+    use crate::{mock::MockDatabase, HirDatabase, ModuleDef, Package};
+
+    fn moved(source: &str, name: &str) -> usize {
+        let (db, _) = MockDatabase::with_single_file(source);
+        let func = Package::all(&db)
+            .iter()
+            .flat_map(|pkg| pkg.modules(&db))
+            .flat_map(|module| module.declarations(&db))
+            .find_map(|def| match def {
+                ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+                _ => None,
+            })
+            .expect("the function is in the fixture");
+        db.crossing_moves(func).moved.len()
+    }
+
+    #[test]
+    fn a_received_object_or_array_is_moved_on() {
+        let n = moved(
+            r#"
+    class Job { var n: i64 }
+    func stage(a: Channel[Job], b: Channel[Job], xs: Channel[[i64]], ys: Channel[[i64]]) {
+        let j = <-a;
+        j.n += 1;
+        b <- j;
+        let v = <-xs;
+        v.push(1);
+        ys <- v;
+    }
+    "#,
+            "stage",
+        );
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_received_frozen_object_is_shared_not_owned() {
+        let n = moved(
+            r#"
+    class Tag { let name: String }
+    func stage(a: Channel[Tag], b: Channel[Tag]) { let t = <-a; b <- t; }
+    "#,
+            "stage",
+        );
+        assert_eq!(n, 0);
     }
 }
