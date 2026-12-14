@@ -86,7 +86,7 @@ mod resolve;
 mod source_id;
 mod supervisor_validator;
 mod table_derive;
-pub(crate) mod capability;
+pub mod capability;
 pub mod traits;
 mod ty;
 mod type_ref;

@@ -4142,6 +4142,38 @@ func sneaky() -> u64 { codira_time_monotonic_ns() }
   checked statement about a package. `codira envelope` reports the key, and
   proof certificates record it.
 
+**The runtime's services: `[capabilities] mode = "enforce"`.** An opt-in
+package mode (default `off`, so existing packages keep compiling) that gates
+the runtime's outside-world services by *name*, so no declaration needs a
+`@gated`:
+
+```toml
+[capabilities]
+mode = "enforce"
+```
+
+Every call of a service must be in a function that holds, as a parameter, a
+`@capability` struct *named* for the service:
+
+| service (symbol) | capability |
+|---|---|
+| `codira_fs_*`, `codira_db_open` | `Fs` |
+| `codira_time_*` | `Clock` |
+| `codira_process_*`, `codira_exit`, `codira_abort` | `Process` |
+| `codira_env_*` | `Env` |
+| `codira_net_*` | `Net` |
+| any other `extern` function that is not a `codira_*` runtime service (C, libm, ..) | `Ffi` |
+
+The runtime's computation, memory, hashing, tensor and in-memory database
+services need nothing. `codira check` and `codira build` report each call
+that has no capability in scope ("`f` calls `codira_fs_open` (line 9), which
+uses the file system, but holds no `Fs` capability"), and a build that has any
+writes no library. The capability types are the package's own (or a library's:
+the match is by name, and only the host or a `@mints` function can make a
+value), so a program with `fn main(fs: Fs)` is one whose host decided what it
+may touch. The standard library's modules are not gated yet; gating
+`std.fs` is a change of its surface that belongs with its owner.
+
 **Limits.** The check is by *type*: two capabilities of one type are
 interchangeable, so a program that must tell `/tmp` from `/` gives them
 different types, or one type and attenuating `@mints` functions. A `@gated`
@@ -4150,8 +4182,8 @@ declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
 `foreign: none` does). A capability captured by a closure is passed by
 capturing it. Nothing is enforced at run time, and a host calling in through the
 runtime is trusted to pass only the capabilities the program should have.
-Neither the standard library's services nor the runtime's are gated yet:
-gating them would change every caller's signature.
+The standard library's modules are not gated yet; the package mode above gates
+the runtime's services in the packages that ask for it.
 
 **Design notes.** A capability is an ordinary nominal type, so passing, storing
 and attenuating it use no new machinery; only construction and gated calls are

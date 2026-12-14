@@ -1576,7 +1576,7 @@ fn strongly_connected_components(edges: &[Vec<(CallEdge, usize)>]) -> Vec<usize>
 
 /// "line 12", or "other.code:12" when `site` is in another file than
 /// `home`.
-fn location(
+pub(crate) fn location(
     db: &dyn HirDatabase,
     home: codira_hir_input::FileId,
     site: &InFile<SyntaxNodePtr>,
