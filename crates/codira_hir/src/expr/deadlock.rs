@@ -4,13 +4,13 @@
 //!
 //! Functionality:
 //! - Deadlock freedom for sessions, checked at compile time: the graph whose
-//!   nodes are tasks and whose edges are sessions (an edge joins the two
-//!   tasks holding a pair's endpoints) must stay a forest, no task may wait
-//!   on an endpoint whose other end it holds itself, and no task may wait
-//!   for its children while it holds an unfinished endpoint into their part
-//!   of the graph. This is the connectivity-graph argument of LinearActris
-//!   (Jacobs, Balzer, Krebbers, POPL 2024), turned into local checks on each
-//!   function body.
+//!   nodes are tasks and whose edges are sessions (an edge joins the two tasks
+//!   holding a pair's endpoints) must stay a forest, no task may wait on an
+//!   endpoint whose other end it holds itself, and no task may wait for its
+//!   children while it holds an unfinished endpoint into their part of the
+//!   graph. This is the connectivity-graph argument of LinearActris (Jacobs,
+//!   Balzer, Krebbers, POPL 2024), turned into local checks on each function
+//!   body.
 //!
 //! # The rules, per function
 //!
@@ -20,20 +20,20 @@
 //! to it; `let (a, b) = S.open()` makes a session both of whose ends `T`
 //! holds.
 //!
-//! 1. **No waiting on oneself.** An operation on an endpoint (`<-`,
-//!    `.choose`, `offer`) or passing it to a function `T` runs itself is an
-//!    error while `T` still holds the other end of its pair: `T` could wait
-//!    for itself. Pass one end to a task first.
-//! 2. **No task holds both ends.** A `spawn` may not take both endpoints of
-//!    one pair.
+//! 1. **No waiting on oneself.** An operation on an endpoint (`<-`, `.choose`,
+//!    `offer`) or passing it to a function `T` runs itself is an error while
+//!    `T` still holds the other end of its pair: `T` could wait for itself.
+//!    Pass one end to a task first.
+//! 2. **No task holds both ends.** A `spawn` may not take both endpoints of one
+//!    pair.
 //! 3. **No cycles.** A `spawn` is an error when, after it, the graph of the
-//!    tasks this function knows about has a cycle: two tasks would be joined
-//!    by two paths of sessions, so each side could wait on a different one.
+//!    tasks this function knows about has a cycle: two tasks would be joined by
+//!    two paths of sessions, so each side could wait on a different one.
 //! 4. **No join into a waiting subtree.** At the end of a `scope` (where `T`
-//!    waits for the tasks spawned in it) `T` may not hold an endpoint that
-//!    was opened outside the scope (and so may be unfinished) whose other
-//!    end lies in the part of the graph reachable from a task of the scope
-//!    without passing through `T`.
+//!    waits for the tasks spawned in it) `T` may not hold an endpoint that was
+//!    opened outside the scope (and so may be unfinished) whose other end lies
+//!    in the part of the graph reachable from a task of the scope without
+//!    passing through `T`.
 //!
 //! # Why that is enough (for sessions)
 //!
