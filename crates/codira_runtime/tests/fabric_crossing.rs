@@ -11,8 +11,11 @@
 //!   after sending, which must not show at the receiver.
 //!
 //! In a test binary of its own: its collections stop the world for every
-//! thread of the process. Every test has a deadline, so a deadlock fails
-//! instead of hanging.
+//! thread of the process. The tests run one at a time: they share the task
+//! workers and the root regions, and the leak check at the end of one must
+//! not see the other's words on a shared worker's stack (a conservative scan
+//! may keep what they point at). Every test has a deadline, so a deadlock
+//! fails instead of hanging.
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -242,6 +245,14 @@ fn with_timeout(secs: u64, test: impl FnOnce() + Send + 'static) {
         .expect("the test did not finish in time: a deadlock?");
 }
 
+/// One test at a time (see the module documentation).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Seconds of stress per test (`CODIRA_STRESS_SECS`, default 3).
 fn budget() -> Duration {
     let secs = std::env::var("CODIRA_STRESS_SECS")
@@ -260,6 +271,7 @@ fn stress_mode() -> bool {
 /// until the budget is spent and at least `min_collections` collections
 /// overlapped the work (and, with `relocate`, objects moved).
 fn stress(relocate: bool, min_collections: usize) {
+    let _serial = serial();
     let driver = driver();
     let gc = driver.runtime.gc();
     gc.set_compaction(relocate);
