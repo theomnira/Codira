@@ -8,9 +8,10 @@
 //!   the engine's typed tables (`codira_db::table`) and the transactions of
 //!   `native_db`.
 //! - A table is described to every call by a *schema descriptor*, text of
-//!   the form `Users;id:i,name:t,age:i;id;by_age:age` -- name; columns
-//!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text); the primary-key
-//!   column; indexes as `index:column` (the last part may be empty or
+//!   the form `Users;id:i,name:T,age:i;id;by_age:age` -- name; columns
+//!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter
+//!   is a nullable column); the primary-key columns, comma separated, in key
+//!   order; indexes as `index:column` (the last part may be empty or
 //!   missing). The descriptor is parsed on every call, so nothing outlives a
 //!   transaction and a stale descriptor cannot be trusted by accident.
 //! - Rows cross the boundary as *row handles*: a generation-checked handle
@@ -60,6 +61,7 @@ const MAX_COLUMNS: usize = 1024;
 #[derive(Clone, Debug, PartialEq)]
 enum Cell {
     Unset,
+    Null,
     I64(i64),
     F64(f64),
     Bool(bool),
@@ -75,6 +77,7 @@ fn from_values(values: Vec<Value>) -> Row {
     values
         .into_iter()
         .map(|v| match v {
+            Value::Null => Cell::Null,
             Value::I64(v) => Cell::I64(v),
             Value::F64(v) => Cell::F64(v),
             Value::Bool(v) => Cell::Bool(v),
@@ -88,6 +91,7 @@ fn to_values(row: &Row) -> Result<Vec<Value>, i32> {
     row.iter()
         .map(|cell| match cell {
             Cell::Unset => Err(refuse(DB_ERR_INVALID_ARGUMENT)),
+            Cell::Null => Ok(Value::Null),
             Cell::I64(v) => Ok(Value::I64(*v)),
             Cell::F64(v) => Ok(Value::F64(*v)),
             Cell::Bool(v) => Ok(Value::Bool(*v)),
@@ -109,14 +113,22 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     let mut columns = Vec::new();
     for column in parts.next().ok_or_else(bad)?.split(',') {
         let (cname, ty) = column.split_once(':').ok_or_else(bad)?;
-        let ty = match ty {
-            "i" => ColumnType::I64,
-            "f" => ColumnType::F64,
-            "b" => ColumnType::Bool,
-            "t" => ColumnType::Text,
+        let (ty, nullable) = match ty {
+            "i" => (ColumnType::I64, false),
+            "f" => (ColumnType::F64, false),
+            "b" => (ColumnType::Bool, false),
+            "t" => (ColumnType::Text, false),
+            "I" => (ColumnType::I64, true),
+            "F" => (ColumnType::F64, true),
+            "B" => (ColumnType::Bool, true),
+            "T" => (ColumnType::Text, true),
             _ => return Err(bad()),
         };
-        columns.push(Column::new(cname, ty));
+        columns.push(if nullable {
+            Column::nullable(cname, ty)
+        } else {
+            Column::new(cname, ty)
+        });
         if columns.len() > MAX_COLUMNS {
             return Err(bad());
         }
@@ -131,7 +143,15 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     if parts.next().is_some() {
         return Err(bad());
     }
-    Schema::new(name, columns, key)
+    let keys: Vec<&str> = key.split(',').collect();
+    Schema::new(name, columns, keys[0])
+        .and_then(|schema| {
+            if keys.len() > 1 {
+                schema.with_key(&keys)
+            } else {
+                Ok(schema)
+            }
+        })
         .and_then(|schema| schema.with_indexes(&indexes))
         .map_err(|_| bad())
 }
@@ -146,8 +166,8 @@ fn open_table(txn: &codira_db::Txn<'_>, schema: &Schema) -> Result<Table, i32> {
             .columns()
             .iter()
             .zip(schema.columns())
-            .all(|(a, b)| a.name == b.name && a.ty == b.ty)
-        && stored.primary_key() == schema.primary_key()
+            .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.nullable == b.nullable)
+        && stored.primary_keys() == schema.primary_keys()
         && stored.indexes() == schema.indexes();
     if same {
         Ok(table)
@@ -244,6 +264,18 @@ pub extern "C" fn codira_dbt_row_text_push(row: i64, column: i64, byte: i32) -> 
             }
             _ => refuse(DB_ERR_INVALID_ARGUMENT),
         }
+    })
+}
+
+/// Makes a column NULL. Returns `0` or a negative `DB_ERR_*` code.
+pub extern "C" fn codira_dbt_row_set_null(row: i64, column: i64) -> i32 {
+    guarded(|| set_cell(row, column, |c| *c = Cell::Null))
+}
+
+/// Whether a column is NULL (`1`) or not (`0`).
+pub extern "C" fn codira_dbt_row_is_null(row: i64, column: i64) -> i32 {
+    guarded(|| {
+        cell_of(row, column, |c| Some(i32::from(matches!(c, Cell::Null)))).unwrap_or(0)
     })
 }
 
@@ -377,25 +409,33 @@ pub extern "C" fn codira_dbt_upsert(txn: i64, schema_addr: usize, schema_len: us
     guarded(|| write_row(txn, schema_addr, schema_len, row, true))
 }
 
-/// The key a one-column row holds.
-fn key_value(row: i64) -> Result<Value, i32> {
+/// The values of a key (or of a bound, or a key prefix): every column of the
+/// row, in order.
+fn key_values(row: i64) -> Result<Vec<Value>, i32> {
     let rows = ROWS.lock();
     let cells = rows.get(row).ok_or_else(|| refuse(DB_ERR_BAD_HANDLE))?;
-    match cells.as_slice() {
-        [cell] => to_values(&vec![cell.clone()]).map(|mut v| v.remove(0)),
-        _ => Err(refuse(DB_ERR_INVALID_ARGUMENT)),
+    to_values(cells)
+}
+
+/// The one value of a one-column row, for a range bound.
+fn key_value(row: i64) -> Result<Value, i32> {
+    let mut values = key_values(row)?;
+    if values.len() == 1 {
+        Ok(values.remove(0))
+    } else {
+        Err(refuse(DB_ERR_INVALID_ARGUMENT))
     }
 }
 
-/// The row whose primary key is the one in the one-column row `key`:
-/// a new row handle, or `DB_ERR_NOT_FOUND`.
+/// The row whose primary key is the one in the row `key` (one value per key
+/// column, in key order): a new row handle, or `DB_ERR_NOT_FOUND`.
 pub extern "C" fn codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i64 {
     guarded(|| {
         let schema = match parse_schema(schema_addr, schema_len) {
             Ok(schema) => schema,
             Err(code) => return i64::from(code),
         };
-        let key = match key_value(key) {
+        let key = match key_values(key) {
             Ok(key) => key,
             Err(code) => return i64::from(code),
         };
@@ -404,7 +444,7 @@ pub extern "C" fn codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize
                 Ok(table) => table,
                 Err(code) => return i64::from(code),
             };
-            match table.get(txn, &key) {
+            match table.get_key(txn, &key) {
                 Ok(Some(values)) => ROWS
                     .lock()
                     .insert(from_values(values))
@@ -416,7 +456,7 @@ pub extern "C" fn codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize
     })
 }
 
-/// Deletes the row whose primary key is in the one-column row `key`.
+/// Deletes the row whose primary key is in the row `key`.
 /// Returns `1` if it existed, `0` if not, or a negative `DB_ERR_*` code.
 pub extern "C" fn codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i32 {
     guarded(|| {
@@ -424,7 +464,7 @@ pub extern "C" fn codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: us
             Ok(schema) => schema,
             Err(code) => return code,
         };
-        let key = match key_value(key) {
+        let key = match key_values(key) {
             Ok(key) => key,
             Err(code) => return code,
         };
@@ -433,7 +473,7 @@ pub extern "C" fn codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: us
                 Ok(table) => table,
                 Err(code) => return code,
             };
-            match table.delete(txn, &key) {
+            match table.delete_key(txn, &key) {
                 Ok(existed) => i32::from(existed),
                 Err(error) => table_error(&error),
             }
@@ -510,6 +550,44 @@ pub extern "C" fn codira_dbt_query(
     })
 }
 
+/// The rows of a composite key whose leading key columns are the values of
+/// the row `prefix` (which may have none: every row), in key order. Returns
+/// a row-set handle or a negative `DB_ERR_*` code.
+pub extern "C" fn codira_dbt_prefix(
+    txn: i64,
+    schema_addr: usize,
+    schema_len: usize,
+    prefix: i64,
+) -> i64 {
+    guarded(|| {
+        let schema = match parse_schema(schema_addr, schema_len) {
+            Ok(schema) => schema,
+            Err(code) => return i64::from(code),
+        };
+        let prefix = if prefix == 0 {
+            Vec::new()
+        } else {
+            match key_values(prefix) {
+                Ok(prefix) => prefix,
+                Err(code) => return i64::from(code),
+            }
+        };
+        with_txn(txn, |txn| {
+            let table = match open_table(txn, &schema) {
+                Ok(table) => table,
+                Err(code) => return i64::from(code),
+            };
+            match table.scan_prefix(txn, &prefix) {
+                Ok(rows) => ROW_SETS
+                    .lock()
+                    .insert(rows.into_iter().map(from_values).collect())
+                    .unwrap_or_else(|_| i64::from(refuse(DB_ERR_TOO_MANY_OPEN))),
+                Err(error) => i64::from(table_error(&error)),
+            }
+        })
+    })
+}
+
 /// How many rows a row set holds, or a negative code.
 pub extern "C" fn codira_dbt_rows_len(rows: i64) -> i64 {
     guarded(|| match ROW_SETS.lock().get(rows) {
@@ -554,6 +632,9 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(codira_dbt_row_set_bool as extern "C" fn(i64, i64, i32) -> i32, "codira_dbt_row_set_bool"),
         IntoFunctionDefinition::into(codira_dbt_row_set_text as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_set_text"),
         IntoFunctionDefinition::into(codira_dbt_row_text_push as extern "C" fn(i64, i64, i32) -> i32, "codira_dbt_row_text_push"),
+        IntoFunctionDefinition::into(codira_dbt_row_set_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_set_null"),
+        IntoFunctionDefinition::into(codira_dbt_row_is_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_is_null"),
+        IntoFunctionDefinition::into(codira_dbt_prefix as extern "C" fn(i64, usize, usize, i64) -> i64, "codira_dbt_prefix"),
         IntoFunctionDefinition::into(codira_dbt_row_i64 as extern "C" fn(i64, i64) -> i64, "codira_dbt_row_i64"),
         IntoFunctionDefinition::into(codira_dbt_row_f64 as extern "C" fn(i64, i64) -> f64, "codira_dbt_row_f64"),
         IntoFunctionDefinition::into(codira_dbt_row_bool as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_bool"),
@@ -843,6 +924,83 @@ mod tests {
         let third = codira_db_begin(db);
         assert_eq!(ids(third, "", None, None, 0), vec![1, 2]);
         codira_db_abort(third);
+        codira_db_close(db);
+    }
+
+    #[test]
+    fn composite_keys_and_nulls_cross_the_boundary() {
+        const EVENTS: &str = "Events;day:i,who:t,note:T;day,who;by_note:note";
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let txn = codira_db_begin(db);
+        let (schema, schema_len) = text(EVENTS);
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
+        let event = |day: i64, who: &str, note: Option<&str>| {
+            let row = codira_dbt_row_new(3);
+            codira_dbt_row_set_i64(row, 0, day);
+            codira_dbt_row_set_text(row, 1);
+            for b in who.bytes() {
+                codira_dbt_row_text_push(row, 1, i32::from(b));
+            }
+            match note {
+                Some(n) => {
+                    codira_dbt_row_set_text(row, 2);
+                    for b in n.bytes() {
+                        codira_dbt_row_text_push(row, 2, i32::from(b));
+                    }
+                }
+                None => {
+                    assert_eq!(codira_dbt_row_set_null(row, 2), 0);
+                }
+            }
+            row
+        };
+        let put = |row: i64| {
+            let code = codira_dbt_insert(txn, schema, schema_len, row);
+            codira_dbt_row_free(row);
+            code
+        };
+        assert_eq!(put(event(2, "b", Some("x"))), 0);
+        assert_eq!(put(event(1, "z", None)), 0);
+        assert_eq!(put(event(1, "a", None)), 0);
+        assert_eq!(put(event(1, "a", Some("q"))), DB_ERR_DUPLICATE_KEY);
+        // Every row, in key order.
+        let rows = codira_dbt_prefix(txn, schema, schema_len, 0);
+        assert!(rows > 0);
+        assert_eq!(codira_dbt_rows_len(rows), 3);
+        let first = codira_dbt_rows_row(rows, 0);
+        assert_eq!(codira_dbt_row_i64(first, 0), 1);
+        assert_eq!(codira_dbt_row_is_null(first, 2), 1);
+        assert_eq!(codira_dbt_row_is_null(first, 0), 0);
+        codira_dbt_row_free(first);
+        codira_dbt_rows_free(rows);
+        // A one-column prefix, and a whole key.
+        let day = codira_dbt_row_new(1);
+        codira_dbt_row_set_i64(day, 0, 1);
+        let rows = codira_dbt_prefix(txn, schema, schema_len, day);
+        assert_eq!(codira_dbt_rows_len(rows), 2);
+        codira_dbt_rows_free(rows);
+        codira_dbt_row_free(day);
+        let key = codira_dbt_row_new(2);
+        codira_dbt_row_set_i64(key, 0, 2);
+        codira_dbt_row_set_text(key, 1);
+        codira_dbt_row_text_push(key, 1, i32::from(b'b'));
+        let found = codira_dbt_get(txn, schema, schema_len, key);
+        assert!(found > 0);
+        assert_eq!(codira_dbt_row_is_null(found, 2), 0);
+        codira_dbt_row_free(found);
+        // A key of the wrong length is a schema error, not a guess.
+        let short = codira_dbt_row_new(1);
+        codira_dbt_row_set_i64(short, 0, 2);
+        assert_eq!(
+            codira_dbt_get(txn, schema, schema_len, short),
+            i64::from(DB_ERR_SCHEMA)
+        );
+        assert_eq!(codira_dbt_delete(txn, schema, schema_len, key), 1);
+        // A descriptor with a nullable key column is malformed.
+        let (bad, bad_len) = text("E;a:I,b:t;a;");
+        assert_eq!(codira_dbt_ensure(txn, bad, bad_len), DB_ERR_SCHEMA);
+        codira_db_abort(txn);
         codira_db_close(db);
     }
 }
