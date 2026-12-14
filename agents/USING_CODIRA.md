@@ -3379,11 +3379,12 @@ func scale(x: i64, k: i64) -> i64 { x * k + 1 }
 | `foreign` | `none` | `any` | `extern`, `@asm`, `perform`, calls through function values |
 | `concurrency` | `none` | `any` | `scope`, `spawn` |
 | `effects` | `none` | `any` | `perform` |
-| `secrecy` | `none` | `any` | `secret` parameters, results and `let`s, `oblivious`, `declassify` |
+| `secrecy` | `none` | `any` | `secret` parameters, results and `let`s, `oblivious`, `declassify`, `domain(secret)` |
+| `capability` | `none` | `any` | a `@capability` parameter or result, a `@gated` function |
 
 The allowing value checks nothing; it documents intent. On an `extern`
 declaration the envelope is a trusted assertion. Keys from the design that
-cannot be checked yet (`reads`, `writes`, `persistence`, `capability`,
+cannot be checked yet (`reads`, `writes`, `persistence`,
 `memory`, `fuel`, `latency`, `energy`, `network`, `targets`) are errors, not
 silently ignored, and so are unknown keys, repeated keys, values without a
 key and a second `@envelope` on the same function.
@@ -3641,6 +3642,65 @@ themselves: a host calling in through the runtime is trusted to pass
 pointers of the declared domains. No reference to a class field or array
 element is ever created by a domain check, so the alias-class (TBAA) rules
 of `array_tbaa.rs` are untouched.
+
+### Capability types: `@capability`, `@gated`
+
+A capability is a value that proves its holder may perform an effect: use the
+file system, the network, the clock, call C. The compiler checks that a
+function performs a gated effect only if it was *passed* the capability:
+
+```codira
+@capability
+public struct Clock { token: i64 }
+
+@gated(Clock)
+extern func codira_time_monotonic_ns() -> u64;
+
+func elapsed_ns(clock: Clock, start: u64) -> u64 {
+    codira_time_monotonic_ns() - start      // `clock` is a parameter: fine
+}
+func sneaky() -> u64 { codira_time_monotonic_ns() }
+// error: `sneaky` calls `codira_time_monotonic_ns`, which is `@gated(Clock)`,
+//        but holds no `Clock`: take one as a parameter and pass it down
+```
+
+- `@capability` on a `struct` or `class` makes it a capability type.
+- `@gated(C)` on a function, usually an `extern` service, says that calling it
+  needs a `C`. The caller must have a parameter of type `C`. Because a callee
+  that is itself gated takes the same step, the capability travels down the
+  call chain explicitly: a function with no `C` parameter cannot perform the
+  effect, directly or through anything it calls.
+- **Unforgeable.** A record literal, a tuple-constructor call or a unit value of
+  a capability type is an error ("makes a `Clock` out of nothing"). The one
+  exception is a `@mints` function: declared in the same module as the
+  capability, taking a parameter of that capability type, returning one. That
+  is attenuation, a smaller or different capability derived from one already
+  held (`@mints func subdir(fs: Fs, name: str) -> Fs`). A first capability has
+  nothing to derive from, so it comes from outside the program: the host
+  passes it to an entry point, or an `extern` returns it.
+- **Envelopes.** A function that takes or returns a capability, or is
+  `@gated`, has the `capability` effect, as does everything that calls one.
+  `@envelope(capability: none)`, or `capability = "none"` in the package's
+  `[envelope]`, rules it out, so "no file system, no network, no clock" is a
+  checked statement about a package. `codira envelope` reports the key, and
+  proof certificates record it.
+
+**Limits.** The check is by *type*: two capabilities of one type are
+interchangeable, so a program that must tell `/tmp` from `/` gives them
+different types, or one type and attenuating `@mints` functions. A `@gated`
+declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
+`extern` with no gate is an effect this system does not see (the envelope's
+`foreign: none` does). A capability captured by a closure is passed by
+capturing it. Nothing is enforced at run time, and a host calling in through the
+runtime is trusted to pass only the capabilities the program should have.
+Neither the standard library's services nor the runtime's are gated yet:
+gating them would change every caller's signature.
+
+**Design notes.** A capability is an ordinary nominal type, so passing, storing
+and attenuating it use no new machinery; only construction and gated calls are
+checked (`crates/codira_hir/src/capability.rs`). The effect is the effect
+analysis's ninth, so transitivity, witnesses and the envelope report come for
+free; `EffectSet` widened from a byte to 16 bits for it.
 
 ### Typed tables: `table`
 
