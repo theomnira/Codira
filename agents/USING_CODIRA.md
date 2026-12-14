@@ -853,14 +853,51 @@ numbers.
   re-checks the current length per element, as `for x in xs` does (see
   "What growth cost existing loops" above for that cost).
 
+#### `Iterator[T]`: lazy sequences that can be passed and returned
+
+`std.iter.iter` declares the generic trait `Iterator[T] { func next(self)
+-> T?; }` and adapters that are classes implementing it -- `Counter`
+(`Counter.range(a, b)`), `Mapped`, `Filtered`, `Taken`, `Elements`, built by
+`mapped(it, f)`, `filtered(it, keep)`, `taken(it, n)` and
+`elements(xs)`. A value of a type parameter bounded by it is a pipeline
+source and a `for` source:
+
+```codira
+import std.iter.iter.{Iterator, Counter, Filtered, mapped, filtered}
+
+func total[I: Iterator[i64]](it: I) -> i64 { it.iter().map(func(x) { x * 10 }).sum() }
+func evens(n: i64) -> Filtered[Counter, i64] {           // returned, still lazy
+    filtered(Counter.range(0, n), func(x) { x % 2 == 0 })
+}
+println(total(mapped(evens(10), func(x) { x * x })))
+for x in evens(6) { println(x) }
+```
+
+- **Fused or not.** A pipeline starting from an iterator is fused from
+  there on, as always: one loop, its closures in place, one direct call of
+  the iterator's `next` per element (resolved per instantiation, no
+  dispatch). An adapter object such as `Mapped` calls the source's `next`
+  and its function value on every pull: what a returned lazy sequence
+  costs. Within one expression, prefer the built-in stages.
+- **Inference.** A closure's parameter type comes from the source's
+  implementation (`filtered(Counter.range(0, n), func(x) { .. })`: `x` is
+  an `i64` because `Counter: Iterator[i64]`).
+- **Effects.** A loop through a bound calls a `next` chosen per
+  instantiation, so it counts as every effect (`@noalloc` code cannot pull
+  through `I: Iterator[T]`; it can loop over a concrete iterator class,
+  whose `next` the analysis reads).
+- An iterator must be a class: a value struct's `next(self)` gets a copy.
+  `std.iter.iter` is a library, not part of the compiler: the compiler
+  accepts any bound whose trait declares `next(self) -> T?` as an iterator.
+
 #### Back ends and what is not done
 
 - `codira run --jit` (Cranelift) does not compile pipelines; it says so
   ("does not compile a lazy pipeline") and the program runs on LLVM.
-- No `Iter[T]` values: no storing, returning or passing a pipeline, no
-  functions generic over iterators, no `Iterator[T]` trait (traits are not
-  generic yet). A function that wants to hand out a sequence returns an
-  array or an iterator object.
+- No `Iter[T]` values: a fused pipeline itself is not stored, returned or
+  passed. A function that hands out a lazy sequence returns an *iterator
+  object* instead, and functions generic over iterators take one through
+  `Iterator[T]` (below).
 - Not provided: `flat_map`, `step_by`, `peekable`, `last`, `nth`,
   `sum`/`min`/`max` with a key or a comparator, `rev` after the adapters
   above, `zip` with a staged pipeline, `rev()` over the pieces of a

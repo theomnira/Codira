@@ -1322,7 +1322,19 @@ impl Analysis<'_, '_> {
             } => {
                 let source = self.eval(*iterable);
                 let element = if let Some(next) = self.frame.infer.iterator_next(expr) {
-                    self.call(expr, next, vec![source])
+                    match crate::traits::concrete_target(
+                        self.db,
+                        next,
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(next) => self.call(expr, next, vec![source]),
+                        None => {
+                            self.escape(&self.reach(&source), Reason::Unknown {
+                                what: "pulled by an iterator of a generic type".to_owned(),
+                            });
+                            Objs::new()
+                        }
+                    }
                 } else {
                     self.deref(&source)
                 };
