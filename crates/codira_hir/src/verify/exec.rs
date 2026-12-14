@@ -48,6 +48,11 @@ use crate::{
     ResolveBitness, Ty, TyKind, UnaryOp,
 };
 
+/// The deterministic budget (Z3 `rlimit`) of the query of a checked index
+/// (`a[i]`): a fraction of `codira_smt::DEFAULT_RLIMIT`, since an unproven one
+/// is not an error. Bounds that hold take a few thousand units.
+const CHECKED_INDEX_RLIMIT: u32 = 30_000;
+
 /// A symbolic value.
 #[derive(Clone, Copy)]
 pub(crate) enum Sym<'ctx> {
@@ -2929,7 +2934,20 @@ impl<'ctx> Exec<'_, 'ctx> {
                         solver.push();
                         solver.assert(pending.premise);
                         solver.assert(neg_goal);
-                        let verdict = match solver.check_detailed() {
+                        // A checked index that is not proven keeps its run-time
+                        // check and is no error, so its query gets a small
+                        // budget: one that runs out costs nothing but the
+                        // check, and a bound that holds is a short proof.
+                        let small = pending.kind == ObligationKind::IndexInBounds
+                            && pending.runtime_checked;
+                        if small {
+                            solver.set_rlimit(CHECKED_INDEX_RLIMIT);
+                        }
+                        let outcome = solver.check_detailed();
+                        if small {
+                            solver.set_rlimit(self.ctx.rlimit());
+                        }
+                        let verdict = match outcome {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
                                     cache.record_text(
