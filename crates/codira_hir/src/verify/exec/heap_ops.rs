@@ -228,6 +228,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             Loc::Len(ty) => format!("len[{}]", ty.display(self.db)),
             Loc::Alloc => "alloc".to_string(),
             Loc::Region => "region".to_string(),
+            Loc::Born => "born".to_string(),
         }
     }
 
@@ -262,7 +263,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             )),
             Loc::Elems(ty) => over_refs(Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf(ty)))),
             Loc::Len(_) => over_refs(Sort::Bv(64)),
-            Loc::Alloc | Loc::Region => over_refs(Sort::Bool),
+            Loc::Alloc | Loc::Region | Loc::Born => over_refs(Sort::Bool),
         }
     }
 
@@ -329,6 +330,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let region = self.read_loc(&state.heap, &Loc::Region);
                 let grown = region.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
                 self.heap.write(&mut state.heap, Loc::Region, grown);
+            }
+            if self.region_escapes.is_some() {
+                let born = self.read_loc(&state.heap, &Loc::Born);
+                let grown = born.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
+                self.heap.write(&mut state.heap, Loc::Born, grown);
             }
         }
         Sym::Ref(r, idx)
@@ -959,7 +965,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let len = self.ctx.bv_var(&self.fresh_name("len"), 64);
                 self.write_len(&mut state.heap, obj, elem, len);
             }
-            Loc::Alloc | Loc::Region => {}
+            Loc::Alloc | Loc::Region | Loc::Born => {}
         }
     }
 

@@ -2768,6 +2768,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
+        self.region_call_result(state, receiver, args, result);
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is

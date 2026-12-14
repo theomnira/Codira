@@ -3669,10 +3669,12 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects and no object that existed on entry
-  refers to one (obligation *region objects do not escape*). It cross-checks
-  the escape analysis. Not checked: objects only reachable through the
-  result, and objects callees allocate. It costs about 5 ms of proof per
+  result holds none of those objects, and no object outside the region that
+  existed on entry or that the function itself allocated outside a loop
+  refers to one -- so no chain from a parameter or the result reaches the
+  region through such objects (obligation *region objects do not
+  escape*). It cross-checks the escape analysis. Not checked: objects that
+  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 

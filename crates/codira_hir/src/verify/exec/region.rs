@@ -20,17 +20,21 @@
 //! return point:
 //!
 //! 1. the returned value holds no region object;
-//! 2. no object that existed when the function was entered -- everything the
-//!    caller can reach through the parameters -- refers to a region object,
-//!    through any field or array element of a type the parameters and the
-//!    result can reach.
+//! 2. no object outside the region that existed when the function was
+//!    entered, or that the function's own body allocated in straight-line
+//!    code (`Loc::Born`), refers to a region object, through any field or
+//!    array element of a type the parameters, the result and the region's
+//!    objects can reach.
 //!
-//! Objects that callees allocate and that the function does not return are
-//! garbage when it returns, and are not checked. Neither are the fields of
-//! objects reachable only through the result. The escape analysis already
-//! rejects every allocation that may escape; this proof re-derives, from the
-//! heap model, that the ones it placed in the frame or region do not, so a
-//! bug in either is caught by the other.
+//! Together these close every chain of references from a parameter or the
+//! result into the region that runs through such objects: the first
+//! outside object on the chain that points into the region violates (2).
+//! Not checked: objects that callees allocate and objects allocated in a
+//! loop, whose fields the heap model does not pin down. A callee given no
+//! reference at all is known not to return a region object. The escape
+//! analysis already rejects every allocation that may escape; this proof
+//! re-derives, from the heap model, that the ones it placed in the frame or
+//! region do not, so a bug in either is caught by the other.
 //!
 //! # Why behind a flag
 //!
@@ -75,8 +79,10 @@ impl<'ctx> Exec<'_, 'ctx> {
         let Some(escapes) = &self.region_escapes else {
             return false;
         };
-        if region_all_sites::get() {
-            return true;
+        if let Some(forced) = region_all_sites::get() {
+            use crate::display::HirDisplay;
+            let ty = self.frame.infer[site].display(self.db).to_string();
+            return forced == "*" || ty.split('[').next() == Some(forced);
         }
         matches!(
             escapes.placement(site),
@@ -94,6 +100,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             Term::Bool(self.ctx.bool_false()),
         );
         self.heap.write(&mut state.heap, Loc::Region, empty);
+        self.heap.write(&mut state.heap, Loc::Born, empty);
     }
 
     /// At the head of an arbitrary loop iteration the region holds what it
@@ -116,6 +123,53 @@ impl<'ctx> Exec<'_, 'ctx> {
         };
         let grown = before.set_union(added.set_intersect(alloc.set_complement()));
         self.heap.write(&mut state.heap, Loc::Region, grown);
+    }
+
+    /// A callee given no reference at all has no way to reach a region
+    /// object (only this function's locals and region objects lead to
+    /// them, and there are no mutable globals), so it cannot return one.
+    pub(super) fn region_call_result(
+        &self,
+        state: &mut State<'ctx>,
+        receiver: Option<Sym<'ctx>>,
+        args: &[Sym<'ctx>],
+        result: Sym<'ctx>,
+    ) {
+        if self.region_escapes.is_none() {
+            return;
+        }
+        let mut given = Vec::new();
+        for value in receiver.iter().chain(args) {
+            // A value the verifier does not model (an optional, an enum, a
+            // function value), even inside a struct, may hold a reference.
+            if self.has_opaque(*value) {
+                return;
+            }
+            self.refs_in(*value, &mut given);
+        }
+        if !given.is_empty() {
+            return;
+        }
+        let mut returned = Vec::new();
+        self.refs_in(result, &mut returned);
+        let region = self.read_loc(&state.heap, &Loc::Region);
+        for r in returned {
+            if let Term::Bool(member) = region.select(Term::Bv(r)) {
+                state.pc = state.pc.and(member.not());
+            }
+        }
+    }
+
+    fn has_opaque(&self, value: Sym<'ctx>) -> bool {
+        match value {
+            Sym::Opaque => true,
+            Sym::Struct(idx) => self
+                .struct_value(idx)
+                .1
+                .into_iter()
+                .any(|field| self.has_opaque(field)),
+            _ => false,
+        }
     }
 
     /// Where a reference into the region could be kept, for the types a
@@ -246,6 +300,19 @@ impl<'ctx> Exec<'_, 'ctx> {
             Term::Bool(b) => b,
             _ => unreachable!("a set holds booleans"),
         };
+        // The objects checked: those outside the region that existed on
+        // entry or that the body itself allocated in straight-line code
+        // (`Loc::Born`), so a chain from the result into the region through
+        // any of them is caught too.
+        let born = self.read_loc(&state.heap, &Loc::Born);
+        let outside = |r: codira_smt::BvExpr<'ctx>| {
+            let (Term::Bool(b), Term::Bool(in_region)) =
+                (born.select(Term::Bv(r)), region.select(Term::Bv(r)))
+            else {
+                unreachable!("sets hold booleans")
+            };
+            in_alloc0(r).or(b).and(in_region.not())
+        };
         let o = self.ctx.bv_var(&self.fresh_name("o"), REF_WIDTH);
         let i = self.ctx.bv_var(&self.fresh_name("i"), 64);
         let mut facts: Vec<BoolExpr<'ctx>> = Vec::new();
@@ -264,7 +331,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let clause = self.ctx.forall(
                 &[Term::Bv(o)],
                 &[vec![at_exit.select(Term::Bv(o))]],
-                in_alloc0(o).implies(member(held).not()),
+                outside(o).implies(member(held).not()),
             );
             // The entry heap is closed: a field of an object allocated on
             // entry refers to an object allocated on entry.
@@ -310,7 +377,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let clause = self.ctx.forall(
                 &[Term::Bv(o), Term::Bv(i)],
                 &[vec![sel2(at_exit)]],
-                in_alloc0(o)
+                outside(o)
                     .and(i.ult(len_at(len_exit)))
                     .implies(member(held).not()),
             );
@@ -366,23 +433,24 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 }
 
-/// Tests only: treat every allocation of the function as a region object,
+/// Tests only: treat every allocation of the function (`"*"`), or every
+/// allocation of one class or array type by name, as a region object,
 /// whatever the escape analysis decided, to see the obligation refuted.
 #[cfg(test)]
 pub(crate) mod region_all_sites {
     use std::cell::Cell;
-    thread_local!(static ALL: Cell<bool> = const { Cell::new(false) });
-    pub(crate) fn get() -> bool {
-        ALL.with(Cell::get)
+    thread_local!(static FORCED: Cell<Option<&'static str>> = const { Cell::new(None) });
+    pub(crate) fn get() -> Option<&'static str> {
+        FORCED.with(Cell::get)
     }
-    pub(crate) fn set(on: bool) {
-        ALL.with(|c| c.set(on));
+    pub(crate) fn set(forced: Option<&'static str>) {
+        FORCED.with(|c| c.set(forced));
     }
 }
 
 #[cfg(not(test))]
 mod region_all_sites {
-    pub(super) fn get() -> bool {
-        false
+    pub(super) fn get() -> Option<&'static str> {
+        None
     }
 }
