@@ -144,11 +144,11 @@ std.math.sequence
 std.memory.alloc
     check (52 diagnostics): std/memory/alloc.code:59: mismatched type `0`
 std.memory.arc_pointer
-    check (70 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
+    check (69 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
 std.memory.memory
     check (37 diagnostics): std/memory/memory.code:31: undefined value `__intrinsic_memcpy`
 std.memory.owned_pointer
-    check (47 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
+    check (46 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
 std.memory.pointer
     check (30 diagnostics): std/memory/pointer.code:143: undefined value `__panic`
     needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)
@@ -165,12 +165,12 @@ std.os.process
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (713 diagnostics): std/builtin/bool.code:148: a trait is not a type: values of a trait type (dynamic dispatch) are not supported; take a generic parameter bounded by the trait instead (`[T: Trait]`) `Hasher`
+    check (709 diagnostics): std/builtin/bool.code:148: a trait is not a type: values of a trait type (dynamic dispatch) are not supported; take a generic parameter bounded by the trait instead (`[T: Trait]`) `Hasher`
 std.random.random
     check (35 diagnostics): std/random/random.code:27: module-level `var` is not supported: `spawn`ed tasks run in parallel, so state every task could write (`_global_rng`) would be a data race; keep the state in a class instance passed to the code that needs it (and hand it to one task at a time, or through a channel), or make it a module-level `let` if it never changes `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)
 std.sys.assert_compare
-    check (12 diagnostics): std/sys/assert_compare.code:20: cannot apply `==` to a value of generic type `T`: operators on a type parameter are not supported; declare the operation as a method of a trait, bound `T` by it (`T: Trait`) and call the method `a == b`
+    check (8 diagnostics): std/builtin/traits.code:124: undefined type `Hasher`
     needs: operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)
 std.sys.info
     check (61 diagnostics): std/sys/info.code:27: undefined value `__intrinsic_target_os`

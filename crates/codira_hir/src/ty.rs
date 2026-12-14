@@ -15,7 +15,7 @@ use std::{fmt, iter::FromIterator, mem, ops::Deref, sync::Arc};
 
 pub use infer::{error_conversions, group_shape, main_result, result_variants, GroupShape, MainResult};
 pub(crate) use infer::{infer_query, substitute_type_params};
-pub use infer::{ClosureInfo, InferenceResult};
+pub use infer::{ClosureInfo, InferenceResult, OperatorCall};
 pub use lower::TypableDef;
 pub(crate) use lower::{
     callable_item_sig, fn_sig_for_fn, type_for_def, type_for_impl_self, CallableDef,

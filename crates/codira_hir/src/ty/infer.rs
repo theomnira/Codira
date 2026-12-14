@@ -69,6 +69,18 @@ impl Default for InternedStandardTypes {
     }
 }
 
+/// How a comparison operator on values of a type parameter calls the method
+/// of a bound: `a == b` is `a.eq(b)`, `a != b` is `!a.eq(b)`, `a < b` is
+/// `a.lt(b)`, `a > b` is `b.lt(a)`, `a <= b` is `!b.lt(a)` and `a >= b` is
+/// `!a.lt(b)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OperatorCall {
+    /// The right operand is the receiver.
+    pub swapped: bool,
+    /// The operator is the method's result negated.
+    pub negated: bool,
+}
+
 /// The result of type inference: A mapping from expressions and patterns to
 /// types.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -142,6 +154,11 @@ pub struct InferenceResult {
     /// instantiation, for a generic class, is in `instantiations` under the
     /// same expression.
     pub(crate) iterator_nexts: FxHashMap<ExprId, FunctionId>,
+    /// Comparisons of values of a type parameter, resolved through a bound:
+    /// `a == b` for `T: Eq` is `a.eq(b)`. The method is recorded as the
+    /// expression's method resolution (and replaced per instance like any
+    /// trait call); this says how its result becomes the operator's.
+    pub(crate) operator_calls: FxHashMap<ExprId, OperatorCall>,
 
     /// Interned Unknown to return references to.
     standard_types: InternedStandardTypes,
@@ -301,6 +318,12 @@ impl InferenceResult {
         self.instantiations.get(&call)
     }
 
+    /// How the comparison `expr` on a type parameter calls its bound's
+    /// method, if it does (see [`OperatorCall`]).
+    pub fn operator_call(&self, expr: ExprId) -> Option<OperatorCall> {
+        self.operator_calls.get(&expr).copied()
+    }
+
     /// The `next` method an iterator object is pulled with, when `expr` is
     /// a `for` loop over such an object or `it.iter()` on one (see
     /// `ty::infer::pipelines`).
@@ -382,6 +405,7 @@ impl InferenceResult {
             indirect_calls: self.indirect_calls.clone(),
             field_calls: self.field_calls.clone(),
             iterator_nexts: self.iterator_nexts.clone(),
+            operator_calls: self.operator_calls.clone(),
         }
     }
 
@@ -524,6 +548,7 @@ struct InferenceResultBuilder<'a> {
     instantiations: FxHashMap<ExprId, (Function, Substitution)>,
     /// See [`InferenceResult::iterator_nexts`].
     iterator_nexts: FxHashMap<ExprId, FunctionId>,
+    operator_calls: FxHashMap<ExprId, OperatorCall>,
 
     /// The bounds that hold in the body: what its type parameters
     /// implement (see `crate::traits`).
@@ -568,6 +593,7 @@ impl<'a> InferenceResultBuilder<'a> {
             propagation_wraps: FxHashMap::default(),
             instantiations: FxHashMap::default(),
             iterator_nexts: FxHashMap::default(),
+            operator_calls: FxHashMap::default(),
             bounds: match body.owner() {
                 DefWithBodyId::FunctionId(f) => db.function_bounds(f),
                 DefWithBodyId::ConstId(_) => Arc::default(),
@@ -893,6 +919,18 @@ impl InferenceResultBuilder<'_> {
                         let ty = self.resolve_ty_as_far_as_possible(ty);
                         self.set_expr_type(tgt_expr, ty.clone());
                         return ty;
+                    }
+                    // `a == b`, `a < b` on a type parameter: through a
+                    // bound's `eq` or `lt`.
+                    if let (BinaryOp::CmpOp(cmp), TyKind::TypeParam(param, _)) =
+                        (op, lhs_ty.interned())
+                    {
+                        if let Some(ty) =
+                            self.infer_bound_comparison(tgt_expr, *cmp, *param, &lhs_ty, *rhs)
+                        {
+                            self.set_expr_type(tgt_expr, ty.clone());
+                            return ty;
+                        }
                     }
                     let rhs_expected = op::binary_op_rhs_expectation(*op, lhs_ty.clone());
                     if matches!(lhs_ty.interned(), TyKind::TypeParam(..))
@@ -1918,6 +1956,68 @@ impl InferenceResultBuilder<'_> {
         (params, ret, fresh)
     }
 
+    /// `lhs op rhs` for a comparison `op` on values of the type parameter
+    /// `param`, through the method its bounds declare: `eq(self, other:
+    /// Self) -> bool` for `==` and `!=`, `lt(self, other: Self) -> bool` for
+    /// the orderings (`std.cmp.cmp`'s `Eq` and `Ord`, or any trait with
+    /// such a method). `None` when no bound declares one, which the caller
+    /// reports as before.
+    fn infer_bound_comparison(
+        &mut self,
+        tgt_expr: ExprId,
+        op: crate::expr::CmpOp,
+        param: TypeParamId,
+        lhs_ty: &Ty,
+        rhs: ExprId,
+    ) -> Option<Ty> {
+        let (name, call) = match op {
+            crate::expr::CmpOp::Eq { negated } => (
+                "eq",
+                OperatorCall {
+                    swapped: false,
+                    negated,
+                },
+            ),
+            crate::expr::CmpOp::Ord { ordering, strict } => (
+                "lt",
+                match (ordering, strict) {
+                    (crate::expr::Ordering::Less, true) => OperatorCall { swapped: false, negated: false },
+                    (crate::expr::Ordering::Greater, true) => OperatorCall { swapped: true, negated: false },
+                    (crate::expr::Ordering::Less, false) => OperatorCall { swapped: true, negated: true },
+                    (crate::expr::Ordering::Greater, false) => OperatorCall { swapped: false, negated: true },
+                },
+            ),
+        };
+        let crate::traits::BoundMethod::Found(method, trait_ref) = crate::traits::bound_method(
+            self.db,
+            &self.bounds,
+            param,
+            &Name::new(name),
+            AssociationMode::WithSelf,
+        ) else {
+            return None;
+        };
+        let trait_ = trait_ref.trait_;
+        let environment = trait_.environment(self.db);
+        let args = trait_ref.environment_args(lhs_ty);
+        let signature = self.db.callable_sig(CallableDef::Function(method));
+        let params: Vec<Ty> = signature
+            .params()
+            .iter()
+            .map(|ty| crate::mono::substitute(ty, &environment, &args))
+            .collect();
+        let ret = crate::mono::substitute(signature.ret(), &environment, &args);
+        if params.as_slice() != std::slice::from_ref(lhs_ty) || !matches!(ret.interned(), TyKind::Bool)
+        {
+            return None;
+        }
+        self.infer_expr_coerce(rhs, &Expectation::has_type(lhs_ty.clone()));
+        self.method_resolution.insert(tgt_expr, method.id);
+        self.instantiations.insert(tgt_expr, (method, args));
+        self.operator_calls.insert(tgt_expr, call);
+        Some(TyKind::Bool.intern())
+    }
+
     /// Reports an operation applied to a value whose type is a generic
     /// parameter.
     ///
@@ -2773,6 +2873,7 @@ impl InferenceResultBuilder<'_> {
             propagation_wraps: self.propagation_wraps,
             instantiations,
             iterator_nexts: self.iterator_nexts,
+            operator_calls: self.operator_calls,
         }
     }
 

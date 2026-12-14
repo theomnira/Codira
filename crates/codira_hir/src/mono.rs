@@ -434,6 +434,11 @@ pub fn collect_instances(
                 // `x?` passing its error on through an `@error_conversion`
                 // calls it (see `ty::infer::propagate`).
                 Expr::Propagate { .. } => Function::from(infer.method_resolution(expr_id)?),
+                // A comparison on a type parameter calls its bound's `eq`
+                // or `lt` (see `ty::infer::OperatorCall`).
+                Expr::BinaryOp { .. } if infer.operator_call(expr_id).is_some() => {
+                    Function::from(infer.method_resolution(expr_id)?)
+                }
                 _ => return None,
             };
             Some((expr_id, callee))

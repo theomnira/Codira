@@ -50,6 +50,7 @@ pub use crate::{
         error_conversions, group_shape,
         lower::CallableDef,
         main_result, result_variants, ClosureInfo, FloatTy, FnSig, GroupShape, InferenceResult,
+        OperatorCall,
         IntTy, MainResult, ResolveBitness, Substitution, Ty, TyKind, TypableDef, TypeWalk,
     },
     visibility::{HasVisibility, Visibility},
