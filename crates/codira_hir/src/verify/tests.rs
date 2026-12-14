@@ -1906,3 +1906,31 @@ fn a_callee_region_is_checked_at_the_call_site() {
     let bad = memory_report(&src("get(buf, n + 1, 0)"), "caller");
     assert!(bad.failures().next().is_some(), "{bad:#?}");
 }
+
+#[test]
+fn a_for_loop_invariant_is_lowered_and_type_checked() {
+    // The loop variable is in scope in the clauses of a range loop; a clause
+    // that is not a boolean is a type error.
+    let diags = diagnostics(
+        "
+    func f(n: i64) -> i64 {
+        var s = 0
+        for i in 0..n invariant s >= 0 && i >= 0 {
+            s += 1
+        }
+        s
+    }",
+    );
+    assert!(!diags.contains("unresolved"), "{diags}");
+    let diags = diagnostics(
+        "
+    func f(n: i64) -> i64 {
+        var s = 0
+        for i in 0..n invariant s + 1 {
+            s += 1
+        }
+        s
+    }",
+    );
+    assert!(diags.contains("mismatched") || diags.contains("expected"), "{diags}");
+}
