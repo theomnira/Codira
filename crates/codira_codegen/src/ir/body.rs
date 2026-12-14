@@ -47,6 +47,7 @@ mod effects;
 mod fabric;
 mod format;
 mod frame;
+mod budget;
 mod merge;
 mod pipelines;
 mod propagate;
@@ -72,6 +73,9 @@ pub(crate) struct ExternalGlobals<'ink> {
     /// The `fuelCounter` global (a pointer to the runtime's `i64` counter),
     /// present when the module is fuel-instrumented.
     pub fuel_counter: Option<GlobalValue<'ink>>,
+    /// Whether `@budget(.., check: runtime)` limits are enforced
+    /// (`--enforce-budgets`).
+    pub enforce_budgets: bool,
     pub dispatch_table: Option<GlobalValue<'ink>>,
     pub type_table: Option<Global<'ink, [*const std::ffi::c_void]>>,
     /// The experimental hardware-safety mode (see `safety`).
@@ -136,6 +140,14 @@ pub(crate) struct BodyIrGenerator<'db, 'ink, 't> {
     /// holds its open region once the body opens it. See `frame`.
     region_function: bool,
     region_slot: Option<PointerValue<'ink>>,
+    /// The run-time budget of `hir_function` (`--enforce-budgets`): its
+    /// limits, and the entry-block slots holding the fuel counter's value
+    /// before and after the cap was applied. See `budget`.
+    budget: Option<codira_hir::realtime::budget::RuntimeLimits>,
+    budget_slots: Option<(PointerValue<'ink>, PointerValue<'ink>)>,
+    /// The expressions that charge an allocating operation to the open
+    /// budgets (`--enforce-budgets` builds only).
+    alloc_charges: Arc<rustc_hash::FxHashSet<ExprId>>,
     /// The uniqueness analysis of `hir_function` when it is built with
     /// `--cascade` and may release objects. See `cascade`.
     uniqueness: Option<Arc<codira_hir::uniqueness::FunctionUniqueness>>,
@@ -183,6 +195,19 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             frame_enabled,
             region_function,
             region_slot: None,
+            budget: external_globals
+                .enforce_budgets
+                .then(|| codira_hir::realtime::budget::runtime_limits(db, hir_function))
+                .flatten(),
+            budget_slots: None,
+            alloc_charges: if external_globals.enforce_budgets {
+                Arc::new(codira_hir::realtime::budget::allocation_charge_sites(
+                    db,
+                    hir_function,
+                ))
+            } else {
+                Arc::default()
+            },
             context,
             module,
             db,
@@ -317,6 +342,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             self.gen_precondition_checks();
         }
 
+        // A function with a run-time `@budget` opens it first, so its own
+        // entry is charged to it (see `budget`).
+        self.gen_budget_enter();
+
         // Every call costs one unit of fuel (when instrumented)
         self.gen_fuel_check();
 
@@ -349,6 +378,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         self.unify_aggregate_returns();
         // Close the region before every return.
         self.finish_region();
+        // Close the run-time budget before every return.
+        self.finish_budget();
         // A `main` returning a `Result` ends the program on an `Err`.
         self.gen_main_result_check();
     }
@@ -485,6 +516,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     /// `-> i32?` function) is wrapped here, after it is computed, so no
     /// individual construct has to know about the conversion.
     fn gen_expr(&mut self, expr: ExprId) -> Option<inkwell::values::BasicValueEnum<'ink>> {
+        // An allocating construct charges the open run-time budgets first.
+        if self.alloc_charges.contains(&expr) {
+            self.gen_budget_alloc();
+        }
         let value = self.gen_expr_inner(expr)?;
         // A `str` used where a `String` is expected: see `strings`.
         let value = if self.infer.is_string_conversion(expr) {
@@ -4101,6 +4136,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         // body: bind the element, run the body.
         self.builder.position_at_end(body_block);
+        // With budgets enforced a `for` iteration costs one unit of fuel, as
+        // `@budget` counts it (`--fuel` alone does not meter `for` loops).
+        if self.external_globals.enforce_budgets {
+            self.gen_fuel_check();
+        }
         let value = element(self, index);
         self.bind_pattern_to_value(pat, value);
         let (exit_block, _, value) = self.gen_loop_block_expr(body_expr, exit_block, step_block);

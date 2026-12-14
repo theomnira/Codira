@@ -344,6 +344,16 @@ pub(crate) fn gen_file_group_ir<'ink>(
         );
     }
 
+    // Code built with `--enforce-budgets` opens and closes run-time budgets
+    // and charges allocations to them.
+    if code_gen.enforce_budgets {
+        intrinsics::collect_budget(
+            code_gen.context,
+            code_gen.target_machine.get_target_data(),
+            &mut intrinsics_map,
+        );
+    }
+
     // The closures and named functions the group turns into function values
     // (see `ir::closures`). A thunk may box value-struct arguments for a
     // call through the dispatch table, which allocates.

@@ -333,6 +333,17 @@ pub fn collect_fuel<'ink>(
     collect_intrinsic(context, &target, &intrinsics::fuel_exhausted, intrinsics);
 }
 
+/// Collects the runtime functions code built with `--enforce-budgets` calls.
+pub fn collect_budget<'ink>(
+    context: &'ink Context,
+    target: TargetData,
+    intrinsics: &mut IntrinsicsMap<'ink>,
+) {
+    collect_intrinsic(context, &target, &intrinsics::budget_enter, intrinsics);
+    collect_intrinsic(context, &target, &intrinsics::budget_exit, intrinsics);
+    collect_intrinsic(context, &target, &intrinsics::budget_alloc, intrinsics);
+}
+
 /// Collects all intrinsics from a function wrapper body.
 pub fn collect_wrapper_body<'ink>(
     context: &'ink Context,

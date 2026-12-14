@@ -93,6 +93,16 @@ pub struct Args {
     #[clap(long, conflicts_with = "watch")]
     daemon: bool,
 
+    /// Enforce `@budget(.., check: runtime)` at run time: a limit the
+    /// compiler could not prove (a `fuel` or `alloc` of a function with an
+    /// unbounded loop, say) is checked while the program runs, and the call
+    /// ends when it is exceeded, as with `--fuel`. Implies fuel
+    /// instrumentation; costs a few percent in the functions that carry a
+    /// budget and a call per allocating construct everywhere. Without it,
+    /// such a function is a compile error.
+    #[clap(long)]
+    enforce_budgets: bool,
+
     /// Instrument the generated code with fuel: every function entry and
     /// loop iteration decrements a counter the runtime owns, so a host can
     /// bound how long a call runs (`codira start --fuel <n>`). Costs a few
@@ -333,6 +343,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
         display_colors,
         |driver| {
             driver.set_fuel_instrumentation(args.fuel);
+            driver.set_budget_enforcement(args.enforce_budgets);
             driver.set_no_hot_reload(args.no_hot_reload);
             driver.set_certify(args.certify);
             if args.infer {

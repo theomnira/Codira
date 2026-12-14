@@ -487,6 +487,19 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
         fuel::fuel_exhausted as extern "C" fn(),
         abi::FUEL_EXHAUSTED_FN_NAME,
     ));
+    // Run-time `@budget`s (`--enforce-budgets`).
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_enter as extern "C" fn(*const u8, usize, i64),
+        "codira.budget_enter",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_exit as extern "C" fn(),
+        "codira.budget_exit",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_alloc as extern "C" fn(),
+        "codira.budget_alloc",
+    ));
     // `scope`, `spawn` and channels.
     functions.extend(tasks::functions());
     // `@region` arenas.

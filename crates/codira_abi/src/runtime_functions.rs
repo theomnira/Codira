@@ -615,6 +615,50 @@ pub const FUEL_EXHAUSTED: RuntimeFunction = RuntimeFunction {
     )
 };
 
+/// `codira.budget_enter`.
+pub const BUDGET_ENTER: RuntimeFunction = RuntimeFunction {
+    shared: &[Shared::Fuel],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.budget_enter",
+        Group::Fuel,
+        &[("name", ConstBytes), ("name_len", Usize), ("alloc_limit", I64)],
+        Unit,
+        "Opens the run-time budget of a `@budget(.., check: runtime)` function on this \
+         thread: `alloc_limit` allocating operations (a negative limit means none is \
+         enforced) while it runs, the function named by `name`. Built with \
+         `--enforce-budgets` only.",
+    )
+};
+
+/// `codira.budget_exit`.
+pub const BUDGET_EXIT: RuntimeFunction = RuntimeFunction {
+    shared: &[Shared::Fuel],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.budget_exit",
+        Group::Fuel,
+        &[],
+        Unit,
+        "Closes the innermost run-time budget of this thread, before the function returns.",
+    )
+};
+
+/// `codira.budget_alloc`.
+pub const BUDGET_ALLOC: RuntimeFunction = RuntimeFunction {
+    panics: Panics::Always,
+    shared: &[Shared::Fuel, Shared::Stderr, Shared::Process],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.budget_alloc",
+        Group::Fuel,
+        &[],
+        Unit,
+        "Charges one allocating operation to every open run-time budget of this thread, and \
+         ends the call (as `codira.fuel_exhausted` does) when one of them is over its limit.",
+    )
+};
+
 const fn string_pure(
     symbol: &'static str,
     params: &'static [(&'static str, Repr)],
@@ -1441,6 +1485,9 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     PRINT_F64,
     PRINT_BOOL,
     FUEL_EXHAUSTED,
+    BUDGET_ENTER,
+    BUDGET_EXIT,
+    BUDGET_ALLOC,
     REGION_OPEN,
     REGION_ALLOC,
     REGION_CLOSE,
