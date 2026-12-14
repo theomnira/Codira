@@ -169,6 +169,21 @@ fn task_groups() {
 }
 
 #[test]
+fn a_receive_is_a_call_argument() {
+    // `<-` is two tokens and not in `EXPR_FIRST`: an argument list once
+    // refused a receive in any position.
+    let parse = SourceFile::parse("func f(a: Channel[i64]) { g(<-a, 1, <-a) }");
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let args = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .find_map(ast::ArgList::cast)
+        .expect("a call");
+    assert_eq!(args.args().count(), 3);
+}
+
+#[test]
 fn select_arms() {
     insta::assert_snapshot!(SourceFile::parse(
         r#"

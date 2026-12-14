@@ -278,7 +278,7 @@ impl Checker<'_> {
                 crate::TyKind::FnDef(crate::CallableDef::Function(f), _) => Some(*f),
                 _ => None,
             },
-            Expr::MethodCall { .. } => {
+            Expr::MethodCall { .. } | Expr::BinaryOp { .. } => {
                 // A trait method on a generic type keeps its declaration,
                 // whose parameters are not secret: a secret passed to it is
                 // an error, as for any call whose body is not known here.
@@ -582,6 +582,13 @@ impl Checker<'_> {
                 }
             }
             Expr::MethodCall { receiver, args, .. } => self.check_call(id, args, Some(*receiver)),
+            // A comparison on a type parameter is a call of its bound's
+            // `eq` or `lt`, checked like one.
+            Expr::BinaryOp { lhs, rhs, .. } if self.frame.infer.operator_call(id).is_some() => {
+                let swapped = self.frame.infer.operator_call(id).is_some_and(|c| c.swapped);
+                let (receiver, other) = if swapped { (*rhs, *lhs) } else { (*lhs, *rhs) };
+                self.check_call(id, &[other], Some(receiver));
+            }
             // A channel is a public sink: whatever is received from it is
             // public, so a secret sent on one would come out declassified.
             Expr::ChannelSend { value, .. } if self.tainted(*value) => {

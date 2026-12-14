@@ -110,6 +110,8 @@ impl<'t> Parser<'t> {
             T![|=] => self.at_composite2(n, T![|], T![=]),
             T![||] => self.at_composite2(n, T![|], T![|]),
             T![...] => self.at_composite3(n, T![.], T![.], T![.]),
+            T![==>] => self.at_composite3(n, T![=], T![=], T![>]),
+            T![<==>] => self.at_composite4(n, T![<], T![=], T![=], T![>]),
             T![..=] => self.at_composite3(n, T![.], T![.], T![=]),
             T![<<=] => self.at_composite3(n, T![<], T![<], T![=]),
             T![>>=] => self.at_composite3(n, T![>], T![>], T![=]),
@@ -130,6 +132,24 @@ impl<'t> Parser<'t> {
         (t1.kind == k1 && t1.is_jointed_to_next)
             && (t2.kind == k2 && t2.is_jointed_to_next)
             && t3.kind == k3
+    }
+
+    fn at_composite4(
+        &self,
+        n: usize,
+        k1: SyntaxKind,
+        k2: SyntaxKind,
+        k3: SyntaxKind,
+        k4: SyntaxKind,
+    ) -> bool {
+        let t1 = self.token_source.lookahead_nth(n);
+        let t2 = self.token_source.lookahead_nth(n + 1);
+        let t3 = self.token_source.lookahead_nth(n + 2);
+        let t4 = self.token_source.lookahead_nth(n + 3);
+        (t1.kind == k1 && t1.is_jointed_to_next)
+            && (t2.kind == k2 && t2.is_jointed_to_next)
+            && (t3.kind == k3 && t3.is_jointed_to_next)
+            && t4.kind == k4
     }
 
     /// Checks if the current token is in `kinds`.
@@ -263,7 +283,10 @@ impl<'t> Parser<'t> {
             | T![..=]
             | T![<<=]
             | T![>>=]
+            | T![==>]
             => 3,
+
+            T![<==>] => 4,
             _ => 1,
         };
         self.do_bump(kind, n_raw_tokens);

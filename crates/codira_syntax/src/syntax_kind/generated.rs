@@ -74,6 +74,8 @@ pub enum SyntaxKind {
     PIPEPIPE,
     SHL,
     SHR,
+    IMPLIES,
+    IFF,
     BREAK_KW,
     DO_KW,
     ELSE_KW,
@@ -452,6 +454,12 @@ macro_rules! T {
     };
     (>>) => {
         $crate::SyntaxKind::SHR
+    };
+    (==>) => {
+        $crate::SyntaxKind::IMPLIES
+    };
+    (<==>) => {
+        $crate::SyntaxKind::IFF
     };
     (break) => {
         $crate::SyntaxKind::BREAK_KW
@@ -840,6 +848,8 @@ impl SyntaxKind {
         | PIPEPIPE
         | SHL
         | SHR
+        | IMPLIES
+        | IFF
         )
     }
 
@@ -905,6 +915,8 @@ impl SyntaxKind {
             PIPEPIPE => &SyntaxInfo { name: "PIPEPIPE" },
             SHL => &SyntaxInfo { name: "SHL" },
             SHR => &SyntaxInfo { name: "SHR" },
+            IMPLIES => &SyntaxInfo { name: "IMPLIES" },
+            IFF => &SyntaxInfo { name: "IFF" },
             BREAK_KW => &SyntaxInfo { name: "BREAK_KW" },
             DO_KW => &SyntaxInfo { name: "DO_KW" },
             ELSE_KW => &SyntaxInfo { name: "ELSE_KW" },

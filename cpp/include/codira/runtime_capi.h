@@ -721,6 +721,35 @@ void codira_thread_enter(void);
 bool codira_thread_leave(void);
 
 /**
+ * Chooses the signal the runtime uses to interrupt a thread that has not
+ * reached a safepoint when a collection or a reload is waiting for it:
+ * `SIGURG` by default. A host that uses `SIGURG` itself (Go's runtime does)
+ * moves it to another signal (`SIGUSR2`, a real-time signal) or passes `0`
+ * to turn preemption off, in which case a collection waits for running
+ * threads to reach an allocation or a loop poll instead.
+ *
+ * May be called before or after the first runtime is created; the
+ * environment variable `CODIRA_PREEMPT_SIGNAL` (`off`, a name or a number)
+ * sets the initial choice, and this call overrides it. A handler the host
+ * installed for the signal before is kept: it still receives every signal
+ * that did not interrupt Codira code, and is restored if the signal is
+ * moved away. Preemption is only implemented on Linux (x86-64, AArch64);
+ * elsewhere only `0` is accepted.
+ *
+ * If a non-zero error handle is returned, it must be manually destructed
+ * using [`codira_error_destroy`].
+ *
+ * [`codira_error_destroy`]: codira_capi_utils::error::codira_error_destroy
+ */
+struct CodiraErrorHandle codira_set_preemption_signal(int32_t signal);
+
+/**
+ * The signal the runtime interrupts threads with, or `0` when preemption is
+ * off. See [`codira_set_preemption_signal`].
+ */
+int32_t codira_preemption_signal(void);
+
+/**
  * Notifies the runtime an additional references exists to the function. This
  * ensures that the data is kept alive even if [`codira_function_release`] is
  * called for the existing references. Only after all references have been

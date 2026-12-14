@@ -3,11 +3,11 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - What a value becomes as it crosses to another task -- a `spawn`
-//!   argument, a value sent on a channel: every array in it is copied by the
-//!   sender, so the receiver gets arrays nobody else can reach (the model is
-//!   `codira_hir::send`'s). `String`s, frozen objects and scalars are passed
-//!   as they are.
+//! - What a value becomes as it crosses to another task -- a `spawn` argument,
+//!   a value sent on a channel: every array in it is copied by the sender, so
+//!   the receiver gets arrays nobody else can reach (the model is
+//!   `codira_hir::send`'s). `String`s, frozen objects and scalars are passed as
+//!   they are.
 //!
 //! The copy walks the value's type: an array is copied with one allocation
 //! and one move of its elements, then -- when its elements hold arrays of

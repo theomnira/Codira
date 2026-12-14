@@ -368,7 +368,11 @@ pub fn division_needs_check(
     if !matches!(infer[*lhs].interned(), TyKind::Int(_)) {
         return false;
     }
-    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner();
+    // A constant's initializer is evaluated by the compiler, which rejects
+    // a division by zero itself: no code, no check.
+    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner() else {
+        return false;
+    };
     !db.effect_sources(Function::from(id))
         .safe_divisions
         .contains(&expr)
@@ -456,6 +460,16 @@ struct Attributes {
 /// `extern` declaration.
 pub fn declared_forbidden(db: &dyn HirDatabase, func: Function) -> EffectSet {
     Attributes::of(db, func).forbidden()
+}
+
+/// The effect attributes written on `func` (`@noalloc`, `@nopanic`,
+/// `@noblock`, `@realtime`), in source order, without the `@`.
+pub fn effect_attributes(db: &dyn HirDatabase, func: Function) -> Vec<&'static str> {
+    Attributes::of(db, func)
+        .effects
+        .iter()
+        .map(|(attr, _)| &attr.name()[1..])
+        .collect()
 }
 
 impl Attributes {
@@ -856,6 +870,26 @@ impl Collector<'_> {
                     self.division(expr, *lhs, *rhs, *op);
                 }
                 self.string_operator(expr, *lhs, *op);
+                // A comparison on a type parameter calls its bound's `eq` or
+                // `lt`: the implementation's effects on a concrete type,
+                // every effect through a bound.
+                if self.frame.infer.operator_call(expr).is_some() {
+                    if let Some(f) = self.frame.infer.method_resolution(expr) {
+                        match crate::traits::concrete_target(
+                            self.db,
+                            Function::from(f),
+                            self.frame.infer.instantiation(expr),
+                        ) {
+                            Some(target) => self.call(expr, target),
+                            None => self.source(
+                                expr,
+                                EffectSet::ALL,
+                                "a comparison of values of a generic type, which calls the \
+                                 implementation chosen per instantiation",
+                            ),
+                        }
+                    }
+                }
             }
             Expr::Unwrap { .. } => self.source(
                 expr,
@@ -1039,7 +1073,16 @@ impl Collector<'_> {
         let Some(next) = self.frame.infer.iterator_next(expr) else {
             return;
         };
-        self.call(expr, next);
+        // Through a bound (`I: Iterator[T]`) the `next` that runs is chosen
+        // per instantiation: unknown here.
+        match crate::traits::concrete_target(self.db, next, self.frame.infer.instantiation(expr)) {
+            Some(target) => self.call(expr, target),
+            None => self.source(
+                expr,
+                EffectSet::ALL,
+                "an iterator of a generic type, whose `next` is chosen per instantiation",
+            ),
+        }
         self.source(
             expr,
             EffectSet::of(&[Effect::Unbounded]),
@@ -1183,6 +1226,30 @@ impl Collector<'_> {
             site: site.clone(),
             callee,
         });
+        // A `load_*`/`store_*` intrinsic is emitted inline and touches memory
+        // at an address the analysis does not know: it cannot fail only when
+        // the verifier proved it inside a region the function declares
+        // (`requires readable(..)`) and aligned for the access.
+        if let Some(
+            crate::verify::MemoryIntrinsic::Load { .. }
+            | crate::verify::MemoryIntrinsic::Store { .. },
+        ) = crate::verify::memory_intrinsic(self.db, callee)
+        {
+            if !self.proven(expr, &[ObligationKind::MemoryAccess]) {
+                self.source(
+                    expr,
+                    runtime(&[&rt::PANIC]),
+                    format!(
+                        "`{}` is a raw memory access that is not proven to lie inside a region \
+                         the function declares with `requires readable(..)`/`writable(..)` (and \
+                         to be aligned for the access); an access outside it is undefined \
+                         behaviour",
+                        callee.name(self.db)
+                    ),
+                );
+            }
+            return;
+        }
         // A call into another module goes through the dispatch table, whose
         // calling convention boxes value structs on the GC heap.
         if callee.is_extern(self.db) || callee.module(self.db) == self.frame.func.module(self.db) {
@@ -1217,9 +1284,6 @@ impl Collector<'_> {
     }
 
     fn report(&mut self) -> Option<Arc<VerificationReport>> {
-        if !crate::verify::is_participating(self.db, self.frame.func) {
-            return None;
-        }
         Some(Arc::clone(self.report.get_or_insert_with(|| {
             self.db.verify_function(self.frame.func)
         })))

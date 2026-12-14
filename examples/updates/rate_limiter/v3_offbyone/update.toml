@@ -1,0 +1,7 @@
+[update]
+name = "tidy the headroom test"
+
+# The author claims the patch changes nothing.
+[[function]]
+name = "refill"
+relation = "equal"

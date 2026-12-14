@@ -17,7 +17,7 @@ pub use codira_hir_input::ModuleId;
 pub use salsa;
 
 pub use self::code_model::{
-    Effect, EffectData, EffectOpSig, Enum, EnumLayout, EnumSlot, EnumVariant, Field, Function,
+    Const, Effect, EffectData, EffectOpSig, Enum, EnumLayout, EnumSlot, EnumVariant, Field, Function,
     FunctionData, HasSource, Module, ModuleDef, Package, PrimitiveType, Protocol, ProtocolStep,
     Session, Struct, StructKind, StructMemoryKind, Trait, TypeAlias, VariantKind,
 };
@@ -50,6 +50,7 @@ pub use crate::{
         error_conversions, group_shape,
         lower::CallableDef,
         main_result, result_variants, ClosureInfo, FloatTy, FnSig, GroupShape, InferenceResult,
+        OperatorCall,
         IntTy, MainResult, ResolveBitness, Substitution, Ty, TyKind, TypableDef, TypeWalk,
     },
     visibility::{HasVisibility, Visibility},
@@ -91,6 +92,7 @@ mod ty;
 mod type_ref;
 mod unsupported_syntax;
 mod utils;
+pub mod update;
 pub mod verify;
 
 mod has_module;
@@ -106,6 +108,7 @@ mod pretty;
 pub mod semantics;
 pub mod send;
 pub mod string_escape;
+pub mod uniqueness;
 mod source_analyzer;
 #[cfg(test)]
 mod tests;
