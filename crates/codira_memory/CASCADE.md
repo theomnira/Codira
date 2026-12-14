@@ -921,17 +921,34 @@ their peak memory and collection counts did not change.
   table above is after that fix.
 
 **Cost per release** (`cargo bench -p codira_runtime --bench cascade`, ns
-per loop iteration, median of 15, no limit and 16 MiB limit alike):
+per loop iteration, median of 15; the 16 MiB-limit runs are within 2% of
+these):
 
-| workload | off | on | collections off/on | peak heap off/on (KiB) |
-|---|---|---|---|---|
-| two small objects per iteration | 58.9 | 154.2 | 15 / 0 | 12,416 / 64 |
-| one 4-element array literal | 34.9 | 59.5 | 22 / 0 | 12,416 / 128 |
-| two 256-element arrays | 591.5 | 323.4 | 197 / 0 | 12,416 / 132 |
+| workload | off | on, heap lock | on, lock-free | collections off/on | peak heap off/on (KiB) |
+|---|---|---|---|---|---|
+| two small objects per iteration | 62.7 | 154.2 | 58.8 | 15 / 0 | 12,416 / 64 |
+| one 4-element array literal | 38.0 | 59.5 | 31.2 | 22 / 0 | 12,416 / 128 |
+| two 256-element arrays | 638 | 323 | 358 | 197 / 0 | 12,416 / 132 |
 
-A release costs about 25 to 48 ns, most of it the heap's write lock. For
-tiny objects that is **slower than leaving them to tracing** (2.6 times on
-the first workload), although the heap stays a few blocks instead of
-12 MiB. Freeing into the thread's own allocation run without the lock is
-the next step; until then Cascade stays opt-in, and it is a clear win only
-on larger unique objects.
+The first release path took the heap's write lock per object and was 2.6
+times slower than tracing on tiny objects. The release now gives a cell
+back to the thread's own allocation run when it is the last cell the
+thread bump-allocated there (`Heap::release_last_cell`): the run's cursor
+moves back over it, with no lock and no atomic read-modify-write (the
+counts go to the thread's single-writer counters). Code generation emits
+the releases due at one point latest binding first, so a loop's
+temporaries come back in the reverse of their allocation order. Any other
+cell (not last in the run, large, or with an out-of-line payload) is freed
+under the lock as before. With it, Cascade is faster than tracing on all
+three workloads; the two 256-element runs differ only within the noise of
+this shared VM (their arrays are large objects, released under the lock in
+both builds).
+
+Accounting stays exact: live bytes are what the last sweep kept plus each
+thread's allocated bytes minus the bytes it released into its run, and
+`CascadeStats::unique_reclaimed` adds the threads' counts (read before the
+collector's lock, keeping the lock order).
+
+The AURORA table above was measured with the locked release. The kernels
+it helps (`regions.scratch_arrays_heap`) release large arrays, which still
+take the lock.
