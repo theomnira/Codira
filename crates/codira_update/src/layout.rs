@@ -7,9 +7,9 @@
 //!   Mediator (Wang, Dillig, Lahiri and Cook, POPL 2018): from the old and new
 //!   field lists the certificate records, the checker re-derives *what the
 //!   runtime does* to each live value (the [`plan`]) and builds, itself, the
-//!   query proving that the migrated value satisfies the new invariant and
-//!   the abstraction relation, given the old invariant and the guards the
-//!   runtime checks before the swap ([`type_obligation`]).
+//!   query proving that the migrated value satisfies the new invariant and the
+//!   abstraction relation, given the old invariant and the guards the runtime
+//!   checks before the swap ([`type_obligation`]).
 //!
 //! # The runtime's rule, restated
 //!

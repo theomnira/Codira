@@ -272,7 +272,8 @@ fn a_migration_that_cannot_establish_the_relation_is_refused() {
     );
 }
 
-// ---- the runtime gate ---------------------------------------------------------
+// ---- the runtime gate
+// ---------------------------------------------------------
 
 use std::time::{Duration, Instant};
 

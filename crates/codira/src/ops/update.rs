@@ -5,8 +5,8 @@
 //! Functionality:
 //! - `codira update prove <old> <new>`: builds both versions of a package,
 //!   proves the update their intent file describes, and writes an update
-//!   certificate (`codira_update::UpdateCertificate`), the two libraries it
-//!   is about, and the bundle a running process is given.
+//!   certificate (`codira_update::UpdateCertificate`), the two libraries it is
+//!   about, and the bundle a running process is given.
 //! - `codira update check <certificate>`: re-checks a certificate against the
 //!   two libraries with `codira_update` and Z3 alone -- none of the parser,
 //!   type checker, verifier or code generator runs.
