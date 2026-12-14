@@ -1,0 +1,1176 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - The executor's side of the heap model (`verify::heap`): mapping Codira
+//!   types to heap components, reading and writing fields, elements and
+//!   lengths, allocating objects, bounds and `modifies` obligations, the havoc
+//!   a call or a loop performs, and quantifier triggers.
+
+use codira_smt::{ArrExpr, BoolExpr, BvExpr, Sort, Term};
+
+use super::{
+    super::{HeapObject, Value},
+    heap::{elem_of, ref_sort, write_set},
+    Env, Exec, FrameItem, HeapState, Kind, Loc, ObligationKind, Pending, QuantFrame, State, Sym,
+    WriteSet, REF_WIDTH,
+};
+use crate::{
+    code_model::{Function, Struct},
+    display::HirDisplay,
+    expr::{BinaryOp, Expr},
+    ExprId, IntTy, PatId, Ty, TyKind,
+};
+
+/// How a value of some type is represented.
+#[derive(Clone)]
+pub(super) enum Shape {
+    Int(IntTy),
+    Bool,
+    /// A reference: its type, interned.
+    Ref(u32),
+    /// A non-generic value struct.
+    Value(Struct),
+    Unit,
+    Other,
+}
+
+/// A place an assignment writes, with its operands already evaluated.
+pub(super) enum Place<'ctx> {
+    /// A local, or a field (path) of a value struct held in one.
+    Local(PatId, Vec<u32>),
+    /// A field of a class instance: the object, the class and the field
+    /// path (the top-level field first).
+    Field(BvExpr<'ctx>, Struct, Vec<u32>),
+    /// An element of an array: the array, its element type and the index,
+    /// already checked and resized to 64 bits.
+    Elem(BvExpr<'ctx>, Ty, BvExpr<'ctx>),
+    /// A place the verifier does not model (an element of an array of
+    /// structs, a field of a temporary): writing it changes nothing it can
+    /// read.
+    Unmodelled,
+}
+
+impl<'ctx> Exec<'_, 'ctx> {
+    // ---- types and values ---------------------------------------------------
+
+    pub(super) fn intern_ty(&self, ty: &Ty) -> u32 {
+        let mut tys = self.tys.borrow_mut();
+        if let Some(idx) = tys.iter().position(|t| t == ty) {
+            return idx as u32;
+        }
+        tys.push(ty.clone());
+        (tys.len() - 1) as u32
+    }
+
+    pub(super) fn ref_ty(&self, idx: u32) -> Ty {
+        self.tys.borrow()[idx as usize].clone()
+    }
+
+    pub(super) fn shape(&self, ty: &Ty) -> Shape {
+        match super::kind_of(self.db, ty) {
+            Kind::Int(int) => Shape::Int(int),
+            Kind::Bool => Shape::Bool,
+            Kind::Unit => Shape::Unit,
+            Kind::Class | Kind::Array => Shape::Ref(self.intern_ty(&super::unalias(self.db, ty))),
+            Kind::Value(s) => Shape::Value(s),
+            Kind::Other => Shape::Other,
+        }
+    }
+
+    /// The class behind a reference type, if it is a non-generic class
+    /// whose fields the heap models.
+    pub(super) fn class_of(&self, ty_idx: u32) -> Option<Struct> {
+        match self.ref_ty(ty_idx).interned() {
+            TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// The element type behind an array reference type.
+    pub(super) fn array_elem(&self, ty_idx: u32) -> Option<Ty> {
+        elem_of(&self.ref_ty(ty_idx))
+    }
+
+    fn leaf_sort(shape: &Shape) -> Option<Sort> {
+        match shape {
+            Shape::Int(int) => Some(Sort::Bv(super::int_width(*int))),
+            Shape::Bool => Some(Sort::Bool),
+            Shape::Ref(_) => Some(ref_sort()),
+            Shape::Value(_) | Shape::Unit | Shape::Other => None,
+        }
+    }
+
+    fn sym_of_term(term: Term<'ctx>, shape: &Shape) -> Sym<'ctx> {
+        match (term, shape) {
+            (Term::Bv(bv), Shape::Int(int)) => Sym::Int(bv, *int),
+            (Term::Bool(b), Shape::Bool) => Sym::Bool(b),
+            (Term::Bv(bv), Shape::Ref(ty)) => Sym::Ref(bv, *ty),
+            _ => Sym::Opaque,
+        }
+    }
+
+    pub(super) fn term_of_sym(sym: Sym<'ctx>) -> Option<Term<'ctx>> {
+        match sym {
+            Sym::Int(bv, _) | Sym::Ref(bv, _) => Some(Term::Bv(bv)),
+            Sym::Bool(b) => Some(Term::Bool(b)),
+            Sym::Unit | Sym::Struct(_) | Sym::Opaque => None,
+        }
+    }
+
+    pub(super) fn new_struct(&self, s: Struct, fields: Vec<Sym<'ctx>>) -> Sym<'ctx> {
+        let mut structs = self.structs.borrow_mut();
+        structs.push((s, fields));
+        Sym::Struct((structs.len() - 1) as u32)
+    }
+
+    pub(super) fn struct_value(&self, idx: u32) -> (Struct, Vec<Sym<'ctx>>) {
+        self.structs.borrow()[idx as usize].clone()
+    }
+
+    /// The declared types of a non-generic struct's fields, in order.
+    pub(super) fn field_tys(&self, s: Struct) -> Vec<Ty> {
+        s.fields(self.db)
+            .into_iter()
+            .map(|f| f.ty(self.db))
+            .collect()
+    }
+
+    /// A fresh, unconstrained value of type `ty`. A reference is any
+    /// identity: the caller says whether it is allocated.
+    pub(super) fn fresh_value(&self, ty: &Ty, hint: &str) -> Sym<'ctx> {
+        self.fresh_value_depth(ty, hint, 0)
+    }
+
+    fn fresh_value_depth(&self, ty: &Ty, hint: &str, depth: u32) -> Sym<'ctx> {
+        match self.shape(ty) {
+            Shape::Int(int) => {
+                let name = self.fresh_name(hint);
+                Sym::Int(self.ctx.bv_var(&name, super::int_width(int)), int)
+            }
+            Shape::Bool => Sym::Bool(self.ctx.bool_var(&self.fresh_name(hint))),
+            Shape::Ref(idx) => Sym::Ref(self.ctx.bv_var(&self.fresh_name(hint), REF_WIDTH), idx),
+            Shape::Value(s) if depth < 8 => {
+                let fields = self
+                    .field_tys(s)
+                    .iter()
+                    .map(|t| self.fresh_value_depth(t, hint, depth + 1))
+                    .collect();
+                self.new_struct(s, fields)
+            }
+            Shape::Unit => Sym::Unit,
+            Shape::Value(_) | Shape::Other => Sym::Opaque,
+        }
+    }
+
+    /// The identities of every reference in `value`, recursively through
+    /// value structs.
+    pub(super) fn refs_in(&self, value: Sym<'ctx>, out: &mut Vec<BvExpr<'ctx>>) {
+        match value {
+            Sym::Ref(r, _) => out.push(r),
+            Sym::Struct(idx) => {
+                for field in self.struct_value(idx).1 {
+                    self.refs_in(field, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- components ---------------------------------------------------------
+
+    pub(super) fn loc_name(&self, loc: &Loc) -> String {
+        match loc {
+            Loc::Field { class, path } => {
+                let mut name = class.name(self.db).to_string();
+                let mut s = Some(*class);
+                for idx in path.iter() {
+                    let Some(owner) = s else { break };
+                    let field = owner.fields(self.db).into_iter().nth(*idx as usize);
+                    match field {
+                        Some(f) => {
+                            name.push('.');
+                            name.push_str(&f.name(self.db).to_string());
+                            s = match super::kind_of(self.db, &f.ty(self.db)) {
+                                Kind::Value(inner) => Some(inner),
+                                _ => None,
+                            };
+                        }
+                        None => break,
+                    }
+                }
+                name
+            }
+            Loc::Elems(ty) => format!("elems[{}]", ty.display(self.db)),
+            Loc::Len(ty) => format!("len[{}]", ty.display(self.db)),
+            Loc::Alloc => "alloc".to_string(),
+        }
+    }
+
+    /// The type of the leaf a field path ends at.
+    fn path_ty(&self, class: Struct, path: &[u32]) -> Option<Ty> {
+        let mut owner = class;
+        let mut ty = None;
+        for (pos, idx) in path.iter().enumerate() {
+            let t = self.field_tys(owner).into_iter().nth(*idx as usize)?;
+            if pos + 1 < path.len() {
+                match super::kind_of(self.db, &t) {
+                    Kind::Value(inner) => owner = inner,
+                    _ => return None,
+                }
+            }
+            ty = Some(t);
+        }
+        ty
+    }
+
+    pub(super) fn loc_sort(&self, loc: &Loc) -> Sort {
+        let leaf = |ty: &Ty| Self::leaf_sort(&self.shape(ty)).unwrap_or(Sort::Bool);
+        let over_refs = |elem: Sort| Sort::Array(Box::new(ref_sort()), Box::new(elem));
+        match loc {
+            Loc::Field { class, path } => {
+                over_refs(self.path_ty(*class, path).map_or(Sort::Bool, |t| leaf(&t)))
+            }
+            Loc::Elems(ty) => over_refs(Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf(ty)))),
+            Loc::Len(_) => over_refs(Sort::Bv(64)),
+            Loc::Alloc => over_refs(Sort::Bool),
+        }
+    }
+
+    pub(super) fn read_loc(&self, heap: &HeapState<'ctx>, loc: &Loc) -> ArrExpr<'ctx> {
+        let name = self.loc_name(loc);
+        let sort = self.loc_sort(loc);
+        self.heap.read(heap, loc, &name, &sort)
+    }
+
+    fn select(arr: ArrExpr<'ctx>, index: BvExpr<'ctx>) -> Term<'ctx> {
+        arr.select(Term::Bv(index))
+    }
+
+    fn select_arr(arr: ArrExpr<'ctx>, index: BvExpr<'ctx>) -> ArrExpr<'ctx> {
+        match arr.select(Term::Bv(index)) {
+            Term::Array(a) => a,
+            _ => unreachable!("an element array"),
+        }
+    }
+
+    pub(super) fn alloc(&self, heap: &HeapState<'ctx>) -> ArrExpr<'ctx> {
+        self.read_loc(heap, &Loc::Alloc)
+    }
+
+    pub(super) fn is_allocated(&self, heap: &HeapState<'ctx>, r: BvExpr<'ctx>) -> BoolExpr<'ctx> {
+        match Self::select(self.alloc(heap), r) {
+            Term::Bool(b) => b,
+            _ => unreachable!("alloc holds booleans"),
+        }
+    }
+
+    /// Assumes every reference in `value` is allocated in `state`.
+    pub(super) fn assume_allocated(&self, state: &mut State<'ctx>, value: Sym<'ctx>) {
+        if !self.heap_relevant {
+            return;
+        }
+        let mut refs = Vec::new();
+        self.refs_in(value, &mut refs);
+        for r in refs {
+            state.pc = state.pc.and(self.is_allocated(&state.heap, r));
+        }
+    }
+
+    /// A new object of reference type `ty`: an identity not allocated
+    /// before, which is allocated from now on.
+    pub(super) fn allocate(&self, state: &mut State<'ctx>, ty: &Ty, hint: &str) -> Sym<'ctx> {
+        let idx = self.intern_ty(&super::unalias(self.db, ty));
+        let r = self.ctx.bv_var(&self.fresh_name(hint), REF_WIDTH);
+        if self.heap_relevant {
+            let alloc = self.alloc(&state.heap);
+            state.pc = state.pc.and(self.is_allocated(&state.heap, r).not());
+            let grown = alloc.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
+            self.heap.write(&mut state.heap, Loc::Alloc, grown);
+        }
+        Sym::Ref(r, idx)
+    }
+
+    // ---- fields -------------------------------------------------------------
+
+    /// `obj.path` for a class instance, read from `heap`: a leaf's value, a
+    /// value struct built from its leaves, or a fresh value for a field the
+    /// heap does not model.
+    pub(super) fn read_field(
+        &self,
+        heap: &HeapState<'ctx>,
+        obj: BvExpr<'ctx>,
+        class: Struct,
+        path: Vec<u32>,
+    ) -> Sym<'ctx> {
+        let Some(ty) = self.path_ty(class, &path) else {
+            return Sym::Opaque;
+        };
+        let shape = self.shape(&ty);
+        match &shape {
+            Shape::Value(s) if path.len() < 8 => {
+                let count = self.field_tys(*s).len() as u32;
+                let fields = (0..count)
+                    .map(|idx| {
+                        let mut p = path.clone();
+                        p.push(idx);
+                        self.read_field(heap, obj, class, p)
+                    })
+                    .collect();
+                self.new_struct(*s, fields)
+            }
+            Shape::Int(_) | Shape::Bool | Shape::Ref(_) => {
+                let loc = Loc::Field {
+                    class,
+                    path: path.into(),
+                };
+                let value = Self::sym_of_term(Self::select(self.read_loc(heap, &loc), obj), &shape);
+                if let Sym::Ref(v, _) = value {
+                    // The heap is closed: a field of an allocated object
+                    // refers to an allocated object.
+                    let fact = self
+                        .is_allocated(heap, obj)
+                        .implies(self.is_allocated(heap, v));
+                    self.defs.borrow_mut().push(fact);
+                }
+                value
+            }
+            _ => self.fresh_value(&ty, "field"),
+        }
+    }
+
+    pub(super) fn write_field(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        obj: BvExpr<'ctx>,
+        class: Struct,
+        path: Vec<u32>,
+        value: Sym<'ctx>,
+    ) {
+        let Some(ty) = self.path_ty(class, &path) else {
+            return;
+        };
+        match (self.shape(&ty), value) {
+            (Shape::Value(s), Sym::Struct(idx)) if path.len() < 8 => {
+                let (_, fields) = self.struct_value(idx);
+                for (pos, field) in fields.into_iter().enumerate() {
+                    let mut p = path.clone();
+                    p.push(pos as u32);
+                    self.write_field(heap, obj, class, p, field);
+                }
+                let _ = s;
+            }
+            (Shape::Value(s), _) if path.len() < 8 => {
+                // An unknown struct value: every leaf becomes unknown.
+                let fresh = self.fresh_value(&ty, "field");
+                if matches!(fresh, Sym::Struct(_)) {
+                    self.write_field(heap, obj, class, path, fresh);
+                }
+                let _ = s;
+            }
+            (shape @ (Shape::Int(_) | Shape::Bool | Shape::Ref(_)), value) => {
+                let loc = Loc::Field {
+                    class,
+                    path: path.into(),
+                };
+                let value = match Self::term_of_sym(value) {
+                    Some(t) => t,
+                    None => match Self::term_of_sym(self.fresh_value(&ty, "field")) {
+                        Some(t) => t,
+                        None => return,
+                    },
+                };
+                let _ = shape;
+                let arr = self.read_loc(heap, &loc);
+                self.heap.write(heap, loc, arr.store(Term::Bv(obj), value));
+            }
+            _ => {}
+        }
+    }
+
+    // ---- arrays -------------------------------------------------------------
+
+    pub(super) fn read_len(
+        &self,
+        heap: &HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+    ) -> BvExpr<'ctx> {
+        match Self::select(self.read_loc(heap, &Loc::Len(elem.clone())), arr) {
+            Term::Bv(bv) => bv,
+            _ => unreachable!("lengths are bit-vectors"),
+        }
+    }
+
+    pub(super) fn write_len(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        len: BvExpr<'ctx>,
+    ) {
+        let loc = Loc::Len(elem.clone());
+        let lens = self.read_loc(heap, &loc);
+        self.heap
+            .write(heap, loc, lens.store(Term::Bv(arr), Term::Bv(len)));
+    }
+
+    /// Whether `elem` is an element type whose elements the heap models.
+    pub(super) fn elem_modelled(&self, elem: &Ty) -> bool {
+        Self::leaf_sort(&self.shape(elem)).is_some()
+    }
+
+    /// The array of `arr`'s elements in `heap`. Inside a quantifier it is
+    /// named by a fresh constant, so a trigger can mention it without the
+    /// `store`s and `ite`s of the heap's history.
+    fn elems_of(&self, heap: &HeapState<'ctx>, arr: BvExpr<'ctx>, elem: &Ty) -> ArrExpr<'ctx> {
+        let inner = Self::select_arr(self.read_loc(heap, &Loc::Elems(elem.clone())), arr);
+        // Inside a quantifier every element array that is not a constant is
+        // named: a trigger over `store`s or `ite`s would not survive Z3's
+        // simplification (or would be rejected), while one over a constant
+        // matches modulo the naming equality.
+        if self.quants.borrow().is_empty() || Term::Array(inner).is_const() {
+            return inner;
+        }
+        // Naming a term that mentions a bound constant would let that
+        // constant escape its quantifier: keep such a term as it is (it is
+        // then no trigger).
+        let mentions_bound = self.quants.borrow().iter().any(|frame| {
+            frame
+                .bound
+                .iter()
+                .any(|b| Term::Array(inner).mentions(Term::Bv(*b)))
+        });
+        if mentions_bound {
+            return inner;
+        }
+        let mut named = self.named_arrays.borrow_mut();
+        if let Some((_, name)) = named
+            .iter()
+            .find(|(term, _)| Term::Array(*term).is_identical(Term::Array(inner)))
+        {
+            return *name;
+        }
+        let sort = Term::Array(inner).sort();
+        let Term::Array(name) = self.ctx.var(&self.fresh_name("elems"), &sort) else {
+            unreachable!("an array sort")
+        };
+        self.defs.borrow_mut().push(name.eq(inner));
+        named.push((inner, name));
+        name
+    }
+
+    /// `arr[idx]`, `idx` already resized to 64 bits; `index` is the index as
+    /// written, for trigger selection.
+    pub(super) fn read_elem(
+        &self,
+        heap: &HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        idx: BvExpr<'ctx>,
+    ) -> Sym<'ctx> {
+        let shape = self.shape(elem);
+        if Self::leaf_sort(&shape).is_none() {
+            return self.fresh_value(elem, "elem");
+        }
+        let elems = self.elems_of(heap, arr, elem);
+        let term = Self::select(elems, idx);
+        // A read whose index is exactly a bound constant of the innermost
+        // quantifier being encoded can trigger it.
+        if let Some(frame) = self.quants.borrow_mut().last_mut() {
+            for (pos, bound) in frame.bound.iter().enumerate() {
+                if idx.is_identical(*bound) {
+                    frame.candidates[pos].push(term);
+                }
+            }
+        }
+        let value = Self::sym_of_term(term, &shape);
+        if let Sym::Ref(v, _) = value {
+            let len = self.read_len(heap, arr, elem);
+            let fact = self
+                .is_allocated(heap, arr)
+                .and(idx.ult(len))
+                .implies(self.is_allocated(heap, v));
+            self.defs.borrow_mut().push(fact);
+        }
+        value
+    }
+
+    pub(super) fn write_elem(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        idx: BvExpr<'ctx>,
+        value: Sym<'ctx>,
+    ) {
+        if !self.elem_modelled(elem) {
+            return;
+        }
+        let value = match Self::term_of_sym(value) {
+            Some(t) => t,
+            None => match Self::term_of_sym(self.fresh_value(elem, "elem")) {
+                Some(t) => t,
+                None => return,
+            },
+        };
+        let loc = Loc::Elems(elem.clone());
+        let all = self.read_loc(heap, &loc);
+        let inner = Self::select_arr(all, arr).store(Term::Bv(idx), value);
+        self.heap
+            .write(heap, loc, all.store(Term::Bv(arr), Term::Array(inner)));
+    }
+
+    /// Replaces all of an array's elements.
+    pub(super) fn write_all_elems(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        elems: ArrExpr<'ctx>,
+    ) {
+        if !self.elem_modelled(elem) {
+            return;
+        }
+        let loc = Loc::Elems(elem.clone());
+        let all = self.read_loc(heap, &loc);
+        self.heap
+            .write(heap, loc, all.store(Term::Bv(arr), Term::Array(elems)));
+    }
+
+    /// A fresh element array for `elem`.
+    pub(super) fn fresh_elems(&self, elem: &Ty) -> Option<ArrExpr<'ctx>> {
+        let leaf = Self::leaf_sort(&self.shape(elem))?;
+        match self.ctx.var(
+            &self.fresh_name("elems"),
+            &Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf)),
+        ) {
+            Term::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// The condition that `index` (of integer type `ty`) is in bounds of an
+    /// array of length `len`, and the index as a 64-bit element position.
+    pub(super) fn index_in_bounds(
+        &self,
+        index: BvExpr<'ctx>,
+        ty: IntTy,
+        len: BvExpr<'ctx>,
+    ) -> (BoolExpr<'ctx>, BvExpr<'ctx>) {
+        let signed = ty.signedness.is_signed();
+        let width = index.width().max(64);
+        let wide = index.resize(width, signed);
+        let wide_len = len.resize(width, false);
+        let mut ok = wide.ult(wide_len);
+        if signed {
+            ok = ok.and(wide.sge(self.ctx.bv_lit(0, width)));
+        }
+        (ok, index.resize(64, signed))
+    }
+
+    /// An index obligation at `site`: `index` must be in bounds of `arr`.
+    /// `checked` says whether a run-time check backs it (`a[i]` panics;
+    /// `unchecked_get` does not).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn oblige_in_bounds(
+        &mut self,
+        state: &State<'ctx>,
+        expr: ExprId,
+        index_expr: ExprId,
+        ok: BoolExpr<'ctx>,
+        index: Sym<'ctx>,
+        len: BvExpr<'ctx>,
+        checked: bool,
+    ) {
+        if !self.check_own {
+            return;
+        }
+        let Some(site) = self.frame.site(expr) else {
+            return;
+        };
+        let usize_ty = IntTy {
+            signedness: crate::Signedness::Unsigned,
+            bitness: crate::IntBitness::X64,
+        };
+        let text = self.frame.text(self.db, index_expr);
+        self.pending.push(Pending {
+            kind: ObligationKind::IndexInBounds,
+            site,
+            clause: text,
+            premise: state.pc,
+            goal: Ok(ok),
+            at_site: vec![
+                ("index".to_string(), index),
+                ("length".to_string(), Sym::Int(len, usize_ty)),
+            ],
+            runtime_checked: checked,
+        });
+    }
+
+    // ---- frames (`modifies`) ------------------------------------------------
+
+    /// Evaluates `modifies` clauses over `env`. `Err` names a clause that is
+    /// not an array, a class instance or a field of one.
+    pub(super) fn frame_items(
+        &self,
+        frame: &super::Frame,
+        env: Env<'_, 'ctx>,
+        clauses: &[ExprId],
+    ) -> Result<Vec<FrameItem<'ctx>>, (ExprId, String)> {
+        let mut items = Vec::new();
+        for &clause in clauses {
+            let unsupported = || {
+                (
+                    clause,
+                    "a `modifies` clause names an array, a class instance or a field of one"
+                        .to_string(),
+                )
+            };
+            if let Expr::Field { expr: base, name } = &frame.body[clause] {
+                let value = self.pure(frame, env, *base).map_err(|r| (clause, r))?;
+                let Sym::Ref(obj, ty) = value else {
+                    return Err(unsupported());
+                };
+                let Some(class) = self.class_of(ty) else {
+                    return Err(unsupported());
+                };
+                let Some(field) = class.field(self.db, name) else {
+                    return Err(unsupported());
+                };
+                items.push(FrameItem::Field(obj, class, field.index(self.db)));
+                continue;
+            }
+            match self.pure(frame, env, clause).map_err(|r| (clause, r))? {
+                Sym::Ref(obj, ty) => match (self.class_of(ty), self.array_elem(ty)) {
+                    (Some(class), _) => items.push(FrameItem::Object(obj, class)),
+                    (None, Some(elem)) => items.push(FrameItem::Array(obj, elem)),
+                    _ => return Err(unsupported()),
+                },
+                _ => return Err(unsupported()),
+            }
+        }
+        Ok(items)
+    }
+
+    /// Whether this function's frame allows writing `loc` of `obj`: `obj`
+    /// is named by a `modifies` clause, or was allocated after entry.
+    fn frame_allows(&self, loc: &Loc, obj: BvExpr<'ctx>) -> Option<BoolExpr<'ctx>> {
+        let items = self.frame_items.as_ref()?;
+        let fresh = self.is_allocated(&self.entry_heap, obj).not();
+        let mut allowed = fresh;
+        for item in items {
+            let covers = match (item, loc) {
+                (FrameItem::Array(a, elem), Loc::Elems(t) | Loc::Len(t)) if elem == t => Some(*a),
+                (FrameItem::Field(o, class, top), Loc::Field { class: c, path })
+                    if class == c && path.first() == Some(top) =>
+                {
+                    Some(*o)
+                }
+                (FrameItem::Object(o, class), Loc::Field { class: c, .. }) if class == c => {
+                    Some(*o)
+                }
+                _ => None,
+            };
+            if let Some(o) = covers {
+                allowed = allowed.or(o.eq(obj));
+            }
+        }
+        Some(allowed)
+    }
+
+    /// The `modifies` obligation of a write to `loc` of `obj` at `expr`.
+    pub(super) fn oblige_frame(
+        &mut self,
+        state: &State<'ctx>,
+        expr: ExprId,
+        loc: &Loc,
+        obj: BvExpr<'ctx>,
+    ) {
+        if !self.check_own {
+            return;
+        }
+        let Some(goal) = self.frame_allows(loc, obj) else {
+            return;
+        };
+        let Some(site) = self.frame.site(expr) else {
+            return;
+        };
+        let what = self.loc_name(loc);
+        self.pending.push(Pending {
+            kind: ObligationKind::Modifies,
+            site,
+            clause: what,
+            premise: state.pc,
+            goal: Ok(goal),
+            at_site: Vec::new(),
+            runtime_checked: false,
+        });
+    }
+
+    /// The `modifies` obligation of a call that may write `set` (type-level),
+    /// in a function with a frame: only an empty set is within any frame.
+    pub(super) fn oblige_call_frame(
+        &mut self,
+        state: &State<'ctx>,
+        expr: ExprId,
+        callee: &str,
+        set: &WriteSet,
+    ) {
+        if !self.check_own || self.frame_items.is_none() || set.is_empty() {
+            return;
+        }
+        let Some(site) = self.frame.site(expr) else {
+            return;
+        };
+        self.pending.push(Pending {
+            kind: ObligationKind::Modifies,
+            site,
+            clause: format!("the writes of `{callee}`"),
+            premise: state.pc,
+            goal: Err(format!(
+                "`{callee}` has no `modifies` clause, so the heap it may write cannot be \
+                 checked against this function's `modifies` clauses"
+            )),
+            at_site: Vec::new(),
+            runtime_checked: false,
+        });
+    }
+
+    // ---- havoc ------------------------------------------------------------
+
+    pub(super) fn write_set_of(&self, func: Function) -> std::rc::Rc<WriteSet> {
+        write_set(self.db, func, &mut self.write_sets.borrow_mut())
+    }
+
+    /// Havoc of `set` (type-level), growing `Alloc`.
+    pub(super) fn havoc_heap(&self, state: &mut State<'ctx>, set: WriteSet) {
+        if self.heap_relevant {
+            self.heap.havoc(&mut state.heap, set);
+        }
+    }
+
+    /// One object's part of the heap becomes unknown: `loc` at `obj` (every
+    /// leaf of a top-level field, or an array's elements or length).
+    pub(super) fn havoc_object(&self, state: &mut State<'ctx>, loc: &Loc, obj: BvExpr<'ctx>) {
+        match loc {
+            Loc::Field { class, path } => {
+                let Some(ty) = self.path_ty(*class, path) else {
+                    return;
+                };
+                let fresh = self.fresh_value(&ty, "havoc");
+                self.write_field(&mut state.heap, obj, *class, path.to_vec(), fresh);
+            }
+            Loc::Elems(elem) => {
+                if let Some(elems) = self.fresh_elems(elem) {
+                    self.write_all_elems(&mut state.heap, obj, elem, elems);
+                }
+            }
+            Loc::Len(elem) => {
+                let len = self.ctx.bv_var(&self.fresh_name("len"), 64);
+                self.write_len(&mut state.heap, obj, elem, len);
+            }
+            Loc::Alloc => {}
+        }
+    }
+
+    /// Every component of `item`'s object becomes unknown.
+    pub(super) fn havoc_item(&self, state: &mut State<'ctx>, item: &FrameItem<'ctx>) {
+        match item {
+            FrameItem::Array(a, elem) => {
+                self.havoc_object(state, &Loc::Elems(elem.clone()), *a);
+                self.havoc_object(state, &Loc::Len(elem.clone()), *a);
+            }
+            FrameItem::Field(o, class, top) => {
+                self.havoc_object(
+                    state,
+                    &Loc::Field {
+                        class: *class,
+                        path: vec![*top].into(),
+                    },
+                    *o,
+                );
+            }
+            FrameItem::Object(o, class) => {
+                for idx in 0..self.field_tys(*class).len() as u32 {
+                    self.havoc_object(
+                        state,
+                        &Loc::Field {
+                            class: *class,
+                            path: vec![idx].into(),
+                        },
+                        *o,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The obligations a callee's `modifies` items put on this function's
+    /// own frame, when it has one.
+    pub(super) fn oblige_items_in_frame(
+        &mut self,
+        state: &State<'ctx>,
+        expr: ExprId,
+        items: &[FrameItem<'ctx>],
+    ) {
+        for item in items {
+            match item {
+                FrameItem::Array(a, elem) => {
+                    self.oblige_frame(state, expr, &Loc::Elems(elem.clone()), *a);
+                }
+                FrameItem::Field(o, class, top) => self.oblige_frame(
+                    state,
+                    expr,
+                    &Loc::Field {
+                        class: *class,
+                        path: vec![*top].into(),
+                    },
+                    *o,
+                ),
+                FrameItem::Object(o, class) => {
+                    for idx in 0..self.field_tys(*class).len() as u32 {
+                        self.oblige_frame(
+                            state,
+                            expr,
+                            &Loc::Field {
+                                class: *class,
+                                path: vec![idx].into(),
+                            },
+                            *o,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a loop body may write: per object, where the written object is
+    /// a local the loop does not reassign (so the same object on every
+    /// iteration), and per component otherwise.
+    pub(super) fn loop_writes(
+        &self,
+        root: ExprId,
+        assigned: &rustc_hash::FxHashSet<PatId>,
+    ) -> (Vec<(PatId, Loc)>, WriteSet) {
+        let body = std::sync::Arc::clone(&self.frame.body);
+        let infer = std::sync::Arc::clone(&self.frame.infer);
+        let mut objects = Vec::new();
+        let mut whole = WriteSet::default();
+        let stable_local = |expr: ExprId| -> Option<PatId> {
+            match &body[expr] {
+                Expr::Path(path) => self
+                    .frame
+                    .resolve_local(self.db, expr, path)
+                    .filter(|pat| !assigned.contains(pat)),
+                _ => None,
+            }
+        };
+        let mut array_write = |base: ExprId, len_too: bool, objects: &mut Vec<(PatId, Loc)>| {
+            let elem = elem_of(&super::unalias(self.db, &infer[base]));
+            match (stable_local(base), elem) {
+                (Some(pat), Some(elem)) => {
+                    objects.push((pat, Loc::Elems(elem.clone())));
+                    if len_too {
+                        objects.push((pat, Loc::Len(elem)));
+                    }
+                }
+                (_, elem) => {
+                    let key = elem.filter(|e| self.elem_modelled(e));
+                    whole.elems.insert(key.clone());
+                    if len_too {
+                        whole.lens.insert(key);
+                    }
+                }
+            }
+        };
+        let mut stack = vec![root];
+        let mut calls = Vec::new();
+        let mut unknown = false;
+        while let Some(expr) = stack.pop() {
+            let node = &body[expr];
+            node.walk_child_exprs(|child| stack.push(child));
+            match node {
+                Expr::BinaryOp {
+                    lhs,
+                    op: Some(BinaryOp::Assignment { .. }),
+                    ..
+                } => {
+                    let mut place = *lhs;
+                    let mut path_top = None;
+                    loop {
+                        match &body[place] {
+                            Expr::Field { expr: base, name } => {
+                                match super::kind_of(self.db, &infer[*base]) {
+                                    Kind::Class => {
+                                        let class = match super::unalias(self.db, &infer[*base])
+                                            .interned()
+                                        {
+                                            TyKind::Struct(s, _) => Some(*s),
+                                            _ => None,
+                                        };
+                                        let top = class
+                                            .and_then(|c| c.field(self.db, name))
+                                            .map(|f| f.index(self.db));
+                                        match (class, top) {
+                                            (Some(class), Some(top)) => {
+                                                let loc = Loc::Field {
+                                                    class,
+                                                    path: vec![top].into(),
+                                                };
+                                                match stable_local(*base) {
+                                                    Some(pat) => objects.push((pat, loc)),
+                                                    None => {
+                                                        whole.fields.insert((class, top));
+                                                    }
+                                                }
+                                            }
+                                            _ => unknown = true,
+                                        }
+                                        break;
+                                    }
+                                    Kind::Value(_) => {
+                                        path_top = Some(place);
+                                        place = *base;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            Expr::Index { base, .. } => {
+                                array_write(*base, false, &mut objects);
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = path_top;
+                }
+                Expr::MethodCall { receiver, .. } => match infer.builtin_call(expr) {
+                    Some(crate::BuiltinFn::Array(method)) => {
+                        use crate::builtin::ArrayMethod as M;
+                        match method {
+                            M::Push
+                            | M::Pop
+                            | M::Insert
+                            | M::Remove
+                            | M::Clear
+                            | M::Append
+                            | M::PushStr => array_write(*receiver, true, &mut objects),
+                            M::Reverse | M::Sort => array_write(*receiver, false, &mut objects),
+                            _ => {}
+                        }
+                        if matches!(method, M::Append) {
+                            unknown = true;
+                        }
+                    }
+                    Some(_) => {}
+                    None => match infer.method_resolution(expr) {
+                        Some(f) if !infer.is_indirect_call(expr) => calls.push(Function::from(f)),
+                        _ => unknown = true,
+                    },
+                },
+                Expr::Call { callee, .. } => {
+                    if infer.builtin_call(expr).is_some() || infer.variant_of_expr(expr).is_some() {
+                        continue;
+                    }
+                    if infer.is_indirect_call(expr) {
+                        unknown = true;
+                        continue;
+                    }
+                    match infer[*callee].as_callable_def() {
+                        Some(crate::ty::lower::CallableDef::Function(f)) => calls.push(f),
+                        Some(crate::ty::lower::CallableDef::Struct(_)) => {}
+                        None => unknown = true,
+                    }
+                }
+                Expr::Closure { .. }
+                | Expr::Perform { .. }
+                | Expr::Resume { .. }
+                | Expr::Handle { .. }
+                | Expr::Spawn { .. } => unknown = true,
+                _ => {}
+            }
+        }
+        for f in calls {
+            whole.union(&self.write_set_of(f));
+        }
+        if unknown {
+            whole.all = true;
+        }
+        (objects, whole)
+    }
+
+    // ---- counterexamples ----------------------------------------------------
+
+    /// A value in a Z3 model.
+    pub(super) fn value_in(
+        &self,
+        model: &codira_smt::Model<'ctx>,
+        sym: Sym<'ctx>,
+    ) -> Option<Value> {
+        Some(match sym {
+            Sym::Int(bv, ty) => Value::Int {
+                bits: model.eval_bv_bits(bv)?,
+                signed: ty.signedness.is_signed(),
+                width: bv.width(),
+            },
+            Sym::Bool(b) => Value::Bool(model.eval_bool(b)?),
+            Sym::Ref(bv, _) => Value::Ref(model.eval_bv_bits(bv)? as u64),
+            Sym::Unit | Sym::Opaque | Sym::Struct(_) => return None,
+        })
+    }
+
+    /// The objects the inputs reach in the entry heap, as the model has
+    /// them: what a test has to build to reproduce the counterexample.
+    pub(super) fn heap_of_model(&self, model: &codira_smt::Model<'ctx>) -> Vec<HeapObject> {
+        const MAX_OBJECTS: usize = 32;
+        const MAX_ELEMS: u64 = 64;
+        if !self.heap_relevant {
+            return Vec::new();
+        }
+        let mut queue: Vec<Sym<'ctx>> = Vec::new();
+        for (_, value) in &self.inputs {
+            let mut refs = Vec::new();
+            self.refs_in(*value, &mut refs);
+            if let Sym::Ref(..) = value {
+                queue.push(*value);
+            }
+        }
+        let heap = &self.entry_heap;
+        let mut out: Vec<HeapObject> = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(sym) = queue.pop() {
+            let Sym::Ref(r, ty) = sym else { continue };
+            let Some(id) = model.eval_bv_bits(r).map(|b| b as u64) else {
+                continue;
+            };
+            if !seen.insert(id) || out.len() >= MAX_OBJECTS {
+                continue;
+            }
+            if let Some(class) = self.class_of(ty) {
+                let mut fields = Vec::new();
+                for (idx, field) in class.fields(self.db).into_iter().enumerate() {
+                    let value = self.read_field(heap, r, class, vec![idx as u32]);
+                    if let Sym::Ref(..) = value {
+                        queue.push(value);
+                    }
+                    fields.push((field.name(self.db).to_string(), self.value_in(model, value)));
+                }
+                out.push(HeapObject::Object {
+                    id,
+                    class: class.name(self.db).to_string(),
+                    fields,
+                });
+            } else if let Some(elem) = self.array_elem(ty) {
+                let Some(len) = model.eval_bv_bits(self.read_len(heap, r, &elem)) else {
+                    continue;
+                };
+                let len = len as u64;
+                let elems = (self.elem_modelled(&elem) && len <= MAX_ELEMS).then(|| {
+                    (0..len)
+                        .filter_map(|k| {
+                            let v =
+                                self.read_elem(heap, r, &elem, self.ctx.bv_lit(u128::from(k), 64));
+                            if let Sym::Ref(..) = v {
+                                queue.push(v);
+                            }
+                            self.value_in(model, v)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                out.push(HeapObject::Array {
+                    id,
+                    elem: elem.display(self.db).to_string(),
+                    len,
+                    elems: elems.filter(|e| e.len() as u64 == len),
+                });
+            }
+        }
+        out.sort_by_key(HeapObject::id);
+        out
+    }
+
+    // ---- quantifiers --------------------------------------------------------
+
+    /// Encodes a quantifier: `bound` are its bound constants; `encode`
+    /// gives the range condition and the body, encoded with a trigger frame
+    /// pushed. Triggers are the reads in the body whose index is exactly a
+    /// bound constant; with none for some constant the quantifier cannot be
+    /// encoded, and that is an error, never a quantifier left to Z3's own
+    /// trigger heuristics.
+    pub(super) fn quantifier(
+        &self,
+        universal: bool,
+        bound: Vec<BvExpr<'ctx>>,
+        names: &[String],
+        encode: impl FnOnce() -> Result<(BoolExpr<'ctx>, BoolExpr<'ctx>), String>,
+    ) -> Result<BoolExpr<'ctx>, String> {
+        self.quants.borrow_mut().push(QuantFrame {
+            bound: bound.clone(),
+            candidates: vec![Vec::new(); bound.len()],
+        });
+        let encoded = encode();
+        let frame = self.quants.borrow_mut().pop().expect("pushed above");
+        let (guard, body) = encoded?;
+        let mut candidates = frame.candidates;
+        for (pos, list) in candidates.iter_mut().enumerate() {
+            // One candidate per distinct term.
+            // A term mentioning an enclosing quantifier's bound constant
+            // cannot be a pattern of this one.
+            let outer: Vec<BvExpr<'ctx>> = self
+                .quants
+                .borrow()
+                .iter()
+                .flat_map(|f| f.bound.iter().copied())
+                .collect();
+            let mut unique: Vec<Term<'ctx>> = Vec::new();
+            for t in list.drain(..) {
+                if outer.iter().any(|b| t.mentions(Term::Bv(*b))) {
+                    continue;
+                }
+                if !unique.iter().any(|u| u.is_identical(t)) {
+                    unique.push(t);
+                }
+            }
+            if unique.is_empty() {
+                return Err(format!(
+                    "no trigger for the quantified variable `{}`: the quantifier's body must read \
+                     an array element at exactly `{}` (such as `a[{}]`), which is what \
+                     instantiates it; a 64-bit index type is needed",
+                    names[pos], names[pos], names[pos]
+                ));
+            }
+            *list = unique;
+        }
+        // Multi-patterns: one term per bound constant, a few combinations.
+        let mut patterns: Vec<Vec<Term<'ctx>>> = vec![Vec::new()];
+        for list in &candidates {
+            let mut next = Vec::new();
+            for prefix in &patterns {
+                for t in list.iter().take(2) {
+                    let mut p = prefix.clone();
+                    p.push(*t);
+                    next.push(p);
+                }
+            }
+            next.truncate(4);
+            patterns = next;
+        }
+        let bound_terms: Vec<Term<'ctx>> = bound.iter().map(|b| Term::Bv(*b)).collect();
+        let quantified = if universal {
+            self.ctx
+                .forall(&bound_terms, &patterns, guard.implies(body))
+        } else {
+            self.ctx.exists(&bound_terms, &patterns, guard.and(body))
+        };
+        quantified.ok_or_else(|| {
+            format!(
+                "no valid trigger for the quantified variable{} `{}`: every candidate read \
+                 depends on another bound variable or on a value chosen by a branch",
+                if names.len() == 1 { "" } else { "s" },
+                names.join("`, `")
+            )
+        })
+    }
+}
