@@ -4003,6 +4003,63 @@ follow is not a check. The rules of `@shape_op` are cross-checked against
 the runtime's behaviour by `the_runtime_agrees_with_the_static_shape_rules`
 in `native_ai/tests.rs`.
 
+### Memory domains: `T domain(..)`
+
+A pointer or buffer can be tagged with the memory it lives in: `host`,
+`device`, `region` or `secret`. Like `unit(..)` and `shape(..)` the tag erases
+to its base type and is checked in the front end
+(`crates/codira_hir/src/verify/domains.rs`); only code that mentions a domain
+is checked.
+
+```codira
+extern func device_alloc(n: usize) -> usize domain(device);
+extern func copy_to_device(dst: usize domain(device), src: usize domain(host), n: usize);
+
+func upload(h: usize domain(host), n: usize) -> usize domain(device) {
+    let d = device_alloc(n);
+    copy_to_device(d, h, n);          // each argument is in the domain asked for
+    d
+}
+func wrong(d: usize domain(device)) -> usize domain(host) { d }
+// error: the result must be in the `host` domain, but this value is in the
+//        `device` domain
+```
+
+**Moving between domains** takes a function whose signature names both
+(`copy_to_device`): it is the explicit operation, trusted for what it does, like an
+`extern`'s `@noalloc`. Nothing else turns a `host` pointer into a `device`
+one: not a `let`, not an argument (a parameter with no domain takes only
+untagged values, so a device pointer cannot be handed to code that would
+dereference it on the host), not an integer literal. `p + n` and `p - n` keep
+`p`'s domain; `p - q` in one domain is an untagged offset; comparing two
+domains, adding two pointers and any other arithmetic on a pointer are
+errors. A tagged value is not stored in a field, an array, a tuple, a
+channel or a spawned task, where its domain would be lost.
+
+**Where a domain comes from.** A parameter (the caller proves it), the result of an
+`extern` (its declaration is the statement), or the result of a function
+marked `@domain_trusted`, whose body is not checked: the few wrappers that
+make the first pointer of a domain from an address the program owns.
+
+**`region`.** A `region` pointer points into a `@region` function's arena and
+means nothing after it returns, so a function that makes one from nothing
+must itself be `@region`, and a `@region` function cannot return one. A function that is
+given a region pointer may pass it on or return it to its caller (still
+inside the region); since it cannot be stored, it cannot leave any other way.
+
+**`secret`.** A `domain(secret)` value is `secret` to the information-flow
+checker: it cannot reach a public sink, only `declassify` releases it, and a
+function that handles one has the `secrecy` effect that `@envelope(secrecy:
+none)` forbids. A function that takes a secret-domain value *and* a value of
+another domain, or returns one, moves data across the boundary, and must say
+so with `@declassifies` (trusted, like `@noalloc` on an `extern`).
+
+**Not checked:** untagged code, closure captures, and the addresses
+themselves: a host calling in through the runtime is trusted to pass
+pointers of the declared domains. No reference to a class field or array
+element is ever created by a domain check, so the alias-class (TBAA) rules
+of `array_tbaa.rs` are untouched.
+
 ### Typed tables: `table`
 
 A `table` declaration is a typed relational table over the database engine

@@ -319,6 +319,8 @@ fn shape_of_type_ref(type_ref: Option<ast::TypeRef>) -> Option<Result<Shape, Str
     match type_ref?.kind() {
         ast::TypeRefKind::ShapeType(s) => Some(parse_shape(&s)),
         ast::TypeRefKind::ParenType(p) => shape_of_type_ref(p.type_ref()),
+        ast::TypeRefKind::DomainType(d) => shape_of_type_ref(d.base()),
+        ast::TypeRefKind::UnitType(u) => shape_of_type_ref(u.base()),
         _ => None,
     }
 }

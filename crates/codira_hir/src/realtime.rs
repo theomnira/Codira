@@ -606,7 +606,11 @@ fn push_secret_source(db: &dyn HirDatabase, func: Function, out: &mut EffectSour
         || src
             .syntax()
             .descendants()
-            .any(|node| node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE);
+            .any(|node| {
+                node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE
+                    || ast::TypeRef::cast(node.clone())
+                        .is_some_and(|t| crate::verify::domains::is_secret_domain(&t))
+            });
     if mentions_secret {
         out.sources.push(Source {
             effects: EffectSet::of(&[Effect::Secret]),

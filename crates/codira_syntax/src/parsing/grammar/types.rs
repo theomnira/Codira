@@ -154,6 +154,16 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
         p.expect(T![')']);
         inner = m.complete(p, crate::SyntaxKind::SHAPE_TYPE);
     }
+    // `T domain(host)` -- the memory domain of a pointer or buffer.
+    // Contextual, like `shape`.
+    if p.at_contextual_kw("domain") && p.nth_at(1, T!['(']) {
+        let m = inner.precede(p);
+        p.bump_remap(T![domain]);
+        p.bump(T!['(']);
+        expressions::expr(p);
+        p.expect(T![')']);
+        inner = m.complete(p, crate::SyntaxKind::DOMAIN_TYPE);
+    }
     // Refinement type: `Type { binder | predicate }`, e.g.
     // `i32 { x | x > 0 && x < MAX_ID }` (see
     // spec/self_healing_programming_language.md's refined type system).

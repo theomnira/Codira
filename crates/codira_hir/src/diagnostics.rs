@@ -985,6 +985,30 @@ impl Diagnostic for UnfilledHole {
     }
 }
 
+/// A memory-domain error: a pointer or buffer used in a domain it is not in,
+/// or moved between domains without an operation that says so (see
+/// `crate::verify::domains`).
+#[derive(Debug)]
+pub struct DomainViolation {
+    pub file: FileId,
+    pub site: SyntaxNodePtr,
+    pub message: String,
+}
+
+impl Diagnostic for DomainViolation {
+    fn message(&self) -> String {
+        self.message.clone()
+    }
+
+    fn source(&self) -> InFile<SyntaxNodePtr> {
+        InFile::new(self.file, self.site.clone())
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + 'static) {
+        self
+    }
+}
+
 /// A tensor-shape error: two shapes that must agree do not, or a required
 /// shape is not known (see `crate::verify::shapes`).
 #[derive(Debug)]
