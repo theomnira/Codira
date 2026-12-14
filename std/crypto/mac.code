@@ -1,0 +1,66 @@
+// =============================================================================
+// std/crypto/mac.code — HMAC-SHA-256 and HMAC-SHA-512
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - One-shot HMAC (RFC 2104, FIPS 198-1) over SHA-256 and SHA-512, and a
+//   constant-time check of a tag, over the runtime's crypto services
+//   (codira_runtime::native_crypto). For a MAC over data in pieces, use
+//   `hmac_new` in std/crypto/stream.code.
+//
+// The runtime calls the `hmac` crate of the RustCrypto project. Known-answer
+// tests (RFC 4231 cases 1 to 4, 6 and 7, and its truncation case) run in the
+// runtime's unit tests and in a Codira program end to end.
+//
+// `hmac` writes the tag (32 bytes for HMAC-SHA-256, 64 for HMAC-SHA-512) and
+// returns its length, or a negative CRYPTO_ERR_*.
+//
+// `hmac_verify` compares in constant time with respect to the tag's contents
+// (the `hmac` crate's verify, over `subtle`): use it instead of comparing a
+// tag byte by byte. A tag may be truncated to its first bytes (RFC 2104
+// section 5), but not below 4. It returns 0 when the tag matches and
+// CRYPTO_ERR_MISMATCH when it does not; both outcomes are public, so the
+// result is an ordinary integer. The *length* of the tag is not secret.
+// =============================================================================
+
+
+extern "C" {
+    func codira_crypto_hmac(alg: u32, key_addr: usize, key_len: usize,
+                            data_addr: usize, data_len: usize, dst_addr: usize) -> i32;
+    func codira_crypto_hmac_verify(alg: u32, key_addr: usize, key_len: usize,
+                                   data_addr: usize, data_len: usize,
+                                   tag_addr: usize, tag_len: usize) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+
+public func HMAC_SHA256() -> u32 { return 1; }
+public func HMAC_SHA512() -> u32 { return 2; }
+
+public func HMAC_SHA256_LEN() -> usize { return 32; }
+public func HMAC_SHA512_LEN() -> usize { return 64; }
+
+// The HMAC of [data, data + data_len) under [key, key + key_len), written to
+// `dst`. `alg` is HMAC_SHA256() or HMAC_SHA512().
+public func hmac(alg: u32, key: usize, key_len: usize, data: usize, data_len: usize, dst: usize) -> i32 {
+    return codira_crypto_hmac(alg, key, key_len, data, data_len, dst);
+}
+
+// The HMAC of a string's bytes under a string key.
+public func hmac_str(alg: u32, key: str, data: str, dst: usize) -> i32 {
+    return codira_crypto_hmac(alg, str_data(key), str_len(key), str_data(data), str_len(data), dst);
+}
+
+// Checks [tag, tag + tag_len) against the HMAC of the data in constant time.
+// Returns 0 on a match, CRYPTO_ERR_MISMATCH (-5) otherwise.
+public func hmac_verify(alg: u32, key: usize, key_len: usize, data: usize, data_len: usize,
+                        tag: usize, tag_len: usize) -> i32 {
+    return codira_crypto_hmac_verify(alg, key, key_len, data, data_len, tag, tag_len);
+}
