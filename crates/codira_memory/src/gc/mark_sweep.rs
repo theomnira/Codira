@@ -294,6 +294,8 @@ pub(crate) struct Core<O> {
     compaction: AtomicBool,
     /// What the last collection's relocation did.
     last_relocation: Mutex<RelocationReport>,
+    /// Objects every relocation so far moved.
+    moved_total: AtomicU64,
 }
 
 /// The collector's statistics and the state its fairness rule needs.
@@ -383,6 +385,7 @@ where
                     Ok("1")
                 )),
                 last_relocation: Mutex::new(RelocationReport::default()),
+                moved_total: AtomicU64::new(0),
             }),
             requests: Arc::new(Requests::default()),
             request_thread: Mutex::new(None),
@@ -806,6 +809,12 @@ where
     /// Returns what the last collection's relocation did.
     pub fn last_relocation(&self) -> RelocationReport {
         *self.core.last_relocation.lock()
+    }
+
+    /// Returns how many objects all relocations so far moved, whichever
+    /// thread's collection ran them.
+    pub fn objects_moved(&self) -> u64 {
+        self.core.moved_total.load(Ordering::Relaxed)
     }
 
     /// Collects right away, without waiting for the mutator window: what
@@ -1244,6 +1253,7 @@ where
 
         let committed = inner.committed();
         drop(inner);
+        self.moved_total.fetch_add(moved as u64, Ordering::Relaxed);
         *self.last_relocation.lock() = RelocationReport {
             pause: start.elapsed(),
             moved,
