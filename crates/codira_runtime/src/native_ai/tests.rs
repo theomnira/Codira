@@ -371,6 +371,7 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_tensor_free",
             "codira_ai_matmul",
             "codira_ai_add",
+            "codira_ai_reshape",
             "codira_ai_relu",
             "codira_ai_softmax",
             "codira_ai_linear_new",
@@ -381,4 +382,68 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_linear_free",
         ]
     );
+}
+
+#[test]
+fn reshape_keeps_the_elements_and_refuses_a_different_count() {
+    let a = tensor(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    for new in [&[3usize, 2][..], &[6], &[1, 6], &[3, 1, 2]] {
+        let r = codira_ai_reshape(a, new.as_ptr() as usize, new.len());
+        assert!(r > 0, "{new:?}");
+        assert_eq!(shape(r), new);
+        assert_eq!(read(r), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+    let bad = [4usize, 2];
+    assert_eq!(codira_ai_reshape(a, bad.as_ptr() as usize, 2), i64::from(AI_ERR_SHAPE));
+    assert_eq!(codira_ai_reshape(a, 0, 1), i64::from(AI_ERR_INVALID_ARGUMENT));
+    let ok = [6usize];
+    assert_eq!(codira_ai_reshape(0, ok.as_ptr() as usize, 1), i64::from(AI_ERR_BAD_HANDLE));
+}
+
+/// The compiler's static rules (`codira_hir::verify::shapes`) say what shape
+/// each operation gives; the runtime must agree on every case the rules
+/// accept, and refuse every case they reject.
+#[test]
+fn the_runtime_agrees_with_the_static_shape_rules() {
+    let t = |dims: &[usize]| {
+        let n: usize = dims.iter().product();
+        tensor(&vec![1.0; n], dims)
+    };
+    // (a, b, matmul result or None when the rule rejects).
+    let matmul: &[(&[usize], &[usize], Option<&[usize]>)] = &[
+        (&[2, 3], &[3, 4], Some(&[2, 4])),
+        (&[5, 2, 3], &[3, 4], Some(&[5, 2, 4])),
+        (&[5, 2, 3], &[1, 3, 4], Some(&[5, 2, 4])),
+        (&[5, 2, 3], &[5, 3, 4], Some(&[5, 2, 4])),
+        (&[5, 2, 3], &[6, 3, 4], None),
+        (&[2, 3], &[4, 5], None),
+        (&[3], &[3, 3], None),
+    ];
+    for (a, b, want) in matmul {
+        let r = codira_ai_matmul(t(a), t(b));
+        match want {
+            Some(want) => {
+                assert!(r > 0, "{a:?} @ {b:?}");
+                assert_eq!(&shape(r)[..], *want, "{a:?} @ {b:?}");
+            }
+            None => assert!(r < 0, "{a:?} @ {b:?} should fail"),
+        }
+    }
+    let add: &[(&[usize], &[usize], Option<&[usize]>)] = &[
+        (&[2, 3], &[3], Some(&[2, 3])),
+        (&[2, 1], &[1, 3], Some(&[2, 3])),
+        (&[4, 1, 3], &[2, 1], Some(&[4, 2, 3])),
+        (&[2, 3], &[4, 3], None),
+        (&[2, 3], &[2], None),
+    ];
+    for (a, b, want) in add {
+        let r = codira_ai_add(t(a), t(b));
+        match want {
+            Some(want) => assert_eq!(&shape(r)[..], *want, "{a:?} + {b:?}"),
+            None => assert!(r < 0, "{a:?} + {b:?} should fail"),
+        }
+    }
+    // softmax: the axis must be in range.
+    assert!(codira_ai_softmax(t(&[2, 3]), 1) > 0);
+    assert!(codira_ai_softmax(t(&[2, 3]), 2) < 0);
 }
