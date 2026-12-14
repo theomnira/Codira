@@ -2459,6 +2459,21 @@ func first_word(bytes: [u8]) -> usize? {
   `AnyError.from_error(e)` (see "Errors with context" below).
 - On a `T?`, `x?` is the `T`, or returns `nil` from a function that
   returns an optional (of any payload).
+- First of all, when `F` implements `From[E]` (`std.convert.convert`'s
+  generic trait, or any trait of that shape: named `From`, one parameter,
+  `func from(value: T) -> Self`), the error leaves as `F.from(e)`, through
+  that implementation. An explicit implementation wins over a wrapping
+  variant and over an `@error_conversion`, which keep working as before;
+  in a generic function `F` may be a parameter bounded by `From[E]`. Its
+  effects are the implementation's (`@noalloc` code may use it when the
+  implementation does not allocate).
+
+  ```codira
+  import std.convert.convert.{From}
+  enum AppError { Io(i64), Parse(i64) }
+  extend AppError: From[IoError] { func from(value: IoError) -> AppError { AppError.Io(value.code) } }
+  func run() -> Result[i64, AppError] { Result.Ok(read()?) }   // IoError -> AppError.from
+  ```
 - Anything else is a compile error saying which rule is broken: `?` on a
   value that is neither, a function whose result is not a `Result`
   (resp. an optional), an error type that neither matches nor is wrapped
@@ -5075,7 +5090,7 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   `std.base64.base64`, `std.random.rng`, `std.sys.terminate`,
   `std.math.math`, `std.time.time`, `std.complex.complex`,
   `std.collections.optional`, `std.result.result`, `std.fs.file`,
-  `std.text.ascii`, `std.error.error`, `std.cmp.cmp`, and `Map`, `Set`, `Deque`,
+  `std.text.ascii`, `std.error.error`, `std.cmp.cmp`, `std.convert.convert`, and `Map`, `Set`, `Deque`,
   `BinaryHeap` and `Counter` in `std.collections` (see "Importing the standard library" for
   what is loaded, how it is linked, which modules qualify and why the
   others do not yet)

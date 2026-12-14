@@ -673,7 +673,21 @@ impl Collector<'_> {
             // `@error_conversion` calls the conversion on the way out.
             Expr::Propagate { .. } => {
                 if let Some(conversion) = self.frame.infer.method_resolution(expr) {
-                    self.call(expr, Function::from(conversion));
+                    // A `From[E]` conversion is the trait's declaration until
+                    // the implementation is chosen.
+                    match crate::traits::concrete_target(
+                        self.db,
+                        Function::from(conversion),
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(target) => self.call(expr, target),
+                        None => self.source(
+                            expr,
+                            EffectSet::ALL,
+                            "a `From` conversion of a generic error type, whose implementation \
+                             is chosen per instantiation",
+                        ),
+                    }
                 }
             }
             Expr::Path(_) if self.frame.infer.function_value(expr).is_some() => self.source(
