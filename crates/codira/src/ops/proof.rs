@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use codira_hir::{verify::Verdict, HirDatabase, Package};
 use codira_smt::cache::{self, ProofCache};
+use codira_smt::portfolio::{self, Kind};
 use codira_smt::stability::{self, QueryStability, SweepOptions};
 
 #[derive(clap::Args, Default)]
@@ -28,6 +29,12 @@ pub struct ProofArgs {
     /// replayed through Z3, never trusted. (Also `CODIRA_PROOF_CACHE`.)
     #[clap(long, value_name = "DIR")]
     pub proof_cache: Option<PathBuf>,
+
+    /// Store only proofs that cost at least this many Z3 resource units.
+    /// Recording a proof is a second solve, so the cheapest queries cost more
+    /// to record than their replay saves. 0 stores everything.
+    #[clap(long, value_name = "UNITS", default_value_t = 0, requires = "proof_cache")]
+    pub proof_cache_min_cost: u64,
 
     /// Decide every proof obligation's query N times, each under a different
     /// solver seed and a different ordering of the same formula, and report
@@ -52,25 +59,85 @@ pub struct ProofArgs {
     /// Print how long verification took, and what the proof cache did.
     #[clap(long)]
     pub proof_stats: bool,
+
+    /// Consult these other solvers (`cvc5`, `bitwuzla`, `z3`, a comma list,
+    /// or `auto` for whichever are installed) for an obligation Z3 gives up
+    /// on. A proof from any of them counts; solvers that are not installed
+    /// are skipped, and an obligation no installed solver proves stays
+    /// unproven. They run under a wall-clock deadline, so unlike Z3's
+    /// `rlimit` what they prove can vary with machine load. See also
+    /// `CODIRA_CVC5`, `CODIRA_BITWUZLA`, `CODIRA_Z3`.
+    #[clap(long, value_name = "SOLVERS")]
+    pub portfolio: Option<String>,
+
+    /// Seconds each portfolio solver gets per query.
+    #[clap(long, default_value_t = 30)]
+    pub portfolio_timeout: u64,
+
+    /// Time every installed solver, and Z3 in-process, on every query of the
+    /// package, and report solved counts, total times and the virtual best.
+    #[clap(long)]
+    pub portfolio_bench: bool,
 }
 
 impl ProofArgs {
     /// Installs the proof cache the flags (or the environment) name. Must run
     /// before anything is verified.
-    pub fn install(&self) {
+    pub fn install(&self) -> anyhow::Result<()> {
         if let Some(dir) = &self.proof_cache {
-            cache::set_global(Some(Arc::new(ProofCache::open(dir))));
+            let opened = ProofCache::open(dir);
+            opened.set_min_cost(self.proof_cache_min_cost);
+            cache::set_global(Some(Arc::new(opened)));
         }
+        if let Some(list) = &self.portfolio {
+            let kinds = parse_kinds(list)?;
+            let solvers = portfolio::discover(&kinds);
+            for kind in &kinds {
+                if !solvers.iter().any(|s| s.kind == *kind) {
+                    eprintln!(
+                        "warning: {} is not installed; the portfolio goes without it",
+                        kind.name()
+                    );
+                }
+            }
+            portfolio::set_global(Some(portfolio::Config {
+                solvers,
+                deadline: std::time::Duration::from_secs(self.portfolio_timeout),
+            }));
+        }
+        Ok(())
     }
 
     pub fn wants_report(&self) -> bool {
-        self.proof_stats || self.proof_cache.is_some()
+        self.proof_stats || self.proof_cache.is_some() || self.portfolio.is_some()
     }
+}
+
+fn parse_kinds(list: &str) -> anyhow::Result<Vec<Kind>> {
+    if list == "auto" {
+        return Ok(Kind::ALL.to_vec());
+    }
+    list.split(',')
+        .map(|name| {
+            Kind::ALL
+                .into_iter()
+                .find(|k| k.name() == name.trim())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unknown solver `{name}` (cvc5, bitwuzla, z3 or auto)")
+                })
+        })
+        .collect()
 }
 
 /// Prints what the proof cache did in this process.
 pub fn print_cache_report(elapsed: std::time::Duration) {
-    println!("verification took {:.3}s", elapsed.as_secs_f64());
+    cache::flush();
+    let (proof, obligations) = cache::proof_time();
+    println!(
+        "verification took {:.3}s; deciding {obligations} obligation(s) took {:.3}s",
+        elapsed.as_secs_f64(),
+        proof.as_secs_f64()
+    );
     let Some(cache) = cache::global() else {
         println!("proof cache: off");
         return;
@@ -84,12 +151,156 @@ pub fn print_cache_report(elapsed: std::time::Duration) {
         s.brittle,
         s.stores
     );
+    for (kind, n) in portfolio::proved_by() {
+        println!("portfolio: {n} obligation(s) proved by {} after Z3 gave up", kind.name());
+    }
     for (key, label) in cache.brittle() {
         println!(
             "  brittle: `{label}` ({}): the stored core no longer proves it",
             &key.as_str()[..12]
         );
     }
+}
+
+/// Every query of the package as `(label, SMT-LIB2 text)`, with whether Z3
+/// proved its obligation.
+fn collect_queries(db: &dyn HirDatabase, only_proven: bool) -> Vec<(String, String)> {
+    let mut queries: Vec<(String, String)> = Vec::new();
+    for package in Package::all(db) {
+        for module in package.modules(db) {
+            for function in module.all_functions(db) {
+                let name = function.full_name(db);
+                for certified in codira_hir::verify::certify_function(db, function) {
+                    if only_proven && !matches!(certified.obligation.verdict, Verdict::Proven) {
+                        continue;
+                    }
+                    for text in certified.queries {
+                        let label = format!("{name}: {}", certified.obligation.clause);
+                        queries.push((label, text));
+                    }
+                }
+            }
+        }
+    }
+    queries
+}
+
+/// Times Z3 (in process) and every installed external solver on every query
+/// of the package, one query at a time so that timings do not contend, and
+/// prints solved counts, total times and what a perfect portfolio (the best
+/// solver for each query) would have cost.
+pub fn portfolio_bench(db: &dyn HirDatabase, args: &ProofArgs) {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let kinds = args
+        .portfolio
+        .as_deref()
+        .map_or_else(|| Ok(Kind::ALL.to_vec()), parse_kinds)
+        .unwrap_or_else(|_| Kind::ALL.to_vec());
+    let solvers = portfolio::discover(&kinds);
+    let deadline = Duration::from_secs(args.portfolio_timeout);
+    let queries = collect_queries(db, false);
+    let never = AtomicBool::new(false);
+
+    #[derive(Default)]
+    struct Row {
+        unsat: u32,
+        sat: u32,
+        unknown: u32,
+        total: Duration,
+        solved: Duration,
+    }
+    let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+    let mut best_total = Duration::ZERO;
+    let mut best_solved = 0;
+    let mut disagreements = 0;
+    for (_, text) in &queries {
+        let mut answers: Vec<(String, portfolio::Answer, Duration)> = Vec::new();
+        let (a, t) = portfolio::run_in_process(text, codira_smt::DEFAULT_RLIMIT);
+        answers.push(("z3 (in process)".to_string(), a, t));
+        for solver in &solvers {
+            let (a, t) = portfolio::run(solver, text, deadline, &never);
+            answers.push((solver.kind.name().to_string(), a, t));
+        }
+        let mut fastest: Option<Duration> = None;
+        let mut saw_unsat = false;
+        let mut saw_sat = false;
+        for (name, answer, took) in answers {
+            let row = rows.entry(name).or_default();
+            row.total += took;
+            match answer {
+                portfolio::Answer::Unsat => {
+                    row.unsat += 1;
+                    row.solved += took;
+                    saw_unsat = true;
+                    fastest = Some(fastest.map_or(took, |f| f.min(took)));
+                }
+                portfolio::Answer::Sat => {
+                    row.sat += 1;
+                    row.solved += took;
+                    saw_sat = true;
+                    fastest = Some(fastest.map_or(took, |f| f.min(took)));
+                }
+                portfolio::Answer::Unknown(_) => row.unknown += 1,
+            }
+        }
+        disagreements += u32::from(saw_unsat && saw_sat);
+        if let Some(f) = fastest {
+            best_total += f;
+            best_solved += 1;
+        }
+    }
+    println!(
+        "portfolio bench: {} queries; solvers: z3 (in process){}",
+        queries.len(),
+        solvers
+            .iter()
+            .map(|s| format!(", {} [{}]", s.kind.name(), s.version))
+            .collect::<String>()
+    );
+    println!(
+        "{:<18}{:>7}{:>7}{:>9}{:>12}{:>14}",
+        "solver", "unsat", "sat", "unknown", "total s", "per solved ms"
+    );
+    for (name, row) in &rows {
+        let solved = row.unsat + row.sat;
+        println!(
+            "{name:<18}{:>7}{:>7}{:>9}{:>12.3}{:>14.2}",
+            row.unsat,
+            row.sat,
+            row.unknown,
+            row.total.as_secs_f64(),
+            if solved > 0 {
+                row.solved.as_secs_f64() * 1000.0 / f64::from(solved)
+            } else {
+                0.0
+            }
+        );
+    }
+    println!(
+        "virtual best portfolio: {best_solved} solved, {:.3}s (the fastest solver per query, \
+         ignoring the cost of racing them)",
+        best_total.as_secs_f64()
+    );
+    if disagreements > 0 {
+        println!("DISAGREEMENT: {disagreements} quer(ies) got both `unsat` and `sat`");
+    }
+    let race_started = Instant::now();
+    let mut raced = 0;
+    for (_, text) in &queries {
+        if matches!(
+            portfolio::race(&solvers, text, deadline),
+            portfolio::Outcome::Proved { .. }
+        ) {
+            raced += 1;
+        }
+    }
+    println!(
+        "racing the installed external solvers (processes, first unsat wins): {raced} proved, {:.3}s",
+        race_started.elapsed().as_secs_f64()
+    );
 }
 
 /// Measures every obligation's queries and prints the unstable ones. `true`
@@ -101,23 +312,7 @@ pub fn stability_report(db: &dyn HirDatabase, args: &ProofArgs) -> bool {
         rlimit: args.stability_rlimit.unwrap_or(codira_smt::DEFAULT_RLIMIT),
     };
     let started = Instant::now();
-    let mut queries: Vec<(String, String)> = Vec::new();
-    for package in Package::all(db) {
-        for module in package.modules(db) {
-            for function in module.all_functions(db) {
-                let name = function.full_name(db);
-                for certified in codira_hir::verify::certify_function(db, function) {
-                    if !matches!(certified.obligation.verdict, Verdict::Proven) {
-                        continue;
-                    }
-                    for text in certified.queries {
-                        let label = format!("{name}: {}", certified.obligation.clause);
-                        queries.push((label, text));
-                    }
-                }
-            }
-        }
-    }
+    let queries = collect_queries(db, true);
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);

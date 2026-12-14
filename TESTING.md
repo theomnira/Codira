@@ -274,6 +274,24 @@ Cannot catch: what the generator cannot write -- today Cranelift compiles
 the scalar core only, so heap-allocating programs are not compared until
 the Cranelift heap-parity work lands.
 
+### `proofs`: stable, cached, independently checkable proofs
+
+`python3 scripts/aurora_gates.py --only proofs` runs the `codira_smt` unit
+tests (proof cache, stability sweep, solver portfolio, independent checker),
+`crates/codira/tests/proof_cache.rs` (the real binary: a second run replays
+the first, a changed contract never reuses an old proof, a damaged cache
+entry costs time and never changes a verdict, a stable program passes
+`--stability-ci`), and then `scripts/proof_corpus.py --ci` over the whole
+corpus -- the standard library, the examples, `eval/workloads` and the
+contract programs embedded in the tests -- with a persistent cache in
+`target/proof-cache`. It fails on a brittle replay in the warm run (a stored
+unsat core that no longer proves its query) and on any query whose verdict
+or cost changes under `--stability N` reseeding and reordering. Extra solvers
+(`scripts/install_solvers.sh`: cvc5, Bitwuzla, Carcara) are optional; the
+gate times them when present and says so when they are not. Cannot catch:
+instability the seed sweep does not reach (it samples N reorderings, not all),
+and a solver bug that Z3, cvc5 and the checker all share.
+
 ## What no gate covers yet
 
 - FFI and pinned pointers: no gate passes GC objects through C or pins

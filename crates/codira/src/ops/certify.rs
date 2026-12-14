@@ -58,6 +58,86 @@ pub struct Args {
     /// accepted them because a run-time check enforces them)
     #[clap(long)]
     deny_unproven: bool,
+
+    /// Also re-prove every proven obligation's queries with cvc5 in proof
+    /// mode and have Carcara check the Alethe proof, then say which
+    /// obligations that covers and which still rest on a solver's word.
+    /// Needs `cvc5` and `carcara` (or `CODIRA_CVC5`, `CODIRA_CARCARA`); when
+    /// either is missing the check fails rather than pass without them.
+    #[clap(long)]
+    independent: bool,
+
+    /// With `--independent`: fail unless every proven obligation was
+    /// independently checked.
+    #[clap(long, requires = "independent")]
+    require_independent: bool,
+
+    /// Seconds cvc5 gets per query under `--independent`
+    #[clap(long, default_value_t = 60, requires = "independent")]
+    independent_timeout: u64,
+}
+
+/// What `--independent` established about one certificate.
+#[derive(Default)]
+struct Coverage {
+    covered: usize,
+    queries: usize,
+    /// Obligations that still trust a solver, with why.
+    trusting: Vec<String>,
+}
+
+/// Runs the independent check over every proven obligation of `certificate`.
+/// A query counts only when it is a well-formed recorded query (the certificate
+/// is untrusted input; only that shape is ever given to a solver), cvc5 says
+/// `unsat` and the proof checker accepts the proof as complete.
+fn independent_coverage(
+    certificate: &Certificate,
+    cvc5: &codira_smt::portfolio::Installed,
+    checker: &codira_smt::independent::Checker,
+    deadline: std::time::Duration,
+) -> anyhow::Result<Coverage> {
+    let work = std::env::temp_dir().join(format!("codira-independent-{}", std::process::id()));
+    std::fs::create_dir_all(&work)?;
+    let mut coverage = Coverage::default();
+    for function in &certificate.functions {
+        for obligation in function.obligations.iter().filter(|o| o.proven) {
+            let what = format!(
+                "{}: {} `{}` (line {})",
+                function.name, obligation.kind, obligation.clause, obligation.line
+            );
+            let mut reason = None;
+            for query in &obligation.queries {
+                if let Err(e) = codira_certificate::validate_query(&query.smtlib2) {
+                    reason = Some(format!("malformed query: {e}"));
+                    break;
+                }
+                coverage.queries += 1;
+                match codira_smt::independent::check_query(
+                    &query.smtlib2,
+                    cvc5,
+                    checker,
+                    &work,
+                    deadline,
+                ) {
+                    codira_smt::independent::Verdict::Checked => {}
+                    codira_smt::independent::Verdict::NotChecked(why)
+                    | codira_smt::independent::Verdict::SolverDeclined(why) => {
+                        reason = Some(why);
+                        break;
+                    }
+                }
+            }
+            match reason {
+                None if !obligation.queries.is_empty() => coverage.covered += 1,
+                None => coverage
+                    .trusting
+                    .push(format!("{what}: it has no query to check")),
+                Some(why) => coverage.trusting.push(format!("{what}: {why}")),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(coverage)
 }
 
 fn default_rlimit() -> u32 {
@@ -178,6 +258,26 @@ pub fn certify(args: Args) -> anyhow::Result<ExitStatus> {
     // Computed once, on the first certificate that records envelopes.
     let mut derived: Option<Result<Vec<DerivedEnvelope>, String>> = None;
     let mut ok = true;
+    let tools = if args.independent {
+        let cvc5 = codira_smt::independent::find_cvc5();
+        let checker = codira_smt::independent::find_checker();
+        if cvc5.is_none() || checker.is_none() {
+            println!(
+                "independent check not run: {} not found. Nothing is covered by it; install \
+                 the missing tool{} (or point CODIRA_CVC5 / CODIRA_CARCARA at it).",
+                match (cvc5.is_none(), checker.is_none()) {
+                    (true, true) => "neither cvc5 nor carcara was",
+                    (true, false) => "cvc5 was",
+                    _ => "carcara was",
+                },
+                if cvc5.is_none() && checker.is_none() { "s" } else { "" }
+            );
+            ok = false;
+        }
+        cvc5.zip(checker)
+    } else {
+        None
+    };
     for item in collect(&args.artifact)? {
         let Some(text) = &item.certificate else {
             println!(
@@ -227,6 +327,26 @@ pub fn certify(args: Args) -> anyhow::Result<ExitStatus> {
 {report}",
             item.name
         );
+        if let Some((cvc5, checker)) = &tools {
+            let deadline = std::time::Duration::from_secs(args.independent_timeout);
+            let coverage = independent_coverage(&certificate, cvc5, checker, deadline)?;
+            let proven = coverage.covered + coverage.trusting.len();
+            println!(
+                "independent check (proofs by {}, checked by carcara {}): {} of {proven} proven \
+                 obligation(s) covered ({} queries)",
+                cvc5.version, checker.version, coverage.covered, coverage.queries
+            );
+            for line in &coverage.trusting {
+                println!("  still trusts a solver: {line}");
+            }
+            if coverage.covered > 0 {
+                println!(
+                    "  a covered obligation still trusts the proof checker and that its query \
+                     encodes the obligation"
+                );
+            }
+            ok &= !(args.require_independent && !coverage.trusting.is_empty());
+        }
         ok &= report.passed()
             && !(args.deny_unproven && !report.unproven.is_empty())
             && !(args.require_envelopes && report.envelopes_not_rederived.is_some());
