@@ -1427,3 +1427,34 @@ fn a_region_object_reachable_from_the_result_is_refuted() {
     );
     assert!(region_kind_proven(&r), "{r:#?}");
 }
+
+// ---- matching loops ---------------------------------------------------------
+
+/// `forall i: a[i] <= a[i + 1]` triggered on `a[i]` alone instantiates
+/// itself forever; the compiler's multi-pattern `{a[i], a[i + 1]}` does not,
+/// so a false claim is refuted instead of exhausting the budget, and a true
+/// adjacent one is proven.
+#[test]
+fn adjacent_sortedness_does_not_loop() {
+    let source = |ensured: &str| {
+        format!(
+            "
+    func f(a: [i64], j: usize) -> bool
+        requires a.len() > 10 && j < a.len() - 1
+        requires forall i in 0..a.len() - 1: a[i] <= a[i + 1]
+        ensures {ensured}
+    {{
+        true
+    }}"
+        )
+    };
+    let r = report(&source("a[j] <= a[j + 1]"), "f");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("a[5] > a[0]"), "f");
+    let post = r
+        .obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::Postcondition)
+        .expect("a postcondition");
+    assert!(matches!(post.verdict, Verdict::Refuted(_)), "{post:?}");
+}

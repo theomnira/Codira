@@ -324,6 +324,11 @@ struct QuantFrame<'ctx> {
     bound: Vec<BvExpr<'ctx>>,
     /// Per bound constant, the reads whose index is exactly it.
     candidates: Vec<Vec<codira_smt::Term<'ctx>>>,
+    /// Every element read in the body whose index mentions a bound
+    /// constant: the element array and the read. A read at a compound
+    /// index (`a[i + 1]`) of the array a trigger reads (`a[i]`) would
+    /// instantiate the quantifier again at every instance: a matching loop.
+    reads: Vec<(codira_smt::ArrExpr<'ctx>, codira_smt::Term<'ctx>)>,
 }
 
 /// The `modifies` clauses of the function being verified, evaluated on
@@ -419,6 +424,8 @@ struct Exec<'a, 'ctx> {
     frame_items: Option<Vec<FrameItem<'ctx>>>,
     /// Which functions reach which, for recursion.
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
+    /// Whether a quantifier was encoded (see `solve`).
+    quantified: Cell<bool>,
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
@@ -866,6 +873,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             write_sets: RefCell::default(),
             frame_items: None,
             reach_memo: RefCell::default(),
+            quantified: Cell::new(false),
             infer: None,
             regions: Vec::new(),
             region_escapes,
@@ -2873,7 +2881,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
     fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
-        let solver = self.ctx.solver();
+        let shared = self.ctx.solver();
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -2932,7 +2940,15 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if replayed {
                         Verdict::Proven
                     } else {
-                        solver.push();
+                        // A function whose clauses hold quantifiers gets a
+                        // fresh solver per query: Z3's incremental core (what
+                        // push/pop selects) handles quantifiers far worse
+                        // than its non-incremental one.
+                        let fresh = self.quantified.get().then(|| self.ctx.solver());
+                        let solver = fresh.as_ref().unwrap_or(&shared);
+                        if fresh.is_none() {
+                            solver.push();
+                        }
                         solver.assert(pending.premise);
                         solver.assert(neg_goal);
                         // A checked index that is not proven keeps its run-time
@@ -3001,7 +3017,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        solver.pop(1);
+                        if fresh.is_none() {
+                            solver.pop(1);
+                        }
                         verdict
                     }
                 }
