@@ -431,3 +431,114 @@ impl Walk<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use codira_hir_input::WithFixture;
+
+    use crate::{mock::MockDatabase, HirDatabase, ModuleDef, Package};
+
+    /// The moved bindings and the uniquely released ones of `name` in
+    /// `source`.
+    fn analyses(source: &str, name: &str) -> (usize, String) {
+        let (db, _) = MockDatabase::with_single_file(source);
+        let func = Package::all(&db)
+            .iter()
+            .flat_map(|pkg| pkg.modules(&db))
+            .flat_map(|module| module.declarations(&db))
+            .find_map(|def| match def {
+                ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+                _ => None,
+            })
+            .expect("the function is in the fixture");
+        let moves = db.crossing_moves(func);
+        let uniqueness = db.unique_releases(func);
+        (
+            moves.moved.len(),
+            crate::uniqueness::describe(&db, func, &uniqueness).join("\n"),
+        )
+    }
+
+    /// Cascade releases a unique object at its last use on the sender's
+    /// side; a moved object's last use is its crossing, and it must never be
+    /// released there.
+    #[test]
+    fn a_moved_binding_is_never_a_unique_release() {
+        let (moved, released) = analyses(
+            r#"
+    class Point { x: i64, y: i64 }
+    class Counter { var n: i64 }
+    func bump(c: Counter, xs: [i64]) -> i64 { c.n + xs[0] }
+    func run() -> i64 {
+        let p = Point { x: 1, y: 2 };
+        let c = Counter { n: 1 };
+        c.n += p.x;
+        let xs = [1, 2];
+        xs.push(3);
+        let r = group { spawn bump(c, xs); };
+        r[0]
+    }
+    "#,
+            "run",
+        );
+        assert_eq!(moved, 2, "{released}");
+        assert!(released.contains("`p`: unique"), "{released}");
+        assert!(!released.contains("`c`: unique"), "{released}");
+        assert!(!released.contains("`xs`: unique"), "{released}");
+    }
+
+    #[test]
+    fn a_use_after_the_crossing_is_not_a_move() {
+        let (moved, _) = analyses(
+            r#"
+    class Counter { var n: i64 }
+    func bump(c: Counter) -> i64 { c.n }
+    func run() -> i64 {
+        let c = Counter { n: 1 };
+        let r = group { spawn bump(c); };
+        r[0] + c.n
+    }
+    "#,
+            "run",
+        );
+        assert_eq!(moved, 0);
+    }
+
+    #[test]
+    fn a_crossing_in_a_loop_is_not_a_move() {
+        let (moved, _) = analyses(
+            r#"
+    func sum(xs: [i64]) -> i64 { xs[0] }
+    func run() -> i64 {
+        let xs = [1, 2];
+        var t = 0;
+        var i = 0;
+        while i < 3 { let r = group { spawn sum(xs); }; t += r[0]; i += 1; }
+        t
+    }
+    "#,
+            "run",
+        );
+        assert_eq!(moved, 0);
+    }
+
+    #[test]
+    fn a_channel_send_of_a_fresh_array_is_a_move() {
+        let (moved, _) = analyses(
+            r#"
+    func run() -> i64 {
+        scope {
+            let ch = channel(1);
+            let xs = [1, 2];
+            xs[0] = 5;
+            ch <- xs;
+            let ys = <-ch;
+            ys[0]
+        }
+    }
+    "#,
+            "run",
+        );
+        assert_eq!(moved, 1);
+    }
+}

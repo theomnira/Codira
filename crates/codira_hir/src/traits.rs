@@ -51,8 +51,9 @@
 //!
 //! Each reported where it is written: generic trait methods, contracts on
 //! trait methods, bounds on a struct's or a trait's own parameters, and a
-//! `where` clause on a trait. There are no associated types and no trait
-//! objects. Comparisons on a type parameter go through a bound's `eq` and
+//! `where` clause on a trait. There are no associated types. Trait objects
+//! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
+//! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
 //! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
 //! through traits.
 use std::sync::Arc;
@@ -580,6 +581,7 @@ pub(crate) fn match_ty(pattern: &Ty, ty: &Ty, map: &mut FxHashMap<TypeParamId, T
         (TyKind::Enum(a, xs), TyKind::Enum(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Tuple(n, xs), TyKind::Tuple(m, ys)) if n == m => match_all(xs, ys, map),
         (TyKind::Function(xs), TyKind::Function(ys)) => match_all(xs, ys, map),
+        (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Array(x), TyKind::Array(y))
         | (TyKind::Channel(x), TyKind::Channel(y))
         | (TyKind::Iter(x), TyKind::Iter(y))
@@ -724,6 +726,13 @@ fn implements_at(
     }
     match ty.interned() {
         TyKind::Unknown | TyKind::InferenceVar(_) | TyKind::Never => true,
+        // A trait object implements its trait and the supertraits.
+        TyKind::Dyn(trait_, args) => TraitRef {
+            trait_: *trait_,
+            args: args.clone(),
+        }
+        .with_supertraits(db, ty)
+        .contains(trait_ref),
         TyKind::TypeParam(param, _) => env.trait_refs_of(db, *param).iter().any(|have| {
             have.trait_ == trait_ref.trait_
                 && have.args.len() == trait_ref.args.len()
@@ -752,6 +761,11 @@ pub fn resolve_method(
     let trait_ = method.trait_container(db)?;
     let self_ty = args.first()?;
     if args.iter().any(mono::contains_type_param) {
+        return None;
+    }
+    // On a trait object the implementation is chosen at run time, through
+    // the object's vtable: no one function is reached.
+    if matches!(self_ty.interned(), TyKind::Dyn(..)) {
         return None;
     }
     let name = method.name(db);
@@ -860,6 +874,73 @@ pub(crate) fn bound_method(
         [(trait_ref, method)] => BoundMethod::Found(*method, trait_ref.clone()),
         _ => BoundMethod::Ambiguous(found.iter().map(|(t, _)| t.trait_).collect()),
     }
+}
+
+/// One method of a trait object's vtable: the trait's declaration, and the
+/// trait (the object's own or a supertrait) at its arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynMethod {
+    pub method: Function,
+    pub trait_ref: TraitRef,
+}
+
+/// The methods of `dyn trait_ref`, in vtable order (the trait's own, then
+/// each supertrait's, in declaration order), or why the trait cannot be
+/// made into an object.
+///
+/// The object-safety rules: every method takes `self` (an associated
+/// function has no value to be called on), mentions `Self` nowhere else in
+/// its signature (the object does not know its type: `func eq(self, other:
+/// Self)` cannot be called with another `dyn` value), and has no type
+/// parameters of its own; and no two methods of the trait and its
+/// supertraits share a name (a call names a method only by its name).
+pub fn dyn_methods(db: &dyn HirDatabase, trait_ref: &TraitRef) -> Result<Vec<DynMethod>, String> {
+    let self_ty = trait_ref.trait_.self_ty();
+    let mut methods: Vec<DynMethod> = Vec::new();
+    for tr in trait_ref.with_supertraits(db, &self_ty) {
+        let trait_name = tr.trait_.name(db);
+        for method in tr.trait_.methods(db) {
+            let name = method.name(db);
+            let data = method.data(db);
+            if !data.has_self_param() {
+                return Err(format!(
+                    "`{name}` of `{trait_name}` has no `self`, so a trait object cannot call it"
+                ));
+            }
+            if !data.generic_params().is_empty() {
+                return Err(format!(
+                    "`{name}` of `{trait_name}` has type parameters of its own"
+                ));
+            }
+            let sig = db.callable_sig(method.into());
+            let mentions_self = sig.params().iter().chain(std::iter::once(sig.ret())).any(|ty| {
+                let mut found = false;
+                crate::ty::TypeWalk::walk(ty, &mut |inner| {
+                    if let TyKind::TypeParam(p, _) = inner.interned() {
+                        found |= matches!(p.owner, GenericDefId::TraitId(_)) && p.index == 0;
+                    }
+                });
+                found
+            });
+            if mentions_self {
+                return Err(format!(
+                    "`{name}` of `{trait_name}` mentions `Self` in its parameters or result, which \
+                     a trait object does not know"
+                ));
+            }
+            if methods.iter().any(|m| m.method.name(db) == name) {
+                return Err(format!(
+                    "two of its traits declare a method `{name}`, which a call through the \
+                     object could not tell apart"
+                ));
+            }
+            methods.push(DynMethod {
+                method,
+                trait_ref: tr.clone(),
+            });
+        }
+    }
+    Ok(methods)
 }
 
 /// `A + B` for a list of traits, for messages.

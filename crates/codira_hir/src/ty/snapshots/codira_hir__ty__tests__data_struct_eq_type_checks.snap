@@ -1,6 +1,5 @@
 ---
 source: crates/codira_hir/src/ty/tests.rs
-assertion_line: 628
 expression: "infer(r#\"\n    data struct Point {\n        x: f64,\n        y: f64,\n    }\n\n    func main() {\n        let a = Point { x: 1.0, y: 2.0 };\n        let b = Point { x: 1.0, y: 2.0 };\n        a.eq(b);\n    }\n    \"#)"
 snapshot_kind: text
 ---

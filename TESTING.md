@@ -83,7 +83,8 @@ export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 CARGO_INCREMENTAL=0 \
   (8 producer/consumer pairs, each consumer keeping one packet in eight to
   the end so that collections find sparse blocks) and as the arguments of
   400 `group` tasks, each also given a freshly built object of a class
-  with `var` fields, moved to it, which the task writes -- while a host
+  with `var` fields, moved to it, which the task writes, and a channel
+  along which such objects are moved and written -- while a host
   thread collects back to back, with
   relocation off and on. The sender changes its arrays and appends to its
   strings after sending; every value is checked where it arrives, and kept

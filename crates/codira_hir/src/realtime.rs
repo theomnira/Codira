@@ -680,6 +680,13 @@ impl Collector<'_> {
                 "a `str` used as a `String` is copied to the heap",
             );
         }
+        if self.frame.infer.dyn_coercion(expr).is_some() {
+            self.source(
+                expr,
+                runtime(&[&rt::NEW]),
+                "a value used as a trait object is copied into a new object",
+            );
+        }
         match &body[expr] {
             // Nothing of their own; their operands are visited below.
             Expr::Missing
@@ -1578,7 +1585,7 @@ fn strongly_connected_components(edges: &[Vec<(CallEdge, usize)>]) -> Vec<usize>
 
 /// "line 12", or "other.code:12" when `site` is in another file than
 /// `home`.
-fn location(
+pub(crate) fn location(
     db: &dyn HirDatabase,
     home: codira_hir_input::FileId,
     site: &InFile<SyntaxNodePtr>,

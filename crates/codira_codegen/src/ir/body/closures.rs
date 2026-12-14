@@ -272,6 +272,48 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                 let result = self.gen_call(None, *item, &args);
                 (result, ret_ty.is_never())
             }
+            // A trait object's method: the value is read out of the object
+            // and the implementation called with it.
+            TargetKind::DynMethod {
+                value_ty,
+                object_ty,
+                callee,
+                ..
+            } => {
+                let dyn_impl = self
+                    .dispatch_table
+                    .fn_values()
+                    .dyn_impl(value_ty, object_ty)
+                    .expect("a trait object's thunk belongs to its objects")
+                    .clone();
+                let object_ty = dyn_impl.object_type(self.hir_types);
+                // Safety: this code is only ever reached through a cell of an
+                // object of this layout.
+                let data = unsafe { RuntimeReferenceValue::from_ptr_unchecked(value, object_ty) }
+                    .get_data_ptr(&self.builder);
+                let field = self
+                    .builder
+                    .build_struct_gep(object_ty, data, dyn_impl.value_field(), "dyn.value")
+                    .expect("a trait object holds its value");
+                let value_llvm_ty = object_ty
+                    .get_field_type_at_index(dyn_impl.value_field())
+                    .expect("a trait object holds its value");
+                let receiver = self
+                    .builder
+                    .build_load(value_llvm_ty, field, "dyn.receiver")
+                    .expect("failed to load a trait object's value");
+                let mut args: Vec<BasicMetadataValueEnum<'ink>> = vec![receiver.into()];
+                args.extend((0..param_count).map(|idx| {
+                    BasicMetadataValueEnum::from(
+                        self.fn_value
+                            .get_nth_param(idx + 1)
+                            .expect("thunk parameter"),
+                    )
+                }));
+                let callee = callee.clone();
+                let result = self.gen_call_instance(&callee, &args);
+                (result, ret_ty.is_never())
+            }
             TargetKind::Closure { expr, .. } => {
                 let body = self.body.clone();
                 let Expr::Closure {

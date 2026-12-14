@@ -1536,7 +1536,7 @@ impl HeapInner {
 
     /// Returns the exact number of payload bytes of live objects: those the
     /// last sweep kept plus everything allocated since.
-    fn allocated_bytes(&self) -> usize {
+    pub(crate) fn allocated_bytes(&self) -> usize {
         let thread_bytes: usize = self.thread_counters.iter().map(|c| c.net_bytes()).sum();
         (self.global_bytes + thread_bytes as isize).max(0) as usize
     }

@@ -47,6 +47,11 @@ pub struct Args {
     #[clap(long, conflicts_with = "jit")]
     fuel: Option<u64>,
 
+    /// Enforce `@budget(.., check: runtime)` limits while the program runs
+    /// (see `codira build --enforce-budgets`). Not available with `--jit`.
+    #[clap(long, conflicts_with = "jit")]
+    enforce_budgets: bool,
+
     /// EXPERIMENTAL: build with frame allocation (see `codira build
     /// --frame-alloc`). Not available with `--jit`.
     #[clap(long, conflicts_with = "jit")]
@@ -115,10 +120,12 @@ pub fn run(args: Args) -> anyhow::Result<ExitStatus> {
         .with_extension("codiralib");
 
     let fuel = args.fuel;
+    let enforce_budgets = args.enforce_budgets;
     let frame_alloc = args.frame_alloc;
     let cascade = args.cascade || crate::cascade_from_env();
     if !codira_compiler::compile_manifest_with(&manifest_path, config, colors, |driver| {
         driver.set_fuel_instrumentation(fuel.is_some());
+        driver.set_budget_enforcement(enforce_budgets);
         driver.set_frame_allocation(frame_alloc);
         driver.set_cascade(cascade);
     })? {

@@ -50,6 +50,7 @@ impl Default for MockDatabase {
         db.set_optimization_level(OptimizationLevel::Default);
         db.set_eidos_options(EidosOptions::default());
         db.set_fuel_instrumentation(false);
+        db.set_budget_enforcement(false);
         db.set_frame_allocation(false);
         db.set_cascade(false);
         db.set_keep_function_symbols(false);

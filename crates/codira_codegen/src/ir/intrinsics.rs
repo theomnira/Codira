@@ -124,6 +124,8 @@ fn collect_expr<'ink>(
             None if infer.is_indirect_call(expr_id) => (),
             None => panic!("expected a callable expression"),
         }
+    } else if infer.dyn_call(expr_id).is_some() {
+        // A call through a trait object's vtable calls no runtime function.
     } else if matches!(expr, Expr::MethodCall { .. } | Expr::Propagate { .. })
         || (matches!(expr, Expr::BinaryOp { .. }) && infer.operator_call(expr_id).is_some())
     {
@@ -331,6 +333,17 @@ pub fn collect_fuel<'ink>(
     intrinsics: &mut IntrinsicsMap<'ink>,
 ) {
     collect_intrinsic(context, &target, &intrinsics::fuel_exhausted, intrinsics);
+}
+
+/// Collects the runtime functions code built with `--enforce-budgets` calls.
+pub fn collect_budget<'ink>(
+    context: &'ink Context,
+    target: TargetData,
+    intrinsics: &mut IntrinsicsMap<'ink>,
+) {
+    collect_intrinsic(context, &target, &intrinsics::budget_enter, intrinsics);
+    collect_intrinsic(context, &target, &intrinsics::budget_exit, intrinsics);
+    collect_intrinsic(context, &target, &intrinsics::budget_alloc, intrinsics);
 }
 
 /// Collects all intrinsics from a function wrapper body.
