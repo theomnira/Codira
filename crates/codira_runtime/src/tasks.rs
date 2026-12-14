@@ -128,8 +128,9 @@ pub(crate) struct Job {
     /// The task's argument bytes, 16-byte aligned like any scalar needs.
     args: Box<[u128]>,
     /// When the arguments hold references: a copy of them the collector
-    /// scans, until the task has finished (see `in_flight`).
-    roots: Option<in_flight::RootedArgs>,
+    /// scans, until the task has finished (see `in_flight`). Boxed, so a
+    /// task of scalars pays one null word for it.
+    roots: Option<Box<in_flight::RootedArgs>>,
     owner: Owner,
     /// The task's position among its set's tasks, in spawn order.
     index: usize,
@@ -230,11 +231,18 @@ impl TaskSet {
 
     /// The rooted copy of a new task's arguments, when they hold
     /// references (`rooted`); called by the spawning, running mutator.
-    fn hold_args(&self, args: &[u128], size: usize, rooted: bool) -> Option<in_flight::RootedArgs> {
+    fn hold_args(
+        &self,
+        args: &[u128],
+        size: usize,
+        rooted: bool,
+    ) -> Option<Box<in_flight::RootedArgs>> {
         rooted.then(|| {
-            self.arg_roots
-                .get_or_init(in_flight::ArgRoots::new)
-                .hold(args, size)
+            Box::new(
+                self.arg_roots
+                    .get_or_init(in_flight::ArgRoots::new)
+                    .hold(args, size),
+            )
         })
     }
 
