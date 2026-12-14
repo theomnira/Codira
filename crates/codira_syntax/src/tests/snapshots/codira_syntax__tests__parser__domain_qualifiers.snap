@@ -1,0 +1,120 @@
+---
+source: crates/codira_syntax/src/tests/parser.rs
+expression: "SourceFile::parse(r#\"\n        func up(h: usize domain(host), n: usize) -> usize domain(device) { h }\n        func domain(domain: i64) -> i64 { domain }\n        \"#,).debug_dump()"
+snapshot_kind: text
+---
+SOURCE_FILE@0..139
+  FUNCTION_DEF@0..79
+    WHITESPACE@0..9 "\n        "
+    FUNC_KW@9..13 "func"
+    WHITESPACE@13..14 " "
+    NAME@14..16
+      IDENT@14..16 "up"
+    PARAM_LIST@16..49
+      L_PAREN@16..17 "("
+      PARAM@17..38
+        BIND_PAT@17..18
+          NAME@17..18
+            IDENT@17..18 "h"
+        COLON@18..19 ":"
+        WHITESPACE@19..20 " "
+        DOMAIN_TYPE@20..38
+          PATH_TYPE@20..25
+            PATH@20..25
+              PATH_SEGMENT@20..25
+                NAME_REF@20..25
+                  IDENT@20..25 "usize"
+          WHITESPACE@25..26 " "
+          DOMAIN_KW@26..32 "domain"
+          L_PAREN@32..33 "("
+          PATH_EXPR@33..37
+            PATH@33..37
+              PATH_SEGMENT@33..37
+                NAME_REF@33..37
+                  IDENT@33..37 "host"
+          R_PAREN@37..38 ")"
+      COMMA@38..39 ","
+      WHITESPACE@39..40 " "
+      PARAM@40..48
+        BIND_PAT@40..41
+          NAME@40..41
+            IDENT@40..41 "n"
+        COLON@41..42 ":"
+        WHITESPACE@42..43 " "
+        PATH_TYPE@43..48
+          PATH@43..48
+            PATH_SEGMENT@43..48
+              NAME_REF@43..48
+                IDENT@43..48 "usize"
+      R_PAREN@48..49 ")"
+    WHITESPACE@49..50 " "
+    RET_TYPE@50..73
+      THIN_ARROW@50..52 "->"
+      WHITESPACE@52..53 " "
+      DOMAIN_TYPE@53..73
+        PATH_TYPE@53..58
+          PATH@53..58
+            PATH_SEGMENT@53..58
+              NAME_REF@53..58
+                IDENT@53..58 "usize"
+        WHITESPACE@58..59 " "
+        DOMAIN_KW@59..65 "domain"
+        L_PAREN@65..66 "("
+        PATH_EXPR@66..72
+          PATH@66..72
+            PATH_SEGMENT@66..72
+              NAME_REF@66..72
+                IDENT@66..72 "device"
+        R_PAREN@72..73 ")"
+    WHITESPACE@73..74 " "
+    BLOCK_EXPR@74..79
+      L_CURLY@74..75 "{"
+      WHITESPACE@75..76 " "
+      PATH_EXPR@76..77
+        PATH@76..77
+          PATH_SEGMENT@76..77
+            NAME_REF@76..77
+              IDENT@76..77 "h"
+      WHITESPACE@77..78 " "
+      R_CURLY@78..79 "}"
+  FUNCTION_DEF@79..130
+    WHITESPACE@79..88 "\n        "
+    FUNC_KW@88..92 "func"
+    WHITESPACE@92..93 " "
+    NAME@93..99
+      IDENT@93..99 "domain"
+    PARAM_LIST@99..112
+      L_PAREN@99..100 "("
+      PARAM@100..111
+        BIND_PAT@100..106
+          NAME@100..106
+            IDENT@100..106 "domain"
+        COLON@106..107 ":"
+        WHITESPACE@107..108 " "
+        PATH_TYPE@108..111
+          PATH@108..111
+            PATH_SEGMENT@108..111
+              NAME_REF@108..111
+                IDENT@108..111 "i64"
+      R_PAREN@111..112 ")"
+    WHITESPACE@112..113 " "
+    RET_TYPE@113..119
+      THIN_ARROW@113..115 "->"
+      WHITESPACE@115..116 " "
+      PATH_TYPE@116..119
+        PATH@116..119
+          PATH_SEGMENT@116..119
+            NAME_REF@116..119
+              IDENT@116..119 "i64"
+    WHITESPACE@119..120 " "
+    BLOCK_EXPR@120..130
+      L_CURLY@120..121 "{"
+      WHITESPACE@121..122 " "
+      PATH_EXPR@122..128
+        PATH@122..128
+          PATH_SEGMENT@122..128
+            NAME_REF@122..128
+              IDENT@122..128 "domain"
+      WHITESPACE@128..129 " "
+      R_CURLY@129..130 "}"
+  WHITESPACE@130..139 "\n        "

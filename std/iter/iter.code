@@ -1,0 +1,128 @@
+// std/iter/iter.code
+// `Iterator[T]`: a value that yields `T`s, one per `next()` call, until
+// `next()` returns `nil`. It is what a lazy sequence is when it has to be
+// stored, passed or returned: the built-in pipelines
+// (`xs.iter().map(f).sum()`) are fused into one loop and cannot leave the
+// expression that builds them, while an iterator object can go anywhere and
+// a pipeline can start from it.
+//
+//     func total[I: Iterator[i64]](it: I) -> i64 { it.iter().map(f).sum() }
+//     func count[I: Iterator[T], T](it: I) -> usize { it.iter().count() }
+//     for x in it { .. }                      // for any `I: Iterator[T]`
+//
+// An iterator must be a class: `next(self)` advances it, and a value
+// struct's `next` would get a copy and never advance. Calls through a bound
+// are resolved per instantiation (no dispatch); a loop over an iterator
+// costs one direct call of its `next` per element.
+//
+// The adapters below are classes, so they can be returned: `mapped(it, f)`
+// is an `Iterator[U]` that calls `f` as each element is pulled. Each pull
+// is a call of the source's `next` and, for `Mapped` and `Filtered`, a call
+// through a function value; within one expression the built-in pipelines
+// are faster and allocate nothing.
+
+public trait Iterator[T] {
+    func next(self) -> T?;
+}
+
+// The integers `start`, `start + 1`, .., `end - 1`.
+public class Counter {
+    at: i64,
+    end: i64,
+}
+
+extend Counter {
+    public func range(start: i64, end: i64) -> Counter { Counter { at: start, end: end } }
+}
+
+extend Counter: Iterator[i64] {
+    func next(self) -> i64? {
+        if self.at >= self.end {
+            return nil
+        }
+        let value = self.at
+        self.at += 1
+        value
+    }
+}
+
+// The elements of `source`, each passed through `f`.
+public class Mapped[I, T, U] {
+    source: I,
+    f: func(T) -> U,
+}
+
+extend Mapped[I: Iterator[T], T, U]: Iterator[U] {
+    func next(self) -> U? {
+        if let x = self.source.next() {
+            return (self.f)(x)
+        }
+        nil
+    }
+}
+
+// The elements of `source` for which `keep` is true.
+public class Filtered[I, T] {
+    source: I,
+    keep: func(T) -> bool,
+}
+
+extend Filtered[I: Iterator[T], T]: Iterator[T] {
+    func next(self) -> T? {
+        while let x = self.source.next() {
+            if (self.keep)(x) {
+                return x
+            }
+        }
+        nil
+    }
+}
+
+// At most `n` elements of `source`.
+public class Taken[I, T] {
+    source: I,
+    left: usize,
+}
+
+extend Taken[I: Iterator[T], T]: Iterator[T] {
+    func next(self) -> T? {
+        if self.left == 0 {
+            return nil
+        }
+        self.left -= 1
+        self.source.next()
+    }
+}
+
+// The elements of an array, in order.
+public class Elements[T] {
+    items: [T],
+    at: usize,
+}
+
+extend Elements[T]: Iterator[T] {
+    func next(self) -> T? {
+        if self.at >= self.items.len() {
+            return nil
+        }
+        let value = self.items[self.at]
+        self.at += 1
+        value
+    }
+}
+
+public func mapped[I: Iterator[T], T, U](source: I, f: func(T) -> U) -> Mapped[I, T, U] {
+    Mapped { source: source, f: f }
+}
+
+public func filtered[I: Iterator[T], T](source: I, keep: func(T) -> bool) -> Filtered[I, T] {
+    Filtered { source: source, keep: keep }
+}
+
+public func taken[I: Iterator[T], T](source: I, n: usize) -> Taken[I, T] {
+    Taken { source: source, left: n }
+}
+
+public func elements[T](items: [T]) -> Elements[T] {
+    Elements { items: items, at: 0 }
+}

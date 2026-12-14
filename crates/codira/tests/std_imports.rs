@@ -303,10 +303,10 @@ public func main() {}
 
 #[test]
 fn errors_of_a_module_a_std_module_imports_are_reported_too() {
-    // `std/ai/algorithm/functional.code` checks clean, but imports
-    // `std/ai/tensor/raw.code`, which does not.
+    // `std/sys/assert_compare.code` checks clean, but imports
+    // `std/builtin/traits.code`, which does not.
     let program = r#"
-import std.ai.algorithm.functional.*
+import std.sys.assert_compare.*
 
 public func main() {}
 "#;
@@ -315,11 +315,11 @@ public func main() {}
     let stderr = text(&output.stderr) + &text(&output.stdout);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("the standard-library module `std.ai.tensor.raw`"),
+        stderr.contains("the standard-library module `std.builtin.traits`"),
         "{stderr}"
     );
     assert!(
-        !stderr.contains("the standard-library module `std.ai.algorithm.functional`"),
+        !stderr.contains("the standard-library module `std.sys.assert_compare`"),
         "{stderr}"
     );
 }

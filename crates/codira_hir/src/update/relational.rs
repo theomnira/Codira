@@ -551,7 +551,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 Sym::Bool(self.ctx.bool_var(&name))
             }
             Kind::Unit => Sym::Unit,
-            Kind::Other => Sym::Opaque,
+            Kind::Class | Kind::Array | Kind::Value(_) | Kind::Other => Sym::Opaque,
         }
     }
 
@@ -1282,7 +1282,7 @@ fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
             .eval_bool(b)
             .map_or_else(|| "?".to_string(), |b| b.to_string()),
         Sym::Unit => "()".to_string(),
-        Sym::Opaque => "?".to_string(),
+        Sym::Opaque | Sym::Ref(..) | Sym::Struct(_) => "?".to_string(),
     }
 }
 

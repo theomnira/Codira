@@ -986,3 +986,45 @@ fn random_pipelines_match_rust_iterators() {
          {quiet} that only compute"
     );
 }
+
+/// `Iterator[T]` (`std.iter.iter`): a value of a type parameter bounded by
+/// it is a pipeline source (`it.iter().sum()`) and a `for` source, and its
+/// adapters are classes a function can return: a lazy sequence that leaves
+/// the expression that builds it. The element type of a closure passed
+/// with the source (`filtered(Counter.range(0, n), func(x) { .. })`) comes
+/// from the source's implementation. A `@noalloc` function cannot pull
+/// through a bound, whose `next` is chosen per instantiation.
+#[test]
+fn iterator_trait_sources_and_returned_adapters() {
+    let out = run_ok(
+        r#"
+import std.iter.iter.{Iterator, Counter, Filtered, mapped, filtered, taken, elements}
+func total[I: Iterator[i64]](it: I) -> i64 { it.iter().sum() }
+func count[I: Iterator[T], T](it: I) -> i64 {
+    var n: i64 = 0
+    for x in it { n += 1 }
+    n
+}
+func evens(n: i64) -> Filtered[Counter, i64] { filtered(Counter.range(0, n), func(x) { x % 2 == 0 }) }
+public func main() {
+    println(total(Counter.range(1, 5)))
+    println(total(mapped(evens(10), func(x) { x * x })))
+    println(total(taken(Counter.range(0, 100), 4)))
+    println(count(elements(["a", "bb", "ccc"])))
+    var seen: i64 = 0
+    for w in elements(["a", "bb", "ccc"]) { seen += w.len() as i64 }
+    println(seen)
+}
+"#,
+    );
+    assert_eq!(out, "10\n120\n6\n3\n6\n");
+    let stderr = build_fails(
+        r#"
+import std.iter.iter.{Iterator, Counter}
+@noalloc
+func total[I: Iterator[i64]](it: I) -> i64 { it.iter().sum() }
+public func main() { println(total(Counter.range(1, 5))) }
+"#,
+    );
+    assert!(stderr.contains("`total` is `@noalloc`"), "{stderr}");
+}

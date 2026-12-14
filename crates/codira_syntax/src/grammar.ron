@@ -170,6 +170,14 @@ Grammar(
         "invariant",
         "decreases",
         "ghost",
+        // `modifies <expr>` after a function signature: the heap the
+        // function may write. Promoted only there, like `requires`.
+        "modifies",
+        // Quantifiers in contract clauses: `forall i in lo..hi: p` and
+        // `exists i in lo..hi: p`. Promoted only as `forall IDENT in`, so a
+        // binding named `forall` is unaffected.
+        "forall",
+        "exists",
         // Information flow (see `codira_hir`'s `verify::flow`): `secret` as a
         // type qualifier, `oblivious` before `func`.
         "secret",
@@ -202,6 +210,12 @@ Grammar(
         "table",
         "key",
         "index",
+        // Tensor shapes (see `codira_hir`'s `verify::shapes`): `T shape(N, K)`
+        // after a type. Promoted only when `(` follows.
+        "shape",
+        // Memory domains (see `codira_hir`'s `verify::domains`): `T
+        // domain(host)` after a type. Promoted only when `(` follows.
+        "domain",
         "send",
         "recv",
         "offer",
@@ -247,6 +261,7 @@ Grammar(
         "ENSURES_CLAUSE",
         "INVARIANT_CLAUSE",
         "DECREASES_CLAUSE",
+        "MODIFIES_CLAUSE",
 
         "PARAM_LIST",
         "PARAM",
@@ -291,6 +306,9 @@ Grammar(
         "REFINEMENT_TYPE",
         "SECRET_TYPE",
         "UNIT_TYPE",
+        "SHAPE_TYPE",
+        "DOMAIN_TYPE",
+        "SHAPE_REST",
 
         "SUPERVISOR_DEF",
         "SUPERVISOR_ITEM_LIST",
@@ -350,6 +368,7 @@ Grammar(
         "PROPAGATE_EXPR",
         "HOLE_EXPR",
         "CHOOSE_EXPR",
+        "QUANTIFIER_EXPR",
 
         "TRANSFER_EXPR",
         "CHANNEL_RECV_EXPR",
@@ -408,16 +427,21 @@ Grammar(
                 "AttributeOwner",
                 "GenericParamsOwner",
             ],
-            options: [ "ParamList", ["body", "BlockExpr"], "RetType", "UsesClause" ],
+            options: [ "ParamList", ["body", "BlockExpr"], "RetType", "UsesClause", "DecreasesClause" ],
             collections: [
                 ("requires_clauses", "RequiresClause"),
                 ("ensures_clauses", "EnsuresClause"),
+                ("modifies_clauses", "ModifiesClause"),
             ],
         ),
         // `requires <expr>` / `ensures <expr>` -- a function contract clause.
         // Inside `ensures`, `result` names the return value.
         "RequiresClause": (options: ["Expr"]),
         "EnsuresClause": (options: ["Expr"]),
+        // `modifies <expr>, ..` -- the heap a function may write: arrays
+        // (their elements and lengths), `o.f` (one field of one object) or
+        // class instances (every field of them).
+        "ModifiesClause": (collections: [("exprs", "Expr")]),
         // `invariant <expr>` / `decreases <expr>` -- a loop contract clause,
         // written between a `while` condition (or `loop`) and the body.
         "InvariantClause": (options: ["Expr"]),
@@ -715,6 +739,13 @@ Grammar(
             traits: ["NameOwner"],
             options: [["predicate", "Expr"]],
         ),
+        // `forall i in lo..hi: body` / `exists i in lo..hi: body` -- a
+        // bounded quantifier, valid only in contract clauses. The range and
+        // the body are the first and second `Expr` children (see
+        // `ast::QuantifierExpr::range`).
+        "QuantifierExpr": (
+            traits: ["NameOwner"],
+        ),
 
         "Expr": (
             enum: [
@@ -758,6 +789,7 @@ Grammar(
                 "OfferExpr",
                 "HoleExpr",
                 "ChooseExpr",
+                "QuantifierExpr",
             ]
         ),
 
@@ -801,6 +833,18 @@ Grammar(
         // `T unit(<dimension>)` -- a unit of measure on a numeric type.
         // Erases to `T` everywhere except the dimension checker.
         "UnitType": (options: [["base", "TypeRef"], ["dimension", "Expr"]]),
+        // `T shape(..S, M, K)` -- the shape of a tensor-like value: dimension
+        // expressions, after an optional leading `..S`. Erases to `T`
+        // everywhere except the shape checker.
+        "ShapeType": (
+            options: [["base", "TypeRef"], "ShapeRest"],
+            collections: [("dims", "Expr")],
+        ),
+        "ShapeRest": (options: ["NameRef"]),
+        // `T domain(host)` -- the memory domain a pointer or buffer is in.
+        // Erases to `T` everywhere except the domain checker (and the
+        // information-flow checker, for `domain(secret)`).
+        "DomainType": (options: [["base", "TypeRef"], ["domain", "Expr"]]),
         "TypeRef": (
             enum: [
                 "PathType",
@@ -816,6 +860,8 @@ Grammar(
                 "SecretType",
                 "DualType",
                 "UnitType",
+                "ShapeType",
+                "DomainType",
             ]
         ),
 

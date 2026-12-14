@@ -185,10 +185,53 @@ against the array as it is then. For other types (`String`, arrays,
 classes, value structs, optionals) the right operand comes first and then
 the place.
 
-Bindings exist only inside functions. A module-level `let` or `var`
-(`public let LIMIT: i64 = 10;`) is rejected ("module-level `let` is not
-supported yet"): write a function returning the value instead, as
-`std.math.constants` does (`public func LIMIT() -> i64 { 10 }`).
+#### Module-level `let`: constants
+
+```codira
+public let KB: usize = 1024
+public let MB: usize = KB * KB          // reads another constant
+let MASK: u8 = ~(1u8 << 7)
+let HALF: f64 = 1.0 / 2.0
+let DEBUG: bool = MB > 1000000 && !(HALF < 0.0)
+public let NAME: str = "limits"
+```
+
+- A module-level `let` is a **constant**: the compiler evaluates its
+  initializer, and every read of its name is that value, as if the
+  literal were written there. The type is required. It is `public`,
+  `internal` or `private` like any item and is imported by name
+  (`import limits.{KB, MB}`).
+- **The initializer** may use literals of the integer and float types,
+  `bool` and `str`; other constants (of any module, cycles are an error);
+  unary `-`, `!`, `~`; arithmetic, bitwise, shift, comparison and logical
+  operators; `as` between numeric types and from `bool`; parentheses and
+  `if`/`else`. Evaluation follows the run-time rules exactly: `+ - *` wrap,
+  `/ %` truncate, shifts are masked, a float-to-integer `as` saturates.
+  A division by zero (or the signed `MIN / -1`) is a compile-time error
+  instead of a panic at every read.
+- **Not a constant**, each an error naming the binding and the reason: an
+  initializer that calls a function (it would have to run when the program
+  starts) and one whose type needs storage at run time (`String`, arrays,
+  structs, classes, enums, optionals). There are no lazily initialised
+  globals yet: compute such a value in a function and call it.
+- **What reading one costs:** nothing; a constant has no storage. So there
+  is nothing for the collector to root or trace, nothing for tasks to race
+  on, and nothing for a hot reload to migrate: a reload recompiles the code
+  that reads a changed constant, with its new value. Reading one has no
+  effect, so `@noalloc`, `@nopanic`, `@noblock` and `@realtime` code may
+  read it; the contract verifier knows its value.
+- **Back ends:** LLVM. `codira run --jit` refuses "a module-level
+  constant" by name and the program runs on LLVM.
+
+#### Module-level `var`: refused by design
+
+A module-level `var` (or `let mut`) is an error: `spawn`ed tasks run in
+parallel on the worker pool, so a global every task could write would be a
+data race, and a global behind a lock would make every access a
+synchronisation the reader cannot see. Mutable state lives in a value the
+code that uses it is given: a class instance passed along (and handed to
+one task at a time, or through a channel), or a `group`'s results. A value
+that never changes is a module-level `let`.
 
 ### Loops and arrays
 
@@ -810,14 +853,51 @@ numbers.
   re-checks the current length per element, as `for x in xs` does (see
   "What growth cost existing loops" above for that cost).
 
+#### `Iterator[T]`: lazy sequences that can be passed and returned
+
+`std.iter.iter` declares the generic trait `Iterator[T] { func next(self)
+-> T?; }` and adapters that are classes implementing it -- `Counter`
+(`Counter.range(a, b)`), `Mapped`, `Filtered`, `Taken`, `Elements`, built by
+`mapped(it, f)`, `filtered(it, keep)`, `taken(it, n)` and
+`elements(xs)`. A value of a type parameter bounded by it is a pipeline
+source and a `for` source:
+
+```codira
+import std.iter.iter.{Iterator, Counter, Filtered, mapped, filtered}
+
+func total[I: Iterator[i64]](it: I) -> i64 { it.iter().map(func(x) { x * 10 }).sum() }
+func evens(n: i64) -> Filtered[Counter, i64] {           // returned, still lazy
+    filtered(Counter.range(0, n), func(x) { x % 2 == 0 })
+}
+println(total(mapped(evens(10), func(x) { x * x })))
+for x in evens(6) { println(x) }
+```
+
+- **Fused or not.** A pipeline starting from an iterator is fused from
+  there on, as always: one loop, its closures in place, one direct call of
+  the iterator's `next` per element (resolved per instantiation, no
+  dispatch). An adapter object such as `Mapped` calls the source's `next`
+  and its function value on every pull: what a returned lazy sequence
+  costs. Within one expression, prefer the built-in stages.
+- **Inference.** A closure's parameter type comes from the source's
+  implementation (`filtered(Counter.range(0, n), func(x) { .. })`: `x` is
+  an `i64` because `Counter: Iterator[i64]`).
+- **Effects.** A loop through a bound calls a `next` chosen per
+  instantiation, so it counts as every effect (`@noalloc` code cannot pull
+  through `I: Iterator[T]`; it can loop over a concrete iterator class,
+  whose `next` the analysis reads).
+- An iterator must be a class: a value struct's `next(self)` gets a copy.
+  `std.iter.iter` is a library, not part of the compiler: the compiler
+  accepts any bound whose trait declares `next(self) -> T?` as an iterator.
+
 #### Back ends and what is not done
 
 - `codira run --jit` (Cranelift) does not compile pipelines; it says so
   ("does not compile a lazy pipeline") and the program runs on LLVM.
-- No `Iter[T]` values: no storing, returning or passing a pipeline, no
-  functions generic over iterators, no `Iterator[T]` trait (traits are not
-  generic yet). A function that wants to hand out a sequence returns an
-  array or an iterator object.
+- No `Iter[T]` values: a fused pipeline itself is not stored, returned or
+  passed. A function that hands out a lazy sequence returns an *iterator
+  object* instead, and functions generic over iterators take one through
+  `Iterator[T]` (below).
 - Not provided: `flat_map`, `step_by`, `peekable`, `last`, `nth`,
   `sum`/`min`/`max` with a key or a comparator, `rev` after the adapters
   above, `zip` with a staged pipeline, `rev()` over the pieces of a
@@ -2205,9 +2285,15 @@ func main() -> f64 {
   is an error at the call.
 - A value of type `T` can be moved, copied, passed, returned and stored,
   and the methods of its bounds called (see "Traits and bounds" below).
-  Operators -- `a + b`, `a < b`, `-a` -- are not resolved through traits:
-  on a `T` they are a type error saying so; declare the operation as a
-  trait method and call that.
+  Comparisons go through the bounds: `a == b` and `a != b` call a bound's
+  `eq(self, other: Self) -> bool`, and `a < b`, `a > b`, `a <= b`, `a >= b`
+  its `lt(self, other: Self) -> bool` (`b.lt(a)` for `>`, `!b.lt(a)` for
+  `<=`, `!a.lt(b)` for `>=`) -- `std.cmp.cmp`'s `Eq` and `Ord`, or any
+  trait declaring them. Each is a call of the implementation for the
+  instance, as `a.eq(b)` would be: its effects through the bound are
+  unknown, as for any call through a bound. Other operators -- `a + b`,
+  `-a` -- are not resolved through traits: on a `T` they are a type error
+  saying so; declare the operation as a trait method and call that.
 - A generic type needs its arguments outside its own declaration: `b: Box`
   is an error, write `b: Box[i32]`.
 - Generics cross modules as source: a module calling another module's
@@ -2301,7 +2387,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   parameters (`struct Box[T: Shape]`: bound the `extend` instead); a trait
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
   trait used as a type (`x: Shape`: there are no trait objects or dynamic
-  dispatch); operators on a type parameter. There are no associated types
+  dispatch); operators on a type parameter other than the comparisons
+  (which go through `eq` and `lt`). There are no associated types
   or constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
   two traits that declare a method of the same name (a type's methods
@@ -2697,6 +2784,14 @@ an optional, every variant of an enum, and a `_`/name arm for integers,
 floats and strings -- and the error names a value that is not covered. A
 value no arm matches at run time (only possible for an enum after a hot
 reload removed its variant) stops the program with its location.
+
+A string literal pattern matches a `str` and a `String` alike, by bytes
+(`match line { "quit" -> .., _ -> .. }` for `line: String`), also nested
+in a tuple, inside an optional (`String?`) and in `if let "x" = s`; a
+`_`/name arm is required, as for `str`. Each literal arm is one length
+compare and a byte compare, with no allocation (`@noalloc` code may match
+on a `String`). `codira run --jit` does not compile `match` and runs the
+program on LLVM.
 
 ### Function values and closures
 
@@ -3471,9 +3566,12 @@ func sum_to(n: i64) -> i64
   is the loosest. They are operators of the language, not of contracts
   alone: `a ==> b` in code is `!a || b`.
 - Contract clauses support integer/bool parameters, locals, literals,
-  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else` and `as`. Anything that
-  mentions a struct field, array, string, float or a call is reported as
-  uncheckable (an error).
+  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else`, `as`, fields of class
+  instances and value structs (`c.n`, `p.x`, `b.pos.x`), array elements and
+  lengths (`a[i]`, `a.len()`), `old(e)` and bounded quantifiers (below).
+  Anything that mentions a string, a float, an enum, an optional, a field of
+  a generic class or a call (other than `readable`/`writable`, below) is
+  reported as uncheckable (an error).
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3509,6 +3607,116 @@ func sum_to(n: i64) -> i64
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
+
+#### The heap: fields, arrays, `old`, `modifies`
+
+```codira
+class Counter { n: i64 }
+
+func bump(c: Counter)
+    requires c.n < 1000
+    modifies c                              // the only object it writes
+    ensures c.n == old(c.n) + 1             // `old(e)`: `e` on entry
+{
+    c.n = c.n + 1
+}
+
+func zero(a: [i64])
+    modifies a                              // its elements and length
+    ensures forall k in 0..a.len(): a[k] == 0
+{
+    var i: usize = 0
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall k in 0..i: a[k] == 0
+        decreases a.len() - i
+    {
+        a[i] = 0
+        i += 1
+    }
+}
+```
+
+- **The model.** Class instances and arrays are references; each field of a
+  class, the elements of every `[T]` and the lengths of every `[T]` are one
+  SMT array indexed by object identity (the Burstall–Bornat
+  component-as-array model). A store `x.f = v` updates field `f` at `x`, and
+  a read `y.f` sees it exactly when `y` is `x`: two references of one class,
+  or two arrays of one element type, may be the same object, and a
+  counterexample shows it (`a = object#0, b = object#0`). Different fields,
+  different classes and different element types never alias. A new object
+  (`Counter { n: 0 }`, `[1, 2]`, `array_filled`, `copy`) is never any object
+  that existed before it. Value structs are copied values, field by field;
+  a value-struct field of a class is flattened into its scalar leaves.
+- **Bounds.** Every `a[i]` in a function with a contract is an obligation
+  `0 <= i < a.len()`. Proven, the check is known redundant; not proven, the
+  run-time check stays and it is not an error (a panic breaks no contract).
+  `a.unchecked_get(i)` has no check, so its bound must be proven.
+- **`old(e)`** in an `ensures` clause or a loop invariant is `e` evaluated
+  in the state the function was entered in (parameters and heap). It is an
+  error in a `requires` clause.
+- **`modifies a, c, o.f`** lists what a function may write: an array (its
+  elements and length), a class instance (every field) or one field of one.
+  Every write in the body -- assignments, `push`/`pop`/`clear`/`insert`/...,
+  and the writes of the functions it calls -- must be to a named object or
+  to one the function allocated itself (obligation *write within
+  `modifies`*). A call to a function without `modifies` is accepted there
+  only if that function writes no heap at all.
+- **Calls.** A call to a function with `modifies` keeps every fact about
+  objects it does not name. A call to one without `modifies` makes unknown
+  every field, element array and length of the *types* it may write,
+  transitively through the functions it calls (its inferred write set); a
+  call the verifier cannot follow -- through a function value, to an
+  `extern` function, or a builtin that takes a function -- makes the whole
+  heap unknown. Every call may allocate.
+- **Loops** make unknown, at their head, what their body may write: per
+  object when it is written through a local the loop does not reassign
+  (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an
+  `invariant` what must survive.
+- **Quantifiers.** `forall i in lo..hi: p` and `exists i in lo..hi: p`
+  (also `..=`) range over integers and are allowed only in contract
+  clauses. The verifier chooses their instantiation triggers itself (Z3 is
+  never left to guess): the array reads in `p` whose index is exactly the
+  bound variable, such as `a[i]`. A quantifier with no such read is an
+  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
+  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
+  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
+  to trigger. An `exists` you *assume* gives some index, never a chosen
+  one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
+  `exists i in 0..a.len(): a[i] == 9`).
+- **Recursion.** `decreases m` on a function claims it terminates: at every
+  call that can lead back to it -- itself, or another function of the same
+  cycle of the call graph -- the callee's own `decreases` measure, on the
+  call's arguments, must be smaller than `m` on entry and not negative. A
+  function of the cycle without a measure is an error at that call. A
+  recursive function without `decreases` is not checked for termination
+  (its contract is still proven, assuming it returns).
+- **Counterexamples** about the heap list the objects involved
+  (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
+  -1]`), and `codira check` writes them into the generated test as literals
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
+  test cannot be built -- a cycle of objects, a field or parameter of a
+  type the verifier does not model, an array of more than 64 elements, a
+  method -- the diagnostic says why instead.
+- **Still unknown** (never assumed, so never proven *from*): strings,
+  floats, enums and optionals, and what is inside them; fields of generic
+  classes and elements of generic arrays; elements of arrays of value
+  structs; anything a function that spawns tasks or performs effects reads
+  from the heap (other code may write it between any two steps); the
+  result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
+  `copy` and `array_filled`. Class references compared with `==` are an
+  unknown `bool`. Fabric objects are ordinary heap objects to the verifier.
+- **Regions.** `@region(verified)` (see "`@region` functions") also proves
+  that the region is whole when the function returns: the region is a
+  linear ghost permission, empty on entry, split off at every allocation the
+  escape analysis placed in the frame or the region, and at every return the
+  result holds none of those objects and no object that existed on entry
+  refers to one (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Not checked: objects only reachable through the
+  result, and objects callees allocate. It costs about 5 ms of proof per
+  function (measured on `benches/aurora/regions`' two functions and a small
+  one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
 ### Synthesis: `??` and `choose`
 
@@ -3747,7 +3955,8 @@ func scale(x: i64, k: i64) -> i64 { x * k + 1 }
 | `foreign` | `none` | `any` | `extern`, `@asm`, `perform`, calls through function values |
 | `concurrency` | `none` | `any` | `scope`, `spawn` |
 | `effects` | `none` | `any` | `perform` |
-| `secrecy` | `none` | `any` | `secret` parameters, results and `let`s, `oblivious`, `declassify` |
+| `secrecy` | `none` | `any` | `secret` parameters, results and `let`s, `oblivious`, `declassify`, `domain(secret)` |
+| `capability` | `none` | `any` | a `@capability` parameter or result, a `@gated` function |
 
 `load_*`/`store_*` intrinsics have none of these effects except `panic`: an
 access that is not proven to lie in a region the function declares (see
@@ -3756,7 +3965,7 @@ leaves `panic: false` and `foreign: none` untouched.
 
 The allowing value checks nothing; it documents intent. On an `extern`
 declaration the envelope is a trusted assertion. Keys from the design that
-cannot be checked yet (`reads`, `writes`, `persistence`, `capability`,
+cannot be checked yet (`reads`, `writes`, `persistence`,
 `memory`, `fuel`, `latency`, `energy`, `network`, `targets`) are errors, not
 silently ignored, and so are unknown keys, repeated keys, values without a
 key and a second `@envelope` on the same function.
@@ -3873,6 +4082,208 @@ so what is unknown there is unknown here. Bounds are upper bounds: `if` and
 is a literal, a zero-cost body is free however often it runs. Not done:
 run-time enforcement, counts from `const`s or from the verifier's facts
 (`requires n <= 8`), and budgets in the package envelope or in certificates.
+
+### Tensor shapes: `T shape(..)`
+
+A shape is a static claim about a value, checked in the front end: `T
+shape(N, K)` is a `T` (an `i64` tensor handle, a `[f32]`, a struct view)
+whose dimensions are `N` and `K`. It erases to `T`, so it costs nothing at
+run time, and everything it is used for is a compile-time error:
+
+```codira
+func scale(x: [f32] shape(N, K), k: f32) -> [f32] shape(N, K) { .. }
+
+func layer(x: i64 shape(B, 784), w: i64 shape(784, 10)) -> i64 shape(B, 10) {
+    ai_matmul(x, w)                 // inner dimensions 784 and 784: fine
+}
+
+func bad(x: i64 shape(2, 3), y: i64 shape(4, 5)) -> i64 {
+    ai_matmul(x, y)
+    // error: `ai_matmul` of shapes `(2, 3)` and `(4, 5)`: the inner
+    //        dimensions are `3` and `4`, which must be equal
+}
+```
+
+**Dimensions.** An integer literal, a name, or a sum or product of those:
+`shape(2 * N, K + 1)`. Dimensions are compared as canonical polynomials, so
+`shape(N + N)` equals `shape(2 * N)` and `shape(K * M)` equals `shape(M * K)`;
+`shape(N, K)` is not `shape(K, N)`. A leading `..S` stands for any number of
+leading dimensions (`shape(..S, M, K)`, a batch of matrices).
+
+**Variables.** In a signature, a name that is not a parameter is a dimension
+variable. Each call binds it from the shapes of the arguments and requires
+every other use to agree; the result's shape is the declared one with the
+variables replaced. Inside the function, its own variables are *rigid*: `N`
+is some fixed number the function knows nothing about, equal to `N` and to
+nothing else. A name that *is* a parameter (`func zeros(rows: usize, cols:
+usize) -> i64 shape(rows, cols)`) is the value of that argument, which must be
+an integer literal at the call.
+
+**Operations.** `@shape_op(name)` on a function (usually the `extern` runtime
+service or its wrapper) gives it a rule the signature cannot express:
+`matmul` (`(..A, M, K)` by `(..B, K, N)` is `(..batch, M, N)`, batch
+dimensions broadcasting), `broadcast` (elementwise on two shapes aligned
+from the right: dimensions agree when equal or when one is `1`), `same` (the
+result has the first argument's shape: `relu`), `softmax` (as `same`, and a
+literal axis must be within the rank) and `reshape` (the literal arguments
+after the first are the new dimensions, and their product must equal the
+first argument's element count). `std/ai/runtime.code` declares the runtime's
+tensor services this way (`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
+`ai_reshape2`, `ai_reshape3`; the runtime gained `codira_ai_reshape`) and gives its constructors (`ai_tensor_1d`,
+`ai_tensor_2d`) the shape they build.
+
+**What is checked.** Every function that writes a shape itself: on a
+parameter, on its result, or on a `let` (`let x: i64 shape(2, 3) = ..`).
+Calling a shaped function or an `@shape_op` one does not opt a caller in, so a
+library can add shapes without breaking programs that never mention them. A shape
+is *required* where a shaped parameter, `let` or result takes a value, and a
+value whose shape the checker cannot establish (read from a field or an
+array, returned by an unshaped function, an unrecognised expression) is an
+error there, never a pass. An `if` whose arms have different shapes, an
+assignment that changes a variable's shape, a dimension that is not provably
+equal, a rank that differs, a softmax axis out of range, a reshape that
+changes the element count, a broadcast of two dimensions that are neither
+equal nor `1`: all errors that print both shapes.
+
+**Trust.** An `@shape_op` and an `extern`'s shapes are declarations of what
+a service does, trusted as `@noalloc` is on an `extern` (the runtime's tests
+check them against `codira_ai`). `@shape_trusted` on a function with a body
+believes its signature and skips its body: for constructors, where the shape
+is true by construction (`ai_tensor_2d` builds a `[rows, cols]` tensor).
+Shapes describe *valid* handles; a negative result is an error code, not a
+tensor. A host that calls in through `Runtime::invoke` is trusted to pass
+tensors of the declared shapes, as it is for `requires`.
+
+**Not here:** shapes inferred from literals (`[[1, 2], [3, 4]]` has none),
+dimensions that are not polynomials (`N / 2`, `max(N, M)`), conditions
+(`requires N > 0`), and a run-time check at the boundary.
+
+**Design notes.** The qualifier follows `unit(..)`: it parses as part of the
+type, lowers to the base type, and is read back from the syntax tree by a
+front-end pass (`crates/codira_hir/src/verify/shapes.rs`), so no other
+phase knows shapes exist. There are no generics yet, so dimension variables
+are part of the signature language rather than type parameters; they unify
+per call. An unknown shape in a required position is an error, not
+"unconstrained" as in `unit(..)`, because a pass that accepts what it cannot
+follow is not a check. The rules of `@shape_op` are cross-checked against
+the runtime's behaviour by `the_runtime_agrees_with_the_static_shape_rules`
+in `native_ai/tests.rs`.
+
+### Memory domains: `T domain(..)`
+
+A pointer or buffer can be tagged with the memory it lives in: `host`,
+`device`, `region` or `secret`. Like `unit(..)` and `shape(..)` the tag erases
+to its base type and is checked in the front end
+(`crates/codira_hir/src/verify/domains.rs`); only code that mentions a domain
+is checked.
+
+```codira
+extern func device_alloc(n: usize) -> usize domain(device);
+extern func copy_to_device(dst: usize domain(device), src: usize domain(host), n: usize);
+
+func upload(h: usize domain(host), n: usize) -> usize domain(device) {
+    let d = device_alloc(n);
+    copy_to_device(d, h, n);          // each argument is in the domain asked for
+    d
+}
+func wrong(d: usize domain(device)) -> usize domain(host) { d }
+// error: the result must be in the `host` domain, but this value is in the
+//        `device` domain
+```
+
+**Moving between domains** takes a function whose signature names both
+(`copy_to_device`): it is the explicit operation, trusted for what it does, like an
+`extern`'s `@noalloc`. Nothing else turns a `host` pointer into a `device`
+one: not a `let`, not an argument (a parameter with no domain takes only
+untagged values, so a device pointer cannot be handed to code that would
+dereference it on the host), not an integer literal. `p + n` and `p - n` keep
+`p`'s domain; `p - q` in one domain is an untagged offset; comparing two
+domains, adding two pointers and any other arithmetic on a pointer are
+errors. A tagged value is not stored in a field, an array, a tuple, a
+channel or a spawned task, where its domain would be lost.
+
+**Where a domain comes from.** A parameter (the caller proves it), the result of an
+`extern` (its declaration is the statement), or the result of a function
+marked `@domain_trusted`, whose body is not checked: the few wrappers that
+make the first pointer of a domain from an address the program owns.
+
+**`region`.** A `region` pointer points into a `@region` function's arena and
+means nothing after it returns, so a function that makes one from nothing
+must itself be `@region`, and a `@region` function cannot return one. A function that is
+given a region pointer may pass it on or return it to its caller (still
+inside the region); since it cannot be stored, it cannot leave any other way.
+
+**`secret`.** A `domain(secret)` value is `secret` to the information-flow
+checker: it cannot reach a public sink, only `declassify` releases it, and a
+function that handles one has the `secrecy` effect that `@envelope(secrecy:
+none)` forbids. A function that takes a secret-domain value *and* a value of
+another domain, or returns one, moves data across the boundary, and must say
+so with `@declassifies` (trusted, like `@noalloc` on an `extern`).
+
+**Not checked:** untagged code, closure captures, and the addresses
+themselves: a host calling in through the runtime is trusted to pass
+pointers of the declared domains. No reference to a class field or array
+element is ever created by a domain check, so the alias-class (TBAA) rules
+of `array_tbaa.rs` are untouched.
+
+### Capability types: `@capability`, `@gated`
+
+A capability is a value that proves its holder may perform an effect: use the
+file system, the network, the clock, call C. The compiler checks that a
+function performs a gated effect only if it was *passed* the capability:
+
+```codira
+@capability
+public struct Clock { token: i64 }
+
+@gated(Clock)
+extern func codira_time_monotonic_ns() -> u64;
+
+func elapsed_ns(clock: Clock, start: u64) -> u64 {
+    codira_time_monotonic_ns() - start      // `clock` is a parameter: fine
+}
+func sneaky() -> u64 { codira_time_monotonic_ns() }
+// error: `sneaky` calls `codira_time_monotonic_ns`, which is `@gated(Clock)`,
+//        but holds no `Clock`: take one as a parameter and pass it down
+```
+
+- `@capability` on a `struct` or `class` makes it a capability type.
+- `@gated(C)` on a function, usually an `extern` service, says that calling it
+  needs a `C`. The caller must have a parameter of type `C`. Because a callee
+  that is itself gated takes the same step, the capability travels down the
+  call chain explicitly: a function with no `C` parameter cannot perform the
+  effect, directly or through anything it calls.
+- **Unforgeable.** A record literal, a tuple-constructor call or a unit value of
+  a capability type is an error ("makes a `Clock` out of nothing"). The one
+  exception is a `@mints` function: declared in the same module as the
+  capability, taking a parameter of that capability type, returning one. That
+  is attenuation, a smaller or different capability derived from one already
+  held (`@mints func subdir(fs: Fs, name: str) -> Fs`). A first capability has
+  nothing to derive from, so it comes from outside the program: the host
+  passes it to an entry point, or an `extern` returns it.
+- **Envelopes.** A function that takes or returns a capability, or is
+  `@gated`, has the `capability` effect, as does everything that calls one.
+  `@envelope(capability: none)`, or `capability = "none"` in the package's
+  `[envelope]`, rules it out, so "no file system, no network, no clock" is a
+  checked statement about a package. `codira envelope` reports the key, and
+  proof certificates record it.
+
+**Limits.** The check is by *type*: two capabilities of one type are
+interchangeable, so a program that must tell `/tmp` from `/` gives them
+different types, or one type and attenuating `@mints` functions. A `@gated`
+declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
+`extern` with no gate is an effect this system does not see (the envelope's
+`foreign: none` does). A capability captured by a closure is passed by
+capturing it. Nothing is enforced at run time, and a host calling in through the
+runtime is trusted to pass only the capabilities the program should have.
+Neither the standard library's services nor the runtime's are gated yet:
+gating them would change every caller's signature.
+
+**Design notes.** A capability is an ordinary nominal type, so passing, storing
+and attenuating it use no new machinery; only construction and gated calls are
+checked (`crates/codira_hir/src/capability.rs`). The effect is the effect
+analysis's ninth, so transitivity, witnesses and the envelope report come for
+free; `EffectSet` widened from a byte to 16 bits for it.
 
 ### Typed tables: `table`
 
@@ -4378,6 +4789,9 @@ public func summarize(n: i64) -> i64 {
     last.item.value + ys[0]
 }                                            // the region is freed here, all at once
 ```
+
+`@region(verified)` is the same, with a proof that no object of the
+region escapes (see "Contracts and verification", *Regions*).
 
 `@region` on a function gives it an arena: the objects its own body
 allocates that do not escape but cannot be in its frame -- kept past their
@@ -4907,15 +5321,43 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
-  - The C API does not expose the policy yet.
+  - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
+    after `codira_runtime_create`; the runtime keeps the bytes of every
+    library it loads), `codira_runtime_update_decisions`,
+    `codira_runtime_last_update_refusal` (free with `codira_string_destroy`).
+    C++: `RuntimeOptions::require_update_certificate`,
+    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`. From Bun:
+    `Runtime.requireUpdateCertificate`, `updateDecisions`, `lastUpdateRefusal`
+    in `bindings/bun/spike/capi.ts` (test: `bindings/bun/test/update_gate.test.ts`).
+    The C library checks certificates only when built with
+    `cargo build -p codira_runtime_capi --features update-certificates` (links
+    Z3); otherwise it refuses every update while a certificate is required.
 - **Trusted base:**
   - Z3, the verification-condition generator, the relational verifier, the
     fingerprints, the fact extractor and the recorded layouts.
   - The SHA-256 binding of queries and machine code to the libraries.
   - The certificate does not show the intent is the right intent, nor that
     machine code matches source. It is not signed.
+- **Rollback:** `RuntimeBuilder::update_rollback(true)` keeps every swap
+  reversible until the host commits it. That covers any hot reload, gated or
+  not, and the host chooses the watch window.
+  - Until then the runtime keeps the replaced libraries (their code stays
+    mapped), the old dispatch and type tables, and the old payload and type of
+    every object the migration changed. Those objects, and everything their old
+    payloads refer to, stay rooted.
+  - `Runtime::rollback_update()` collects, then, with the world stopped and no
+    Codira frame live, puts back the old code and every migrated object as it
+    was at the swap.
+  - Objects of unchanged types keep what the new code did to them; ones
+    created since are given the old version's type.
+  - The rollback is refused, with nothing changed, while an object of a
+    changed type's *new* layout is reachable outside the log, since the old
+    code could not read it. That includes one reachable only through a
+    migrated object's new payload (conservative).
+  - `Runtime::commit_update()`, or the next swap, releases everything.
+  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
 - **Not built:** heap-aware relational proofs, effect-trace comparison,
-  snapshot/rollback/watch window, quiescence by affected frame,
+  automatic rollback on a fault, quiescence by affected frame,
   user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
@@ -5825,7 +6267,10 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   (`StringRef`), through collections, heap snapshots and hot reload
   (Cranelift `--jit` compiles part of this; see "Strings")
 - optionals (`T?`, `nil`, `if let`, `while let`, postfix `!`, `== nil`) and
-  `match` over literals, tuples, strings and optionals, checked exhaustive
+  `match` over literals, tuples, strings (`str` and `String`) and
+  optionals, checked exhaustive
+- module-level `let` constants of integer, float, `bool` and `str` types,
+  folded at compile time (see "Module-level `let`")
 - `enum` with payloads: construction, `match`/`if let`/`while let` with
   nested variant patterns (checked exhaustive), `==`, methods via `extend`,
   enums in fields, arrays, parameters and results, across modules and hot
@@ -5847,7 +6292,8 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   classes, enums, generic structs and primitive types, bounds
   (`[T: A + B]`, `where`, `extend Box[T: A]`), trait-method calls resolved
   per instantiation (see "Traits and bounds" for the limits: no
-  associated types, trait objects or operators on a `T`); generic traits
+  associated types, trait objects or arithmetic operators on a `T`;
+  comparisons on a `T` go through its bounds' `eq` and `lt`); generic traits
   (`trait Conv[T]`), implemented by one type at several arguments, with
   bounds at arguments (`T: Conv[i64]`) and generic supertraits (see
   "Generic traits")
@@ -6146,9 +6592,9 @@ types").
 
 Parsed but **not yet lowered** -- the compiler stops with "... is not
 supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: trait objects (dynamic dispatch),
-`match` on a `String`, module-level `let` and `var` (rejected with "module-level `let`
-is not supported yet"), in-place parameters (`inout`/`mut`/`out` and
+all yet: trait objects (dynamic dispatch), lazily initialised module-level values (a
+module-level `let` must be a constant; a module-level `var` is refused by
+design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the
 standard library's
 prelude in programs, and the standard-library modules that are not

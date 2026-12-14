@@ -273,7 +273,7 @@ fn certified_envelopes_are_rederived_and_a_tampered_one_is_rejected() {
         .find(|f| f.symbol == "step")
         .unwrap();
     let envelope = step.envelope.as_ref().unwrap();
-    assert_eq!(envelope.len(), 8, "{envelope:?}");
+    assert_eq!(envelope.len(), 9, "{envelope:?}");
     assert_eq!(envelope["allocation"], "none");
     assert_eq!(envelope["termination"], "bounded");
 

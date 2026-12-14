@@ -15,7 +15,10 @@
 //! nothing recurses into callees, so the work is linear in the size of the
 //! function plus one Z3 query per obligation.
 
-use std::sync::Arc;
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use codira_hir_input::FileId;
 use codira_smt::{BoolExpr, BvExpr, CheckOutcome, Context, Sort, Term, UnknownReason};
@@ -28,8 +31,14 @@ use super::{
     Counterexample, Obligation, ObligationKind, ParamInfo, ScalarTy, UnknownCause, Value, Verdict,
     VerificationReport,
 };
+mod heap_eval;
+mod heap_ops;
+pub(crate) mod region;
+mod termination;
+
+use super::heap::{self, HeapModel, HeapState, Loc, WriteSet, REF_WIDTH};
 use crate::{
-    code_model::{Function, HasSource},
+    code_model::{Function, HasSource, Struct, StructMemoryKind},
     expr::{ArithOp, BinaryOp, BodySourceMap, CmpOp, LogicOp, Ordering, SelectArm, Statement},
     ids::DefWithBodyId,
     in_file::InFile,
@@ -39,6 +48,11 @@ use crate::{
     ResolveBitness, Ty, TyKind, UnaryOp,
 };
 
+/// The deterministic budget (Z3 `rlimit`) of the query of a checked index
+/// (`a[i]`): a fraction of `codira_smt::DEFAULT_RLIMIT`, since an unproven one
+/// is not an error. Bounds that hold take a few thousand units.
+const CHECKED_INDEX_RLIMIT: u32 = 30_000;
+
 /// A symbolic value.
 #[derive(Clone, Copy)]
 pub(crate) enum Sym<'ctx> {
@@ -47,6 +61,12 @@ pub(crate) enum Sym<'ctx> {
     Int(BvExpr<'ctx>, IntTy),
     Bool(BoolExpr<'ctx>),
     Unit,
+    /// A reference to a class instance or an array: its identity (see
+    /// `heap`), and the reference's type, interned in the executor.
+    Ref(BvExpr<'ctx>, u32),
+    /// A value struct: an index into the executor's struct values, which
+    /// hold one value per field.
+    Struct(u32),
     /// A value the verifier does not model.
     Opaque,
 }
@@ -69,6 +89,12 @@ pub(crate) enum Kind {
     Int(IntTy),
     Bool,
     Unit,
+    /// A class instance: a reference into the heap.
+    Class,
+    /// An array: a reference into the heap.
+    Array,
+    /// A non-generic value struct: one value per field.
+    Value(Struct),
     Other,
 }
 
@@ -78,7 +104,18 @@ pub(crate) fn kind_of(db: &dyn HirDatabase, ty: &Ty) -> Kind {
         TyKind::Bool => Kind::Bool,
         TyKind::Tuple(0, _) => Kind::Unit,
         TyKind::TypeAlias(alias) => kind_of(db, &alias.target_type(db)),
+        TyKind::Struct(s, _) if s.data(db).memory_kind == StructMemoryKind::Gc => Kind::Class,
+        TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(db) => Kind::Value(*s),
+        TyKind::Array(_) => Kind::Array,
         _ => Kind::Other,
+    }
+}
+
+/// The type behind aliases.
+fn unalias(db: &dyn HirDatabase, ty: &Ty) -> Ty {
+    match ty.interned() {
+        TyKind::TypeAlias(alias) => unalias(db, &alias.target_type(db)),
+        _ => ty.clone(),
     }
 }
 
@@ -89,7 +126,7 @@ pub(crate) fn scalar_of(db: &dyn HirDatabase, ty: &Ty) -> Option<ScalarTy> {
             width: int_width(int),
         }),
         Kind::Bool => Some(ScalarTy::Bool),
-        Kind::Unit | Kind::Other => None,
+        Kind::Unit | Kind::Class | Kind::Array | Kind::Value(_) | Kind::Other => None,
     }
 }
 
@@ -257,6 +294,48 @@ struct State<'ctx> {
     /// Under which condition this point is reached.
     pc: BoolExpr<'ctx>,
     vars: FxHashMap<PatId, Sym<'ctx>>,
+    /// The heap (see `heap`).
+    heap: HeapState<'ctx>,
+}
+
+/// What a contract clause is evaluated over: the bindings it can name, the
+/// heap its field and element reads see (`None`: the heap is not
+/// modelled, as for `api-diff`), and the state `old(e)` reads.
+#[derive(Clone, Copy)]
+struct Env<'e, 'ctx> {
+    vars: &'e FxHashMap<PatId, Sym<'ctx>>,
+    heap: Option<&'e HeapState<'ctx>>,
+    old: Option<(&'e FxHashMap<PatId, Sym<'ctx>>, &'e HeapState<'ctx>)>,
+}
+
+impl<'e, 'ctx> Env<'e, 'ctx> {
+    fn plain(vars: &'e FxHashMap<PatId, Sym<'ctx>>) -> Env<'e, 'ctx> {
+        Env {
+            vars,
+            heap: None,
+            old: None,
+        }
+    }
+}
+
+/// One quantifier whose body is being encoded: its bound constants and the
+/// heap reads seen in its body that can trigger it.
+struct QuantFrame<'ctx> {
+    bound: Vec<BvExpr<'ctx>>,
+    /// Per bound constant, the reads whose index is exactly it.
+    candidates: Vec<Vec<codira_smt::Term<'ctx>>>,
+}
+
+/// The `modifies` clauses of the function being verified, evaluated on
+/// entry: what it may write besides objects it allocates itself.
+#[derive(Clone)]
+enum FrameItem<'ctx> {
+    /// An array's elements and length.
+    Array(BvExpr<'ctx>, Ty),
+    /// One top-level field of one object.
+    Field(BvExpr<'ctx>, Struct, u32),
+    /// Every field of one object.
+    Object(BvExpr<'ctx>, Struct),
 }
 
 /// The ways out of one enclosing loop, collected while its body is
@@ -297,7 +376,7 @@ struct Exec<'a, 'ctx> {
     /// One entry per enclosing loop (`while`, `loop` and `for`), innermost
     /// last: where its `break`s and `continue`s go.
     loops: Vec<LoopFrame<'ctx>>,
-    fresh: u32,
+    fresh: Cell<u32>,
     /// Whether this function's own `requires` clauses are enforced at run
     /// time (`@runtime_checked`), so one the verifier cannot encode is not
     /// an error.
@@ -312,6 +391,37 @@ struct Exec<'a, 'ctx> {
     /// Concrete parameter values, for the synthesiser's "does the candidate
     /// work on this counterexample" step. `None` means symbolic inputs.
     fixed_inputs: Option<Vec<Option<Value>>>,
+    /// Whether field and element reads see the heap. Off where other code
+    /// may write the heap between any two steps (a body that spawns tasks or
+    /// performs effects): every read is then a fresh value.
+    heap_on: bool,
+    /// Whether the function can reach the heap at all: some value in it is
+    /// a reference. When not, calls and loops need no heap havoc, which keeps
+    /// integer-only functions exactly as cheap as before.
+    heap_relevant: bool,
+    heap: HeapModel<'ctx>,
+    /// The heap on entry, which `old(e)` reads.
+    entry_heap: HeapState<'ctx>,
+    /// Interned reference types (`Sym::Ref`).
+    tys: RefCell<Vec<Ty>>,
+    /// Value-struct values (`Sym::Struct`): the struct type and one value
+    /// per field, in field order.
+    structs: RefCell<Vec<(Struct, Vec<Sym<'ctx>>)>>,
+    /// Facts true in every state, conjoined to every premise: heap
+    /// well-formedness instances and the names of array terms quantifier
+    /// triggers mention.
+    defs: RefCell<Vec<BoolExpr<'ctx>>>,
+    /// Array terms named for triggers, with their names.
+    named_arrays: RefCell<Vec<(codira_smt::ArrExpr<'ctx>, codira_smt::ArrExpr<'ctx>)>>,
+    quants: RefCell<Vec<QuantFrame<'ctx>>>,
+    write_sets: RefCell<FxHashMap<Function, std::rc::Rc<WriteSet>>>,
+    /// This function's `modifies` frame; `None` without `modifies` clauses.
+    frame_items: Option<Vec<FrameItem<'ctx>>>,
+    /// Which functions reach which, for recursion.
+    reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
+    /// For a `@region(verified)` function, the escape analysis whose frame
+    /// and region placements are the region's permission (`exec/region.rs`).
+    region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -377,30 +487,22 @@ pub(crate) fn verify_recording(
     if func.is_extern(db) || matches!(frame.body[frame.body.body_expr()], Expr::Missing) {
         return empty();
     }
-    let check_own = is_participating(db, func);
+    let check_own = is_participating(db, func)
+        || (crate::escape::is_region_function(db, func) && region::is_verified_region(db, func));
     if !check_own && !calls_contracted_function(db, &frame) && !uses_memory_intrinsics(db, &frame) {
         return empty();
     }
 
     let ctx = Context::new();
-    let mut exec = Exec {
+    let mut exec = Exec::new(
         db,
-        ctx: &ctx,
-        ret_refinement: refinement::return_refinement(db, func),
+        &ctx,
         frame,
+        refinement::return_refinement(db, func),
         check_own,
-        entry_vars: FxHashMap::default(),
-        inputs: Vec::new(),
-        pending: Vec::new(),
-        loops: Vec::new(),
-        fresh: 0,
-        own_requires_checked: super::is_runtime_checked(db, func),
-        returns: Vec::new(),
-        hole_values: FxHashMap::default(),
-        fixed_inputs: None,
-        infer: None,
-        regions: Vec::new(),
-    };
+        super::is_runtime_checked(db, func),
+        None,
+    );
     let mut state = exec.entry_state();
     let body_expr = exec.frame.body.body_expr();
     if let Some(value) = exec.eval(&mut state, body_expr) {
@@ -436,24 +538,15 @@ pub(crate) fn synthesis_obligations<'ctx>(
     String,
 > {
     let frame = Frame::new(db, func);
-    let mut exec = Exec {
+    let mut exec = Exec::new(
         db,
         ctx,
-        ret_refinement: refinement::return_refinement(db, func),
         frame,
-        check_own: true,
-        entry_vars: FxHashMap::default(),
-        inputs: Vec::new(),
-        pending: Vec::new(),
-        loops: Vec::new(),
-        fresh: 0,
-        own_requires_checked: false,
-        returns: Vec::new(),
-        hole_values: FxHashMap::default(),
+        refinement::return_refinement(db, func),
+        true,
+        false,
         fixed_inputs,
-        infer: None,
-        regions: Vec::new(),
-    };
+    );
     let mut state = exec.entry_state();
     exec.hole_values = holes(&exec.inputs);
     let body_expr = exec.frame.body.body_expr();
@@ -498,7 +591,7 @@ pub(crate) fn interface_value<'ctx>(
         Kind::Int(int) => Sym::Int(ctx.bv_var(name, int_width(int)), int),
         Kind::Bool => Sym::Bool(ctx.bool_var(name)),
         Kind::Unit => Sym::Unit,
-        Kind::Other => Sym::Opaque,
+        Kind::Class | Kind::Array | Kind::Value(_) | Kind::Other => Sym::Opaque,
     }
 }
 
@@ -510,28 +603,11 @@ pub(crate) fn contract_terms<'ctx>(
 ) -> ContractTerms<'ctx> {
     let frame = Frame::new(db, func);
     let body = Arc::clone(&frame.body);
-    let exec = Exec {
-        db,
-        ctx,
-        ret_refinement: None,
-        frame,
-        check_own: false,
-        entry_vars: FxHashMap::default(),
-        inputs: Vec::new(),
-        pending: Vec::new(),
-        loops: Vec::new(),
-        fresh: 0,
-        own_requires_checked: false,
-        returns: Vec::new(),
-        hole_values: FxHashMap::default(),
-        fixed_inputs: None,
-        infer: None,
-        regions: Vec::new(),
-    };
+    let exec = Exec::new(db, ctx, frame, None, false, false, None);
     let interface = |ty: &Ty, name: &str| interface_value(db, ctx, ty, name);
     let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId| match exec.pure(
         &exec.frame,
-        vars,
+        Env::plain(vars),
         clause,
     ) {
         Ok(Sym::Bool(b)) => Ok(b),
@@ -604,24 +680,15 @@ pub(crate) fn return_paths<'ctx>(
     }
     let has_body =
         !func.is_extern(db) && !matches!(frame.body[frame.body.body_expr()], Expr::Missing);
-    let mut exec = Exec {
+    let mut exec = Exec::new(
         db,
         ctx,
-        ret_refinement: refinement::return_refinement(db, func),
         frame,
-        check_own: false,
-        entry_vars: FxHashMap::default(),
-        inputs: Vec::new(),
-        pending: Vec::new(),
-        loops: Vec::new(),
-        fresh: 0,
-        own_requires_checked: false,
-        returns: Vec::new(),
-        hole_values: FxHashMap::default(),
-        fixed_inputs: None,
-        infer: None,
-        regions: Vec::new(),
-    };
+        refinement::return_refinement(db, func),
+        false,
+        false,
+        None,
+    );
     let mut state = exec.entry_state();
     if has_body {
         let body_expr = exec.frame.body.body_expr();
@@ -639,7 +706,7 @@ pub(crate) fn return_paths<'ctx>(
             vars.insert(result_pat, result);
         }
         for &clause in &body.contracts().ensures {
-            if let Ok(Sym::Bool(b)) = exec.pure(&exec.frame, &vars, clause) {
+            if let Ok(Sym::Bool(b)) = exec.pure(&exec.frame, Env::plain(&vars), clause) {
                 state.pc = state.pc.and(b);
             }
         }
@@ -726,42 +793,147 @@ pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -
     }
 }
 
-/// Merges two states reached on disjoint paths; `sel` holds on `a`'s.
-fn merge_states<'ctx>(a: State<'ctx>, b: State<'ctx>, sel: BoolExpr<'ctx>) -> State<'ctx> {
-    let mut vars = a.vars;
-    for (pat, vb) in b.vars {
-        let merged = match vars.get(&pat) {
-            Some(&va) => merge_sym(sel, va, vb),
-            None => vb,
-        };
-        vars.insert(pat, merged);
-    }
-    State {
-        pc: a.pc.or(b.pc),
-        vars,
+/// Whether any value in `frame`'s function is, or holds, a reference: a
+/// class instance or an array. If none is, no code in it can read or write
+/// the heap, and `old(e)` can only mention parameters.
+fn heap_relevant(db: &dyn HirDatabase, frame: &Frame) -> bool {
+    use crate::ty::TypeWalk;
+    let holds_ref = |ty: &Ty| {
+        let mut found = false;
+        ty.walk(&mut |t| {
+            found |= match t.interned() {
+                TyKind::Array(_) => true,
+                TyKind::Struct(s, _) => s.data(db).memory_kind == StructMemoryKind::Gc,
+                _ => false,
+            };
+        });
+        found
+    };
+    frame
+        .body
+        .exprs()
+        .any(|(id, _)| holds_ref(&frame.infer[id]))
+        || frame.body.pats().any(|(id, _)| holds_ref(&frame.infer[id]))
+}
+
+impl<'a, 'ctx> Exec<'a, 'ctx> {
+    fn new(
+        db: &'a dyn HirDatabase,
+        ctx: &'ctx Context,
+        frame: Frame,
+        ret_refinement: Option<Refinement>,
+        check_own: bool,
+        own_requires_checked: bool,
+        fixed_inputs: Option<Vec<Option<Value>>>,
+    ) -> Exec<'a, 'ctx> {
+        let heap_on = !frame.body.exprs().any(|(_, e)| {
+            matches!(
+                e,
+                Expr::Spawn { .. }
+                    | Expr::Perform { .. }
+                    | Expr::Handle { .. }
+                    | Expr::Resume { .. }
+            )
+        });
+        let region_escapes = (crate::escape::is_region_function(db, frame.func)
+            && region::is_verified_region(db, frame.func))
+        .then(|| db.escape_analysis(frame.func));
+        let heap_relevant = heap_relevant(db, &frame) || region_escapes.is_some();
+        Exec {
+            db,
+            ctx,
+            frame,
+            check_own,
+            entry_vars: FxHashMap::default(),
+            inputs: Vec::new(),
+            ret_refinement,
+            pending: Vec::new(),
+            loops: Vec::new(),
+            fresh: Cell::new(0),
+            own_requires_checked,
+            returns: Vec::new(),
+            hole_values: FxHashMap::default(),
+            fixed_inputs,
+            heap_on,
+            heap_relevant,
+            heap: HeapModel::new(ctx),
+            entry_heap: HeapState::entry(),
+            tys: RefCell::default(),
+            structs: RefCell::default(),
+            defs: RefCell::default(),
+            named_arrays: RefCell::default(),
+            quants: RefCell::default(),
+            write_sets: RefCell::default(),
+            frame_items: None,
+            reach_memo: RefCell::default(),
+            infer: None,
+            regions: Vec::new(),
+            region_escapes,
+        }
     }
 }
 
 impl<'ctx> Exec<'_, 'ctx> {
-    fn fresh_name(&mut self, hint: &str) -> String {
-        self.fresh += 1;
-        format!("{hint}!{}", self.fresh)
+    /// Merges two values under a selector: `sel ? a : b`.
+    fn merge_sym(&self, sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
+        match (a, b) {
+            (Sym::Int(x, ty), Sym::Int(y, _)) if x.is_identical(y) => Sym::Int(x, ty),
+            (Sym::Int(x, ty), Sym::Int(y, _)) if x.width() == y.width() => {
+                Sym::Int(sel.ite_bv(x, y), ty)
+            }
+            (Sym::Bool(x), Sym::Bool(y)) if x.is_identical(y) => Sym::Bool(x),
+            (Sym::Bool(x), Sym::Bool(y)) => Sym::Bool(sel.ite_bool(x, y)),
+            (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty && x.is_identical(y) => Sym::Ref(x, tx),
+            (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty => Sym::Ref(sel.ite_bv(x, y), tx),
+            (Sym::Struct(x), Sym::Struct(y)) if x == y => Sym::Struct(x),
+            (Sym::Struct(x), Sym::Struct(y)) => {
+                let (sx, fx) = self.struct_value(x);
+                let (sy, fy) = self.struct_value(y);
+                if sx != sy || fx.len() != fy.len() {
+                    return Sym::Opaque;
+                }
+                let fields = fx
+                    .into_iter()
+                    .zip(fy)
+                    .map(|(a, b)| self.merge_sym(sel, a, b))
+                    .collect();
+                self.new_struct(sx, fields)
+            }
+            (Sym::Unit, Sym::Unit) => Sym::Unit,
+            _ => Sym::Opaque,
+        }
     }
 
-    /// A fresh, unconstrained value of type `ty`.
-    fn fresh_for_ty(&mut self, ty: &Ty, hint: &str) -> Sym<'ctx> {
-        match kind_of(self.db, ty) {
-            Kind::Int(int) => {
-                let name = self.fresh_name(hint);
-                Sym::Int(self.ctx.bv_var(&name, int_width(int)), int)
-            }
-            Kind::Bool => {
-                let name = self.fresh_name(hint);
-                Sym::Bool(self.ctx.bool_var(&name))
-            }
-            Kind::Unit => Sym::Unit,
-            Kind::Other => Sym::Opaque,
+    /// Merges two states reached on disjoint paths; `sel` holds on `a`'s.
+    fn merge_states(&self, a: State<'ctx>, b: State<'ctx>, sel: BoolExpr<'ctx>) -> State<'ctx> {
+        let mut vars = a.vars;
+        for (pat, vb) in b.vars {
+            let merged = match vars.get(&pat) {
+                Some(&va) => self.merge_sym(sel, va, vb),
+                None => vb,
+            };
+            vars.insert(pat, merged);
         }
+        let describe = |loc: &Loc| (self.loc_name(loc), self.loc_sort(loc));
+        let heap = self.heap.merge(sel, a.heap, b.heap, &describe);
+        State {
+            pc: a.pc.or(b.pc),
+            vars,
+            heap,
+        }
+    }
+}
+
+impl<'ctx> Exec<'_, 'ctx> {
+    fn fresh_name(&self, hint: &str) -> String {
+        let n = self.fresh.get() + 1;
+        self.fresh.set(n);
+        format!("{hint}!{n}")
+    }
+
+    /// A fresh, unconstrained value of type `ty` (see `fresh_value`).
+    fn fresh_for_ty(&self, ty: &Ty, hint: &str) -> Sym<'ctx> {
+        self.fresh_value(ty, hint)
     }
 
     /// A fresh value of the same sort as `old`.
@@ -774,6 +946,14 @@ impl<'ctx> Exec<'_, 'ctx> {
             Sym::Bool(_) => {
                 let name = self.fresh_name(hint);
                 Sym::Bool(self.ctx.bool_var(&name))
+            }
+            Sym::Ref(_, ty) => {
+                let name = self.fresh_name(hint);
+                Sym::Ref(self.ctx.bv_var(&name, REF_WIDTH), ty)
+            }
+            Sym::Struct(idx) => {
+                let (s, _) = self.struct_value(idx);
+                self.fresh_value(&s.ty(self.db), hint)
             }
             other => other,
         }
@@ -797,8 +977,12 @@ impl<'ctx> Exec<'_, 'ctx> {
         let body = Arc::clone(&self.frame.body);
         let mut vars = FxHashMap::default();
         let mut pc = self.ctx.bool_true();
+        // Every reference the function receives is to an allocated object.
+        let mut refs = Vec::new();
         if let Some((self_pat, _)) = body.self_param() {
-            vars.insert(*self_pat, Sym::Opaque);
+            let value = self.fresh_value(&self.frame.infer[*self_pat].clone(), "self");
+            self.refs_in(value, &mut refs);
+            vars.insert(*self_pat, value);
         }
         let refinements = refinement::param_refinements(self.db, self.frame.func);
         for (idx, (pat, _)) in body.params().iter().enumerate() {
@@ -817,8 +1001,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                 } else {
                     self.ctx.bool_false()
                 }),
-                _ => self.fresh_for_ty(&ty, &name),
+                _ => self.fresh_value(&ty, &name),
             };
+            self.refs_in(value, &mut refs);
             vars.insert(*pat, value);
             self.inputs.push((name, value));
             if let Some(Some(refinement)) = refinements.get(idx) {
@@ -836,15 +1021,26 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
+        if self.heap_relevant {
+            for r in refs {
+                pc = pc.and(self.is_allocated(&self.entry_heap, r));
+            }
+        }
         self.entry_vars.clone_from(&vars);
         for &clause in &body.contracts().requires {
+            let entry = HeapState::entry();
+            let env = Env {
+                vars: &vars,
+                heap: Some(&entry),
+                old: None,
+            };
             if let Some((writable, base, len)) = region_clause(self.db, &self.frame, clause) {
                 // A region is a promise about memory, not a fact about
                 // integers: it adds no path condition, only a region the
                 // memory accesses below are proven against.
                 match (
-                    self.pure(&self.frame, &vars, base),
-                    self.pure(&self.frame, &vars, len),
+                    self.pure(&self.frame, env, base),
+                    self.pure(&self.frame, env, len),
                 ) {
                     (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) if base.width() == len.width() => {
                         // A real allocation does not wrap around the
@@ -864,7 +1060,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
                 continue;
             }
-            match self.pure(&self.frame, &vars, clause) {
+            match self.pure(&self.frame, env, clause) {
                 Ok(Sym::Bool(b)) => pc = pc.and(b),
                 other => {
                     let reason = match other {
@@ -875,7 +1071,43 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        State { pc, vars }
+        let modifies = &body.contracts().modifies;
+        if !modifies.is_empty() {
+            let entry = HeapState::entry();
+            let env = Env {
+                vars: &vars,
+                heap: Some(&entry),
+                old: None,
+            };
+            match self.frame_items(&Frame::new(self.db, self.frame.func), env, modifies) {
+                Ok(items) => self.frame_items = Some(items),
+                Err((clause, reason)) => {
+                    self.uncheckable(clause, reason, pc);
+                    self.frame_items = Some(Vec::new());
+                }
+            }
+        }
+        let mut state = State {
+            pc,
+            vars,
+            heap: HeapState::entry(),
+        };
+        self.region_entry(&mut state);
+        state
+    }
+
+    /// The environment a clause of this function is evaluated in at
+    /// `state`: `vars`, the state's heap, and the entry state for `old`.
+    fn env_at<'e>(
+        &'e self,
+        vars: &'e FxHashMap<PatId, Sym<'ctx>>,
+        state: &'e State<'ctx>,
+    ) -> Env<'e, 'ctx> {
+        Env {
+            vars,
+            heap: Some(&state.heap),
+            old: Some((&self.entry_vars, &self.entry_heap)),
+        }
     }
 
     fn uncheckable(&mut self, clause: ExprId, reason: String, premise: BoolExpr<'ctx>) {
@@ -925,12 +1157,7 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     /// Evaluates a side-effect-free expression -- a contract clause or a
     /// ghost initializer -- of `frame`'s body over `vars`.
-    fn pure(
-        &self,
-        frame: &Frame,
-        vars: &FxHashMap<PatId, Sym<'ctx>>,
-        expr: ExprId,
-    ) -> Result<Sym<'ctx>, String> {
+    fn pure(&self, frame: &Frame, env: Env<'_, 'ctx>, expr: ExprId) -> Result<Sym<'ctx>, String> {
         let unsupported = |what: &str| {
             format!(
                 "`{}` uses {what}, which contract clauses do not support yet",
@@ -942,7 +1169,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 .literal(frame, expr, lit)
                 .ok_or_else(|| unsupported("a literal of an unmodelled type")),
             Expr::Path(path) => match frame.resolve_local(self.db, expr, path) {
-                Some(pat) => match vars.get(&pat) {
+                Some(pat) => match env.vars.get(&pat) {
                     Some(Sym::Opaque) | None => Err(format!(
                         "`{}` has a type the verifier does not model",
                         frame.text(self.db, expr)
@@ -952,7 +1179,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 None => Err(unsupported("a name that is not a local or parameter")),
             },
             Expr::UnaryOp { expr: inner, op } => {
-                let value = self.pure(frame, vars, *inner)?;
+                let value = self.pure(frame, env, *inner)?;
                 match unary(*op, value) {
                     Sym::Opaque => Err(unsupported("an operator on an unmodelled type")),
                     v => Ok(v),
@@ -966,8 +1193,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 if matches!(op, BinaryOp::Assignment { .. }) {
                     return Err(unsupported("an assignment"));
                 }
-                let l = self.pure(frame, vars, *lhs)?;
-                let r = self.pure(frame, vars, *rhs)?;
+                let l = self.pure(frame, env, *lhs)?;
+                let r = self.pure(frame, env, *rhs)?;
                 let value = match op {
                     BinaryOp::LogicOp(LogicOp::And) => match (l, r) {
                         (Sym::Bool(a), Sym::Bool(b)) => Sym::Bool(a.and(b)),
@@ -991,13 +1218,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                 then_branch,
                 else_branch: Some(else_branch),
             } => {
-                let c = match self.pure(frame, vars, *condition)? {
+                let c = match self.pure(frame, env, *condition)? {
                     Sym::Bool(b) => b,
                     _ => return Err(unsupported("a condition of an unmodelled type")),
                 };
-                let a = self.pure(frame, vars, *then_branch)?;
-                let b = self.pure(frame, vars, *else_branch)?;
-                match merge_sym(c, a, b) {
+                let a = self.pure(frame, env, *then_branch)?;
+                let b = self.pure(frame, env, *else_branch)?;
+                match self.merge_sym(c, a, b) {
                     Sym::Opaque => Err(unsupported("branches of an unmodelled type")),
                     v => Ok(v),
                 }
@@ -1005,17 +1232,199 @@ impl<'ctx> Exec<'_, 'ctx> {
             Expr::Block {
                 statements,
                 tail: Some(tail),
-            } if statements.is_empty() => self.pure(frame, vars, *tail),
+            } if statements.is_empty() => self.pure(frame, env, *tail),
             Expr::Cast { expr: inner, .. } => {
-                let value = self.pure(frame, vars, *inner)?;
+                let value = self.pure(frame, env, *inner)?;
                 match cast(self.db, self.ctx, value, &frame.infer[expr]) {
                     Sym::Opaque => Err(unsupported("a conversion to an unmodelled type")),
                     v => Ok(v),
                 }
             }
+            Expr::Old { expr: inner } => match env.old {
+                Some((vars, heap)) => self.pure(
+                    frame,
+                    Env {
+                        vars,
+                        heap: env.heap.map(|_| heap),
+                        old: None,
+                    },
+                    *inner,
+                ),
+                None => Err(format!(
+                    "`{}`: `old(e)` is only meaningful in an `ensures` clause or a loop invariant",
+                    frame.text(self.db, expr)
+                )),
+            },
+            Expr::Field { expr: base, name } => {
+                let value = self.pure(frame, env, *base)?;
+                self.field_value(env.heap, value, name).ok_or_else(|| {
+                    format!(
+                        "`{}` reads a field the verifier does not model",
+                        frame.text(self.db, expr)
+                    )
+                })
+            }
+            Expr::Index { base, index } if !matches!(frame.body[*index], Expr::Range { .. }) => {
+                let array = self.pure(frame, env, *base)?;
+                let index = self.pure(frame, env, *index)?;
+                match (array, index, env.heap) {
+                    (Sym::Ref(arr, ty), Sym::Int(idx, ity), Some(heap)) => {
+                        match self.array_elem(ty) {
+                            Some(elem) if self.elem_modelled(&elem) => {
+                                let len = self.read_len(heap, arr, &elem);
+                                let (_, idx64) = self.index_in_bounds(idx, ity, len);
+                                Ok(self.read_elem(heap, arr, &elem, idx64))
+                            }
+                            _ => Err(unsupported(
+                                "an element of a type the verifier does not model",
+                            )),
+                        }
+                    }
+                    _ => Err(unsupported("an array element")),
+                }
+            }
+            Expr::MethodCall { receiver, .. }
+                if frame.infer.builtin_call(expr) == Some(crate::BuiltinFn::ArrayLen) =>
+            {
+                let array = self.pure(frame, env, *receiver)?;
+                match (array, env.heap, kind_of(self.db, &frame.infer[expr])) {
+                    (Sym::Ref(arr, ty), Some(heap), Kind::Int(int)) => match self.array_elem(ty) {
+                        Some(elem) => Ok(Sym::Int(
+                            self.read_len(heap, arr, &elem)
+                                .resize(int_width(int), false),
+                            int,
+                        )),
+                        None => Err(unsupported("the length of an unknown array")),
+                    },
+                    _ => Err(unsupported("an array length")),
+                }
+            }
+            Expr::Quantifier { .. } => self.pure_quantifier(frame, env, expr).map(Sym::Bool),
             Expr::Call { .. } | Expr::MethodCall { .. } => Err(unsupported("a call")),
             _ => Err(unsupported("an expression")),
         }
+    }
+
+    /// `value.name`: a field of a value struct, or of a class instance read
+    /// from `heap` (`None` when the heap is not modelled here).
+    fn field_value(
+        &self,
+        heap: Option<&HeapState<'ctx>>,
+        value: Sym<'ctx>,
+        name: &crate::Name,
+    ) -> Option<Sym<'ctx>> {
+        match value {
+            Sym::Struct(idx) => {
+                let (s, fields) = self.struct_value(idx);
+                let field = s.field(self.db, name)?;
+                fields.get(field.index(self.db) as usize).copied()
+            }
+            Sym::Ref(obj, ty) => {
+                let class = self.class_of(ty)?;
+                let field = class.field(self.db, name)?;
+                let heap = heap?;
+                Some(self.read_field(heap, obj, class, vec![field.index(self.db)]))
+                    .filter(|v| !matches!(v, Sym::Opaque))
+            }
+            _ => None,
+        }
+    }
+
+    /// `forall i in lo..hi: p` (or `exists`), with directly nested
+    /// quantifiers of the same kind flattened into one over several bound
+    /// variables, so one trigger can mention all of them.
+    fn pure_quantifier(
+        &self,
+        frame: &Frame,
+        env: Env<'_, 'ctx>,
+        expr: ExprId,
+    ) -> Result<BoolExpr<'ctx>, String> {
+        let Expr::Quantifier { kind, .. } = &frame.body[expr] else {
+            unreachable!("called on a quantifier")
+        };
+        let kind = *kind;
+        let mut binders = Vec::new();
+        let mut cur = expr;
+        while let Expr::Quantifier {
+            kind: k,
+            binder,
+            start,
+            end,
+            inclusive,
+            body,
+        } = &frame.body[cur]
+        {
+            if *k != kind {
+                break;
+            }
+            binders.push((*binder, *start, *end, *inclusive));
+            cur = *body;
+        }
+        let predicate = cur;
+        let mut vars = env.vars.clone();
+        let mut bound = Vec::new();
+        let mut names = Vec::new();
+        let mut ints = Vec::new();
+        for (binder, ..) in &binders {
+            let name = match &frame.body[*binder] {
+                Pat::Bind { name } => name.to_string(),
+                _ => "_".to_string(),
+            };
+            let Kind::Int(int) = kind_of(self.db, &frame.infer[*binder]) else {
+                return Err(format!(
+                    "`{}`: a quantified variable ranges over integers",
+                    frame.text(self.db, expr)
+                ));
+            };
+            let b = self
+                .ctx
+                .bv_var(&self.fresh_name(&format!("{name}!q")), int_width(int));
+            vars.insert(*binder, Sym::Int(b, int));
+            bound.push(b);
+            names.push(name);
+            ints.push(int);
+        }
+        let inner = Env {
+            vars: &vars,
+            heap: env.heap,
+            old: env.old,
+        };
+        self.quantifier(
+            kind == crate::expr::QuantifierKind::Forall,
+            bound.clone(),
+            &names,
+            || {
+                let mut guard = self.ctx.bool_true();
+                for (pos, (_, start, end, inclusive)) in binders.iter().enumerate() {
+                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (
+                        self.pure(frame, inner, *start)?,
+                        self.pure(frame, inner, *end)?,
+                    ) else {
+                        return Err(format!(
+                            "`{}`: a quantifier's range must be integers",
+                            frame.text(self.db, expr)
+                        ));
+                    };
+                    let b = bound[pos];
+                    if lo.width() != b.width() || hi.width() != b.width() {
+                        return Err("a quantifier's bounds must have one type".to_string());
+                    }
+                    let signed = ints[pos].signedness.is_signed();
+                    let from = if signed { lo.sle(b) } else { lo.ule(b) };
+                    let to = match (inclusive, signed) {
+                        (false, true) => b.slt(hi),
+                        (false, false) => b.ult(hi),
+                        (true, true) => b.sle(hi),
+                        (true, false) => b.ule(hi),
+                    };
+                    guard = guard.and(from).and(to);
+                }
+                match self.pure(frame, inner, predicate)? {
+                    Sym::Bool(body) => Ok((guard, body)),
+                    _ => Err("a quantifier's body must be a `bool`".to_string()),
+                }
+            },
+        )
     }
 
     fn literal(&self, frame: &Frame, expr: ExprId, lit: &Literal) -> Option<Sym<'ctx>> {
@@ -1046,7 +1455,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 if let Some(choose) = self.frame.body.contracts().chooses.get(&expr).copied() {
                     let mut vars = state.vars.clone();
                     vars.insert(choose.binder, value);
-                    let goal = self.pure(&self.frame, &vars, choose.predicate);
+                    let goal = self.pure(&self.frame, self.env_at(&vars, state), choose.predicate);
                     let text = self.frame.text(self.db, choose.predicate);
                     self.oblige(
                         state,
@@ -1063,12 +1472,28 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let frame = &self.frame;
                 Some(self.literal(frame, expr, lit).unwrap_or(Sym::Opaque))
             }
-            Expr::Path(path) => Some(
-                self.frame
-                    .resolve_local(self.db, expr, path)
-                    .and_then(|pat| state.vars.get(&pat).copied())
-                    .unwrap_or(Sym::Opaque),
-            ),
+            Expr::Path(path) => {
+                // A module-level `let` is its compile-time value.
+                let resolver = crate::resolve::resolver_for_expr(self.db, self.frame.owner, expr);
+                if let Some((crate::resolve::ValueNs::ConstId(c), _)) =
+                    resolver.resolve_path_as_value_fully(self.db, path)
+                {
+                    let frame = &self.frame;
+                    return Some(
+                        crate::Const::from(c)
+                            .value(self.db)
+                            .ok()
+                            .and_then(|lit| self.literal(frame, expr, &lit))
+                            .unwrap_or(Sym::Opaque),
+                    );
+                }
+                Some(
+                    self.frame
+                        .resolve_local(self.db, expr, path)
+                        .and_then(|pat| state.vars.get(&pat).copied())
+                        .unwrap_or(Sym::Opaque),
+                )
+            }
             Expr::UnaryOp { expr: inner, op } => {
                 let value = self.eval(state, *inner)?;
                 Some(unary(*op, value))
@@ -1138,14 +1563,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                     (Some(crate::BuiltinFn::Declassify), [value]) => return Some(*value),
                     (Some(crate::BuiltinFn::CtSelect), [cond, a, b]) => {
                         let c = self.bool_of(*cond, "ct_select");
-                        return Some(merge_sym(c, *a, *b));
+                        return Some(self.merge_sym(c, *a, *b));
                     }
                     (Some(crate::BuiltinFn::Select), [cond, a, b]) => {
                         let c = self.bool_of(*cond, "select");
-                        return Some(merge_sym(c, *a, *b));
+                        return Some(self.merge_sym(c, *a, *b));
                     }
                     (Some(crate::BuiltinFn::Likely | crate::BuiltinFn::Unlikely), [value]) => {
                         return Some(*value)
+                    }
+                    (Some(crate::BuiltinFn::ArrayFilled), [value, count]) => {
+                        let (value, count) = (*value, *count);
+                        return Some(self.array_filled(state, expr, value, count));
                     }
                     (
                         Some(
@@ -1166,9 +1595,32 @@ impl<'ctx> Exec<'_, 'ctx> {
                     (Some(_), _) => return Some(Sym::Unit),
                     (None, _) => {}
                 }
+                if let Some(crate::ty::lower::CallableDef::Struct(s)) =
+                    self.frame.infer[*callee].as_callable_def()
+                {
+                    if self.frame.infer.variant_of_expr(expr).is_none() {
+                        let ty = self.frame.infer[expr].clone();
+                        let fields: Vec<(u32, Sym<'ctx>)> = values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| (i as u32, *v))
+                            .collect();
+                        return Some(self.construct(state, expr, &ty, s, fields));
+                    }
+                }
                 Some(match self.frame.callee(*callee) {
                     Some(f) => self.apply_callee(state, expr, f, None, &values),
-                    None => self.fresh_for_ty(&self.frame.infer[expr].clone(), "call"),
+                    None => {
+                        // A call the verifier cannot follow (through a
+                        // function value) may write anything; an enum
+                        // variant constructor writes nothing.
+                        if self.frame.infer.variant_of_expr(expr).is_none() {
+                            self.unknown_code(state, expr, "a call through a function value");
+                        }
+                        let value = self.fresh_for_ty(&self.frame.infer[expr].clone(), "call");
+                        self.assume_allocated(state, value);
+                        value
+                    }
                 })
             }
             Expr::MethodCall { receiver, args, .. } => {
@@ -1177,9 +1629,30 @@ impl<'ctx> Exec<'_, 'ctx> {
                 for arg in args {
                     values.push(self.eval(state, *arg)?);
                 }
+                if let Some(builtin) = self.frame.infer.builtin_call(expr) {
+                    return Some(self.builtin_method(
+                        state,
+                        expr,
+                        builtin,
+                        receiver_value,
+                        &values,
+                        args,
+                    ));
+                }
                 Some(match method_target(self.db, &self.frame, expr) {
-                    Some(f) => self.apply_callee(state, expr, f, Some(receiver_value), &values),
-                    None => self.fresh_for_ty(&self.frame.infer[expr].clone(), "call"),
+                    Some(f) if !self.frame.infer.is_indirect_call(expr) => self.apply_callee(
+                        state,
+                        expr,
+                        f,
+                        Some(receiver_value),
+                        &values,
+                    ),
+                    _ => {
+                        self.unknown_code(state, expr, "a method the verifier cannot resolve");
+                        let value = self.fresh_for_ty(&self.frame.infer[expr].clone(), "call");
+                        self.assume_allocated(state, value);
+                        value
+                    }
                 })
             }
             Expr::Cast { expr: inner, .. } => {
@@ -1244,10 +1717,55 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.check_return(state, early);
                 Some(self.fresh_for_ty(&self.frame.infer[expr].clone(), "value"))
             }
+            Expr::Field { expr: base, name } => {
+                let value = self.eval(state, *base)?;
+                let heap = self.heap_on.then_some(&state.heap);
+                let read = self.field_value(heap, value, name);
+                let value = match read {
+                    Some(v) => v,
+                    None => self.fresh_for_ty(&self.frame.infer[expr].clone(), "field"),
+                };
+                self.assume_allocated(state, value);
+                Some(value)
+            }
+            Expr::Index { base, index } if !matches!(body[*index], Expr::Range { .. }) => {
+                let array = self.eval(state, *base)?;
+                let idx = self.eval(state, *index)?;
+                Some(self.index_read(state, expr, *index, array, idx, true))
+            }
+            Expr::Index { .. } => {
+                // A slice: a new array whose contents are not modelled.
+                let mut children = Vec::new();
+                body[expr].walk_child_exprs(|child| children.push(child));
+                for child in children {
+                    self.eval(state, child)?;
+                }
+                let ty = self.frame.infer[expr].clone();
+                Some(self.allocate(state, &ty, "slice", Some(expr)))
+            }
+            Expr::Array(elems) => {
+                let mut values = Vec::with_capacity(elems.len());
+                for e in elems {
+                    values.push(self.eval(state, *e)?);
+                }
+                Some(self.array_literal(state, expr, &values))
+            }
+            Expr::RecordLit { fields, spread, .. } => {
+                let ty = self.frame.infer[expr].clone();
+                let mut values = Vec::new();
+                for field in fields {
+                    values.push((field.name.clone(), self.eval(state, field.expr)?));
+                }
+                let spread = match spread {
+                    Some(e) => Some(self.eval(state, *e)?),
+                    None => None,
+                };
+                Some(self.record_literal(state, expr, &ty, values, spread))
+            }
             other => {
-                // Fields, indexing, literals of composite types: evaluate
-                // the operands for the obligations they carry, then forget
-                // the value.
+                // Tuples, literals of other composite types: evaluate the
+                // operands for the obligations they carry, then forget the
+                // value.
                 let mut children = Vec::new();
                 other.walk_child_exprs(|child| children.push(child));
                 for child in children {
@@ -1273,33 +1791,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         };
         match op {
             BinaryOp::Assignment { op: compound } => {
-                let value = self.eval(state, rhs)?;
-                let body = Arc::clone(&self.frame.body);
-                match &body[lhs] {
-                    Expr::Path(path) => {
-                        if let Some(pat) = self.frame.resolve_local(self.db, lhs, path) {
-                            let new = match compound {
-                                None => value,
-                                Some(arith_op) => {
-                                    let current =
-                                        state.vars.get(&pat).copied().unwrap_or(Sym::Opaque);
-                                    self.arith_checked(state, expr, rhs, arith_op, current, value)
-                                }
-                            };
-                            state.vars.insert(pat, new);
-                        }
-                    }
-                    place => {
-                        // `a.b = v`, `a[i] = v`: the heap is not modelled,
-                        // but the place's own operands may carry
-                        // obligations.
-                        let mut children = Vec::new();
-                        place.walk_child_exprs(|child| children.push(child));
-                        for child in children {
-                            self.eval(state, child)?;
-                        }
-                    }
-                }
+                self.eval_assignment(state, expr, lhs, rhs, compound)?;
                 Some(Sym::Unit)
             }
             BinaryOp::LogicOp(logic) => {
@@ -1326,7 +1818,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                     Some(r) => {
                         let rb = self.bool_of(r, "rhs");
-                        *state = merge_states(rhs_state, skip_state, runs_rhs);
+                        *state = self.merge_states(rhs_state, skip_state, runs_rhs);
                         Some(Sym::Bool(match logic {
                             LogicOp::And => lb.and(rb),
                             LogicOp::Or => lb.or(rb),
@@ -1418,8 +1910,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(v)
             }
             (Some(a), Some(b)) => {
-                *state = merge_states(then_state, else_state, cb);
-                Some(merge_sym(cb, a, b))
+                *state = self.merge_states(then_state, else_state, cb);
+                Some(self.merge_sym(cb, a, b))
             }
         }
     }
@@ -1467,8 +1959,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(v)
             }
             (Some(a), Some(b)) => {
-                *state = merge_states(arm_state, rest_state, cb);
-                Some(merge_sym(cb, a, b))
+                *state = self.merge_states(arm_state, rest_state, cb);
+                Some(self.merge_sym(cb, a, b))
             }
         }
     }
@@ -1511,8 +2003,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(v)
             }
             (Some(a), Some(b)) => {
-                *state = merge_states(this_state, rest_state, choice);
-                Some(merge_sym(choice, a, b))
+                *state = self.merge_states(this_state, rest_state, choice);
+                Some(self.merge_sym(choice, a, b))
             }
         }
     }
@@ -1544,8 +2036,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(v)
             }
             (Some(a), Some(b)) => {
-                *state = merge_states(this_state, rest_state, choice);
-                Some(merge_sym(choice, a, b))
+                *state = self.merge_states(this_state, rest_state, choice);
+                Some(self.merge_sym(choice, a, b))
             }
         }
     }
@@ -1574,7 +2066,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 {
                     let value = match initializer {
                         Some(init) => self
-                            .pure(&self.frame, &state.vars, *init)
+                            .pure(&self.frame, self.env_at(&state.vars, state), *init)
                             .unwrap_or(Sym::Opaque),
                         None => self.fresh_for_ty(&self.frame.infer[*pat].clone(), "ghost"),
                     };
@@ -1624,6 +2116,36 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
     }
 
+    /// The heap at the head of an arbitrary iteration of the loop `root`:
+    /// what the loop may write is unknown -- per object for an object held
+    /// in a local the loop does not reassign, per component otherwise.
+    fn havoc_loop_heap(
+        &mut self,
+        state: &mut State<'ctx>,
+        root: ExprId,
+        assigned: &FxHashSet<PatId>,
+    ) {
+        if !self.heap_relevant {
+            return;
+        }
+        let (objects, whole) = self.loop_writes(root, assigned);
+        let region_before = self.region_escapes.is_some().then(|| {
+            (
+                self.read_loc(&state.heap, &Loc::Region),
+                self.alloc(&state.heap),
+            )
+        });
+        for (pat, loc) in objects {
+            if let Some(Sym::Ref(r, _)) = state.vars.get(&pat).copied() {
+                self.havoc_object(state, &loc, r);
+            }
+        }
+        self.havoc_heap(state, whole);
+        if let Some((region, alloc)) = region_before {
+            self.region_loop(state, Some(region), Some(alloc));
+        }
+    }
+
     /// Every local assigned anywhere inside `root`.
     fn assigned_locals(&self, root: ExprId) -> FxHashSet<PatId> {
         let mut out = FxHashSet::default();
@@ -1636,8 +2158,17 @@ impl<'ctx> Exec<'_, 'ctx> {
                 ..
             } = node
             {
-                if let Expr::Path(path) = &self.frame.body[*lhs] {
-                    if let Some(pat) = self.frame.resolve_local(self.db, *lhs, path) {
+                // `p.x = v` on a value struct held in a local assigns the
+                // local; a field of a class instance or an element is heap.
+                let mut place = *lhs;
+                while let Expr::Field { expr: base, .. } = &self.frame.body[place] {
+                    if !matches!(kind_of(self.db, &self.frame.infer[*base]), Kind::Value(_)) {
+                        break;
+                    }
+                    place = *base;
+                }
+                if let Expr::Path(path) = &self.frame.body[place] {
+                    if let Some(pat) = self.frame.resolve_local(self.db, place, path) {
                         out.insert(pat);
                     }
                 }
@@ -1677,7 +2208,7 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         if self.check_own {
             for &inv in &contract.invariants {
-                let goal = self.pure(&self.frame, &state.vars, inv);
+                let goal = self.pure(&self.frame, self.env_at(&state.vars, state), inv);
                 let text = self.frame.text(self.db, inv);
                 self.oblige(
                     state,
@@ -1690,8 +2221,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
 
-        let assigned = self.assigned_locals(loop_expr);
-        let mut assigned: Vec<PatId> = assigned.into_iter().collect();
+        let assigned_set = self.assigned_locals(loop_expr);
+        self.havoc_loop_heap(state, loop_expr, &assigned_set);
+        let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
         let inferred = if contract.invariants.is_empty() && !self.contains_break(loop_expr) {
             self.begin_inferred_loop(state, loop_expr, &assigned)
@@ -1702,6 +2234,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             if let Some(old) = state.vars.get(&pat).copied() {
                 let name = pat_name(&self.frame.body, pat, 0);
                 let fresh = self.havoc(old, &name);
+                self.assume_allocated(state, fresh);
                 state.vars.insert(pat, fresh);
             }
         }
@@ -1716,7 +2249,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
         for &inv in &contract.invariants {
-            if let Ok(Sym::Bool(b)) = self.pure(&self.frame, &state.vars, inv) {
+            if let Ok(Sym::Bool(b)) = self.pure(&self.frame, self.env_at(&state.vars, state), inv) {
                 state.pc = state.pc.and(b);
             }
         }
@@ -1737,7 +2270,11 @@ impl<'ctx> Exec<'_, 'ctx> {
         body_state.pc = state.pc.and(c);
 
         let measure_at_head = contract.decreases.map(|measure| {
-            let value = self.pure(&self.frame, &body_state.vars, measure);
+            let value = self.pure(
+                &self.frame,
+                self.env_at(&body_state.vars, &body_state),
+                measure,
+            );
             (measure, value)
         });
         if let Some((measure, value)) = &measure_at_head {
@@ -1774,7 +2311,8 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             if self.check_own {
                 for &inv in &contract.invariants {
-                    let goal = self.pure(&self.frame, &body_state.vars, inv);
+                    let goal =
+                        self.pure(&self.frame, self.env_at(&body_state.vars, &body_state), inv);
                     let text = self.frame.text(self.db, inv);
                     self.oblige(
                         &body_state,
@@ -1788,7 +2326,11 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             if let Some((measure, Ok(Sym::Int(before, ty)))) = &measure_at_head {
                 let (measure, before, ty) = (*measure, *before, *ty);
-                let after = self.pure(&self.frame, &body_state.vars, measure);
+                let after = self.pure(
+                    &self.frame,
+                    self.env_at(&body_state.vars, &body_state),
+                    measure,
+                );
                 let goal = match after {
                     Ok(Sym::Int(after, _)) if ty.signedness.is_signed() => {
                         Ok(Sym::Bool(after.slt(before)))
@@ -1820,8 +2362,8 @@ impl<'ctx> Exec<'_, 'ctx> {
         let (mut merged, mut value) = exits.next()?;
         for (next_state, next_value) in exits {
             let sel = merged.pc;
-            value = merge_sym(sel, value, next_value);
-            merged = merge_states(merged, next_state, sel);
+            value = self.merge_sym(sel, value, next_value);
+            merged = self.merge_states(merged, next_state, sel);
         }
         *state = merged;
         Some(if condition.is_some() {
@@ -1995,12 +2537,15 @@ impl<'ctx> Exec<'_, 'ctx> {
             None
         };
 
-        let mut assigned: Vec<PatId> = self.assigned_locals(for_expr).into_iter().collect();
+        let assigned_set = self.assigned_locals(for_expr);
+        self.havoc_loop_heap(state, for_expr, &assigned_set);
+        let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
         for local in assigned {
             if let Some(old) = state.vars.get(&local).copied() {
                 let name = pat_name(&self.frame.body, local, 0);
                 let fresh = self.havoc(old, &name);
+                self.assume_allocated(state, fresh);
                 state.vars.insert(local, fresh);
             }
         }
@@ -2139,12 +2684,18 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let callee_checked = super::is_runtime_checked(self.db, callee);
+        let pre_heap = state.heap.clone();
         for &clause in &callee_body.contracts().requires {
+            let env = Env {
+                vars: &vars,
+                heap: Some(&state.heap),
+                old: None,
+            };
             // `requires readable(p, n)`: the caller must own `n` bytes at `p`.
             if let Some((writable, base, len)) = region_clause(self.db, &callee_frame, clause) {
                 if let (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) = (
-                    self.pure(&callee_frame, &vars, base),
-                    self.pure(&callee_frame, &vars, len),
+                    self.pure(&callee_frame, env, base),
+                    self.pure(&callee_frame, env, len),
                 ) {
                     let goal = Ok(Sym::Bool(self.covered(base, len, 1, writable)));
                     self.oblige(
@@ -2162,7 +2713,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             // A clause the callee's own diagnostics already reject as
             // uncheckable is not reported again at every call.
-            if let Ok(Sym::Bool(b)) = self.pure(&callee_frame, &vars, clause) {
+            if let Ok(Sym::Bool(b)) = self.pure(&callee_frame, env, clause) {
                 self.oblige(
                     state,
                     ObligationKind::Precondition {
@@ -2181,8 +2732,42 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
 
+        self.check_recursion(state, call, callee, &callee_frame, &vars);
+
+        // What the call does to the heap: exactly its `modifies` clauses
+        // when it has them, else everything its write set covers. Either
+        // way it may allocate.
+        if self.heap_relevant {
+            let modifies = &callee_body.contracts().modifies;
+            let env = Env {
+                vars: &vars,
+                heap: Some(&state.heap),
+                old: None,
+            };
+            let items = if modifies.is_empty() {
+                None
+            } else {
+                self.frame_items(&callee_frame, env, modifies).ok()
+            };
+            match items {
+                Some(items) => {
+                    self.oblige_items_in_frame(state, call, &items);
+                    for item in &items {
+                        self.havoc_item(state, item);
+                    }
+                    self.havoc_heap(state, WriteSet::default());
+                }
+                None => {
+                    let set = (*self.write_set_of(callee)).clone();
+                    self.oblige_call_frame(state, call, &callee_name, &set);
+                    self.havoc_heap(state, set);
+                }
+            }
+        }
+
         let ret_ty = callee.ret_type(self.db);
-        let result = self.fresh_for_ty(&ret_ty, &format!("{callee_name}_result"));
+        let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
+        self.assume_allocated(state, result);
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is
@@ -2211,7 +2796,12 @@ impl<'ctx> Exec<'_, 'ctx> {
             vars.insert(result_pat, result);
         }
         for &clause in &callee_body.contracts().ensures {
-            if let Ok(Sym::Bool(b)) = self.pure(&callee_frame, &vars, clause) {
+            let env = Env {
+                vars: &vars,
+                heap: Some(&state.heap),
+                old: Some((&vars, &pre_heap)),
+            };
+            if let Ok(Sym::Bool(b)) = self.pure(&callee_frame, env, clause) {
                 state.pc = state.pc.and(b);
             }
         }
@@ -2223,19 +2813,33 @@ impl<'ctx> Exec<'_, 'ctx> {
         result
     }
 
+    /// The termination obligation of a recursive call (see
+    /// `exec/termination.rs`).
+    fn check_recursion(
+        &mut self,
+        state: &State<'ctx>,
+        call: ExprId,
+        callee: Function,
+        callee_frame: &Frame,
+        vars: &FxHashMap<PatId, Sym<'ctx>>,
+    ) {
+        self.termination_obligation(state, call, callee, callee_frame, vars);
+    }
+
     /// A return point: the postconditions and the return refinement.
     fn check_return(&mut self, state: &State<'ctx>, value: Sym<'ctx>) {
         self.returns.push((state.pc, value));
         if !self.check_own {
             return;
         }
+        self.region_obligation(state, value);
         let body = Arc::clone(&self.frame.body);
         let mut vars = self.entry_vars.clone();
         if let Some(result_pat) = body.contracts().result_pat {
             vars.insert(result_pat, value);
         }
         for &clause in &body.contracts().ensures {
-            let goal = self.pure(&self.frame, &vars, clause);
+            let goal = self.pure(&self.frame, self.env_at(&vars, state), clause);
             let text = self.frame.text(self.db, clause);
             self.oblige(
                 state,
@@ -2267,7 +2871,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// With `record`, also returns the SMT-LIB2 text of each query, grouped
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
-    fn solve(self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
+    fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
         let solver = self.ctx.solver();
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
@@ -2276,7 +2880,14 @@ impl<'ctx> Exec<'_, 'ctx> {
         let mut index: FxHashMap<(ObligationKind, InFile<SyntaxNodePtr>, String), usize> =
             FxHashMap::default();
 
-        for pending in self.pending {
+        // Facts true in every state (heap well-formedness, trigger names):
+        // part of every premise.
+        let defs = BoolExpr::conjunction(self.ctx, &self.defs.borrow());
+        let pending = std::mem::take(&mut self.pending);
+        for mut pending in pending {
+            if !self.defs.borrow().is_empty() {
+                pending.premise = pending.premise.and(defs);
+            }
             let key = (
                 pending.kind.clone(),
                 pending.site.clone(),
@@ -2323,7 +2934,20 @@ impl<'ctx> Exec<'_, 'ctx> {
                         solver.push();
                         solver.assert(pending.premise);
                         solver.assert(neg_goal);
-                        let verdict = match solver.check_detailed() {
+                        // A checked index that is not proven keeps its run-time
+                        // check and is no error, so its query gets a small
+                        // budget: one that runs out costs nothing but the
+                        // check, and a bound that holds is a short proof.
+                        let small = pending.kind == ObligationKind::IndexInBounds
+                            && pending.runtime_checked;
+                        if small {
+                            solver.set_rlimit(CHECKED_INDEX_RLIMIT);
+                        }
+                        let outcome = solver.check_detailed();
+                        if small {
+                            solver.set_rlimit(self.ctx.rlimit());
+                        }
+                        let verdict = match outcome {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
                                     cache.record_text(
@@ -2340,24 +2964,14 @@ impl<'ctx> Exec<'_, 'ctx> {
                                         values
                                             .iter()
                                             .filter_map(|(name, sym)| {
-                                                let value = match *sym {
-                                                    Sym::Int(bv, ty) => Value::Int {
-                                                        bits: model.eval_bv_bits(bv)?,
-                                                        signed: ty.signedness.is_signed(),
-                                                        width: bv.width(),
-                                                    },
-                                                    Sym::Bool(b) => {
-                                                        Value::Bool(model.eval_bool(b)?)
-                                                    }
-                                                    Sym::Unit | Sym::Opaque => return None,
-                                                };
-                                                Some((name.clone(), value))
+                                                Some((name.clone(), self.value_in(&model, *sym)?))
                                             })
                                             .collect()
                                     };
                                     Verdict::Refuted(Counterexample {
                                         inputs: read(&self.inputs),
                                         at_site: read(&pending.at_site),
+                                        heap: self.heap_of_model(&model),
                                     })
                                 }
                                 None => Verdict::Unknown(UnknownCause::Solver(
@@ -2431,24 +3045,16 @@ pub(crate) fn infer_loops(
     }
     let check_own = is_participating(db, func);
     let ctx = Context::new();
-    let mut exec = Exec {
+    let mut exec = Exec::new(
         db,
-        ctx: &ctx,
-        ret_refinement: refinement::return_refinement(db, func),
+        &ctx,
         frame,
+        refinement::return_refinement(db, func),
         check_own,
-        entry_vars: FxHashMap::default(),
-        inputs: Vec::new(),
-        pending: Vec::new(),
-        loops: Vec::new(),
-        fresh: 0,
-        own_requires_checked: super::is_runtime_checked(db, func),
-        returns: Vec::new(),
-        hole_values: FxHashMap::default(),
-        fixed_inputs: None,
-        infer: Some(InferState::default()),
-        regions: Vec::new(),
-    };
+        super::is_runtime_checked(db, func),
+        None,
+    );
+    exec.infer = Some(InferState::default());
     let mut state = exec.entry_state();
     let body_expr = exec.frame.body.body_expr();
     if let Some(value) = exec.eval(&mut state, body_expr) {

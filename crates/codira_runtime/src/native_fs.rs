@@ -628,7 +628,8 @@ pub extern "C" fn codira_fs_last_os_error() -> i32 {
 /// Returns the definitions of every function in this module, for the
 /// runtime's dispatch table.
 pub(crate) fn functions() -> Vec<FunctionDefinition> {
-    vec![
+    let mut functions = dir::functions();
+    functions.extend(vec![
         IntoFunctionDefinition::into(
             codira_fs_open as extern "C" fn(usize, usize, u32) -> i64,
             "codira_fs_open",
@@ -673,8 +674,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
             codira_fs_last_os_error as extern "C" fn() -> i32,
             "codira_fs_last_os_error",
         ),
-    ]
+    ]);
+    functions
 }
 
+mod dir;
 #[cfg(test)]
 mod tests;

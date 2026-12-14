@@ -179,7 +179,7 @@ impl Instance {
 /// Whether a body calls a method declared by a trait that a concrete
 /// implementation will answer.
 fn calls_trait_declaration(db: &dyn HirDatabase, infer: &InferenceResult) -> bool {
-    infer.method_resolutions.values().any(|f| {
+    infer.method_resolutions.values().chain(infer.iterator_nexts.values()).any(|f| {
         let f = Function::from(*f);
         f.trait_container(db).is_some_and(|t| t.is_generic(db))
     })
@@ -213,6 +213,28 @@ fn resolve_trait_calls(db: &dyn HirDatabase, infer: &mut InferenceResult) {
             infer.instantiations.remove(&call);
         } else {
             infer.instantiations.insert(call, args);
+        }
+    }
+    // An iterator pulled through a bound (`for x in it` with `I:
+    // Iterator[T]`) pulls with the implementation's `next`.
+    let nexts: Vec<(ExprId, crate::ids::FunctionId)> =
+        infer.iterator_nexts.iter().map(|(e, f)| (*e, *f)).collect();
+    for (key, next) in nexts {
+        let next = Function::from(next);
+        if next.trait_container(db).is_none() {
+            continue;
+        }
+        let Some(trait_args) = infer.instantiations.get(&key).cloned() else {
+            continue;
+        };
+        let Some((target, args)) = crate::traits::resolve_method(db, next, &trait_args) else {
+            continue;
+        };
+        infer.iterator_nexts.insert(key, target.id);
+        if args.is_empty() {
+            infer.instantiations.remove(&key);
+        } else {
+            infer.instantiations.insert(key, args);
         }
     }
 }
@@ -412,6 +434,11 @@ pub fn collect_instances(
                 // `x?` passing its error on through an `@error_conversion`
                 // calls it (see `ty::infer::propagate`).
                 Expr::Propagate { .. } => Function::from(infer.method_resolution(expr_id)?),
+                // A comparison on a type parameter calls its bound's `eq`
+                // or `lt` (see `ty::infer::OperatorCall`).
+                Expr::BinaryOp { .. } if infer.operator_call(expr_id).is_some() => {
+                    Function::from(infer.method_resolution(expr_id)?)
+                }
                 _ => return None,
             };
             Some((expr_id, callee))

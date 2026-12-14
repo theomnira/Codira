@@ -88,8 +88,14 @@ impl Cascade {
         if self.config.on_reclaim.is_some() {
             self.report_reclaim(address);
         }
-        // One cell, no buffer: this is the whole cost of a release besides
-        // the lock.
+        // The common case of a temporary: the last cell this thread
+        // allocated, given back to its own run without the lock. Otherwise
+        // one cell under the lock.
+        // That path counts in the thread's own counters (`Cascade::stats`
+        // adds them up); only the locked path touches the shared ones.
+        if self.heap.release_last_cell(header_of(object)).is_some() {
+            return true;
+        }
         let bytes = {
             let mut inner = self.heap.inner.write();
             inner.reclaim_objects(&[address])

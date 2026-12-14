@@ -155,6 +155,80 @@ func abs(x: i64) -> i64
     assert!(!generated.exists());
 }
 
+/// A refuted contract about the heap: the generated test builds the objects
+/// of the counterexample -- one object, both parameters bound to it -- and
+/// fails at run time exactly as the verifier said.
+#[test]
+fn a_heap_counterexample_becomes_a_runnable_failing_test() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(
+        project.path(),
+        r#"
+class Counter { n: i64 }
+
+func overwrite(a: Counter, b: Counter) -> i64
+    modifies a, b
+    ensures result == 7
+{
+    b.n = 7
+    a.n = 1
+    b.n
+}
+"#,
+    );
+    let generated = project
+        .path()
+        .join("tests/generated/overwrite_counterexample.code");
+    let (ok, out) = codira(project.path(), &["check"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("where object#"), "{out}");
+    let test_source = std::fs::read_to_string(&generated).unwrap();
+    assert!(test_source.contains("let a = obj"), "{test_source}");
+    assert!(test_source.contains("let obj"), "{test_source}");
+
+    let (ok, out) = codira(project.path(), &["test"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "test overwrite_counterexample::overwrite_counterexample ... FAILED: returned false"
+        ),
+        "{out}\n{test_source}"
+    );
+}
+
+/// `@region(verified)` compiles and runs like `@region`, and its region
+/// proof passes `codira check`.
+#[test]
+fn a_verified_region_checks_and_runs() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(
+        project.path(),
+        r#"
+class Cell { value: i64, next: Cell? }
+
+@region(verified)
+public func list_sum(n: i64) -> i64 {
+    var head: Cell? = nil
+    for i in 0..n { head = Cell { value: i, next: head } }
+    var sum: i64 = 0
+    var at = head
+    while let c = at { sum += c.value; at = c.next }
+    sum
+}
+
+@test
+public func sums() -> bool {
+    list_sum(10) == 45
+}
+"#,
+    );
+    let (ok, out) = codira(project.path(), &["check"]);
+    assert!(ok, "{out}");
+    let (ok, out) = codira(project.path(), &["test"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("test sums ... ok"), "{out}");
+}
+
 #[test]
 fn query_lists_functions_that_can_return_a_negative_value() {
     let project = tempfile::tempdir().unwrap();

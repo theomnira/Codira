@@ -81,24 +81,22 @@ fn message_for(node: &SyntaxNode) -> Option<String> {
              the new value instead, or use a class, whose instances are shared"
                 .to_owned(),
         ),
-        SyntaxKind::CONST_DEF => {
+        // A module-level `let` is a constant (`code_model::Const`). A
+        // module-level `var` is refused by design: tasks run in parallel on
+        // the worker pool, so state any of them could write would be a data
+        // race.
+        SyntaxKind::CONST_DEF if has_token(node, T![var]) || has_token(node, T![mut]) => {
             let def = ast::ConstDef::cast(node.clone())?;
             let name = def
                 .name()
                 .map_or_else(|| "_".to_owned(), |name| name.text().to_string());
-            Some(if has_token(node, T![var]) || has_token(node, T![mut]) {
-                format!(
-                    "module-level `var` is not supported yet: there is no module-level state, \
-                     so `{name}` would not exist at run time; keep the state in a value the \
-                     functions that use it pass along, or in a class instance"
-                )
-            } else {
-                format!(
-                    "module-level `let` is not supported yet: `{name}` would not be defined, \
-                     and no name can refer to it; write a function returning the value \
-                     (`func {name}() -> T {{ .. }}`), as `std.math.constants` does"
-                )
-            })
+            Some(format!(
+                "module-level `var` is not supported: `spawn`ed tasks run in parallel, so state \
+                 every task could write (`{name}`) would be a data race; keep the state in a \
+                 class instance passed to the code that needs it (and hand it to one task at a \
+                 time, or through a channel), or make it a module-level `let` if it never \
+                 changes"
+            ))
         }
         _ => None,
     }
@@ -166,17 +164,15 @@ mod tests {
     }
 
     #[test]
-    fn module_level_bindings_are_rejected() {
+    fn module_level_var_is_rejected_and_let_is_a_constant() {
         let source = r"
     public let LIMIT: i64 = 10;
     let mut COUNT: i64 = 0;
     var STATE: i64 = 0;
-    public func limit() -> i64 { 10 }
+    public func limit() -> i64 { LIMIT }
     ";
-        let lets = messages(source, "module-level `let` is not supported yet");
-        assert_eq!(lets.len(), 1, "{lets:#?}");
-        assert!(lets[0].contains("`LIMIT`"), "{lets:#?}");
-        let vars = messages(source, "module-level `var` is not supported yet");
+        assert!(messages(source, "is not a constant").is_empty());
+        let vars = messages(source, "module-level `var` is not supported");
         assert_eq!(vars.len(), 2, "{vars:#?}");
         assert!(vars[0].contains("`COUNT`"), "{vars:#?}");
         assert!(vars[1].contains("`STATE`"), "{vars:#?}");
