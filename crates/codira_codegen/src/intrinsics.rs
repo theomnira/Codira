@@ -480,6 +480,7 @@ pub fn runtime_function_declarations() -> Vec<&'static dyn Intrinsic> {
         &gc_foreign_leave,
     ];
     all.extend(region_functions());
+    all.extend(cascade_functions());
     all.extend(print_functions());
     all.extend(string_functions());
     all.extend(array_functions());
