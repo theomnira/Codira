@@ -161,6 +161,10 @@ runtime_functions! {
     pub fn session_open(scope: usize, out: usize) -> () = "codira.session_open";
 
     /// Sends the `size` bytes at `value` to the other endpoint.
+    /// Opens a session whose payloads have at most `payload_size` bytes and
+    /// hold references when `rooted` is not zero.
+    pub fn session_open_sized(scope: usize, out: usize, payload_size: usize, rooted: usize) -> () = "codira.session_open_sized";
+
     pub fn session_send(endpoint: usize, value: usize, size: usize) -> () = "codira.session_send";
 
     /// Receives the other endpoint's next message into the `size` bytes at `out`.
@@ -169,7 +173,7 @@ runtime_functions! {
 
 /// Every runtime function `scope`, `spawn` and channels lower to, collected
 /// together like [`print_functions`].
-pub fn task_functions() -> [&'static dyn Intrinsic; 20] {
+pub fn task_functions() -> [&'static dyn Intrinsic; 21] {
     [
         &scope_begin,
         &scope_spawn,
@@ -189,6 +193,7 @@ pub fn task_functions() -> [&'static dyn Intrinsic; 20] {
         &channel_receive,
         &channel_select,
         &session_open,
+        &session_open_sized,
         &session_send,
         &session_receive,
     ]

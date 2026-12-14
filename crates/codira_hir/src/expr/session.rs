@@ -54,11 +54,10 @@
 //! Protocol fidelity: two tasks holding the two endpoints of a pair each do
 //! exactly what their (dual) protocols say, so every send is matched by a
 //! receive of the same type, every `choose` by an `offer`, and neither side
-//! stops early. Deadlock freedom holds only for a single session between
-//! two tasks that block on nothing else: then one side is always able to
-//! proceed. Tasks that interleave several sessions or channels can still
-//! deadlock each other, and one task holding both endpoints of a pair can
-//! deadlock itself; neither is checked.
+//! stops early. Together with the session-graph rules of `expr::deadlock`
+//! (the tasks and sessions form a forest, no task waits on itself or joins
+//! a task that waits on it) that gives deadlock freedom for tasks that
+//! communicate through sessions only; channels are not covered.
 use std::sync::Arc;
 
 use codira_syntax::{ast, AstPtr};
@@ -1180,12 +1179,13 @@ mod tests {
     }
 
     #[test]
-    fn sessions_carry_scalars() {
-        let diags = diagnostics("struct P { x: i32 }\nsession S { send P }");
-        assert!(
-            diags.contains("a session carries integers, floats or `bool`, not `P`"),
-            "{diags}"
+    fn sessions_carry_values_that_cross() {
+        let diags = diagnostics("class P { var x: i32 }\nsession S { send P }");
+        assert!(diags.contains("a session cannot carry `P`"), "{diags}");
+        let diags = diagnostics(
+            "struct P { x: i32, names: [String] }\nsession S { send P; recv String }",
         );
+        assert!(diags.is_empty(), "{diags}");
     }
 
     #[test]
