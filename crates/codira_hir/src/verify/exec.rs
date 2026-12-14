@@ -2199,7 +2199,11 @@ impl<'ctx> Exec<'_, 'ctx> {
 
 /// Infers invariants for the loops of `func` that have none, as source
 /// text. Nothing it returns is proven: see `infer`.
-pub(crate) fn infer_loops(db: &dyn HirDatabase, func: Function) -> infer::InferOutcome {
+pub(crate) fn infer_loops(
+    db: &dyn HirDatabase,
+    func: Function,
+    oracle: Option<(infer::Oracle<'_>, usize)>,
+) -> infer::InferOutcome {
     let frame = Frame::new(db, func);
     let none = infer::InferOutcome::default();
     if func.is_extern(db) || matches!(frame.body[frame.body.body_expr()], Expr::Missing) {
@@ -2265,13 +2269,26 @@ pub(crate) fn infer_loops(db: &dyn HirDatabase, func: Function) -> infer::InferO
     if goals.is_empty() {
         return none;
     }
+    let loop_text: Vec<String> = sites
+        .iter()
+        .map(|site| match site {
+            Some(site) => {
+                let root = db.parse(site.file_id).syntax_node();
+                site.value.to_node(&root).text().to_string()
+            }
+            None => String::new(),
+        })
+        .collect();
     let problem = infer::Problem {
         ctx: &ctx,
         loops,
         rules,
         goals,
+        goal_text: clauses.clone(),
+        loop_text,
+        function_text: super::synth::function_text(db, func),
     };
-    let answer = problem.solve(&[]);
+    let answer = problem.solve(oracle);
     infer::InferOutcome {
         loops: answer
             .loops
@@ -2287,6 +2304,7 @@ pub(crate) fn infer_loops(db: &dyn HirDatabase, func: Function) -> infer::InferO
         needed: clauses,
         solved: answer.solved,
         notes: answer.notes,
+        oracle_used: answer.oracle_used,
     }
 }
 

@@ -282,3 +282,75 @@ fn an_inferred_invariant_is_a_source_clause_the_checker_proves() {
         .iter()
         .all(|o| matches!(o.verdict, Verdict::Proven)));
 }
+
+const ODD_SUM: &str = r#"
+    func odd_sum(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == n * n
+    {
+        var i = 0
+        var s = 0
+        while i < n {
+            s += 2 * i + 1
+            i += 1
+        }
+        s
+    }"#;
+
+fn run_with_oracle(
+    source: &str,
+    name: &str,
+    ask: &mut dyn FnMut(&super::infer::OracleRequest) -> Vec<String>,
+) -> Run {
+    let (db, file) = MockDatabase::with_single_file(source);
+    let func = find(&db, name);
+    let before = (*db.verify_function(func)).clone();
+    let outcome = super::infer::infer_function_with_oracle(&db, func, ask, 3);
+    let original = db.file_text(file).to_string();
+    let (text, _) = apply_edits(&original, &edits(&db, &outcome, &original));
+    let (db2, _) = MockDatabase::with_single_file(&text);
+    let after = (*db2.verify_function(find(&db2, name))).clone();
+    Run {
+        outcome,
+        before,
+        after,
+        text,
+    }
+}
+
+#[test]
+fn without_an_oracle_the_squares_loop_is_out_of_reach() {
+    let r = run(ODD_SUM, "odd_sum");
+    assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn an_oracle_clause_that_is_inductive_closes_the_proof() {
+    let mut asked = 0;
+    let mut ask = |request: &super::infer::OracleRequest| {
+        asked += 1;
+        assert!(request.loops[0].variables.iter().any(|(n, _)| n == "s"));
+        assert_eq!(request.round, asked);
+        vec!["s == i * i".to_string()]
+    };
+    let r = run_with_oracle(ODD_SUM, "odd_sum", &mut ask);
+    assert!(proven(&r.after), "{}\n{:?}", r.text, r.outcome);
+    assert!(r.outcome.oracle_used > 0);
+    assert!(r.text.contains("s == (i * i)") || r.text.contains("(i * i)"), "{}", r.text);
+}
+
+#[test]
+fn an_oracle_that_is_wrong_or_garbled_is_filtered_out() {
+    let mut ask = |_: &super::infer::OracleRequest| {
+        vec![
+            "s == i * i + 1".to_string(), // not true on entry
+            "s <= 3".to_string(),         // not inductive
+            "this is not an expression (".to_string(),
+            "nonexistent > 0".to_string(),
+        ]
+    };
+    let r = run_with_oracle(ODD_SUM, "odd_sum", &mut ask);
+    assert!(!proven(&r.after), "{}", r.text);
+    assert_eq!(r.outcome.oracle_used, 0);
+    assert!(!r.text.contains("i * i + 1"));
+}
