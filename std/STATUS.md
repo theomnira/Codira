@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (108 files, the prelude included)
+its way. One row per module that exists (106 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -12,7 +12,7 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 |---|---:|---|
 | importable | 52 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 50 | The module's own file has diagnostics. |
+| fails | 48 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
@@ -183,10 +183,8 @@ path is given.
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
 | `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
 | `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
-| `std.os.env` | fails | — | undefined type `String`; its `_platform_*` services do not exist in the runtime | — | — |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
-| `std.os.process` | fails | — | undefined type `Never` (not imported); `_platform_*` services do not exist | — | — |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
@@ -224,8 +222,8 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.io` | planned | application: `Reader`/`Writer`, buffered I/O, stdin/stdout/stderr | `Result`, growable arrays, trait objects or generic traits; runtime stdin/stdout services | — | — |
 | `std.fs` | planned | application: `File`, directories, metadata, `read_to_end`/`write_all` with `Result` (replaces `std.fs.fs`, `std.os.os`, file parts of `std.pathlib.path`) | `Result`, `String`; runtime directory services | Typed handles; `Result` errors | — |
 | `std.path` | planned | application: one `Path` type and pure path functions, per-platform separators (replaces `std.os.path`, `std.pathlib.path`) | `String` | — | — |
-| `std.env` | planned | application: arguments, environment variables, current directory (replaces `std.os.env`, `std.sys.arg`) | a current-directory service; `std.sys.arg` has arguments and environment | — | — |
-| `std.process` | planned | application: exit, abort, pid, spawning commands (replaces `std.os.process`, exit/abort of `std.sys.terminate`) | `String`, `Result`; runtime process services | — | — |
+| `std.env` | planned | application: arguments, environment variables, current directory (`std.env.env` replaced `std.os.env`, which is removed; `std.sys.arg` remains) | a current-directory service; `std.sys.arg` has arguments and environment | — | — |
+| `std.process` | planned | application: exit, abort, pid, spawning commands (`std.process.process` replaced `std.os.process`, which is removed; exit/abort stay in `std.sys.terminate` for now) | `String`, `Result`; runtime process services | — | — |
 | `std.thread` | planned | application: OS threads beyond `spawn` (names, sleep, available parallelism) | runtime thread services | — | — |
 | `std.sync` | planned | application: `Mutex`, `RwLock`, `Once`, `Condvar`, `Barrier`; also covers the proposed `concurrent` | in-place parameters or classes; runtime lock services that park for the GC | — | — |
 | `std.atomic` | planned | application: atomics with orderings (replaces `std.atomic.atomic`) | module-level constants; atomic intrinsics in the compiler | — | — |
