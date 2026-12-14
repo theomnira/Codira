@@ -1236,12 +1236,15 @@ impl<'a> ExprCollector<'a> {
                         | BinOp::BitwiseXor
                         | BinOp::BooleanAnd
                         | BinOp::BooleanOr
+                        | BinOp::Implies
+                        | BinOp::Iff
                         | BinOp::Equals
                         | BinOp::NotEqual
                         | BinOp::Less
                         | BinOp::LessEqual
                         | BinOp::Greater
                         | BinOp::GreatEqual) => {
+                            let is_implies = op == BinOp::Implies;
                             let op = match op {
                                 BinOp::Add => BinaryOp::ArithOp(ArithOp::Add),
                                 BinOp::Subtract => BinaryOp::ArithOp(ArithOp::Subtract),
@@ -1255,7 +1258,12 @@ impl<'a> ExprCollector<'a> {
                                 BinOp::BitwiseXor => BinaryOp::ArithOp(ArithOp::BitXor),
                                 //BinOp::Power => BinaryOp::ArithOp(ArithOp::Power),
                                 BinOp::BooleanAnd => BinaryOp::LogicOp(LogicOp::And),
-                                BinOp::BooleanOr => BinaryOp::LogicOp(LogicOp::Or),
+                                BinOp::BooleanOr | BinOp::Implies => {
+                                    BinaryOp::LogicOp(LogicOp::Or)
+                                }
+                                // `a <==> b` is `a == b`; the contract
+                                // checker only accepts it on booleans.
+                                BinOp::Iff => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
                                 BinOp::Equals => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
                                 BinOp::NotEqual => BinaryOp::CmpOp(CmpOp::Eq { negated: true }),
                                 BinOp::Less => BinaryOp::CmpOp(CmpOp::Ord {
@@ -1276,8 +1284,18 @@ impl<'a> ExprCollector<'a> {
                                 }),
                                 _ => unreachable!(),
                             };
-                            let lhs = self.collect_expr_opt(e.lhs());
+                            let mut lhs = self.collect_expr_opt(e.lhs());
                             let rhs = self.collect_expr_opt(e.rhs());
+                            if is_implies {
+                                // `a ==> b` is `!a || b`.
+                                lhs = self.alloc_expr(
+                                    Expr::UnaryOp {
+                                        expr: lhs,
+                                        op: UnaryOp::Not,
+                                    },
+                                    syntax_ptr.clone(),
+                                );
+                            }
                             self.alloc_expr(
                                 Expr::BinaryOp {
                                     lhs,

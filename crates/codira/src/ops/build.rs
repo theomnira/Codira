@@ -58,6 +58,13 @@ pub struct Args {
     #[clap(long)]
     manifest_path: Option<PathBuf>,
 
+    /// Directory to write the library and its certificate to, instead of
+    /// the package's `target/`. Building for several targets into one
+    /// `target/` overwrites each library with the next, so give each its own
+    /// (`--target aarch64-apple-darwin --out-dir dist/darwin-arm64`).
+    #[clap(long)]
+    out_dir: Option<PathBuf>,
+
     /// Optimization level [0,3]
     #[clap(long, short = 'O', default_value_t = 2)]
     opt_level: u8,
@@ -305,7 +312,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
         target,
         optimization_lvl,
         mode: args.mode.build_mode(),
-        out_dir: None,
+        out_dir: args.out_dir.clone(),
         emit_ir: args.emit_ir,
     };
 

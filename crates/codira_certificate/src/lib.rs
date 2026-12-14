@@ -176,6 +176,12 @@ pub struct ArtifactRecord {
     pub file: String,
     pub size: u64,
     pub sha256: String,
+    /// The LLVM target triple the library was built for (e.g.
+    /// `aarch64-apple-darwin`); absent in a certificate written before the
+    /// field existed. One certificate describes one library for one target:
+    /// a package shipped for several targets has one of each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// One function of the library.
@@ -1048,6 +1054,7 @@ mod tests {
                 file: "mod.codiralib".to_string(),
                 size: bytes.len() as u64,
                 sha256: sha256_hex(bytes),
+                target: None,
             },
             translation_validation: TRANSLATION_VALIDATION_NOT_RUN.to_string(),
             envelope_basis: (format == FORMAT).then(|| ENVELOPE_BASIS.to_string()),

@@ -1,0 +1,16 @@
+[package]
+name = "decision_kernel"
+authors = []
+version = "1.0.0"
+
+# What every public function of the package may do. `codira check` and
+# `codira build` reject a function that does not fit, with the call chain to
+# the cause; `codira build --certify` records each function's envelope.
+[envelope]
+allocation = "none"
+blocking = false
+panic = false
+termination = "bounded"
+foreign = "none"
+concurrency = "none"
+effects = "none"

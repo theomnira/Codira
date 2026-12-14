@@ -42,9 +42,78 @@ pub extern "C" fn codira_thread_leave() -> bool {
     GUARDS.with(|guards| guards.borrow_mut().pop()).is_some()
 }
 
+/// Chooses the signal the runtime uses to interrupt a thread that has not
+/// reached a safepoint when a collection or a reload is waiting for it:
+/// `SIGURG` by default. A host that uses `SIGURG` itself (Go's runtime does)
+/// moves it to another signal (`SIGUSR2`, a real-time signal) or passes `0`
+/// to turn preemption off, in which case a collection waits for running
+/// threads to reach an allocation or a loop poll instead.
+///
+/// May be called before or after the first runtime is created; the
+/// environment variable `CODIRA_PREEMPT_SIGNAL` (`off`, a name or a number)
+/// sets the initial choice, and this call overrides it. A handler the host
+/// installed for the signal before is kept: it still receives every signal
+/// that did not interrupt Codira code, and is restored if the signal is
+/// moved away. Preemption is only implemented on Linux (x86-64, AArch64);
+/// elsewhere only `0` is accepted.
+///
+/// If a non-zero error handle is returned, it must be manually destructed
+/// using [`codira_error_destroy`].
+///
+/// [`codira_error_destroy`]: codira_capi_utils::error::codira_error_destroy
+#[no_mangle]
+pub extern "C" fn codira_set_preemption_signal(
+    signal: i32,
+) -> codira_capi_utils::error::ErrorHandle {
+    match codira_runtime::preempt::set_signal(signal) {
+        Ok(()) => codira_capi_utils::error::ErrorHandle::default(),
+        Err(message) => codira_capi_utils::error::ErrorHandle::from(format!(
+            "invalid argument 'signal': {message}"
+        )),
+    }
+}
+
+/// The signal the runtime interrupts threads with, or `0` when preemption is
+/// off. See [`codira_set_preemption_signal`].
+#[no_mangle]
+pub extern "C" fn codira_preemption_signal() -> i32 {
+    codira_runtime::preempt::signal()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preemption_signal_is_set_validated_and_restored() {
+        use codira_capi_utils::error::codira_error_destroy;
+        let before = codira_preemption_signal();
+
+        // Off, then a signal other than the default, then back.
+        assert!(codira_set_preemption_signal(0).0.is_null());
+        assert_eq!(codira_preemption_signal(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let usr2 = 12;
+            assert!(codira_set_preemption_signal(usr2).0.is_null());
+            assert_eq!(codira_preemption_signal(), usr2);
+
+            // Signals that cannot be caught, and numbers that are no signal.
+            for bad in [9, 19, -1, 100_000] {
+                let error = codira_set_preemption_signal(bad);
+                assert!(!error.0.is_null(), "{bad}");
+                let message = unsafe { std::ffi::CStr::from_ptr(error.0) }
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(message.starts_with("invalid argument 'signal'"), "{message}");
+                unsafe { codira_error_destroy(error) };
+                assert_eq!(codira_preemption_signal(), usr2, "a refused call changes nothing");
+            }
+        }
+        assert!(codira_set_preemption_signal(before).0.is_null());
+        assert_eq!(codira_preemption_signal(), before);
+    }
 
     #[test]
     fn enter_and_leave_nest() {
