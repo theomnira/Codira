@@ -13,10 +13,13 @@
 //! not check yet (`crates/codira_compiler/tests/snapshots/
 //! stdlib_check_ratchet__stdlib_check_status.snap`), and loading all of it
 //! would give every program those diagnostics. For the same reason the
-//! standard library's prelude is not in scope in programs: a program
-//! imports what it uses, explicitly. Inside the standard library `root` is
-//! the standard library's root, as it always was; `std/prelude.code` is
-//! only loaded when something imports it.
+//! standard library's own prelude (`std/prelude.code`) is not in scope in
+//! programs. Programs get a small prelude of their own instead,
+//! `std/core/prelude.code` (`Result`, `Error`, `AnyError`, `Eq`, `Ord`,
+//! `From`, `Into`, `Iterator`), loaded when a program mentions one of those
+//! names and consulted only after everything the program defines and
+//! imports. Inside the standard library `root` is the standard library's
+//! root, as it always was.
 
 use std::{
     collections::BTreeMap,
@@ -130,6 +133,32 @@ pub(crate) fn module_path_of(relative: &str) -> Vec<String> {
         segments.pop();
     }
     segments
+}
+
+/// The names the program prelude (`std/core/prelude.code`) gives every
+/// program.
+pub(crate) const PROGRAM_PRELUDE_NAMES: &[&str] = &[
+    "Result", "Error", "AnyError", "Eq", "Ord", "From", "Into", "Iterator",
+];
+
+/// The module path of the program prelude.
+pub(crate) fn program_prelude_path() -> Vec<String> {
+    vec!["core".to_owned(), "prelude".to_owned()]
+}
+
+/// Whether `text` mentions a name of the program prelude as a word: then
+/// the prelude's modules are loaded. A mention in a comment or a string
+/// loads them too, which costs only the compile time of a few modules; a
+/// name the program defines itself still wins over the prelude's.
+pub(crate) fn mentions_prelude_name(text: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    PROGRAM_PRELUDE_NAMES.iter().any(|name| {
+        text.match_indices(name).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + name.len()..].chars().next();
+            !before.is_some_and(is_word) && !after.is_some_and(is_word)
+        })
+    })
 }
 
 /// The standard-library files a program needs, relative to `std_dir`, with

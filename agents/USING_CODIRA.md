@@ -4471,10 +4471,18 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
 
 - **Only what is imported is loaded**: the modules a program's imports
   name, and the modules those import in turn (`import root.<..>` inside
-  `std` means the standard library's root). Nothing else of `std/` is read,
-  and there is **no implicit prelude**: `std/prelude.code` is not in scope
-  in programs (it would pull in all of `std/`, most of which does not check
-  yet). Import what you use, explicitly.
+  `std` means the standard library's root). Nothing else of `std/` is read.
+- **The program prelude** is small: `Result`, `Error`, `AnyError`, `Eq`,
+  `Ord`, `From`, `Into` and `Iterator` (`std/core/prelude.code`) are in
+  scope in every program without an import -- the vocabulary of error
+  handling, comparison, conversion and iteration. Everything else is
+  imported explicitly. A name the program declares or imports itself
+  always wins (a program with its own `enum Result` uses it); the prelude
+  is the last place a name is looked up. Its modules are loaded only when a
+  program mentions one of its names, so a program that names none of them
+  builds without the standard library at all. The standard library's own
+  `std/prelude.code` (which would pull in all of `std/`, most of which does
+  not check yet) is not in scope in programs.
 - **Standard-library modules do not use the prelude either.** Each one
   imports what it uses (`import root.sys.terminate.{panic};`), exactly as
   a program does, so that it means the same whether it is imported by a
@@ -6323,7 +6331,10 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   runtime-owned code cells that a hot reload repoints, `downcast()`, and
   object-safety checks (see "Trait objects")
 - imports and visibility (`public`/`internal`/`private`)
-- importing standard-library modules, explicitly, with no prelude:
+- the program prelude (`Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`,
+  `Into`, `Iterator` without an import; see "Importing the standard
+  library")
+- importing standard-library modules, explicitly:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
   `std.math.constants`, `std.math.fast`, `std.hashlib.hash`,
   `std.base64.base64`, `std.random.rng`, `std.sys.terminate`,
@@ -6620,9 +6631,8 @@ types").
 Not available yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
 design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
-`mut T`/`&mut T`, rejected with "... are not supported yet"), the
-standard library's
-prelude in programs, and the standard-library modules that are not
+`mut T`/`&mut T`, rejected with "... are not supported yet"), and the
+standard-library modules that are not
 importable (most of `std/`: see "Importing the standard library").
 
 ---

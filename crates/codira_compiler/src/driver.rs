@@ -1417,6 +1417,7 @@ impl Driver {
 
         let mut roots = Vec::new();
         let mut defines_std = false;
+        let mut uses_prelude = false;
         for file_id in self.source_root.files() {
             let relative = self.source_root.relative_path(file_id);
             let first = relative.components().next().map(|c| c.as_str().to_owned());
@@ -1425,19 +1426,34 @@ impl Driver {
             }) {
                 defines_std = true;
             }
-            for import in codira_hir::import_paths_in_source(&self.db.file_text(file_id)) {
+            let text = self.db.file_text(file_id);
+            for import in codira_hir::import_paths_in_source(&text) {
                 if let Some(path) = std_module_path(&import, None) {
                     roots.push(path);
                 }
             }
+            uses_prelude |= crate::std_library::mentions_prelude_name(&text);
         }
 
-        let files = if roots.is_empty() || defines_std || self.is_std_itself {
+        let files = if defines_std || self.is_std_itself {
             std::collections::BTreeMap::new()
+        } else if roots.is_empty() {
+            // The program prelude alone, when the program names one of its
+            // items, and only if the standard library is there: a program
+            // that never imports `std` does not need one to build.
+            match std_library_dir() {
+                Ok(std_dir) if uses_prelude => {
+                    std_closure(&std_dir, [crate::std_library::program_prelude_path()])?
+                }
+                _ => std::collections::BTreeMap::new(),
+            }
         } else {
             let std_dir = std_library_dir().map_err(|reason| {
                 anyhow::anyhow!("the program imports the standard library, but {reason}")
             })?;
+            if uses_prelude {
+                roots.push(crate::std_library::program_prelude_path());
+            }
             std_closure(&std_dir, roots)?
         };
 
