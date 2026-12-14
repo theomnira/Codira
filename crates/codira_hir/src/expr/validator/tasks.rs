@@ -514,11 +514,35 @@ impl ExprValidator<'_> {
         let Some(sig) = function.ty(self.db).callable_sig(self.db) else {
             return;
         };
-        for param in sig.params() {
+        let args: &[ExprId] = match &self.body[call] {
+            Expr::Call { args, .. } => args,
+            _ => &[],
+        };
+        let moves = self.db.crossing_moves(self.func);
+        for (index, param) in sig.params().iter().enumerate() {
             if param.is_unknown() {
                 continue;
             }
-            if let Some(problem) = task_argument_problem(self.db, param, in_group, &callee_bounds) {
+            // An object moved here (its binding's last use, never copied)
+            // may be of a class with `var` fields: the task owns it.
+            let moved = args.get(index).is_some_and(|&arg| moves.is_moved(arg));
+            if moved && crate::send::crossing_moved(self.db, param).is_ok() {
+                continue;
+            }
+            if let Some(mut problem) =
+                task_argument_problem(self.db, param, in_group, &callee_bounds)
+            {
+                match crate::send::crossing_moved(self.db, param) {
+                    Ok(_) => problem.push_str(
+                        "; an object of it can still be moved to the task: pass a binding made \
+                         right here (`let x = T { .. }`), never copied, as its last use",
+                    ),
+                    // A class that a move would not admit either: say why.
+                    Err(why) if why != problem => {
+                        problem.push_str(&format!("; nor can one be moved: {why}"));
+                    }
+                    Err(_) => {}
+                }
                 let kind = if in_group {
                     "a task in a `group`"
                 } else {
@@ -820,6 +844,54 @@ mod tests {
         assert_reports(
             &format!("{MARKERS}struct Mine {{ x: i64 }}\nextend Mine: Send {{}}"),
             "`Send` cannot be implemented by hand",
+        );
+    }
+
+    #[test]
+    fn an_object_moved_to_a_task_may_have_var_fields() {
+        assert_clean(
+            r#"
+    class Counter { var n: i64, var label: String }
+    func bump(c: Counter) -> i64 { c.n += 1; c.n }
+    func main() -> i64 {
+        let c = Counter { n: 1, label: "c".to_string() };
+        c.n = 5;
+        let r = group { spawn bump(c); };
+        r[0]
+    }
+    "#,
+        );
+    }
+
+    #[test]
+    fn a_move_must_be_the_last_use_of_a_fresh_object() {
+        // Used after the crossing.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() -> i64 { let c = C { n: 1 }; let r = group { spawn f(c); }; c.n }",
+            "an object of it can still be moved to the task",
+        );
+        // Crossing in a loop: it would cross more than once.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; var k = 0; while k < 2 { let r = group { spawn f(c); }; k += 1; } }",
+            "an object of it can still be moved to the task",
+        );
+        // Copied into another binding first.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; let d = c; let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+        // Not fresh: a parameter.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main(c: C) { let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+    }
+
+    #[test]
+    fn a_moved_object_holds_only_shareable_values() {
+        assert_reports(
+            "class Bag { var items: [i64] }\nfunc f(b: Bag) -> i64 { 1 }\nfunc main() { let b = Bag { items: [1] }; let r = group { spawn f(b); }; }",
+            "nor can one be moved: moving an object of `Bag` needs every field to hold a value that can be shared, and the field `items` holds a `[i64]`",
         );
     }
 

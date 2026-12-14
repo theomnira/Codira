@@ -27,6 +27,9 @@ use codira_test::CompileAndRunTestDriver;
 const SOURCE: &str = r#"
     class Node { let id: i64, let label: String, let next: Node? }
 
+    // Moved to a task, which then writes it (`codira_hir::moves`).
+    class Tally { var hits: i64, var name: String }
+
     enum Packet {
         Text(i64, String),
         Nums(i64, [i64]),
@@ -182,8 +185,12 @@ const SOURCE: &str = r#"
     }
 
     // Arguments that hold references, to scope and group tasks.
-    func digest(xss: [[i64]], node: Node, s: String, i: i64) -> i64 {
+    func digest(xss: [[i64]], node: Node, s: String, i: i64, t: Tally) -> i64 {
         var bad = bad_chain(node, i);
+        t.hits += 1;
+        t.name += "+";
+        let garbage = [label(i + 3)];
+        if t.hits != i + 1 || t.name != label(i) + "+" { bad += 1 };
         if s != label(i) { bad += 1 };
         if xss.len() != 2 || xss[0][0] != i || xss[1][0] != i + 1 { bad += 1 };
         xss[0][0] = -1;
@@ -219,7 +226,8 @@ const SOURCE: &str = r#"
             while i < count {
                 xss[0][0] = i;
                 xss[1][0] = i + 1;
-                spawn digest(xss, chain(i), label(i), i);
+                let t = Tally { hits: i, name: label(i) };
+                spawn digest(xss, chain(i), label(i), i, t);
                 i += 1;
             }
         };

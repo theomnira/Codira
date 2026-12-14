@@ -76,6 +76,7 @@ mod item_tree;
 pub mod layout;
 mod mir_lower;
 pub mod mono;
+pub mod moves;
 mod name;
 mod name_resolution;
 mod path;
