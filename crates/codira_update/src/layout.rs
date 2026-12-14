@@ -293,6 +293,47 @@ fn saturate<'ctx>(ctx: &'ctx Context, v: BvExpr<'ctx>, from: IntType, to: IntTyp
 /// what cannot be encoded: then the migration is not proven.
 pub fn type_obligation(change: &LayoutChange, intent: &Intent) -> Result<TypeObligation, String> {
     let ctx = Context::new();
+    build(&ctx, change, intent, None)
+}
+
+/// A live old value on which the migration of `change` fails its obligation,
+/// with the value it migrates to: `None` when the obligation holds (or Z3
+/// cannot decide it under `rlimit`).
+pub fn counterexample(change: &LayoutChange, intent: &Intent, rlimit: u32) -> Option<String> {
+    let ctx = Context::new();
+    let mut shown = None;
+    build(&ctx, change, intent, Some((rlimit, &mut shown))).ok()?;
+    shown
+}
+
+type Witness<'a> = Option<(u32, &'a mut Option<String>)>;
+
+fn show(model: &codira_smt::Model<'_>, value: Val<'_>) -> String {
+    match value {
+        Val::Field(bv, ty) => model.eval_bv_bits(bv).map_or_else(
+            || "?".to_string(),
+            |bits| {
+                let v = if ty.signed && ty.bits < 128 && (bits >> (ty.bits - 1)) & 1 == 1 {
+                    bits as i128 - (1i128 << ty.bits)
+                } else {
+                    bits as i128
+                };
+                v.to_string()
+            },
+        ),
+        Val::Bool(b) => model
+            .eval_bool(b)
+            .map_or_else(|| "?".to_string(), |b| b.to_string()),
+    }
+}
+
+fn build(
+    ctx: &Context,
+    change: &LayoutChange,
+    intent: &Intent,
+    witness: Witness<'_>,
+) -> Result<TypeObligation, String> {
+    let ctx = ctx;
     let (planned, _) = plan(change);
     let mut env: BTreeMap<String, Val<'_>> = BTreeMap::new();
     let mut old_vals: BTreeMap<String, Val<'_>> = BTreeMap::new();
@@ -420,6 +461,21 @@ pub fn type_obligation(change: &LayoutChange, intent: &Intent) -> Result<TypeObl
                     relation_words.join(", ")
                 )
             });
+        }
+    }
+    if let Some((rlimit, out)) = witness {
+        let solver = ctx.solver();
+        solver.set_rlimit(rlimit);
+        solver.assert(premise);
+        solver.assert(goal.not());
+        if solver.check_detailed() == codira_smt::CheckOutcome::Sat {
+            if let Some(model) = solver.model() {
+                let values: Vec<String> = env
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {}", show(&model, *value)))
+                    .collect();
+                *out = Some(values.join(", "));
+            }
         }
     }
     Ok(TypeObligation {

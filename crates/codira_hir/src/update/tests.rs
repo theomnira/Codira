@@ -176,15 +176,15 @@ fn recursion_is_its_own_induction_hypothesis() {
 fn paired_loops_are_coupled_by_an_iteration_query() {
     let old = r#"
     pub func total(n: i64) -> i64 {
-        let i = 0;
-        let s = 0;
+        var i = 0;
+        var s = 0;
         while i < n { s = s + i; i = i + 1; }
         s
     }"#;
     let new = r#"
     pub func total(n: i64) -> i64 {
-        let s = 0;
-        let i = 0;
+        var s = 0;
+        var i = 0;
         while n > i { s += i; i += 1; }
         return s;
     }"#;

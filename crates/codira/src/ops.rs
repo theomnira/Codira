@@ -32,3 +32,4 @@ pub mod run;
 pub mod start;
 pub mod synth;
 pub mod test;
+pub mod update;

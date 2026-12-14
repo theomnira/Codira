@@ -28,10 +28,15 @@
 //!    intent here, matches the record, and its guard query is `unsat`;
 //! 6. the affected set recomputed from the recorded facts is the recorded one;
 //! 7. the certificate records no rejection;
-//! 8. every equivalence resting on identity (`identical`) is one: the
+//! 8. every obligation resting on identity (`identical`) is one: the
 //!    function's fingerprint is the same in both versions, it makes no
-//!    indirect call, touches and holds no layout-affected type, and assumes
-//!    the equivalence of every function it calls or uses as a value;
+//!    indirect call, touches and holds no layout-affected type, and for each
+//!    function it calls or uses as a value assumes that function's
+//!    unconditional equivalence or -- for one the intent declares
+//!    `refines`/`replaces`/`added` -- its contract. Such an obligation says the
+//!    function's *own code* is unchanged: its behaviour differs from the old
+//!    one only through callees declared changed, each of which meets its
+//!    proven contract (Definition 3 (E) of the paper);
 //! 9. every changed type has recorded layouts, and its `migration:<Type>`
 //!    obligation is, character for character, the query the checker builds
 //!    itself from those layouts and the intent ([`crate::layout`]), and Z3
@@ -296,8 +301,14 @@ fn required_ids(certificate: &UpdateCertificate) -> Vec<(String, String)> {
                     entry.name
                 ),
             )),
+            Some(Relation::Replaces) if entry.uncontracted => {}
             Some(Relation::Refines) => {
-                for part in ["pre", "post", "body"] {
+                let parts: &[&str] = if entry.uncontracted {
+                    &["pre", "post"]
+                } else {
+                    &["pre", "post", "body"]
+                };
+                for part in parts {
                     required.push((
                         format!("contract:{}:{part}", entry.name),
                         format!(
@@ -550,6 +561,17 @@ fn check_into(
             } else {
                 report.notes.push(message);
             }
+        }
+    }
+
+    for entry in certificate.functions.iter().filter(|e| e.uncontracted) {
+        if matches!(entry.relation, Some(Relation::Refines | Relation::Replaces)) {
+            report.notes.push(format!(
+                "`{}` is declared `{}` and has no contract: the certificate makes no claim about \
+                 its new behaviour",
+                entry.name,
+                entry.relation.map_or(String::new(), |r| r.to_string())
+            ));
         }
     }
 
@@ -860,16 +882,37 @@ fn check_identical(
                 .iter()
                 .filter(|t| !t.contains("#closure")),
         ) {
-            let needed = format!("equivalence:{callee}");
+            if callee == &obligation.subject {
+                continue;
+            }
+            let entry = certificate.functions.iter().find(|f| &f.name == callee);
             // An `extern` declaration in both versions is trusted to be the
             // same function (see `FunctionEntry::external`).
-            let external = certificate
-                .functions
-                .iter()
-                .any(|f| &f.name == callee && f.external);
-            if callee != &obligation.subject && !external && !obligation.assumes.contains(&needed) {
+            if entry.is_some_and(|f| f.external) {
+                continue;
+            }
+            let equivalence = format!("equivalence:{callee}");
+            let contract = format!("contract:{callee}:body");
+            let declared_contract = entry.is_some_and(|f| {
+                matches!(
+                    f.relation,
+                    Some(Relation::Refines | Relation::Replaces | Relation::Added)
+                )
+            });
+            let unconditional_equal = entry.is_some_and(|f| {
+                f.relation.is_none()
+                    || (f.relation == Some(Relation::Equal)
+                        && Intent::parse(&certificate.intent)
+                            .ok()
+                            .and_then(|i| i.function(callee).map(|d| d.when.is_none()))
+                            .unwrap_or(false))
+            });
+            let ok = (unconditional_equal && obligation.assumes.contains(&equivalence))
+                || (declared_contract && obligation.assumes.contains(&contract));
+            if !ok {
                 fail(format!(
-                    "it calls `{callee}` but does not assume `{needed}`"
+                    "it calls `{callee}` but assumes neither its unconditional equivalence nor, \
+                     for a function declared changed, its contract"
                 ));
                 return result;
             }
