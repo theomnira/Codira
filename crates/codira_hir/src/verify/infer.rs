@@ -151,7 +151,7 @@ pub(crate) struct Answer {
 /// Spacer's iteration bound: the deterministic limit on one query.
 const MAX_LEVEL: u32 = 40;
 /// The wall-clock safety net for one query, in milliseconds.
-const SAFETY_TIMEOUT_MS: u32 = 3_000;
+const SAFETY_TIMEOUT_MS: u32 = 2_000;
 
 impl<'ctx> Problem<'ctx> {
     fn horn(&self) -> Horn<'ctx> {
@@ -196,7 +196,7 @@ impl<'ctx> Problem<'ctx> {
                         horn.interpretation(&l.rel, &args)
                     })
                     .collect()),
-                HornVerdict::Unsafe => Err("some obligation is reachable".to_string()),
+                HornVerdict::Unsafe => Err("UNSAFE".to_string()),
                 HornVerdict::Unknown(why) => Err(format!("the engine gave up: {why}")),
             }
         };
@@ -205,6 +205,13 @@ impl<'ctx> Problem<'ctx> {
             Ok(found) => {
                 solved = self.goals.len();
                 solutions.push(found);
+            }
+            Err(first) if first == "UNSAFE" => {
+                // Reachable under *every* interpretation of the loops:
+                // some obligation is false, and no invariant can prove it.
+                notes.push(
+                    "an obligation fails however the loops are summarised".to_string(),
+                );
             }
             Err(first) => {
                 notes.push(format!("all obligations together: {first}"));
@@ -792,6 +799,7 @@ impl<'ctx> Problem<'ctx> {
                         }
                         seen.push(*value);
                         let scaled = y.mul(ctx.bv_lit(*value, *width));
+                        push(x.eq(scaled), &mut out);
                         if *signed {
                             push(x.sle(scaled), &mut out);
                         } else {
@@ -799,7 +807,15 @@ impl<'ctx> Problem<'ctx> {
                         }
                     }
                     for (zi, (z, s3, w3)) in ints.iter().enumerate() {
-                        if zi <= yi || zi == xi || s3 != signed || w3 != width {
+                        if zi == xi || zi == yi || s3 != signed || w3 != width {
+                            continue;
+                        }
+                        // Sums and differences: `x == y + z`, `x == y - z`.
+                        if zi > yi {
+                            push(x.eq(y.add(*z)), &mut out);
+                        }
+                        push(x.eq(y.sub(*z)), &mut out);
+                        if zi <= yi {
                             continue;
                         }
                         let product = y.mul(*z);

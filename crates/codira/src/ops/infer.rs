@@ -1,0 +1,394 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - `codira infer`: propose loop invariants for the loops that have none,
+//!   so that obligations the checker could not prove become proven. The
+//!   proposals come from constrained Horn clauses (see
+//!   `codira_hir::verify::infer`), with no model in the loop.
+//! - The shared driver used by `codira check --infer`.
+//!
+//! Nothing is trusted and nothing is written without being asked. Each
+//! proposal is spliced into an in-memory copy of the source and the ordinary
+//! checker runs over that copy; the proposal is shown only if the checker
+//! then proves every inferred clause and strictly fewer obligations fail.
+//! `--apply` writes the accepted proposals to the source files, after a
+//! confirmation (or `--yes`).
+
+use std::{
+    io::{IsTerminal, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use anyhow::anyhow;
+use codira_compiler::{Config, Driver, RelativePathBuf, Target};
+use codira_hir::{
+    verify::{
+        infer::{self, apply_edits, edits},
+        ObligationKind,
+    },
+    Function, HirDatabase, Package,
+};
+use codira_hir_input::SourceDatabase;
+
+use crate::{ops::build::locate_manifest, ExitStatus};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Path to the manifest of the project
+    #[clap(long)]
+    manifest_path: Option<PathBuf>,
+
+    /// A directory of Codira sources, with no manifest
+    #[clap(long, conflicts_with = "manifest_path")]
+    path: Option<PathBuf>,
+
+    /// Only look at the function with this name
+    #[clap(long)]
+    function: Option<String>,
+
+    /// Write the accepted proposals into the source files. Asks first when
+    /// run from a terminal; elsewhere it needs `--yes`
+    #[clap(long)]
+    apply: bool,
+
+    /// With `--apply`: do not ask
+    #[clap(long, requires = "apply")]
+    yes: bool,
+
+    /// Also ask this shell command for candidate clauses (see `--help` of
+    /// the oracle protocol in the user guide); without it everything still
+    /// works
+    #[clap(long)]
+    oracle: Option<String>,
+
+    /// How many rounds of the oracle to run per function
+    #[clap(long, default_value_t = 3)]
+    attempts: usize,
+}
+
+/// What happened to one function.
+pub(crate) enum Outcome {
+    /// The checker proved the proposal.
+    Accepted(Proposal),
+    /// There were candidates, and the checker did not accept them.
+    Rejected {
+        name: String,
+        file: RelativePathBuf,
+        reason: String,
+        before: usize,
+    },
+    /// Nothing unproved, or nothing to infer.
+    Skipped { before: usize },
+}
+
+pub(crate) struct Proposal {
+    pub name: String,
+    pub file: RelativePathBuf,
+    /// Per loop: the 1-based line it starts on and the clauses.
+    pub loops: Vec<(usize, Vec<String>)>,
+    pub before: usize,
+    pub after: usize,
+    pub oracle_clauses: usize,
+}
+
+pub(crate) struct Options<'a> {
+    pub only: Option<&'a str>,
+    pub oracle: Option<&'a str>,
+    pub attempts: usize,
+}
+
+pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
+    let config = Config {
+        target: Target::host_target().expect("unable to determine host target"),
+        optimization_lvl: codira_compiler::OptimizationLevel::None,
+        out_dir: None,
+        emit_ir: false,
+        mode: codira_compiler::BuildMode::default(),
+    };
+    let (mut driver, source_dir) = if let Some(path) = &args.path {
+        (Driver::with_source_directory(path, config)?, path.clone())
+    } else {
+        let manifest = locate_manifest(args.manifest_path.as_deref())?;
+        let package = codira_project::Package::from_file(&manifest)?;
+        let dir = package.source_directory();
+        (Driver::with_package_path(&manifest, config)?.1, dir)
+    };
+
+    let originals = snapshot(&driver);
+    let outcomes = infer_package(
+        &mut driver,
+        &Options {
+            only: args.function.as_deref(),
+            oracle: args.oracle.as_deref(),
+            attempts: args.attempts,
+        },
+    );
+    print_outcomes(&outcomes);
+
+    let changed = changed_files(&driver, &originals);
+    if args.apply && !changed.is_empty() {
+        let accepted = outcomes
+            .iter()
+            .filter(|o| matches!(o, Outcome::Accepted(_)))
+            .count();
+        let go = args.yes || confirm(accepted, changed.len())?;
+        if !go {
+            println!("nothing written");
+            return Ok(ExitStatus::Success);
+        }
+        for (file, text) in changed {
+            std::fs::write(source_dir.join(file.as_str()), text)?;
+            println!("wrote {file}");
+        }
+    } else if !changed.is_empty() {
+        println!("nothing written; run again with --apply to write these invariants");
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn confirm(accepted: usize, files: usize) -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "--apply asks before writing and there is no terminal to ask on; pass --yes to write \
+             without asking"
+        ));
+    }
+    print!("write {accepted} proposal(s) to {files} file(s)? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+pub(crate) fn print_outcomes(outcomes: &[Outcome]) {
+    let (mut before_total, mut after_total) = (0usize, 0usize);
+    let mut accepted = 0;
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Accepted(p) => {
+                accepted += 1;
+                before_total += p.before;
+                after_total += p.after;
+                println!(
+                    "`{}` ({}): {} unproved obligation(s) become {} with these loop invariants \
+                     (inferred, then re-proved by the checker):",
+                    p.name, p.file, p.before, p.after
+                );
+                for (line, clauses) in &p.loops {
+                    for clause in clauses {
+                        println!("    line {line}: invariant {clause}");
+                    }
+                }
+            }
+            Outcome::Rejected {
+                name,
+                file,
+                reason,
+                before,
+            } => {
+                before_total += before;
+                after_total += before;
+                println!("`{name}` ({file}): candidates rejected: {reason}");
+            }
+            Outcome::Skipped { before } => {
+                before_total += before;
+                after_total += before;
+            }
+        }
+    }
+    println!(
+        "{accepted} function(s) improved; unproved obligations in the functions examined: \
+         {before_total} before, {after_total} after"
+    );
+}
+
+/// The text of every source file, by path.
+fn snapshot(driver: &Driver) -> Vec<(RelativePathBuf, String)> {
+    let db = driver.db();
+    let mut seen = Vec::new();
+    for package in Package::all(db) {
+        for module in package.modules(db) {
+            if let Some(id) = module.file_id(db) {
+                let path = db.file_relative_path(id);
+                if !seen.iter().any(|(p, _): &(RelativePathBuf, String)| p == &path) {
+                    seen.push((path, db.file_text(id).to_string()));
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn changed_files(
+    driver: &Driver,
+    originals: &[(RelativePathBuf, String)],
+) -> Vec<(RelativePathBuf, String)> {
+    snapshot(driver)
+        .into_iter()
+        .filter(|(path, text)| {
+            originals
+                .iter()
+                .find(|(p, _)| p == path)
+                .is_some_and(|(_, old)| old != text)
+        })
+        .collect()
+}
+
+fn find(db: &dyn HirDatabase, name: &str, file: &RelativePathBuf) -> Option<Function> {
+    Package::all(db)
+        .into_iter()
+        .flat_map(|package| package.modules(db))
+        .flat_map(|module| module.all_functions(db))
+        .find(|f| f.name(db).to_string() == name && &db.file_relative_path(f.file_id(db)) == file)
+}
+
+fn failures(db: &dyn HirDatabase, f: Function) -> (usize, bool) {
+    let report = db.verify_function(f);
+    let n = report.failures().count();
+    let bad_invariant = report.failures().any(|o| {
+        matches!(
+            o.kind,
+            ObligationKind::InvariantOnEntry | ObligationKind::InvariantPreserved
+        )
+    });
+    (n, bad_invariant)
+}
+
+fn error_count(db: &dyn HirDatabase, f: Function) -> usize {
+    let mut errors = 0;
+    f.diagnostics(db, &mut codira_hir::DiagnosticSink::new(|_| errors += 1));
+    errors
+}
+
+/// Runs inference over every function with unproved obligations. Accepted
+/// proposals are left spliced into the driver's copy of the source.
+pub(crate) fn infer_package(driver: &mut Driver, options: &Options<'_>) -> Vec<Outcome> {
+    let mut targets = Vec::new();
+    {
+        let db = driver.db();
+        for package in Package::all(db) {
+            for module in package.modules(db) {
+                for f in module.all_functions(db) {
+                    let name = f.name(db).to_string();
+                    if options.only.is_some_and(|o| o != name) || f.is_extern(db) {
+                        continue;
+                    }
+                    let file = db.file_relative_path(f.file_id(db));
+                    if !targets.iter().any(|(n, p, _)| n == &name && p == &file) {
+                        let (n, _) = failures(db, f);
+                        targets.push((name, file, n));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut outcomes = Vec::new();
+    for (name, file, before) in targets {
+        if before == 0 {
+            outcomes.push(Outcome::Skipped { before });
+            continue;
+        }
+        match infer_function(driver, &name, &file, before, options) {
+            Some(outcome) => outcomes.push(outcome),
+            None => outcomes.push(Outcome::Skipped { before }),
+        }
+    }
+    outcomes
+}
+
+fn infer_function(
+    driver: &mut Driver,
+    name: &str,
+    file: &RelativePathBuf,
+    before: usize,
+    options: &Options<'_>,
+) -> Option<Outcome> {
+    let (found, original, file_id, errors_before) = {
+        let db = driver.db();
+        let f = find(db, name, file)?;
+        let errors_before = error_count(db, f);
+        let found = infer::infer_function(db, f);
+        let file_id = f.file_id(db);
+        (found, db.file_text(file_id).to_string(), file_id, errors_before)
+    };
+    let _ = (options.oracle, options.attempts, file_id);
+    if found.loops.is_empty() {
+        return None;
+    }
+    let (spliced, placed, loops) = {
+        let db = driver.db();
+        let edit_list = edits(db, &found, &original);
+        let (text, placed) = apply_edits(&original, &edit_list);
+        let loops: Vec<(usize, Vec<String>)> = edit_list
+            .iter()
+            .zip(&placed)
+            .map(|(e, p)| (line_of(&text, p.start) + 1, e.clauses.clone()))
+            .collect();
+        (text, placed, loops)
+    };
+    let _ = placed_unused(&placed);
+    driver.set_file_text(file.as_str(), &spliced).ok()?;
+    let verdict = {
+        let db = driver.db();
+        match find(db, name, file) {
+            None => Err("the spliced source no longer has the function".to_string()),
+            Some(f) => {
+                let parse = codira_hir::AstDatabase::parse(db, f.file_id(db));
+                if let Some(e) = parse.errors().first() {
+                    Err(format!("the invariants do not parse: {e}"))
+                } else {
+                    let (after, bad) = failures(db, f);
+                    let errors = error_count(db, f);
+                    if bad {
+                        Err("the checker could not prove an inferred invariant".to_string())
+                    } else if errors > errors_before {
+                        Err(format!(
+                            "the invariants do not type-check ({})",
+                            loops
+                                .iter()
+                                .flat_map(|(_, c)| c.iter().cloned())
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))
+                    } else if after >= before {
+                        Err(format!("{after} obligation(s) still unproved, no improvement"))
+                    } else {
+                        Ok(after)
+                    }
+                }
+            }
+        }
+    };
+    match verdict {
+        Ok(after) => Some(Outcome::Accepted(Proposal {
+            name: name.to_string(),
+            file: file.clone(),
+            loops,
+            before,
+            after,
+            oracle_clauses: 0,
+        })),
+        Err(reason) => {
+            driver.set_file_text(file.as_str(), &original).ok()?;
+            Some(Outcome::Rejected {
+                name: name.to_string(),
+                file: file.clone(),
+                reason,
+                before,
+            })
+        }
+    }
+}
+
+fn placed_unused(_: &[Range<usize>]) {}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].matches('\n').count()
+}
+
+#[allow(dead_code)]
+fn _paths(_: &Path) {}

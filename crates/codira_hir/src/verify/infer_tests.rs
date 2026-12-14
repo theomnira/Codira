@@ -212,3 +212,73 @@ fn a_loop_with_a_break_is_left_alone() {
     );
     assert!(r.outcome.loops.is_empty(), "{:?}", r.outcome);
 }
+
+#[test]
+fn a_second_counter_that_moves_in_lockstep() {
+    assert_proved_by_inference(
+        r#"
+    func two_counters(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var a = 0
+        var b = 0
+        while a < n {
+            a += 1
+            b += 2
+        }
+        b
+    }"#,
+        "two_counters",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_difference_between_two_counters_is_kept() {
+    assert_proved_by_inference(
+        r#"
+    func countdown_pair(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == n
+    {
+        var i = n
+        var done = 0
+        while i > 0 {
+            i -= 1
+            done += 1
+        }
+        done
+    }"#,
+        "countdown_pair",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn an_inferred_invariant_is_a_source_clause_the_checker_proves() {
+    // The splice is ordinary source: every clause shows up as an invariant
+    // obligation of the re-checked function, and each is proven.
+    let r = run(
+        r#"
+    func count(n: i64) -> i64
+        requires n >= 0
+        ensures result == n
+    {
+        var i = 0
+        while i < n {
+            i += 1
+        }
+        i
+    }"#,
+        "count",
+    );
+    let kinds: Vec<_> = r.after.obligations.iter().map(|o| o.kind.clone()).collect();
+    assert!(kinds.contains(&super::ObligationKind::InvariantOnEntry));
+    assert!(kinds.contains(&super::ObligationKind::InvariantPreserved));
+    assert!(r
+        .after
+        .obligations
+        .iter()
+        .all(|o| matches!(o.verdict, Verdict::Proven)));
+}
