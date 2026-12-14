@@ -122,6 +122,13 @@ pub struct Args {
     #[clap(long, conflicts_with_all = ["watch", "daemon", "emit_ir"])]
     certify: bool,
 
+    /// With `--certify`: infer loop invariants for the functions the checker
+    /// cannot prove (see `codira infer`) and certify the result. The
+    /// inferred clauses are proven like any other, marked `inferred` in the
+    /// certificate, and not written to the source.
+    #[clap(long, requires = "certify")]
+    infer: bool,
+
     /// Check the machine code of every `oblivious` / `@constant_time`
     /// function in the built library, and fail the build on a conditional
     /// or indirect branch, a variable-time instruction (division, square
@@ -313,6 +320,25 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
             driver.set_fuel_instrumentation(args.fuel);
             driver.set_no_hot_reload(args.no_hot_reload);
             driver.set_certify(args.certify);
+            if args.infer {
+                let outcomes = super::infer::infer_package(
+                    driver,
+                    &super::infer::Options {
+                        only: None,
+                        oracle: None,
+                        attempts: 0,
+                    },
+                );
+                for outcome in &outcomes {
+                    if let super::infer::Outcome::Accepted(p) = outcome {
+                        for (_, clauses) in &p.loops {
+                            for clause in clauses {
+                                driver.note_inferred_invariant(&p.name, clause);
+                            }
+                        }
+                    }
+                }
+            }
             driver.set_check_constant_time(args.check_constant_time);
             driver.set_superoptimize(args.superoptimize);
             driver.set_hardware_safety(safety);

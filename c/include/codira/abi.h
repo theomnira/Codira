@@ -41,6 +41,12 @@ typedef uint8_t CodiraStructMemoryKind;
 #endif // __cplusplus
 
 /**
+ * One runtime function: its name in the dispatch table, its C signature
+ * and what it may do. See the module documentation.
+ */
+typedef struct CodiraRuntimeFunction CodiraRuntimeFunction;
+
+/**
  * Represents a globally unique identifier (GUID).
  */
 typedef struct CodiraGuid {
@@ -358,5 +364,17 @@ typedef struct CodiraAssemblyInfo {
      */
     uint32_t num_dependencies;
 } CodiraAssemblyInfo;
+
+
+
+
+
+
+
+
+
+
+
+
 
 #endif /* CODIRA_ABI_H_ */

@@ -1,7 +1,7 @@
 # The Rust half of the task benchmarks: rayon for the fork/join and
 # data-parallel workloads, crossbeam-channel (a bounded channel and a
-# thread) for the producer/consumer one. Built on its own, outside the
-# workspace:
+# thread) and tokio (a bounded mpsc channel) for the producer/consumer
+# ones. Built on its own, outside the workspace:
 #
 #   cargo build --release --manifest-path examples/fabric_bench/rust/Cargo.toml
 [package]
@@ -15,6 +15,7 @@ publish = false
 [dependencies]
 rayon = "=1.10.0"
 crossbeam-channel = "=0.5.17"
+tokio = { version = "=1.47.1", features = ["rt-multi-thread", "sync", "macros"] }
 
 [profile.release]
 opt-level = 3

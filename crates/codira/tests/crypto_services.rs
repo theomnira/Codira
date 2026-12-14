@@ -8,6 +8,9 @@
 //!   binary imports them and prints digests, tags and derived keys, which
 //!   are compared with the published test vectors (FIPS 180-4, RFC 4231,
 //!   RFC 5869) and with `std.crypto.hash`'s one-shot digest.
+//! - `std.crypto.aead`: a message sealed and opened under both algorithms
+//!   (the ciphertext of AES-256-GCM's empty-message case is the published
+//!   tag), and a tampered message refused without writing.
 //! - The error paths: a finished stream's handle, an unsupported algorithm,
 //!   a mismatched tag and an output longer than HKDF allows.
 
@@ -191,5 +194,53 @@ ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a8
     assert_eq!(
         tail,
         "0\n-5\n0\n3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865\n-1\n"
+    );
+}
+
+#[test]
+fn aead_seals_opens_and_refuses_tampering() {
+    let program = format!(
+        r#"{PRELUDE}
+import std.crypto.aead.*
+
+public func main() {{
+    let key = stack_alloc(32, 8)
+    fill(key, 32, 7)
+    let nonce = stack_alloc(12, 8)
+    fill(nonce, 12, 9)
+    let msg = "attack at dawn"
+    let aad = "hdr"
+    let ct = stack_alloc(64, 8)
+    let back = stack_alloc(64, 8)
+    var alg: u32 = 1
+    while alg <= 2 {{
+        let n = aead_seal(alg, key, nonce, str_data(aad), str_len(aad), str_data(msg), str_len(msg), ct)
+        println(n)
+        fill(back, 32, 238)
+        let m = aead_open(alg, key, nonce, str_data(aad), str_len(aad), ct, n as usize, back)
+        println(m)
+        print_hex(back, m as usize)
+        store_u8(ct + 3, load_u8(ct + 3) ^ 1)
+        fill(back, 32, 238)
+        println(aead_open(alg, key, nonce, str_data(aad), str_len(aad), ct, n as usize, back))
+        println(load_u8(back))
+        alg += 1
+    }}
+    // AES-256-GCM, zero key and nonce, empty message: the tag of the GCM
+    // specification's test case 13.
+    let zero = stack_alloc(32, 8)
+    fill(zero, 32, 0)
+    println(aead_seal(AEAD_AES256_GCM(), zero, zero, 0, 0, 0, 0, ct))
+    print_hex(ct, 16)
+}}
+"#
+    );
+    let stdout = run(&program);
+    let plain = "61747461636b206174206461776e";
+    assert_eq!(
+        stdout,
+        format!(
+            "30\n14\n{plain}\n-6\n238\n30\n14\n{plain}\n-6\n238\n16\n530f8afbc74536b9a963b4f1c4cb738b\n"
+        )
     );
 }

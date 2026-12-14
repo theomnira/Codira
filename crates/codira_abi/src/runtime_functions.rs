@@ -1161,6 +1161,23 @@ pub const SCOPE_SPAWN: RuntimeFunction = RuntimeFunction {
     )
     .allocating_system(TASKS)
 };
+/// `codira.scope_spawn_rooted`.
+pub const SCOPE_SPAWN_ROOTED: RuntimeFunction = RuntimeFunction {
+    spawns: true,
+    ..task(
+        "codira.scope_spawn_rooted",
+        &[
+            ("scope", Usize),
+            ("entry", Usize),
+            ("args", Usize),
+            ("size", Usize),
+        ],
+        Unit,
+        "`scope_spawn` for arguments that hold references: they stay where the collector sees \
+         them until the task has finished.",
+    )
+    .allocating_system(TASKS)
+};
 /// `codira.scope_end`.
 pub const SCOPE_END: RuntimeFunction = task(
     "codira.scope_end",
@@ -1179,6 +1196,19 @@ pub const CHANNEL_NEW: RuntimeFunction = task(
     ],
     Usize,
     "Creates a channel of `capacity` elements of `element_size` bytes, owned by `scope`.",
+)
+.allocating_system(TASKS);
+/// `codira.channel_new_rooted`.
+pub const CHANNEL_NEW_ROOTED: RuntimeFunction = task(
+    "codira.channel_new_rooted",
+    &[
+        ("scope", Usize),
+        ("capacity", Usize),
+        ("element_size", Usize),
+    ],
+    Usize,
+    "`channel_new` for elements that hold references: queued elements stay where the collector \
+     sees them.",
 )
 .allocating_system(TASKS);
 /// `codira.channel_send`.
@@ -1216,6 +1246,20 @@ pub const SESSION_OPEN: RuntimeFunction = task(
     Unit,
     "Creates the two endpoints of a session in `scope`, writing their handles to the two \
      `usize`s at `out`.",
+)
+.allocating_system(TASKS);
+/// `codira.session_open_sized`.
+pub const SESSION_OPEN_SIZED: RuntimeFunction = task(
+    "codira.session_open_sized",
+    &[
+        ("scope", Usize),
+        ("out", Usize),
+        ("payload_size", Usize),
+        ("rooted", Usize),
+    ],
+    Unit,
+    "`session_open` for payloads of up to `payload_size` bytes, kept where the collector sees \
+     them while in flight when `rooted` is not zero.",
 )
 .allocating_system(TASKS);
 /// `codira.session_send`.
@@ -1257,6 +1301,22 @@ pub const GROUP_SPAWN: RuntimeFunction = RuntimeFunction {
         ],
         Unit,
         "Runs `entry(copy of args[..size], result slot)` as a task of `group` on the task pool.",
+    )
+    .allocating_system(TASKS)
+};
+/// `codira.group_spawn_rooted`.
+pub const GROUP_SPAWN_ROOTED: RuntimeFunction = RuntimeFunction {
+    spawns: true,
+    ..task(
+        "codira.group_spawn_rooted",
+        &[
+            ("group", Usize),
+            ("entry", Usize),
+            ("args", Usize),
+            ("size", Usize),
+        ],
+        Unit,
+        "`group_spawn` for arguments that hold references (kept where the collector sees them).",
     )
     .allocating_system(TASKS)
 };
@@ -1386,17 +1446,21 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     ARRAY_REVERSE,
     SCOPE_BEGIN,
     SCOPE_SPAWN,
+    SCOPE_SPAWN_ROOTED,
     SCOPE_END,
     CHANNEL_NEW,
+    CHANNEL_NEW_ROOTED,
     CHANNEL_SEND,
     CHANNEL_RECEIVE,
     CHANNEL_SELECT,
     SESSION_OPEN,
+    SESSION_OPEN_SIZED,
     SESSION_SEND,
     SESSION_RECEIVE,
     TASK_CANCELLED,
     GROUP_BEGIN,
     GROUP_SPAWN,
+    GROUP_SPAWN_ROOTED,
     GROUP_END,
     GROUP_FIRST_ERROR,
     GROUP_RESULT,

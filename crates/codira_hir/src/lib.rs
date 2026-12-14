@@ -84,6 +84,7 @@ mod refinement_check;
 mod resolve;
 mod source_id;
 mod supervisor_validator;
+mod table_derive;
 pub mod traits;
 mod ty;
 mod type_ref;
@@ -103,6 +104,7 @@ mod mock;
 mod package_defs;
 mod pretty;
 pub mod semantics;
+pub mod send;
 pub mod string_escape;
 mod source_analyzer;
 #[cfg(test)]

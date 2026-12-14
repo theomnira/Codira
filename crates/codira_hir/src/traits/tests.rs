@@ -217,7 +217,7 @@ fn method_calls_on_a_type_parameter_go_through_its_bounds() {
 fn unsupported_trait_forms_are_reported() {
     insta::assert_snapshot!(diagnostics(
         r#"
-    trait Iterable[E] {
+    trait Iterable[E: Show] {
         func next(self) -> E;
     }
     trait Generic {
@@ -362,4 +362,116 @@ fn effect_analysis_treats_a_bound_call_as_unknown() {
     }
     assert!(db.effect_summary(function("direct")).effects.is_empty());
     insta::assert_snapshot!(diagnostics(source));
+}
+
+/// Generic traits: a trait with its own parameters, implemented by one type
+/// at several arguments, a bound at arguments (one of the function's own
+/// parameters among them), a generic supertrait read through its
+/// subtrait's arguments, a default method using the parameter, an
+/// associated function through the trait (`Celsius.from(..)`), and an
+/// implementation for a generic type at its own parameter.
+const GENERIC_TRAITS: &str = r#"
+    trait Conv[T] {
+        func conv(self) -> T;
+        func conv_twice(self) -> [T] { [self.conv(), self.conv()] }
+    }
+    trait From[T] {
+        func from(value: T) -> Self;
+    }
+    trait Eq[T] {
+        func eq(self, other: T) -> bool;
+    }
+    trait Ord[T]: Eq[T] {
+        func lt(self, other: T) -> bool;
+        func le(self, other: T) -> bool { self.lt(other) || self.eq(other) }
+    }
+    struct Celsius { deg: i64 }
+    struct Fahrenheit { deg: i64 }
+    struct Wrap[T] { v: T }
+    extend Celsius: Conv[i64] {
+        func conv(self) -> i64 { self.deg }
+    }
+    extend Celsius: Conv[f64] {
+        func conv(self) -> f64 { self.deg as f64 }
+    }
+    extend Celsius: From[Fahrenheit] {
+        func from(value: Fahrenheit) -> Celsius { Celsius { deg: (value.deg - 32) * 5 / 9 } }
+    }
+    extend Celsius: Eq[Celsius] {
+        func eq(self, other: Celsius) -> bool { self.deg == other.deg }
+    }
+    extend Celsius: Ord[Celsius] {
+        func lt(self, other: Celsius) -> bool { self.deg < other.deg }
+    }
+    extend Wrap[T]: From[T] {
+        func from(value: T) -> Wrap[T] { Wrap { v: value } }
+    }
+    func as_i64[T: Conv[i64]](x: T) -> i64 { x.conv() }
+    func convert[S: Conv[U], U](x: S) -> U { x.conv() }
+    func make[T: From[U], U](u: U) -> T { T.from(u) }
+    func least[T: Ord[T]](a: T, b: T) -> T { if a.le(b) { a } else { b } }
+    func main() -> i64 {
+        let c = Celsius { deg: 20 };
+        let f: f64 = c.conv();
+        let g: f64 = convert(c);
+        let w: Wrap[i64] = make(5);
+        let h: Celsius = make(Fahrenheit { deg: 212 });
+        let k = Celsius.from(Fahrenheit { deg: 50 });
+        let m = least(c, h);
+        let twice: [i64] = c.conv_twice();
+        as_i64(c) + w.v + k.deg + m.deg + twice[0]
+    }
+"#;
+
+#[test]
+fn generic_traits_check_clean() {
+    insta::assert_snapshot!(diagnostics(GENERIC_TRAITS), @"");
+}
+
+/// Each call through a generic trait reaches the implementation at the
+/// trait's arguments: `Conv[i64]`'s `conv` or `Conv[f64]`'s.
+#[test]
+fn generic_trait_instances_call_the_implementation_at_their_arguments() {
+    insta::assert_snapshot!(instance_calls(GENERIC_TRAITS));
+}
+
+/// What a generic trait rejects: wrong argument counts, a missing
+/// implementation at the arguments a bound needs, two implementations at
+/// the same arguments, a mismatched signature with the parameter read
+/// through the implementation's arguments, and a call no implementation
+/// answers.
+#[test]
+fn generic_trait_errors() {
+    insta::assert_snapshot!(diagnostics(
+        r#"
+    trait Conv[T] {
+        func conv(self) -> T;
+    }
+    trait Plain {
+        func p(self) -> i64;
+    }
+    struct A { x: i64 }
+    extend A: Conv[i64] {
+        func conv(self) -> i64 { self.x }
+    }
+    extend A: Conv[i64] {
+        func conv(self) -> i64 { 0 }
+    }
+    extend A: Conv[bool] {
+        func conv(self) -> i64 { 0 }
+    }
+    extend A: Conv {
+        func conv(self) -> i64 { 0 }
+    }
+    extend A: Plain[i64] {
+        func p(self) -> i64 { 0 }
+    }
+    func as_f64[T: Conv[f64]](x: T) -> f64 { x.conv() }
+    func main() -> f64 {
+        let a = A { x: 1 };
+        let s: str = a.conv();
+        as_f64(a)
+    }
+    "#
+    ));
 }

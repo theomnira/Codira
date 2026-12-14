@@ -18,11 +18,12 @@
 use std::sync::Arc;
 
 use codira_hir_input::FileId;
-use codira_smt::{BoolExpr, BvExpr, CheckOutcome, Context, UnknownReason};
+use codira_smt::{BoolExpr, BvExpr, CheckOutcome, Context, Sort, Term, UnknownReason};
 use codira_syntax::SyntaxNodePtr;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
+    infer::{self, Column, ColumnTy, LoopPredicate},
     refinement::{self, Refinement},
     Counterexample, Obligation, ObligationKind, ParamInfo, ScalarTy, UnknownCause, Value, Verdict,
     VerificationReport,
@@ -239,6 +240,26 @@ struct Exec<'a, 'ctx> {
     /// Concrete parameter values, for the synthesiser's "does the candidate
     /// work on this counterexample" step. `None` means symbolic inputs.
     fixed_inputs: Option<Vec<Option<Value>>>,
+    /// Set while inferring invariants: every loop without one becomes an
+    /// unknown predicate (see `infer`).
+    infer: Option<InferState<'ctx>>,
+}
+
+/// Where a column of a loop predicate gets its value from.
+#[derive(Clone, Copy)]
+enum ColumnSource {
+    /// The local's current value.
+    Var(PatId),
+    /// The parameter's value on entry to the function.
+    Entry(PatId),
+}
+
+#[derive(Default)]
+struct InferState<'ctx> {
+    loops: Vec<LoopPredicate<'ctx>>,
+    sources: Vec<Vec<ColumnSource>>,
+    sites: Vec<Option<InFile<SyntaxNodePtr>>>,
+    rules: Vec<(BoolExpr<'ctx>, BoolExpr<'ctx>)>,
 }
 
 /// Verifies one function. See the module docs of `crate::verify`.
@@ -301,6 +322,7 @@ pub(crate) fn verify_recording(
         returns: Vec::new(),
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
+        infer: None,
     };
     let mut state = exec.entry_state();
     let body_expr = exec.frame.body.body_expr();
@@ -352,6 +374,7 @@ pub(crate) fn synthesis_obligations<'ctx>(
         returns: Vec::new(),
         hole_values: FxHashMap::default(),
         fixed_inputs,
+        infer: None,
     };
     let mut state = exec.entry_state();
     exec.hole_values = holes(&exec.inputs);
@@ -424,6 +447,7 @@ pub(crate) fn contract_terms<'ctx>(
         returns: Vec::new(),
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
+        infer: None,
     };
     let interface = |ty: &Ty, name: &str| interface_value(db, ctx, ty, name);
     let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId| match exec.pure(
@@ -516,6 +540,7 @@ pub(crate) fn return_paths<'ctx>(
         returns: Vec::new(),
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
+        infer: None,
     };
     let mut state = exec.entry_state();
     if has_body {
@@ -562,7 +587,7 @@ pub(crate) fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
 fn subtree_calls_contracted(db: &dyn HirDatabase, frame: &Frame, expr: ExprId) -> bool {
     let callee = match &frame.body[expr] {
         Expr::Call { callee, .. } => frame.callee(*callee),
-        Expr::MethodCall { .. } => frame.infer.method_resolution(expr).map(Function::from),
+        Expr::MethodCall { .. } => method_target(db, frame, expr),
         _ => None,
     };
     if callee.is_some_and(|f| has_call_contract(db, f)) {
@@ -577,11 +602,20 @@ fn calls_contracted_function(db: &dyn HirDatabase, frame: &Frame) -> bool {
     frame.body.exprs().any(|(id, expr)| {
         let callee = match expr {
             Expr::Call { callee, .. } => frame.callee(*callee),
-            Expr::MethodCall { .. } => frame.infer.method_resolution(id).map(Function::from),
+            Expr::MethodCall { .. } => method_target(db, frame, id),
             _ => None,
         };
         callee.is_some_and(|f| has_call_contract(db, f))
     })
+}
+
+/// The function a method call runs: the recorded resolution, or for a trait
+/// method on a concrete type, the implementation that type selects. `None`
+/// for a trait method on a generic type, whose implementation is chosen per
+/// instantiation and is unknown here.
+fn method_target(db: &dyn HirDatabase, frame: &Frame, call: ExprId) -> Option<Function> {
+    let f = Function::from(frame.infer.method_resolution(call)?);
+    crate::traits::concrete_target(db, f, frame.infer.instantiation(call))
 }
 
 /// Merges two values under a selector: `sel ? a : b`.
@@ -1023,14 +1057,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 for arg in args {
                     values.push(self.eval(state, *arg)?);
                 }
-                Some(match self.frame.infer.method_resolution(expr) {
-                    Some(f) => self.apply_callee(
-                        state,
-                        expr,
-                        Function::from(f),
-                        Some(receiver_value),
-                        &values,
-                    ),
+                Some(match method_target(self.db, &self.frame, expr) {
+                    Some(f) => self.apply_callee(state, expr, f, Some(receiver_value), &values),
                     None => self.fresh_for_ty(&self.frame.infer[expr].clone(), "call"),
                 })
             }
@@ -1545,11 +1573,26 @@ impl<'ctx> Exec<'_, 'ctx> {
         let assigned = self.assigned_locals(loop_expr);
         let mut assigned: Vec<PatId> = assigned.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
+        let inferred = if contract.invariants.is_empty() && !self.contains_break(loop_expr) {
+            self.begin_inferred_loop(state, loop_expr, &assigned)
+        } else {
+            None
+        };
         for pat in assigned {
             if let Some(old) = state.vars.get(&pat).copied() {
                 let name = pat_name(&self.frame.body, pat, 0);
                 let fresh = self.havoc(old, &name);
                 state.vars.insert(pat, fresh);
+            }
+        }
+        if let Some(k) = inferred {
+            if let Some(atom) = self.inferred_atom(k, state) {
+                state.pc = state.pc.and(atom);
+            }
+            if let Some(terms) = self.inferred_terms(k, state) {
+                if let Some(infer) = self.infer.as_mut() {
+                    infer.loops[k].head = terms;
+                }
             }
         }
         for &inv in &contract.invariants {
@@ -1565,6 +1608,11 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             None => self.ctx.bool_true(),
         };
+        if let (Some(k), Some(_)) = (inferred, condition) {
+            if let Some(infer) = self.infer.as_mut() {
+                infer.loops[k].cond = Some(c);
+            }
+        }
         let mut body_state = state.clone();
         body_state.pc = state.pc.and(c);
 
@@ -1601,6 +1649,9 @@ impl<'ctx> Exec<'_, 'ctx> {
         // measure.
         let back_edges = end.map(|_| body_state).into_iter().chain(continues);
         for body_state in back_edges {
+            if let Some(k) = inferred {
+                self.inferred_step(k, &body_state);
+            }
             if self.check_own {
                 for &inv in &contract.invariants {
                     let goal = self.pure(&self.frame, &body_state.vars, inv);
@@ -1658,6 +1709,128 @@ impl<'ctx> Exec<'_, 'ctx> {
         } else {
             value
         })
+    }
+
+    /// Whether a `break` occurs anywhere below `root`.
+    fn contains_break(&self, root: ExprId) -> bool {
+        let mut stack = vec![root];
+        while let Some(expr) = stack.pop() {
+            let node = &self.frame.body[expr];
+            if matches!(node, Expr::Break { .. }) {
+                return true;
+            }
+            node.walk_child_exprs(|child| stack.push(child));
+        }
+        false
+    }
+
+    /// How a local is written at `at`, if that name means this very local
+    /// there.
+    fn expressible_name(&self, at: ExprId, pat: PatId) -> Option<String> {
+        let Pat::Bind { name } = &self.frame.body[pat] else {
+            return None;
+        };
+        let resolver = resolver_for_expr(self.db, self.frame.owner, at);
+        match resolver.resolve_path_as_value_fully(self.db, &Path::from(name.clone())) {
+            Some((ValueNs::LocalBinding(found), _)) if found == pat => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The value of a column of an inferred loop in `state`.
+    fn column_term(&self, source: ColumnSource, state: &State<'ctx>) -> Option<Term<'ctx>> {
+        let sym = match source {
+            ColumnSource::Var(pat) => *state.vars.get(&pat)?,
+            ColumnSource::Entry(pat) => *self.entry_vars.get(&pat)?,
+        };
+        match sym {
+            Sym::Int(bv, _) => Some(Term::Bv(bv)),
+            Sym::Bool(b) => Some(Term::Bool(b)),
+            _ => None,
+        }
+    }
+
+    fn inferred_terms(&self, k: usize, state: &State<'ctx>) -> Option<Vec<Term<'ctx>>> {
+        let infer = self.infer.as_ref()?;
+        infer.sources[k]
+            .iter()
+            .map(|source| self.column_term(*source, state))
+            .collect()
+    }
+
+    /// Declares the predicate of a loop that has no invariant and records
+    /// its entry clause. `None` when not inferring.
+    fn begin_inferred_loop(
+        &mut self,
+        state: &State<'ctx>,
+        loop_expr: ExprId,
+        assigned: &[PatId],
+    ) -> Option<usize> {
+        self.infer.as_ref()?;
+        let index = self.infer.as_ref()?.loops.len();
+        let mut pats: Vec<PatId> = state.vars.keys().copied().collect();
+        pats.sort_by_key(|pat| u32::from(pat.into_raw()));
+        let mut sources = Vec::new();
+        let mut columns = Vec::new();
+        let mut sorts = Vec::new();
+        for pat in pats {
+            let sym = state.vars[&pat];
+            let Some(ty) = ColumnTy::of(&sym) else {
+                continue;
+            };
+            let mut add = |source, name, ty: ColumnTy| {
+                let arg = self
+                    .ctx
+                    .var(&format!("col!{index}!{}", columns.len()), &ty.sort());
+                sorts.push(ty.sort());
+                columns.push(Column { name, ty, arg });
+                sources.push(source);
+            };
+            add(ColumnSource::Var(pat), self.expressible_name(loop_expr, pat), ty);
+            if let Some(entry) = self.entry_vars.get(&pat) {
+                let same = match (sym, *entry) {
+                    (Sym::Int(a, _), Sym::Int(b, _)) => a.is_identical(b),
+                    (Sym::Bool(a), Sym::Bool(b)) => a.is_identical(b),
+                    _ => false,
+                };
+                if let (false, Some(entry_ty)) = (same && !assigned.contains(&pat), ColumnTy::of(entry))
+                {
+                    add(ColumnSource::Entry(pat), None, entry_ty);
+                }
+            }
+        }
+        let rel = self.ctx.func(&format!("inv!{index}"), &sorts, &Sort::Bool);
+        let terms: Vec<Term<'ctx>> = sources
+            .iter()
+            .map(|source| self.column_term(*source, state))
+            .collect::<Option<_>>()?;
+        let site = self.frame.site(loop_expr);
+        let infer = self.infer.as_mut()?;
+        infer.rules.push((state.pc, rel.atom(&terms)));
+        infer.loops.push(LoopPredicate {
+            rel,
+            columns,
+            head: Vec::new(),
+            cond: None,
+        });
+        infer.sources.push(sources);
+        infer.sites.push(site);
+        Some(index)
+    }
+
+    /// The loop predicate applied to `state`'s values.
+    fn inferred_atom(&self, k: usize, state: &State<'ctx>) -> Option<BoolExpr<'ctx>> {
+        let terms = self.inferred_terms(k, state)?;
+        Some(self.infer.as_ref()?.loops[k].rel.atom(&terms))
+    }
+
+    /// A back-edge of an inferred loop: the predicate holds again.
+    fn inferred_step(&mut self, k: usize, body_state: &State<'ctx>) {
+        if let Some(head) = self.inferred_atom(k, body_state) {
+            if let Some(infer) = self.infer.as_mut() {
+                infer.rules.push((body_state.pc, head));
+            }
+        }
     }
 
     /// A `for` loop. The grammar gives it no `invariant` or `decreases`, so
@@ -1876,6 +2049,8 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// second vector is empty.
     fn solve(self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
         let solver = self.ctx.solver();
+        let cache = codira_smt::cache::global();
+        let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
         let mut queries: Vec<Vec<String>> = Vec::new();
         let mut index: FxHashMap<(ObligationKind, InFile<SyntaxNodePtr>, String), usize> =
@@ -1893,58 +2068,112 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             let mut query = None;
+            let decided_at = std::time::Instant::now();
+            let has_goal = pending.goal.is_ok();
             let verdict = match pending.goal {
                 Err(reason) => Verdict::Unknown(UnknownCause::Unsupported(reason)),
                 Ok(goal) => {
+                    let neg_goal = goal.not();
+                    // Exactly what is asserted below: the premise, then the
+                    // negated goal. `unsat` is the proof. The text is also
+                    // the proof cache's key, so a changed query never finds
+                    // another query's entry.
+                    let text = (record || cache.is_some() || fallback)
+                        .then(|| self.ctx.to_smtlib2(&[pending.premise], neg_goal));
+                    let qkey = cache
+                        .as_ref()
+                        .zip(text.as_deref())
+                        .map(|(_, text)| codira_smt::cache::QueryKey::of(text));
                     if record {
-                        // Exactly what is asserted below: the premise, then
-                        // the negated goal. `unsat` is the proof.
-                        query = Some(self.ctx.to_smtlib2(&[pending.premise], goal.not()));
+                        query = text.clone();
                     }
-                    solver.push();
-                    solver.assert(pending.premise);
-                    solver.assert(goal.not());
-                    let verdict = match solver.check_detailed() {
-                        CheckOutcome::Unsat => Verdict::Proven,
-                        CheckOutcome::Sat => match solver.model() {
-                            Some(model) => {
-                                let read = |values: &[(String, Sym<'ctx>)]| {
-                                    values
-                                        .iter()
-                                        .filter_map(|(name, sym)| {
-                                            let value = match *sym {
-                                                Sym::Int(bv, ty) => Value::Int {
-                                                    bits: model.eval_bv_bits(bv)?,
-                                                    signed: ty.signedness.is_signed(),
-                                                    width: bv.width(),
-                                                },
-                                                Sym::Bool(b) => Value::Bool(model.eval_bool(b)?),
-                                                Sym::Unit | Sym::Opaque => return None,
-                                            };
-                                            Some((name.clone(), value))
-                                        })
-                                        .collect()
-                                };
-                                Verdict::Refuted(Counterexample {
-                                    inputs: read(&self.inputs),
-                                    at_site: read(&pending.at_site),
-                                })
-                            }
-                            None => Verdict::Unknown(UnknownCause::Solver(
-                                "no model for a satisfiable query".to_string(),
-                            )),
-                        },
-                        CheckOutcome::Unknown(UnknownReason::ResourceLimit) => {
-                            Verdict::Unknown(UnknownCause::ResourceLimit)
+                    // A cached proof is replayed, never believed: Z3 decides
+                    // the negated goal again with only the premise conjuncts
+                    // the entry names. `unsat` there proves the whole query.
+                    let replayed = match (&cache, &qkey) {
+                        (Some(cache), Some(key)) => {
+                            cache.replay(self.ctx, key, pending.premise, neg_goal, &pending.clause)
+                                == codira_smt::cache::Replay::Proved
                         }
-                        CheckOutcome::Unknown(UnknownReason::Other(reason)) => {
-                            Verdict::Unknown(UnknownCause::Solver(reason))
-                        }
+                        _ => false,
                     };
-                    solver.pop(1);
-                    verdict
+                    if replayed {
+                        Verdict::Proven
+                    } else {
+                        solver.push();
+                        solver.assert(pending.premise);
+                        solver.assert(neg_goal);
+                        let verdict = match solver.check_detailed() {
+                            CheckOutcome::Unsat => {
+                                if let (Some(cache), Some(key)) = (&cache, &qkey) {
+                                    cache.record_text(
+                                        key.clone(),
+                                        text.clone().unwrap_or_default(),
+                                        solver.rlimit_count(),
+                                    );
+                                }
+                                Verdict::Proven
+                            }
+                            CheckOutcome::Sat => match solver.model() {
+                                Some(model) => {
+                                    let read = |values: &[(String, Sym<'ctx>)]| {
+                                        values
+                                            .iter()
+                                            .filter_map(|(name, sym)| {
+                                                let value = match *sym {
+                                                    Sym::Int(bv, ty) => Value::Int {
+                                                        bits: model.eval_bv_bits(bv)?,
+                                                        signed: ty.signedness.is_signed(),
+                                                        width: bv.width(),
+                                                    },
+                                                    Sym::Bool(b) => {
+                                                        Value::Bool(model.eval_bool(b)?)
+                                                    }
+                                                    Sym::Unit | Sym::Opaque => return None,
+                                                };
+                                                Some((name.clone(), value))
+                                            })
+                                            .collect()
+                                    };
+                                    Verdict::Refuted(Counterexample {
+                                        inputs: read(&self.inputs),
+                                        at_site: read(&pending.at_site),
+                                    })
+                                }
+                                None => Verdict::Unknown(UnknownCause::Solver(
+                                    "no model for a satisfiable query".to_string(),
+                                )),
+                            },
+                            CheckOutcome::Unknown(reason) => {
+                                // Z3 gave up. An opt-in portfolio of other
+                                // solvers may still prove the same text; a
+                                // proof from one is a proof, a contradiction
+                                // between two is not.
+                                let unknown = match reason {
+                                    UnknownReason::ResourceLimit => UnknownCause::ResourceLimit,
+                                    UnknownReason::Other(reason) => UnknownCause::Solver(reason),
+                                };
+                                match text.as_deref().map(codira_smt::portfolio::fallback) {
+                                    Some(codira_smt::portfolio::Fallback::Proved(_)) => {
+                                        Verdict::Proven
+                                    }
+                                    Some(codira_smt::portfolio::Fallback::Disagreement(what)) => {
+                                        Verdict::Unknown(UnknownCause::Solver(format!(
+                                            "solvers disagree: {what}"
+                                        )))
+                                    }
+                                    _ => Verdict::Unknown(unknown),
+                                }
+                            }
+                        };
+                        solver.pop(1);
+                        verdict
+                    }
                 }
             };
+            if has_goal {
+                codira_smt::cache::record_proof_time(decided_at.elapsed());
+            }
             if let Some(&existing) = index.get(&key) {
                 results[existing].verdict = verdict;
                 if record {
@@ -1965,6 +2194,117 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
         (results, queries)
+    }
+}
+
+/// Infers invariants for the loops of `func` that have none, as source
+/// text. Nothing it returns is proven: see `infer`.
+pub(crate) fn infer_loops(
+    db: &dyn HirDatabase,
+    func: Function,
+    oracle: Option<(infer::Oracle<'_>, usize)>,
+) -> infer::InferOutcome {
+    let frame = Frame::new(db, func);
+    let none = infer::InferOutcome::default();
+    if func.is_extern(db) || matches!(frame.body[frame.body.body_expr()], Expr::Missing) {
+        return none;
+    }
+    let check_own = is_participating(db, func);
+    let ctx = Context::new();
+    let mut exec = Exec {
+        db,
+        ctx: &ctx,
+        ret_refinement: refinement::return_refinement(db, func),
+        frame,
+        check_own,
+        entry_vars: FxHashMap::default(),
+        inputs: Vec::new(),
+        pending: Vec::new(),
+        loops: Vec::new(),
+        fresh: 0,
+        own_requires_checked: super::is_runtime_checked(db, func),
+        returns: Vec::new(),
+        hole_values: FxHashMap::default(),
+        fixed_inputs: None,
+        infer: Some(InferState::default()),
+    };
+    let mut state = exec.entry_state();
+    let body_expr = exec.frame.body.body_expr();
+    if let Some(value) = exec.eval(&mut state, body_expr) {
+        exec.check_return(&state, value);
+    }
+    let Some(InferState {
+        loops,
+        rules,
+        sites,
+        ..
+    }) = exec.infer.take()
+    else {
+        return none;
+    };
+    if loops.is_empty() {
+        return none;
+    }
+
+    // The obligations that need an invariant: those that mention a loop
+    // predicate and are not already proven for any predicate whatever.
+    let solver = ctx.solver();
+    let mut goals = Vec::new();
+    let mut clauses = Vec::new();
+    for pending in std::mem::take(&mut exec.pending) {
+        let Ok(goal) = pending.goal else { continue };
+        if !loops.iter().any(|l| pending.premise.mentions(&l.rel)) {
+            continue;
+        }
+        solver.push();
+        solver.assert(pending.premise);
+        solver.assert(goal.not());
+        let proven = matches!(solver.check_detailed(), CheckOutcome::Unsat);
+        solver.pop(1);
+        if !proven {
+            goals.push((pending.premise, goal));
+            clauses.push(pending.clause);
+        }
+    }
+    if goals.is_empty() {
+        return none;
+    }
+    let loop_text: Vec<String> = sites
+        .iter()
+        .map(|site| match site {
+            Some(site) => {
+                let root = db.parse(site.file_id).syntax_node();
+                site.value.to_node(&root).text().to_string()
+            }
+            None => String::new(),
+        })
+        .collect();
+    let problem = infer::Problem {
+        ctx: &ctx,
+        loops,
+        rules,
+        goals,
+        goal_text: clauses.clone(),
+        loop_text,
+        function_text: super::synth::function_text(db, func),
+    };
+    let answer = problem.solve(oracle);
+    infer::InferOutcome {
+        loops: answer
+            .loops
+            .into_iter()
+            .zip(sites)
+            .filter_map(|(found, site)| {
+                (!found.clauses.is_empty()).then_some(infer::InferredLoop {
+                    site: site?,
+                    clauses: found.clauses,
+                })
+            })
+            .collect(),
+        needed: clauses,
+        solved: answer.solved,
+        notes: answer.notes,
+        oracle_used: answer.oracle_used,
     }
 }
 
