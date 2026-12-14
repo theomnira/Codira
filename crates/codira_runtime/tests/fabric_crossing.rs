@@ -4,11 +4,11 @@
 //!
 //! Functionality:
 //! - Stress tests for values that hold references crossing between tasks
-//!   (`codira_hir::send`): `String`s, arrays, frozen objects and enums sent
-//!   on channels and passed to `spawn`ed tasks while a host thread collects
-//!   back to back, with relocation off and on. Every value is checked where
-//!   it arrives; the sender changes its arrays and appends to its strings
-//!   after sending, which must not show at the receiver.
+//!   (`codira_hir::send`): `String`s, arrays, frozen objects and enums sent on
+//!   channels and passed to `spawn`ed tasks while a host thread collects back
+//!   to back, with relocation off and on. Every value is checked where it
+//!   arrives; the sender changes its arrays and appends to its strings after
+//!   sending, which must not show at the receiver.
 //!
 //! In a test binary of its own: its collections stop the world for every
 //! thread of the process. The tests run one at a time: they share the task
