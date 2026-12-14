@@ -10,12 +10,14 @@ reclamation and safe-reclamation epochs).
 
 # Cascade: deferred ownership accounting and cycle reclamation
 
-Status: **experimental, off by default.** Nothing in this document changes
-how compiled Codira programs manage memory today. Programs run on the
-tracing collector (`src/gc/mark_sweep.rs`), and Cascade only runs when a
-host enables it on a heap through `MarkSweep::enable_cascade`. The compiler
-does not emit retains or releases yet. Section 9 lists what that integration
-needs.
+Status: **experimental, off by default.** Programs run on the tracing
+collector (`src/gc/mark_sweep.rs`). Cascade runs when a host enables it on
+a heap through `MarkSweep::enable_cascade`, or when code built with
+`codira build --cascade` (or `CODIRA_CASCADE=1`) first allocates. Such code
+releases the objects the compiler's uniqueness analysis proves unique at
+their last use (Section 12); it emits no retains, releases of shared
+objects or write barriers yet. Section 9 lists what the rest of that
+integration needs.
 
 The code is in `src/gc/cascade/`. Tests are in `tests/cascade.rs`,
 the model-checking tests are in `src/gc/cascade/loom_tests.rs`, and the
@@ -620,21 +622,38 @@ points.
 - **Not measured on other platforms.** Everything was run on x86-64 Linux
   only (Section 11). `loom` does not model weak memory beyond C11, and
   nothing was run on AArch64.
-- **Compaction is off while Cascade is attached.** The experimental
-  compaction (`CODIRA_GC_COMPACT=1`, `MarkSweep::set_compaction`) evacuates
-  sparse blocks and rewrites heap slots. Cascade's thread-local logs, root
+- **Relocation with Cascade attached.** The experimental relocation
+  (`CODIRA_GC_COMPACT=1`, `MarkSweep::set_compaction`) evacuates sparse
+  blocks and rewrites heap slots. Cascade's thread-local logs, root
   snapshots, standing roots, retire list, candidate queue, pending cycle
-  set and local holds all store raw header addresses, and evacuation would
-  not update them. The collector therefore compacts only when no Cascade
-  engine is attached (`compaction && cascade.is_none()` in `collect_impl`).
-  Making the two work together needs one of two designs:
-  - the resynchronisation already runs inside the stop and visits every
-    surviving tracked object, so it could rewrite those addresses through
-    the forwarding table, which every queue would have to be reachable from
-    (today the packets in the inbox and the thread-local structures are);
-  - or Cascade could pin every block that holds an object it names.
+  set and local holds store raw header addresses. The two work together
+  this way (`collect_impl`):
+  - **Local holds are pinned.** They stand in for stack slots, and the Rust
+    code holding them keeps their addresses, exactly as a stack does; like
+    stack-referenced objects they never move (`Cascade::pinned`).
+  - **Everything else is rewritten.** After evacuation has rewritten the
+    heap's slots, `Cascade::forward` rewrites every address the engine
+    keeps through the forwarding table: the packets in the inbox (logs,
+    checks, root snapshots), the collector's phase, held packets, delayed
+    and root decrements, standing snapshots, pending checks, retire list,
+    candidates and pending cycle set, and every thread's logs, zero-count
+    table and candidates. All of these are reachable while the world is
+    stopped. The resynchronisation runs before evacuation (on the old
+    addresses), so most of them are already short.
+  - Compiled code's unique objects need neither: their only references are
+    in stack slots and spill words, which pin them.
 
-  Neither is built.
+  The alternative, pinning every block that holds an object Cascade names,
+  was not taken: after a resynchronisation every surviving published
+  object with a zero count is a pending check, and pinning them all would
+  keep most sparse blocks from being evacuated. Tested by
+  `relocation_moves_objects_while_cascade_is_attached`,
+  `relocated_cycle_candidates_are_still_reclaimed_by_cascade`,
+  `sustained_allocation_with_relocation_on` and
+  `concurrent_stress_with_relocation_never_reclaims_a_held_object` in
+  `tests/cascade.rs`. The second is the negative control: with the
+  rewrite left out it fails (moved cycle candidates fall out of their
+  queue, and only 8 of their 80 objects are reclaimed by Cascade).
 - **Not built:** user-visible destructors (deliberately), cross-thread
   borrows, unpublication, compiled-code self stack scans for snapshots,
   coalescing of the logs (Levanoni–Petrank style: one entry per object per
