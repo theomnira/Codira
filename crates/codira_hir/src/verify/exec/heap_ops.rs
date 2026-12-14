@@ -12,7 +12,7 @@ use codira_smt::{ArrExpr, BoolExpr, BvExpr, Sort, Term};
 
 use super::{
     super::{HeapObject, Value},
-    heap::{elem_of, ref_sort, write_set},
+    heap::{elem_of, ref_sort, write_set, ClassTy},
     Env, Exec, FrameItem, HeapState, Kind, Loc, ObligationKind, Pending, QuantFrame, State, Sym,
     WriteSet, REF_WIDTH,
 };
@@ -42,10 +42,11 @@ pub(super) enum Place<'ctx> {
     Local(PatId, Vec<u32>),
     /// A field of a class instance: the object, the class and the field
     /// path (the top-level field first).
-    Field(BvExpr<'ctx>, Struct, Vec<u32>),
-    /// An element of an array: the array, its element type and the index,
-    /// already checked and resized to 64 bits.
-    Elem(BvExpr<'ctx>, Ty, BvExpr<'ctx>),
+    Field(BvExpr<'ctx>, ClassTy, Vec<u32>),
+    /// An element of an array, or a field path inside a value-struct
+    /// element: the array, its element type, the index (already checked
+    /// and resized to 64 bits) and the path.
+    Elem(BvExpr<'ctx>, Ty, BvExpr<'ctx>, Vec<u32>),
     /// A place the verifier does not model (an element of an array of
     /// structs, a field of a temporary): writing it changes nothing it can
     /// read.
@@ -79,13 +80,29 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
     }
 
-    /// The class behind a reference type, if it is a non-generic class
-    /// whose fields the heap models.
-    pub(super) fn class_of(&self, ty_idx: u32) -> Option<Struct> {
-        match self.ref_ty(ty_idx).interned() {
-            TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => Some(*s),
+    /// The class behind a reference type, if the heap models its fields:
+    /// any class instantiated at concrete types (in code generic over its
+    /// arguments, its fields are not modelled).
+    pub(super) fn class_of(&self, ty_idx: u32) -> Option<ClassTy> {
+        let ty = self.ref_ty(ty_idx);
+        match ty.interned() {
+            TyKind::Struct(s, subst) if subst.iter().all(concrete) => Some(ClassTy {
+                strukt: *s,
+                ty: ty.clone(),
+            }),
             _ => None,
         }
+    }
+
+    /// The types of the fields of the struct type `ty` (a class at its
+    /// instantiation, or a value struct), in declaration order.
+    pub(super) fn fields_of(&self, ty: &Ty) -> Vec<Ty> {
+        crate::mono::struct_field_types(self.db, &super::unalias(self.db, ty))
+    }
+
+    /// The fields of a class at its instantiation.
+    pub(super) fn class_fields(&self, class: &ClassTy) -> Vec<Ty> {
+        self.fields_of(&class.ty)
     }
 
     /// The element type behind an array reference type.
@@ -180,50 +197,65 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     // ---- components ---------------------------------------------------------
 
+    /// `.f.g` for a field path under the struct type `root`.
+    fn path_name(&self, root: &Ty, path: &[u32]) -> String {
+        let mut name = String::new();
+        let mut owner = Some(super::unalias(self.db, root));
+        for idx in path {
+            let Some(ty) = owner.take() else { break };
+            let TyKind::Struct(s, _) = ty.interned() else {
+                break;
+            };
+            let Some(field) = s.fields(self.db).into_iter().nth(*idx as usize) else {
+                break;
+            };
+            name.push('.');
+            name.push_str(&field.name(self.db).to_string());
+            owner = self.fields_of(&ty).into_iter().nth(*idx as usize);
+        }
+        name
+    }
+
     pub(super) fn loc_name(&self, loc: &Loc) -> String {
         match loc {
             Loc::Field { class, path } => {
-                let mut name = class.name(self.db).to_string();
-                let mut s = Some(*class);
-                for idx in path.iter() {
-                    let Some(owner) = s else { break };
-                    let field = owner.fields(self.db).into_iter().nth(*idx as usize);
-                    match field {
-                        Some(f) => {
-                            name.push('.');
-                            name.push_str(&f.name(self.db).to_string());
-                            s = match super::kind_of(self.db, &f.ty(self.db)) {
-                                Kind::Value(inner) => Some(inner),
-                                _ => None,
-                            };
-                        }
-                        None => break,
-                    }
-                }
-                name
+                format!(
+                    "{}{}",
+                    class.ty.display(self.db),
+                    self.path_name(&class.ty, path)
+                )
+            }
+            Loc::ElemField { elem, path } => {
+                format!(
+                    "elems[{}]{}",
+                    elem.display(self.db),
+                    self.path_name(elem, path)
+                )
             }
             Loc::Elems(ty) => format!("elems[{}]", ty.display(self.db)),
             Loc::Len(ty) => format!("len[{}]", ty.display(self.db)),
             Loc::Alloc => "alloc".to_string(),
             Loc::Region => "region".to_string(),
+            Loc::Born => "born".to_string(),
         }
     }
 
-    /// The type of the leaf a field path ends at.
-    fn path_ty(&self, class: Struct, path: &[u32]) -> Option<Ty> {
-        let mut owner = class;
-        let mut ty = None;
+    /// The type a field path under the struct type `root` ends at: through
+    /// value structs below the first field.
+    pub(super) fn leaf_ty(&self, root: &Ty, path: &[u32]) -> Option<Ty> {
+        let mut ty = root.clone();
         for (pos, idx) in path.iter().enumerate() {
-            let t = self.field_tys(owner).into_iter().nth(*idx as usize)?;
-            if pos + 1 < path.len() {
-                match super::kind_of(self.db, &t) {
-                    Kind::Value(inner) => owner = inner,
-                    _ => return None,
-                }
+            if pos > 0 && !matches!(super::kind_of(self.db, &ty), Kind::Value(_)) {
+                return None;
             }
-            ty = Some(t);
+            ty = self.fields_of(&ty).into_iter().nth(*idx as usize)?;
         }
-        ty
+        Some(ty)
+    }
+
+    /// The type of the leaf a class field path ends at.
+    fn path_ty(&self, class: &ClassTy, path: &[u32]) -> Option<Ty> {
+        self.leaf_ty(&class.ty, path)
     }
 
     pub(super) fn loc_sort(&self, loc: &Loc) -> Sort {
@@ -231,11 +263,15 @@ impl<'ctx> Exec<'_, 'ctx> {
         let over_refs = |elem: Sort| Sort::Array(Box::new(ref_sort()), Box::new(elem));
         match loc {
             Loc::Field { class, path } => {
-                over_refs(self.path_ty(*class, path).map_or(Sort::Bool, |t| leaf(&t)))
+                over_refs(self.path_ty(class, path).map_or(Sort::Bool, |t| leaf(&t)))
             }
+            Loc::ElemField { elem, path } => over_refs(Sort::Array(
+                Box::new(Sort::Bv(64)),
+                Box::new(self.leaf_ty(elem, path).map_or(Sort::Bool, |t| leaf(&t))),
+            )),
             Loc::Elems(ty) => over_refs(Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf(ty)))),
             Loc::Len(_) => over_refs(Sort::Bv(64)),
-            Loc::Alloc | Loc::Region => over_refs(Sort::Bool),
+            Loc::Alloc | Loc::Region | Loc::Born => over_refs(Sort::Bool),
         }
     }
 
@@ -303,6 +339,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let grown = region.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
                 self.heap.write(&mut state.heap, Loc::Region, grown);
             }
+            if self.region_escapes.is_some() {
+                let born = self.read_loc(&state.heap, &Loc::Born);
+                let grown = born.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
+                self.heap.write(&mut state.heap, Loc::Born, grown);
+            }
         }
         Sym::Ref(r, idx)
     }
@@ -316,7 +357,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         &self,
         heap: &HeapState<'ctx>,
         obj: BvExpr<'ctx>,
-        class: Struct,
+        class: &ClassTy,
         path: Vec<u32>,
     ) -> Sym<'ctx> {
         let Some(ty) = self.path_ty(class, &path) else {
@@ -337,7 +378,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Shape::Int(_) | Shape::Bool | Shape::Ref(_) => {
                 let loc = Loc::Field {
-                    class,
+                    class: class.clone(),
                     path: path.into(),
                 };
                 let value = Self::sym_of_term(Self::select(self.read_loc(heap, &loc), obj), &shape);
@@ -359,7 +400,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         &self,
         heap: &mut HeapState<'ctx>,
         obj: BvExpr<'ctx>,
-        class: Struct,
+        class: &ClassTy,
         path: Vec<u32>,
         value: Sym<'ctx>,
     ) {
@@ -386,7 +427,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             (shape @ (Shape::Int(_) | Shape::Bool | Shape::Ref(_)), value) => {
                 let loc = Loc::Field {
-                    class,
+                    class: class.clone(),
                     path: path.into(),
                 };
                 let value = match Self::term_of_sym(value) {
@@ -431,16 +472,53 @@ impl<'ctx> Exec<'_, 'ctx> {
             .write(heap, loc, lens.store(Term::Bv(arr), Term::Bv(len)));
     }
 
-    /// Whether `elem` is an element type whose elements the heap models.
-    pub(super) fn elem_modelled(&self, elem: &Ty) -> bool {
-        Self::leaf_sort(&self.shape(elem)).is_some()
+    /// The slots an element of type `elem` is stored in: the element itself
+    /// for a scalar or a reference (`None`), each scalar leaf for a value
+    /// struct (`Some(path)`). Empty when the heap does not model it.
+    pub(super) fn elem_slots(&self, elem: &Ty) -> Vec<Option<Vec<u32>>> {
+        if Self::leaf_sort(&self.shape(elem)).is_some() {
+            return vec![None];
+        }
+        let mut out = Vec::new();
+        let mut work = vec![(elem.clone(), Vec::<u32>::new())];
+        while let Some((ty, prefix)) = work.pop() {
+            if !matches!(super::kind_of(self.db, &ty), Kind::Value(_)) || prefix.len() >= 8 {
+                continue;
+            }
+            for (idx, field) in self.fields_of(&ty).into_iter().enumerate() {
+                let mut path = prefix.clone();
+                path.push(idx as u32);
+                if Self::leaf_sort(&self.shape(&field)).is_some() {
+                    out.push(Some(path));
+                } else {
+                    work.push((field, path));
+                }
+            }
+        }
+        out
     }
 
-    /// The array of `arr`'s elements in `heap`. Inside a quantifier it is
-    /// named by a fresh constant, so a trigger can mention it without the
-    /// `store`s and `ite`s of the heap's history.
-    fn elems_of(&self, heap: &HeapState<'ctx>, arr: BvExpr<'ctx>, elem: &Ty) -> ArrExpr<'ctx> {
-        let inner = Self::select_arr(self.read_loc(heap, &Loc::Elems(elem.clone())), arr);
+    /// The component of one element slot.
+    fn slot_loc(elem: &Ty, path: Option<&[u32]>) -> Loc {
+        match path {
+            None | Some([]) => Loc::Elems(elem.clone()),
+            Some(path) => Loc::ElemField {
+                elem: elem.clone(),
+                path: path.into(),
+            },
+        }
+    }
+
+    /// Whether `elem` is an element type whose elements the heap models.
+    pub(super) fn elem_modelled(&self, elem: &Ty) -> bool {
+        !self.elem_slots(elem).is_empty()
+    }
+
+    /// The array of `arr`'s elements in one slot component, in `heap`.
+    /// Inside a quantifier it is named by a fresh constant, so a trigger can
+    /// mention it without the `store`s and `ite`s of the heap's history.
+    fn slot_array(&self, heap: &HeapState<'ctx>, arr: BvExpr<'ctx>, loc: &Loc) -> ArrExpr<'ctx> {
+        let inner = Self::select_arr(self.read_loc(heap, loc), arr);
         // Inside a quantifier every element array that is not a constant is
         // named: a trigger over `store`s or `ite`s would not survive Z3's
         // simplification (or would be rejected), while one over a constant
@@ -476,8 +554,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         name
     }
 
-    /// `arr[idx]`, `idx` already resized to 64 bits; `index` is the index as
-    /// written, for trigger selection.
+    /// `arr[idx]`, `idx` already resized to 64 bits.
     pub(super) fn read_elem(
         &self,
         heap: &HeapState<'ctx>,
@@ -485,31 +562,68 @@ impl<'ctx> Exec<'_, 'ctx> {
         elem: &Ty,
         idx: BvExpr<'ctx>,
     ) -> Sym<'ctx> {
-        let shape = self.shape(elem);
-        if Self::leaf_sort(&shape).is_none() {
-            return self.fresh_value(elem, "elem");
-        }
-        let elems = self.elems_of(heap, arr, elem);
-        let term = Self::select(elems, idx);
-        // A read whose index is exactly a bound constant of the innermost
-        // quantifier being encoded can trigger it.
-        if let Some(frame) = self.quants.borrow_mut().last_mut() {
-            for (pos, bound) in frame.bound.iter().enumerate() {
-                if idx.is_identical(*bound) {
-                    frame.candidates[pos].push(term);
+        self.read_elem_path(heap, arr, elem, idx, Vec::new())
+    }
+
+    /// `arr[idx].path`: a leaf, a value struct built from its leaves, or a
+    /// fresh value for an element the heap does not model.
+    pub(super) fn read_elem_path(
+        &self,
+        heap: &HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        idx: BvExpr<'ctx>,
+        path: Vec<u32>,
+    ) -> Sym<'ctx> {
+        let Some(ty) = self.leaf_ty(elem, &path) else {
+            return Sym::Opaque;
+        };
+        let shape = self.shape(&ty);
+        match &shape {
+            Shape::Int(_) | Shape::Bool | Shape::Ref(_) => {
+                let loc = Self::slot_loc(elem, Some(&path));
+                let array = self.slot_array(heap, arr, &loc);
+                let term = Self::select(array, idx);
+                // A read whose index is exactly a bound constant of the
+                // innermost quantifier being encoded can trigger it.
+                if let Some(frame) = self.quants.borrow_mut().last_mut() {
+                    let mut mentions = false;
+                    for (pos, bound) in frame.bound.iter().enumerate() {
+                        if idx.is_identical(*bound) {
+                            frame.candidates[pos].push(term);
+                            mentions = true;
+                        } else if Term::Bv(idx).mentions(Term::Bv(*bound)) {
+                            mentions = true;
+                        }
+                    }
+                    if mentions {
+                        frame.reads.push((array, term));
+                    }
                 }
+                let value = Self::sym_of_term(term, &shape);
+                if let Sym::Ref(v, _) = value {
+                    let len = self.read_len(heap, arr, elem);
+                    let fact = self
+                        .is_allocated(heap, arr)
+                        .and(idx.ult(len))
+                        .implies(self.is_allocated(heap, v));
+                    self.defs.borrow_mut().push(fact);
+                }
+                value
             }
+            Shape::Value(s) if path.len() < 8 => {
+                let count = self.fields_of(&ty).len() as u32;
+                let fields = (0..count)
+                    .map(|k| {
+                        let mut p = path.clone();
+                        p.push(k);
+                        self.read_elem_path(heap, arr, elem, idx, p)
+                    })
+                    .collect();
+                self.new_struct(*s, fields)
+            }
+            _ => self.fresh_value(&ty, "elem"),
         }
-        let value = Self::sym_of_term(term, &shape);
-        if let Sym::Ref(v, _) = value {
-            let len = self.read_len(heap, arr, elem);
-            let fact = self
-                .is_allocated(heap, arr)
-                .and(idx.ult(len))
-                .implies(self.is_allocated(heap, v));
-            self.defs.borrow_mut().push(fact);
-        }
-        value
     }
 
     pub(super) fn write_elem(
@@ -520,49 +634,130 @@ impl<'ctx> Exec<'_, 'ctx> {
         idx: BvExpr<'ctx>,
         value: Sym<'ctx>,
     ) {
-        if !self.elem_modelled(elem) {
-            return;
-        }
-        let value = match Self::term_of_sym(value) {
-            Some(t) => t,
-            None => match Self::term_of_sym(self.fresh_value(elem, "elem")) {
-                Some(t) => t,
-                None => return,
-            },
-        };
-        let loc = Loc::Elems(elem.clone());
-        let all = self.read_loc(heap, &loc);
-        let inner = Self::select_arr(all, arr).store(Term::Bv(idx), value);
-        self.heap
-            .write(heap, loc, all.store(Term::Bv(arr), Term::Array(inner)));
+        self.write_elem_path(heap, arr, elem, idx, Vec::new(), value);
     }
 
-    /// Replaces all of an array's elements.
-    pub(super) fn write_all_elems(
+    /// Stores `value` at `arr[idx].path`.
+    pub(super) fn write_elem_path(
         &self,
         heap: &mut HeapState<'ctx>,
         arr: BvExpr<'ctx>,
         elem: &Ty,
-        elems: ArrExpr<'ctx>,
+        idx: BvExpr<'ctx>,
+        path: Vec<u32>,
+        value: Sym<'ctx>,
     ) {
-        if !self.elem_modelled(elem) {
+        let Some(ty) = self.leaf_ty(elem, &path) else {
             return;
+        };
+        match (self.shape(&ty), value) {
+            (Shape::Int(_) | Shape::Bool | Shape::Ref(_), value) => {
+                let value = match Self::term_of_sym(value) {
+                    Some(t) => t,
+                    None => match Self::term_of_sym(self.fresh_value(&ty, "elem")) {
+                        Some(t) => t,
+                        None => return,
+                    },
+                };
+                let loc = Self::slot_loc(elem, Some(&path));
+                let all = self.read_loc(heap, &loc);
+                let inner = Self::select_arr(all, arr).store(Term::Bv(idx), value);
+                self.heap
+                    .write(heap, loc, all.store(Term::Bv(arr), Term::Array(inner)));
+            }
+            (Shape::Value(_), Sym::Struct(s)) if path.len() < 8 => {
+                let (_, fields) = self.struct_value(s);
+                for (k, field) in fields.into_iter().enumerate() {
+                    let mut p = path.clone();
+                    p.push(k as u32);
+                    self.write_elem_path(heap, arr, elem, idx, p, field);
+                }
+            }
+            (Shape::Value(_), _) if path.len() < 8 => {
+                // An unknown struct value: every leaf becomes unknown.
+                let fresh = self.fresh_value(&ty, "elem");
+                if matches!(fresh, Sym::Struct(_)) {
+                    self.write_elem_path(heap, arr, elem, idx, path, fresh);
+                }
+            }
+            _ => {}
         }
-        let loc = Loc::Elems(elem.clone());
-        let all = self.read_loc(heap, &loc);
-        self.heap
-            .write(heap, loc, all.store(Term::Bv(arr), Term::Array(elems)));
     }
 
-    /// A fresh element array for `elem`.
-    pub(super) fn fresh_elems(&self, elem: &Ty) -> Option<ArrExpr<'ctx>> {
-        let leaf = Self::leaf_sort(&self.shape(elem))?;
-        match self.ctx.var(
-            &self.fresh_name("elems"),
-            &Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf)),
-        ) {
-            Term::Array(a) => Some(a),
-            _ => None,
+    /// Every element of `arr` becomes unknown (its length does not change).
+    pub(super) fn havoc_elems(&self, heap: &mut HeapState<'ctx>, arr: BvExpr<'ctx>, elem: &Ty) {
+        for slot in self.elem_slots(elem) {
+            let loc = Self::slot_loc(elem, slot.as_deref());
+            let leaf_sort = match self.loc_sort(&loc) {
+                Sort::Array(_, inner) => *inner,
+                _ => continue,
+            };
+            let Term::Array(fresh) = self.ctx.var(&self.fresh_name("elems"), &leaf_sort) else {
+                continue;
+            };
+            let all = self.read_loc(heap, &loc);
+            self.heap
+                .write(heap, loc, all.store(Term::Bv(arr), Term::Array(fresh)));
+        }
+    }
+
+    /// Every element of `arr` becomes `value` (`array_filled`).
+    pub(super) fn fill_elems(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &Ty,
+        value: Sym<'ctx>,
+    ) {
+        for slot in self.elem_slots(elem) {
+            let path = slot.clone().unwrap_or_default();
+            // The leaf of `value` at `path`.
+            let mut leaf = value;
+            for k in &path {
+                leaf = match leaf {
+                    Sym::Struct(s) => self
+                        .struct_value(s)
+                        .1
+                        .get(*k as usize)
+                        .copied()
+                        .unwrap_or(Sym::Opaque),
+                    _ => Sym::Opaque,
+                };
+            }
+            let loc = Self::slot_loc(elem, slot.as_deref());
+            let all = self.read_loc(heap, &loc);
+            let inner = match Self::term_of_sym(leaf) {
+                Some(term) => self.ctx.const_array(&Sort::Bv(64), term),
+                None => {
+                    let leaf_sort = match self.loc_sort(&loc) {
+                        Sort::Array(_, inner) => *inner,
+                        _ => continue,
+                    };
+                    match self.ctx.var(&self.fresh_name("elems"), &leaf_sort) {
+                        Term::Array(a) => a,
+                        _ => continue,
+                    }
+                }
+            };
+            self.heap
+                .write(heap, loc, all.store(Term::Bv(arr), Term::Array(inner)));
+        }
+    }
+
+    /// `to`'s elements become `from`'s (`copy`).
+    pub(super) fn copy_elems(
+        &self,
+        heap: &mut HeapState<'ctx>,
+        from: BvExpr<'ctx>,
+        to: BvExpr<'ctx>,
+        elem: &Ty,
+    ) {
+        for slot in self.elem_slots(elem) {
+            let loc = Self::slot_loc(elem, slot.as_deref());
+            let all = self.read_loc(heap, &loc);
+            let inner = Self::select_arr(all, from);
+            self.heap
+                .write(heap, loc, all.store(Term::Bv(to), Term::Array(inner)));
         }
     }
 
@@ -651,7 +846,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let Some(class) = self.class_of(ty) else {
                     return Err(unsupported());
                 };
-                let Some(field) = class.field(self.db, name) else {
+                let Some(field) = class.strukt.field(self.db, name) else {
                     return Err(unsupported());
                 };
                 items.push(FrameItem::Field(obj, class, field.index(self.db)));
@@ -771,22 +966,22 @@ impl<'ctx> Exec<'_, 'ctx> {
     pub(super) fn havoc_object(&self, state: &mut State<'ctx>, loc: &Loc, obj: BvExpr<'ctx>) {
         match loc {
             Loc::Field { class, path } => {
-                let Some(ty) = self.path_ty(*class, path) else {
+                let Some(ty) = self.path_ty(class, path) else {
                     return;
                 };
                 let fresh = self.fresh_value(&ty, "havoc");
-                self.write_field(&mut state.heap, obj, *class, path.to_vec(), fresh);
+                self.write_field(&mut state.heap, obj, class, path.to_vec(), fresh);
             }
-            Loc::Elems(elem) => {
-                if let Some(elems) = self.fresh_elems(elem) {
-                    self.write_all_elems(&mut state.heap, obj, elem, elems);
-                }
+            Loc::Elems(elem) => self.havoc_elems(&mut state.heap, obj, elem),
+            Loc::ElemField { elem, .. } => {
+                // One leaf of a struct element changes only with all of them.
+                self.havoc_object(state, &Loc::Elems(elem.clone()), obj);
             }
             Loc::Len(elem) => {
                 let len = self.ctx.bv_var(&self.fresh_name("len"), 64);
                 self.write_len(&mut state.heap, obj, elem, len);
             }
-            Loc::Alloc | Loc::Region => {}
+            Loc::Alloc | Loc::Region | Loc::Born => {}
         }
     }
 
@@ -801,18 +996,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.havoc_object(
                     state,
                     &Loc::Field {
-                        class: *class,
+                        class: class.clone(),
                         path: vec![*top].into(),
                     },
                     *o,
                 );
             }
             FrameItem::Object(o, class) => {
-                for idx in 0..self.field_tys(*class).len() as u32 {
+                for idx in 0..self.class_fields(class).len() as u32 {
                     self.havoc_object(
                         state,
                         &Loc::Field {
-                            class: *class,
+                            class: class.clone(),
                             path: vec![idx].into(),
                         },
                         *o,
@@ -839,18 +1034,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                     state,
                     expr,
                     &Loc::Field {
-                        class: *class,
+                        class: class.clone(),
                         path: vec![*top].into(),
                     },
                     *o,
                 ),
                 FrameItem::Object(o, class) => {
-                    for idx in 0..self.field_tys(*class).len() as u32 {
+                    for idx in 0..self.class_fields(class).len() as u32 {
                         self.oblige_frame(
                             state,
                             expr,
                             &Loc::Field {
-                                class: *class,
+                                class: class.clone(),
                                 path: vec![idx].into(),
                             },
                             *o,
@@ -919,25 +1114,29 @@ impl<'ctx> Exec<'_, 'ctx> {
                             Expr::Field { expr: base, name } => {
                                 match super::kind_of(self.db, &infer[*base]) {
                                     Kind::Class => {
-                                        let class = match super::unalias(self.db, &infer[*base])
-                                            .interned()
-                                        {
+                                        let base_ty = super::unalias(self.db, &infer[*base]);
+                                        let strukt = match base_ty.interned() {
                                             TyKind::Struct(s, _) => Some(*s),
                                             _ => None,
                                         };
-                                        let top = class
+                                        let top = strukt
                                             .and_then(|c| c.field(self.db, name))
                                             .map(|f| f.index(self.db));
-                                        match (class, top) {
-                                            (Some(class), Some(top)) => {
-                                                let loc = Loc::Field {
-                                                    class,
-                                                    path: vec![top].into(),
-                                                };
-                                                match stable_local(*base) {
-                                                    Some(pat) => objects.push((pat, loc)),
-                                                    None => {
-                                                        whole.fields.insert((class, top));
+                                        // Per object only where the class is
+                                        // modelled at this instantiation.
+                                        let class = self.class_of(self.intern_ty(&base_ty));
+                                        match (strukt, top) {
+                                            (Some(strukt), Some(top)) => {
+                                                match (stable_local(*base), class) {
+                                                    (Some(pat), Some(class)) => objects.push((
+                                                        pat,
+                                                        Loc::Field {
+                                                            class,
+                                                            path: vec![top].into(),
+                                                        },
+                                                    )),
+                                                    _ => {
+                                                        whole.fields.insert((strukt, top));
                                                     }
                                                 }
                                             }
@@ -1045,9 +1244,12 @@ impl<'ctx> Exec<'_, 'ctx> {
             return Vec::new();
         }
         let mut queue: Vec<Sym<'ctx>> = Vec::new();
-        for (_, value) in &self.inputs {
-            let mut refs = Vec::new();
-            self.refs_in(*value, &mut refs);
+        for value in self
+            .inputs
+            .iter()
+            .map(|(_, v)| v)
+            .chain(self.receiver.iter())
+        {
             if let Sym::Ref(..) = value {
                 queue.push(*value);
             }
@@ -1065,8 +1267,8 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             if let Some(class) = self.class_of(ty) {
                 let mut fields = Vec::new();
-                for (idx, field) in class.fields(self.db).into_iter().enumerate() {
-                    let value = self.read_field(heap, r, class, vec![idx as u32]);
+                for (idx, field) in class.strukt.fields(self.db).into_iter().enumerate() {
+                    let value = self.read_field(heap, r, &class, vec![idx as u32]);
                     if let Sym::Ref(..) = value {
                         queue.push(value);
                     }
@@ -1074,7 +1276,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
                 out.push(HeapObject::Object {
                     id,
-                    class: class.name(self.db).to_string(),
+                    class: class.ty.display(self.db).to_string(),
                     fields,
                 });
             } else if let Some(elem) = self.array_elem(ty) {
@@ -1124,10 +1326,12 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.quants.borrow_mut().push(QuantFrame {
             bound: bound.clone(),
             candidates: vec![Vec::new(); bound.len()],
+            reads: Vec::new(),
         });
         let encoded = encode();
         let frame = self.quants.borrow_mut().pop().expect("pushed above");
         let (guard, body) = encoded?;
+        let reads = frame.reads;
         let mut candidates = frame.candidates;
         for (pos, list) in candidates.iter_mut().enumerate() {
             // One candidate per distinct term.
@@ -1158,20 +1362,43 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             *list = unique;
         }
-        // Multi-patterns: one term per bound constant, a few combinations.
+        // Matching loops: a trigger `a[i]` with `a[i + 1]` in the body would
+        // instantiate again at every instance it makes. Such a trigger is
+        // extended to the multi-pattern of every read of that array in the
+        // body, which only fires when all of them already exist, so an
+        // instance creates no new term that matches it.
+        let piece = |t: Term<'ctx>| -> Vec<Term<'ctx>> {
+            let Some((array, _)) = reads.iter().find(|(_, r)| r.is_identical(t)) else {
+                return vec![t];
+            };
+            let mut piece = vec![t];
+            for (other_array, other) in &reads {
+                let same = Term::Array(*other_array).is_identical(Term::Array(*array));
+                if same && !piece.iter().any(|p| p.is_identical(*other)) {
+                    piece.push(*other);
+                }
+            }
+            piece
+        };
+        // Multi-patterns: one piece per bound constant, a few combinations.
         let mut patterns: Vec<Vec<Term<'ctx>>> = vec![Vec::new()];
         for list in &candidates {
             let mut next = Vec::new();
             for prefix in &patterns {
                 for t in list.iter().take(2) {
                     let mut p = prefix.clone();
-                    p.push(*t);
+                    for term in piece(*t) {
+                        if !p.iter().any(|q| q.is_identical(term)) {
+                            p.push(term);
+                        }
+                    }
                     next.push(p);
                 }
             }
             next.truncate(4);
             patterns = next;
         }
+        self.quantified.set(true);
         let bound_terms: Vec<Term<'ctx>> = bound.iter().map(|b| Term::Bv(*b)).collect();
         let quantified = if universal {
             self.ctx
@@ -1188,4 +1415,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             )
         })
     }
+}
+
+/// Whether `ty` mentions no type parameter and nothing inference left open.
+fn concrete(ty: &Ty) -> bool {
+    use crate::ty::TypeWalk;
+    let mut ok = true;
+    ty.walk(&mut |t| {
+        ok &= !matches!(
+            t.interned(),
+            TyKind::TypeParam(..) | TyKind::Unknown | TyKind::InferenceVar(_)
+        );
+    });
+    ok
 }

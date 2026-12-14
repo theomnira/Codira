@@ -7,8 +7,6 @@
 //!   element, building arrays and objects, the builtin array methods,
 //!   assignments to fields and elements, and code the verifier cannot see.
 
-use codira_smt::Term;
-
 use super::{
     heap_ops::{Place, Shape},
     Exec, Kind, Loc, State, Sym, WriteSet,
@@ -105,12 +103,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     let len = n.resize(64, nty.signedness.is_signed());
                     self.write_len(&mut state.heap, r, &elem, len);
                 }
-                if let Some(term) = Self::term_of_sym(value) {
-                    if self.elem_modelled(&elem) {
-                        let all = self.ctx.const_array(&codira_smt::Sort::Bv(64), term);
-                        self.write_all_elems(&mut state.heap, r, &elem, all);
-                    }
-                }
+                self.fill_elems(&mut state.heap, r, &elem, value);
             }
         }
         array
@@ -126,7 +119,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         s: Struct,
         given: Vec<(u32, Sym<'ctx>)>,
     ) -> Sym<'ctx> {
-        let field_tys = self.field_tys(s);
+        let field_tys = self.fields_of(ty);
         let value_of = |this: &Self, idx: u32| {
             given
                 .iter()
@@ -145,7 +138,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if let Some(class) = self.class_of(rty) {
                         for idx in 0..field_tys.len() as u32 {
                             let v = value_of(self, idx);
-                            self.write_field(&mut state.heap, r, class, vec![idx], v);
+                            self.write_field(&mut state.heap, r, &class, vec![idx], v);
                         }
                     }
                 }
@@ -269,12 +262,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let copy = self.allocate(state, &ty, "copy", Some(expr));
                 if let Sym::Ref(r, _) = copy {
                     self.write_len(&mut state.heap, r, &elem, len);
-                    if self.elem_modelled(&elem) {
-                        let all = self.read_loc(&state.heap, &elems_loc);
-                        if let Term::Array(inner) = all.select(Term::Bv(arr)) {
-                            self.write_all_elems(&mut state.heap, r, &elem, inner);
-                        }
-                    }
+                    self.copy_elems(&mut state.heap, arr, r, &elem);
                 }
                 copy
             }
@@ -347,14 +335,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 path.push(idx);
                                 Place::Field(obj, class, path)
                             }
-                            Place::Elem(..) | Place::Unmodelled => Place::Unmodelled,
+                            Place::Elem(arr, elem, i, mut path) => {
+                                path.push(idx);
+                                Place::Elem(arr, elem, i, path)
+                            }
+                            Place::Unmodelled => Place::Unmodelled,
                         })
                     }
                     _ => {
                         let object = self.eval(state, *base)?;
                         Some(match object {
                             Sym::Ref(r, ty) => match self.class_of(ty) {
-                                Some(class) => match class.field(self.db, name) {
+                                Some(class) => match class.strukt.field(self.db, name) {
                                     Some(field) => {
                                         Place::Field(r, class, vec![field.index(self.db)])
                                     }
@@ -376,7 +368,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                         let (ok, idx64) = self.index_in_bounds(i, ity, len);
                         self.oblige_in_bounds(state, expr, *index, ok, idx, len, true);
                         state.pc = state.pc.and(ok);
-                        return Some(Place::Elem(arr, elem, idx64));
+                        return Some(Place::Elem(arr, elem, idx64, Vec::new()));
                     }
                 }
                 Some(Place::Unmodelled)
@@ -416,10 +408,10 @@ impl<'ctx> Exec<'_, 'ctx> {
                 v
             }
             Place::Field(obj, class, path) if self.heap_on => {
-                self.read_field(&state.heap, *obj, *class, path.clone())
+                self.read_field(&state.heap, *obj, class, path.clone())
             }
-            Place::Elem(arr, elem, idx) if self.heap_on => {
-                self.read_elem(&state.heap, *arr, elem, *idx)
+            Place::Elem(arr, elem, idx, path) if self.heap_on => {
+                self.read_elem_path(&state.heap, *arr, elem, *idx, path.clone())
             }
             _ => Sym::Opaque,
         };
@@ -446,17 +438,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Place::Field(obj, class, path) => {
                 let loc = Loc::Field {
-                    class,
+                    class: class.clone(),
                     path: vec![path[0]].into(),
                 };
                 self.oblige_frame(state, expr, &loc, obj);
                 if self.heap_relevant {
-                    self.write_field(&mut state.heap, obj, class, path, value);
+                    self.write_field(&mut state.heap, obj, &class, path, value);
                 }
             }
-            Place::Elem(arr, elem, idx) => {
+            Place::Elem(arr, elem, idx, path) => {
                 self.oblige_frame(state, expr, &Loc::Elems(elem.clone()), arr);
-                self.write_elem(&mut state.heap, arr, &elem, idx, value);
+                self.write_elem_path(&mut state.heap, arr, &elem, idx, path, value);
             }
             Place::Unmodelled => {}
         }

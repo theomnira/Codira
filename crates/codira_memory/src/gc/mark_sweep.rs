@@ -26,6 +26,7 @@ use crate::{
         array::ArrayHeader,
         cascade::{Cascade, CascadeConfig, CascadeHost, Mutator, StepReport},
         frames,
+        parallel_mark::{mark_parallel, PARALLEL_MIN_LIVE_BYTES},
         heap::{
             array_payload_layout, handle_of, header_of, AllocError, Heap, HeapInner, ObjectHeader,
             PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE,
@@ -107,6 +108,73 @@ pub(crate) unsafe fn for_each_reference_slot(
     } else {
         for &offset in ty.ref_offsets() {
             visit(payload.add(offset as usize));
+        }
+    }
+}
+
+/// Whether an object of `header`'s type can hold references at all. A
+/// marker only needs to color an object that cannot: it has nothing to
+/// trace.
+///
+/// # Safety
+///
+/// `header` must be an allocated object.
+#[inline]
+pub(crate) unsafe fn may_hold_references(header: &ObjectHeader) -> bool {
+    let ty = header.type_data();
+    match ty.array_element() {
+        Some(element) => element.is_reference() || !element.ref_offsets().is_empty(),
+        None => !ty.ref_offsets().is_empty(),
+    }
+}
+
+/// The length of `header` if it is an array whose elements may hold
+/// references, else `None`.
+///
+/// # Safety
+///
+/// `header` must be an allocated object.
+pub(crate) unsafe fn reference_array_length(header: &ObjectHeader) -> Option<usize> {
+    let element = header.type_data().array_element()?;
+    (element.is_reference() || !element.ref_offsets().is_empty())
+        .then(|| (*header.data.cast::<ArrayHeader>()).length)
+}
+
+/// [`for_each_reference`] over the elements `lo..hi` of the array `header`
+/// only (see [`reference_array_length`]).
+///
+/// # Safety
+///
+/// `header` must be an allocated array, `hi` at most its length, and no
+/// thread may write it meanwhile.
+pub(crate) unsafe fn for_each_reference_in(
+    header: &ObjectHeader,
+    lo: usize,
+    hi: usize,
+    mut f: impl FnMut(NonNull<ObjectHeader>),
+) {
+    let element = header
+        .type_data()
+        .array_element()
+        .expect("for_each_reference_in takes an array");
+    let elements = header.data.add(array_data_offset(element));
+    let stride = element.reference_layout().pad_to_align().size();
+    let mut visit = |slot: *mut u8| {
+        if let Some(child) = NonNull::new(*slot.cast::<*mut ObjectHeader>()) {
+            f(child);
+        }
+    };
+    if element.is_reference() {
+        for index in lo..hi {
+            visit(elements.add(index * stride));
+        }
+    } else {
+        let offsets = element.ref_offsets();
+        for index in lo..hi {
+            let element_ptr = elements.add(index * stride);
+            for &offset in offsets {
+                visit(element_ptr.add(offset as usize));
+            }
         }
     }
 }
@@ -1114,7 +1182,22 @@ where
             }
         }
 
-        // Trace everything reachable from the roots
+        // Trace everything reachable from the roots: on several threads when
+        // the heap is large (see `parallel_mark`), the result is the same.
+        let markers = if inner.allocated_bytes() >= PARALLEL_MIN_LIVE_BYTES {
+            marker_threads()
+        } else {
+            1
+        };
+        if markers > 1 {
+            #[cfg(debug_assertions)]
+            let check = |child: usize| assert!(known.contains(&child), "found invalid reference");
+            #[cfg(not(debug_assertions))]
+            let check = |_: usize| {};
+            // Safety: the world is stopped, the lock held, and every object
+            // on `stack` is an allocated object already colored black.
+            unsafe { mark_parallel(std::mem::take(&mut stack), markers, &check) };
+        }
         while let Some(object) = stack.pop() {
             unsafe {
                 for_each_reference(object.as_ref(), |child| {
@@ -1126,7 +1209,10 @@ where
                     let child_header = child.as_ptr();
                     if (*child_header).color == COLOR_WHITE {
                         (*child_header).color = COLOR_BLACK;
-                        stack.push(child);
+                        // Nothing to trace in an object without references.
+                        if may_hold_references(child.as_ref()) {
+                            stack.push(child);
+                        }
                     }
                 });
             }
@@ -1202,6 +1288,22 @@ where
     fn cascade_collect(&self) -> bool {
         self.collect_blocking().is_ok()
     }
+}
+
+/// How many threads mark a large heap: the machine's parallelism, at most
+/// 8; `CODIRA_GC_MARKERS` overrides it (1 marks on the collecting thread
+/// alone).
+fn marker_threads() -> usize {
+    static MARKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MARKERS.get_or_init(|| {
+        std::env::var("CODIRA_GC_MARKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+            })
+            .max(1)
+    })
 }
 
 /// [`MarkSweep::collect_blocking`] refused to collect: a thread inside

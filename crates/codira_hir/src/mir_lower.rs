@@ -469,6 +469,7 @@ fn ty_to_mir_type(ty: &Ty, layout: &TargetDataLayout) -> Option<TypeId> {
         | TyKind::Enum(..)
         | TyKind::FnDef(..)
         | TyKind::Function(_)
+        | TyKind::Dyn(..)
         | TyKind::Never
         | TyKind::TypeAlias(_)
         | TyKind::InferenceVar(_)

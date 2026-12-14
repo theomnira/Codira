@@ -269,6 +269,8 @@ pub struct Counterexample {
     /// The objects the inputs refer to, as they are on entry: every object
     /// reachable from a reference input (up to a bound), by identity.
     pub heap: Vec<HeapObject>,
+    /// The receiver (`self`) of a method, when the verifier models it.
+    pub receiver: Option<Value>,
 }
 
 /// One object of a counterexample's heap.

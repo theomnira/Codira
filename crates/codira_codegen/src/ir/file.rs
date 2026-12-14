@@ -230,6 +230,7 @@ pub(crate) fn gen_file_ir<'ink>(
         ExternalGlobals {
             alloc_handle,
             fuel_counter,
+            enforce_budgets: code_gen.enforce_budgets,
             dispatch_table,
             type_table: type_table.map(|g| unsafe { Global::from_raw(g) }),
             hardware_safety: code_gen.hardware_safety,

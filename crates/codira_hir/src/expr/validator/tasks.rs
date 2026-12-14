@@ -195,6 +195,35 @@ impl ExprValidator<'_> {
         }
     }
 
+    /// `channel <- value` (or a `select` send arm) on a channel whose
+    /// elements cross only by a move (`crate::moves`): `value` must be moved.
+    fn validate_moved_send(&self, channel: ExprId, value: ExprId, sink: &mut DiagnosticSink<'_>) {
+        let TyKind::Channel(element) = self.infer[channel].interned() else {
+            return;
+        };
+        if element.is_unknown()
+            || crate::send::crossing_in(self.db, element, &self.bounds()).is_ok()
+        {
+            return;
+        }
+        if crate::send::crossing_moved(self.db, element).is_err() {
+            return; // reported where the channel is made
+        }
+        if !self.db.crossing_moves(self.func).is_moved(value) {
+            self.push_task_error(
+                value,
+                format!(
+                    "a `Channel[{}]` carries objects with `var` fields, so every value sent on it \
+                     must be moved: a binding made right here (`let x = {} {{ .. }}`), never \
+                     copied, sent as its last use",
+                    element.display(self.db),
+                    element.display(self.db)
+                ),
+                sink,
+            );
+        }
+    }
+
     /// The bounds that hold in the body being validated.
     fn bounds(&self) -> Arc<crate::traits::GenericBounds> {
         self.db.function_bounds(self.func.id)
@@ -258,7 +287,13 @@ impl ExprValidator<'_> {
                 }
                 self.validate_spawned_call(*call, owner == TaskOwner::Group, sink);
             }
-            Expr::ChannelSend { channel, .. } | Expr::ChannelReceive { channel } => {
+            Expr::ChannelSend { channel, value } => {
+                if matches!(self.body[*channel], Expr::Path(_)) {
+                    allowed.insert(*channel);
+                }
+                self.validate_moved_send(*channel, *value, sink);
+            }
+            Expr::ChannelReceive { channel } => {
                 if matches!(self.body[*channel], Expr::Path(_)) {
                     allowed.insert(*channel);
                 }
@@ -320,8 +355,13 @@ impl ExprValidator<'_> {
                         );
                     }
                     if let TyKind::Channel(element) = self.infer[*init].interned() {
-                        if let Err(why) = crate::send::crossing_in(self.db, element, &self.bounds())
-                        {
+                        // A channel of objects that only a move may hand
+                        // over: every send on it is checked to be one.
+                        let movable = crate::send::crossing_moved(self.db, element).is_ok();
+                        if let (Err(why), false) = (
+                            crate::send::crossing_in(self.db, element, &self.bounds()),
+                            movable,
+                        ) {
                             self.push_task_error(
                                 *init,
                                 format!(
@@ -427,10 +467,16 @@ impl ExprValidator<'_> {
         let mut seen_default = false;
         for arm in arms {
             match arm.op {
-                SelectOp::Receive { channel } | SelectOp::Send { channel, .. } => {
+                SelectOp::Receive { channel } => {
                     if matches!(self.body[channel], Expr::Path(_)) {
                         allowed.insert(channel);
                     }
+                }
+                SelectOp::Send { channel, value } => {
+                    if matches!(self.body[channel], Expr::Path(_)) {
+                        allowed.insert(channel);
+                    }
+                    self.validate_moved_send(channel, value, sink);
                 }
                 SelectOp::Default => {
                     if seen_default {
@@ -896,6 +942,51 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_of_objects_with_var_fields_takes_only_moves() {
+        assert_clean(
+            r#"
+    class Job { var done: i64, var name: String }
+    func work(inbox: Channel[Job], n: i64) -> i64 {
+        var t = 0;
+        var i = 0;
+        while i < n { let j = <-inbox; j.done += 1; t += j.done; i += 1; }
+        t
+    }
+    func main() -> i64 {
+        scope {
+            let ch = channel(4);
+            spawn work(ch, 2);
+            let a = Job { done: 1, name: "a".to_string() };
+            ch <- a;
+            let b = Job { done: 2, name: "b".to_string() };
+            b.done += 1;
+            select { ch <- b -> {} };
+            0
+        }
+    }
+    "#,
+        );
+        assert_reports(
+            "class Job { var done: i64 }\nfunc main(j: Job) { scope { let ch = channel(1); ch <- j; } }",
+            "carries objects with `var` fields, so every value sent on it must be moved",
+        );
+        assert_reports(
+            "class Job { var done: i64 }\nfunc main() -> i64 { scope { let ch = channel(1); let j = Job { done: 1 }; ch <- j; j.done } }",
+            "must be moved",
+        );
+        // In another function the channel was passed to.
+        assert_reports(
+            "class Job { var done: i64 }\nfunc relay(ch: Channel[Job], j: Job) { ch <- j }",
+            "must be moved",
+        );
+        // Fields that hold arrays: not even a move.
+        assert_reports(
+            "class Bag { var items: [i64] }\nfunc main() { scope { let ch = channel(1); let b = Bag { items: [1] }; ch <- b; } }",
+            "a channel cannot carry `Bag`",
+        );
+    }
+
+    #[test]
     fn a_let_field_is_set_only_when_built() {
         assert_reports(
             "class C { let n: i64 }\nfunc f(c: C) { c.n = 2 }",
@@ -938,7 +1029,7 @@ mod tests {
     fn channel_of_values_that_cannot_cross() {
         assert_reports(
             "class C { var n: i64 }\nfunc main(c: C) { scope { let ch = channel(1); ch <- c } }",
-            "a channel cannot carry `C`",
+            "carries objects with `var` fields, so every value sent on it must be moved",
         );
         assert_clean(
             "func main() -> i64 { scope { let ch = channel(1); ch <- [1, 2]; let xs = <-ch; xs[1] } }",

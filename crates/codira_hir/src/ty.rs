@@ -120,6 +120,14 @@ pub enum TyKind {
     /// cell that hot reloading repoints, never through a raw code pointer.
     Function(Substitution),
 
+    /// `dyn Trait[A..]`: a trait object -- a value of any type that
+    /// implements the trait at these arguments, whose methods are called
+    /// through its vtable. At run time it is a reference to a GC object
+    /// holding one runtime code cell per method (repointed by a hot reload,
+    /// as a function value's is), the concrete type's identity, and the
+    /// value itself (see `codira_codegen::ir::dyn_objects`).
+    Dyn(crate::Trait, Substitution),
+
     /// An dynamically sized array type
     Array(Ty),
 
@@ -446,6 +454,21 @@ impl Ty {
                     ret.guid_string(db)?
                 ))
             }
+            // A trait object is named by its trait (its full path) and
+            // arguments: every value of it has the same layout to whoever
+            // holds one, a reference.
+            TyKind::Dyn(trait_, args) => {
+                let args = args
+                    .iter()
+                    .map(|ty| ty.guid_string(db))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!(
+                    "dyn {}::{}[{}]",
+                    trait_.module(db).name(db).unwrap_or_default(),
+                    trait_.name(db),
+                    args.join(", ")
+                ))
+            }
             // Structural like a tuple, so the name is built from the payload.
             TyKind::Optional(ty) => Some(format!("{}?", ty.guid_string(db)?)),
             // A tuple is a structural type: two tuples are the same type
@@ -489,6 +512,7 @@ impl Ty {
             | TyKind::FnDef(_, substs)
             | TyKind::Struct(_, substs)
             | TyKind::Function(substs)
+            | TyKind::Dyn(_, substs)
             | TyKind::Enum(_, substs) => Some(substs),
             _ => None,
         }
@@ -503,6 +527,7 @@ impl Ty {
             | TyKind::FnDef(_, substs)
             | TyKind::Struct(_, substs)
             | TyKind::Function(substs)
+            | TyKind::Dyn(_, substs)
             | TyKind::Enum(_, substs) => Some(substs),
             _ => None,
         }
@@ -530,6 +555,7 @@ impl Ty {
             (TyKind::FnDef(def, _), TyKind::FnDef(def2, _)) => def == def2,
             // Arity only, as for tuples: the caller unifies the elements.
             (TyKind::Function(a), TyKind::Function(b)) => a.len() == b.len(),
+            (TyKind::Dyn(t1, _), TyKind::Dyn(t2, _)) => t1 == t2,
             _ => false,
         }
     }
@@ -712,6 +738,15 @@ impl HirDisplay for Ty {
                 } else {
                     write!(f, " -> {}", ret.display(f.db))
                 }
+            }
+            TyKind::Dyn(trait_, args) => {
+                write!(f, "dyn {}", trait_.name(f.db))?;
+                if !args.is_empty() {
+                    write!(f, "[")?;
+                    f.write_joined(args.iter(), ", ")?;
+                    write!(f, "]")?;
+                }
+                Ok(())
             }
             TyKind::Array(elem_ty) => write!(f, "[{}]", elem_ty.display(f.db)),
             TyKind::Channel(elem_ty) => write!(f, "Channel[{}]", elem_ty.display(f.db)),

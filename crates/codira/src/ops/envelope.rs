@@ -55,6 +55,15 @@ pub(crate) fn package_envelope_errors(manifest: &Manifest, db: &dyn HirDatabase)
         .collect()
 }
 
+/// What the package does with the runtime's outside-world services that
+/// `[capabilities] mode = "enforce"` forbids; empty without that setting.
+pub(crate) fn ambient_authority_errors(manifest: &Manifest, db: &dyn HirDatabase) -> Vec<String> {
+    if !manifest.capabilities().enforce {
+        return Vec::new();
+    }
+    codira_hir::capability::ambient_authority_violations(db)
+}
+
 /// Checks the package envelope of the package at `manifest_path` on its own
 /// front end, before anything is compiled, and prints each problem. Returns
 /// whether the package fits (trivially, when it has no `[envelope]`).
@@ -66,11 +75,12 @@ pub(crate) fn package_envelope_errors(manifest: &Manifest, db: &dyn HirDatabase)
 /// package that declares an envelope.
 pub(crate) fn check_package_envelope_before_build(manifest_path: &Path) -> anyhow::Result<bool> {
     let package = codira_project::Package::from_file(manifest_path)?;
-    if package.manifest().envelope().is_none() {
+    if package.manifest().envelope().is_none() && !package.manifest().capabilities().enforce {
         return Ok(true);
     }
     let driver = Driver::with_source_directory(package.source_directory(), check_config())?;
-    let errors = package_envelope_errors(package.manifest(), driver.db());
+    let mut errors = package_envelope_errors(package.manifest(), driver.db());
+    errors.extend(ambient_authority_errors(package.manifest(), driver.db()));
     for error in &errors {
         eprintln!("error: {error}");
     }

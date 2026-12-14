@@ -196,6 +196,42 @@ func overwrite(a: Counter, b: Counter) -> i64
     );
 }
 
+/// A refuted method contract: the test builds the receiver and calls the
+/// method on it.
+#[test]
+fn a_method_counterexample_becomes_a_runnable_failing_test() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(
+        project.path(),
+        r#"
+class Counter { n: i64 }
+
+extend Counter {
+    func add(self, k: i64) -> i64
+        ensures result > k
+    {
+        self.n + k
+    }
+}
+"#,
+    );
+    let generated = project
+        .path()
+        .join("tests/generated/Counter_add_counterexample.code");
+    let (ok, out) = codira(project.path(), &["check"]);
+    assert!(!ok, "{out}");
+    let test_source = std::fs::read_to_string(&generated).unwrap_or_else(|e| panic!("{e}\n{out}"));
+    assert!(test_source.contains(".add(k)"), "{test_source}");
+    let (ok, out) = codira(project.path(), &["test"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "test Counter_add_counterexample::Counter_add_counterexample ... FAILED: returned false"
+        ),
+        "{out}\n{test_source}"
+    );
+}
+
 /// `@region(verified)` compiles and runs like `@region`, and its region
 /// proof passes `codira check`.
 #[test]
