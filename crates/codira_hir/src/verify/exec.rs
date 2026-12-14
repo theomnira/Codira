@@ -333,9 +333,9 @@ enum FrameItem<'ctx> {
     /// An array's elements and length.
     Array(BvExpr<'ctx>, Ty),
     /// One top-level field of one object.
-    Field(BvExpr<'ctx>, Struct, u32),
+    Field(BvExpr<'ctx>, heap::ClassTy, u32),
     /// Every field of one object.
-    Object(BvExpr<'ctx>, Struct),
+    Object(BvExpr<'ctx>, heap::ClassTy),
 }
 
 /// The ways out of one enclosing loop, collected while its body is
@@ -1321,9 +1321,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Sym::Ref(obj, ty) => {
                 let class = self.class_of(ty)?;
-                let field = class.field(self.db, name)?;
+                let field = class.strukt.field(self.db, name)?;
                 let heap = heap?;
-                Some(self.read_field(heap, obj, class, vec![field.index(self.db)]))
+                Some(self.read_field(heap, obj, &class, vec![field.index(self.db)]))
                     .filter(|v| !matches!(v, Sym::Opaque))
             }
             _ => None,

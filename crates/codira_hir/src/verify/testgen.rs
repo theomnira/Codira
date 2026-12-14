@@ -162,8 +162,11 @@ pub fn build_heap(heap: &[HeapObject], inputs: &[(String, Value)]) -> Result<Str
                     };
                     parts.push(format!("{field}: {}", value_source(value)));
                 }
+                // A generic class is built by its bare name: its arguments are
+                // inferred from the fields.
+                let bare = class.split('[').next().unwrap_or(class);
                 out.push_str(&format!(
-                    "    let {} = {class} {{ {} }};\n",
+                    "    let {} = {bare} {{ {} }};\n",
                     name(id),
                     parts.join(", ")
                 ));
@@ -305,7 +308,7 @@ fn counterexample_test_or_reason(
         .heap
         .iter()
         .filter_map(|o| match o {
-            HeapObject::Object { class, .. } => Some(class.as_str()),
+            HeapObject::Object { class, .. } => class.split('[').next(),
             HeapObject::Array { .. } => None,
         })
         .collect();

@@ -20,15 +20,21 @@
 //! |---|---|---|
 //! | `Field { class: C, path }` | `Ref -> T` | field `path` of every `C` |
 //! | `Elems(T)` | `Ref -> (u64 -> T)` | the elements of every `[T]` |
+//! | `ElemField { elem: S, path }` | `Ref -> (u64 -> T)` | leaf `path` of the elements of every `[S]`, `S` a value struct |
 //! | `Len(T)` | `Ref -> u64` | the length of every `[T]` |
 //! | `Alloc` | `Ref -> bool` | which identities are allocated |
 //!
 //! A field of a value-struct type is flattened: each of its scalar leaves is
-//! a component of its own, `path` being the chain of field indices. A field
-//! or element of a type the verifier does not model (a float, a string, an
-//! enum, a generic type parameter, a field of a generic class) has no
+//! a component of its own, `path` being the chain of field indices; so are
+//! the elements of an array of value structs. A generic class is modelled
+//! per instantiation (`ClassTy`): the fields of `Box[i64]` and of
+//! `Box[bool]` are different components. A field or element of a type the
+//! verifier does not model (a float, a string, an enum, a type parameter --
+//! so any field read in code generic over the class's arguments) has no
 //! component: every read of it is a fresh, unconstrained value, so dropping
-//! its stores loses nothing.
+//! its stores loses nothing. Writes in generic code still reach callers:
+//! write sets name the class declaration, so they cover every
+//! instantiation.
 //!
 //! `x.f = v` is `F := store(F, x, v)`; reading `y.f` is `select(F, y)`.
 //! Whether `x` and `y` alias is then exactly the theory of arrays' case
@@ -100,14 +106,27 @@ pub(crate) fn ref_sort() -> Sort {
     Sort::Bv(REF_WIDTH)
 }
 
+/// A class as the heap sees it: the declaration and the type it is
+/// instantiated at (`Box[i64]` and `Box[bool]` are different classes to
+/// the heap; a non-generic class is its own instantiation). Never a type
+/// that still mentions a type parameter.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ClassTy {
+    pub strukt: Struct,
+    pub ty: Ty,
+}
+
 /// One heap component (see the module docs).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Loc {
-    /// One scalar leaf of a field of a (non-generic) class: the class and
-    /// the chain of field indices from the class down to the leaf.
-    Field { class: Struct, path: Box<[u32]> },
+    /// One scalar leaf of a field of a class: the class and the chain of
+    /// field indices from the class down to the leaf.
+    Field { class: ClassTy, path: Box<[u32]> },
     /// The elements of every array of this element type.
     Elems(Ty),
+    /// One scalar leaf of the elements of every array of this value-struct
+    /// element type: the chain of field indices down to the leaf.
+    ElemField { elem: Ty, path: Box<[u32]> },
     /// The lengths of every array of this element type.
     Len(Ty),
     /// The allocated identities.
@@ -161,8 +180,10 @@ impl WriteSet {
             _ if self.all => true,
             Loc::Field { class, path } => path
                 .first()
-                .is_some_and(|top| self.fields.contains(&(*class, *top))),
-            Loc::Elems(ty) => self.elems.contains(&None) || self.elems.contains(&Some(ty.clone())),
+                .is_some_and(|top| self.fields.contains(&(class.strukt, *top))),
+            Loc::Elems(ty) | Loc::ElemField { elem: ty, .. } => {
+                self.elems.contains(&None) || self.elems.contains(&Some(ty.clone()))
+            }
             Loc::Len(ty) => self.lens.contains(&None) || self.lens.contains(&Some(ty.clone())),
         }
     }

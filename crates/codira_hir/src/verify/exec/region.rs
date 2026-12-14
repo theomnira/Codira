@@ -42,9 +42,9 @@
 
 use codira_smt::{BoolExpr, Term};
 
-use super::{Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
+use super::{heap::ClassTy, Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
 use crate::{
-    code_model::{Function, Struct},
+    code_model::Function,
     escape::Placement,
     ExprId, HirDatabase, Ty, TyKind,
 };
@@ -118,11 +118,17 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.heap.write(&mut state.heap, Loc::Region, grown);
     }
 
-    /// The ref-typed leaves of every class, and the element types of every
-    /// array type, a value of one of `roots` can reach: where a reference
-    /// into the region could be kept.
-    fn reachable_slots(&self, roots: &[Ty]) -> (Vec<(Struct, Vec<u32>)>, Vec<Ty>) {
-        let mut classes: Vec<Struct> = Vec::new();
+    /// Where a reference into the region could be kept, for the types a
+    /// value of one of `roots` can reach: the ref-typed leaves of every class
+    /// (at its instantiation), and the ref-typed element slots of every array
+    /// type -- an element itself (`None`), or a leaf of a value-struct
+    /// element (`Some(path)`).
+    #[allow(clippy::type_complexity)]
+    fn reachable_slots(
+        &self,
+        roots: &[Ty],
+    ) -> (Vec<(ClassTy, Vec<u32>)>, Vec<(Ty, Option<Vec<u32>>)>) {
+        let mut classes: Vec<ClassTy> = Vec::new();
         let mut arrays: Vec<Ty> = Vec::new();
         let mut stack: Vec<Ty> = roots.to_vec();
         let mut seen: Vec<Ty> = Vec::new();
@@ -132,51 +138,59 @@ impl<'ctx> Exec<'_, 'ctx> {
                 continue;
             }
             seen.push(ty.clone());
-            match ty.interned() {
-                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => {
-                    if matches!(super::kind_of(self.db, &ty), super::Kind::Class)
-                        && !classes.contains(s)
-                    {
-                        classes.push(*s);
+            match (super::kind_of(self.db, &ty), ty.interned()) {
+                (super::Kind::Class, _) => {
+                    if let Some(class) = self.class_of(self.intern_ty(&ty)) {
+                        if !classes.contains(&class) {
+                            classes.push(class);
+                        }
                     }
-                    stack.extend(self.field_tys(*s));
+                    stack.extend(self.fields_of(&ty));
                 }
-                TyKind::Array(elem) => {
-                    arrays.push(ty.clone());
+                (super::Kind::Value(_), _) => stack.extend(self.fields_of(&ty)),
+                (_, TyKind::Array(elem)) => {
+                    arrays.push(elem.clone());
                     stack.push(elem.clone());
                 }
                 _ => {}
             }
         }
-        // Leaves: ref-typed fields, through value structs.
-        let mut leaves = Vec::new();
-        for class in classes {
-            let mut work = vec![(class, Vec::<u32>::new())];
+        // The ref-typed leaves under a type, through value structs.
+        let leaves_under = |root: &Ty| {
+            let mut leaves = Vec::new();
+            let mut work = vec![(root.clone(), Vec::<u32>::new())];
             while let Some((owner, prefix)) = work.pop() {
-                for (idx, ty) in self.field_tys(owner).into_iter().enumerate() {
+                for (idx, ty) in self.fields_of(&owner).into_iter().enumerate() {
                     let mut path = prefix.clone();
                     path.push(idx as u32);
                     match super::kind_of(self.db, &ty) {
-                        super::Kind::Class | super::Kind::Array => {
-                            leaves.push((class, path));
-                        }
-                        super::Kind::Value(inner) if path.len() < 8 => work.push((inner, path)),
+                        super::Kind::Class | super::Kind::Array => leaves.push(path),
+                        super::Kind::Value(_) if path.len() < 8 => work.push((ty, path)),
                         _ => {}
                     }
                 }
             }
+            leaves
+        };
+        let mut fields = Vec::new();
+        for class in classes {
+            for path in leaves_under(&class.ty) {
+                fields.push((class.clone(), path));
+            }
         }
-        let arrays = arrays
-            .into_iter()
-            .filter_map(|a| super::heap::elem_of(&a))
-            .filter(|elem| {
-                matches!(
-                    super::kind_of(self.db, elem),
-                    super::Kind::Class | super::Kind::Array
-                )
-            })
-            .collect();
-        (leaves, arrays)
+        let mut elems = Vec::new();
+        for elem in arrays {
+            match super::kind_of(self.db, &elem) {
+                super::Kind::Class | super::Kind::Array => elems.push((elem, None)),
+                super::Kind::Value(_) => {
+                    for path in leaves_under(&elem) {
+                        elems.push((elem.clone(), Some(path)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fields, elems)
     }
 
     /// A component array as a constant, so it can be in a pattern.
@@ -237,7 +251,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let mut facts: Vec<BoolExpr<'ctx>> = Vec::new();
         for (class, path) in &leaves {
             let loc = Loc::Field {
-                class: *class,
+                class: class.clone(),
                 path: path.clone().into(),
             };
             let at_exit = self.named(self.read_loc(&state.heap, &loc), "field");
@@ -270,12 +284,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        for elem in &elems {
-            let at_exit = self.named(
-                self.read_loc(&state.heap, &Loc::Elems(elem.clone())),
-                "elems",
-            );
-            let at_entry = self.read_loc(&entry, &Loc::Elems(elem.clone()));
+        for (elem, path) in &elems {
+            let slot = match path {
+                None => Loc::Elems(elem.clone()),
+                Some(path) => Loc::ElemField {
+                    elem: elem.clone(),
+                    path: path.clone().into(),
+                },
+            };
+            let at_exit = self.named(self.read_loc(&state.heap, &slot), "elems");
+            let at_entry = self.read_loc(&entry, &slot);
             let len_exit = self.named(self.read_loc(&state.heap, &Loc::Len(elem.clone())), "len");
             let len_entry = self.read_loc(&entry, &Loc::Len(elem.clone()));
             let sel2 = |a: codira_smt::ArrExpr<'ctx>| match a.select(Term::Bv(o)) {
