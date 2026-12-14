@@ -280,6 +280,13 @@ impl Collector<'_> {
             Expr::UnaryOp { expr: operand, .. } | Expr::Cast { expr: operand, .. } => {
                 self.flow(*operand, NOWHERE);
             }
+            // A comparison through a bound is a call: the operands go where
+            // the implementation's parameters go.
+            Expr::BinaryOp { lhs, rhs, .. } if self.infer.operator_call(expr).is_some() => {
+                let swapped = self.infer.operator_call(expr).is_some_and(|c| c.swapped);
+                let (receiver, other) = if swapped { (*rhs, *lhs) } else { (*lhs, *rhs) };
+                self.method_call(expr, receiver, &[other], sinks);
+            }
             Expr::BinaryOp { lhs, rhs, op } => self.binary(expr, *lhs, *rhs, *op, sinks),
             Expr::Index { base, index } => {
                 self.flow(*base, NOWHERE);

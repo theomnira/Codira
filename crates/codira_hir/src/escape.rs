@@ -1240,6 +1240,33 @@ impl Analysis<'_, '_> {
                 self.eval(*inner);
                 Objs::new()
             }
+            // A comparison on a type parameter calls its bound's `eq` or
+            // `lt` with both operands.
+            Expr::BinaryOp { lhs, rhs, .. } if self.frame.infer.operator_call(expr).is_some() => {
+                let values = vec![self.eval(*lhs), self.eval(*rhs)];
+                let target = self.frame.infer.method_resolution(expr).and_then(|f| {
+                    crate::traits::concrete_target(
+                        self.db,
+                        Function::from(f),
+                        self.frame.infer.instantiation(expr),
+                    )
+                });
+                match target {
+                    Some(f) => self.call(expr, f, values),
+                    None => {
+                        for value in &values {
+                            let reachable = self.reach(value);
+                            self.escape(
+                                &reachable,
+                                Reason::Unknown {
+                                    what: "compared through a bound of a generic type".to_owned(),
+                                },
+                            );
+                        }
+                        Objs::new()
+                    }
+                }
+            }
             Expr::BinaryOp { lhs, rhs, op } => self.eval_binary(*lhs, *rhs, *op),
             Expr::Index { base, index } => {
                 let base_value = self.eval(*base);

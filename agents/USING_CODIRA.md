@@ -2270,9 +2270,15 @@ func main() -> f64 {
   is an error at the call.
 - A value of type `T` can be moved, copied, passed, returned and stored,
   and the methods of its bounds called (see "Traits and bounds" below).
-  Operators -- `a + b`, `a < b`, `-a` -- are not resolved through traits:
-  on a `T` they are a type error saying so; declare the operation as a
-  trait method and call that.
+  Comparisons go through the bounds: `a == b` and `a != b` call a bound's
+  `eq(self, other: Self) -> bool`, and `a < b`, `a > b`, `a <= b`, `a >= b`
+  its `lt(self, other: Self) -> bool` (`b.lt(a)` for `>`, `!b.lt(a)` for
+  `<=`, `!a.lt(b)` for `>=`) -- `std.cmp.cmp`'s `Eq` and `Ord`, or any
+  trait declaring them. Each is a call of the implementation for the
+  instance, as `a.eq(b)` would be: its effects through the bound are
+  unknown, as for any call through a bound. Other operators -- `a + b`,
+  `-a` -- are not resolved through traits: on a `T` they are a type error
+  saying so; declare the operation as a trait method and call that.
 - A generic type needs its arguments outside its own declaration: `b: Box`
   is an error, write `b: Box[i32]`.
 - Generics cross modules as source: a module calling another module's
@@ -2366,7 +2372,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   parameters (`struct Box[T: Shape]`: bound the `extend` instead); a trait
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
   trait used as a type (`x: Shape`: there are no trait objects or dynamic
-  dispatch); operators on a type parameter. There are no associated types
+  dispatch); operators on a type parameter other than the comparisons
+  (which go through `eq` and `lt`). There are no associated types
   or constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
   two traits that declare a method of the same name (a type's methods
@@ -5170,7 +5177,8 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   classes, enums, generic structs and primitive types, bounds
   (`[T: A + B]`, `where`, `extend Box[T: A]`), trait-method calls resolved
   per instantiation (see "Traits and bounds" for the limits: no
-  associated types, trait objects or operators on a `T`); generic traits
+  associated types, trait objects or arithmetic operators on a `T`;
+  comparisons on a `T` go through its bounds' `eq` and `lt`); generic traits
   (`trait Conv[T]`), implemented by one type at several arguments, with
   bounds at arguments (`T: Conv[i64]`) and generic supertraits (see
   "Generic traits")

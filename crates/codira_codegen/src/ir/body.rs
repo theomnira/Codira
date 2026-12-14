@@ -1998,6 +1998,31 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         if let BinaryOp::LogicOp(op) = op {
             return self.gen_short_circuit(lhs, rhs, op);
         }
+        // A comparison written on a type parameter (`a < b` for `T: Ord`)
+        // calls its bound's method, resolved for this instance.
+        if let (Some(call), Some(method)) = (
+            self.infer.operator_call(tgt_expr),
+            self.infer.method_resolution(tgt_expr),
+        ) {
+            let a = self.gen_expr(lhs)?;
+            let b = self.gen_expr(rhs)?;
+            let (receiver, other) = if call.swapped { (b, a) } else { (a, b) };
+            let result = self
+                .gen_call(
+                    Some(tgt_expr),
+                    codira_hir::Function::from(method),
+                    &[receiver.into(), other.into()],
+                )?
+                .into_int_value();
+            return Some(if call.negated {
+                self.builder
+                    .build_not(result, "not")
+                    .expect("failed to negate a comparison")
+                    .into()
+            } else {
+                result.into()
+            });
+        }
         let lhs_type = self.infer[lhs].clone();
         match (lhs_type.interned(), op) {
             // An array is a GC reference: assigning one (`a = b`,

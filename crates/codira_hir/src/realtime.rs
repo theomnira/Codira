@@ -836,6 +836,26 @@ impl Collector<'_> {
                     self.division(expr, *lhs, *rhs, *op);
                 }
                 self.string_operator(expr, *lhs, *op);
+                // A comparison on a type parameter calls its bound's `eq` or
+                // `lt`: the implementation's effects on a concrete type,
+                // every effect through a bound.
+                if self.frame.infer.operator_call(expr).is_some() {
+                    if let Some(f) = self.frame.infer.method_resolution(expr) {
+                        match crate::traits::concrete_target(
+                            self.db,
+                            Function::from(f),
+                            self.frame.infer.instantiation(expr),
+                        ) {
+                            Some(target) => self.call(expr, target),
+                            None => self.source(
+                                expr,
+                                EffectSet::ALL,
+                                "a comparison of values of a generic type, which calls the \
+                                 implementation chosen per instantiation",
+                            ),
+                        }
+                    }
+                }
             }
             Expr::Unwrap { .. } => self.source(
                 expr,

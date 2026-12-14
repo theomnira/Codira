@@ -124,7 +124,9 @@ fn collect_expr<'ink>(
             None if infer.is_indirect_call(expr_id) => (),
             None => panic!("expected a callable expression"),
         }
-    } else if let Expr::MethodCall { .. } = expr {
+    } else if matches!(expr, Expr::MethodCall { .. } | Expr::Propagate { .. })
+        || (matches!(expr, Expr::BinaryOp { .. }) && infer.operator_call(expr_id).is_some())
+    {
         // As for a call: a method of another module's type is called
         // through the dispatch table, which boxes a value-struct receiver,
         // argument or result.
