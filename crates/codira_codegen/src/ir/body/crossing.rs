@@ -121,8 +121,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .build_conditional_branch(present, copy_block, done)
             .expect("failed to branch");
         self.builder.position_at_end(copy_block);
-        let copied =
-            self.gen_fields_crossing_copy(std::slice::from_ref(inner), optional.into(), 1);
+        let copied = self.gen_fields_crossing_copy(std::slice::from_ref(inner), optional.into(), 1);
         let copy_end = self.builder.get_insert_block().expect("in a block");
         self.builder
             .build_unconditional_branch(done)

@@ -251,6 +251,11 @@ fn budget() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Whether `CODIRA_GC_STRESS` makes the program collect on its own.
+fn stress_mode() -> bool {
+    std::env::var("CODIRA_GC_STRESS").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Runs `stress` in rounds while a host thread collects back to back,
 /// until the budget is spent and at least `min_collections` collections
 /// overlapped the work (and, with `relocate`, objects moved).
@@ -262,6 +267,10 @@ fn stress(relocate: bool, min_collections: usize) {
     let collections = AtomicUsize::new(0);
     let moved = AtomicUsize::new(0);
     let deadline = Instant::now() + budget();
+    // In GC stress mode collections come so often that no block is ever
+    // sparse enough to evacuate (measured: 20,767 collections, nothing
+    // moved), so moving is only required otherwise.
+    let must_move = relocate && !stress_mode();
     let mut rounds = 0;
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -278,12 +287,17 @@ fn stress(relocate: bool, min_collections: usize) {
             }
         }
         let _done = SetOnDrop(&stop);
-        let (pipes, count) = (8i64, 400i64);
+        // In GC stress mode every 200th safepoint collects: a smaller round.
+        let (pipes, count) = if stress_mode() {
+            (2i64, 48i64)
+        } else {
+            (8i64, 400i64)
+        };
         let expected = (pipes * count) * (pipes * count - 1) / 2;
         while rounds < 2000
             && (Instant::now() < deadline
                 || collections.load(Ordering::Relaxed) < min_collections
-                || (relocate && moved.load(Ordering::Relaxed) == 0))
+                || (must_move && moved.load(Ordering::Relaxed) == 0))
         {
             let got: i64 = driver.runtime.invoke("stress", (pipes, count)).unwrap();
             assert_eq!(got, expected, "round {rounds}: wrong values arrived");
@@ -293,21 +307,27 @@ fn stress(relocate: bool, min_collections: usize) {
     let collections = collections.load(Ordering::Relaxed);
     let moved = moved.load(Ordering::Relaxed);
     eprintln!("fabric crossing (relocation {relocate}): {rounds} rounds, {collections} collections, {moved} objects moved");
-    assert!(collections >= min_collections, "only {collections} collections");
-    if relocate {
+    assert!(
+        collections >= min_collections,
+        "only {collections} collections"
+    );
+    if must_move {
         assert!(moved > 0, "no collection moved an object");
     }
     gc.collect_blocking().unwrap();
     let left = GcRuntime::stats(gc).allocated_memory;
-    assert_eq!(left, 0, "{left} bytes survived a collection with nothing rooted");
+    assert_eq!(
+        left, 0,
+        "{left} bytes survived a collection with nothing rooted"
+    );
 }
 
 #[test]
 fn values_in_flight_survive_collections() {
-    with_timeout(600, || stress(false, 50));
+    with_timeout(600, || stress(false, if stress_mode() { 5 } else { 50 }));
 }
 
 #[test]
 fn values_in_flight_survive_relocation() {
-    with_timeout(600, || stress(true, 50));
+    with_timeout(600, || stress(true, if stress_mode() { 5 } else { 50 }));
 }

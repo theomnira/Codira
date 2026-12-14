@@ -512,7 +512,11 @@ impl ExprValidator<'_> {
                 continue;
             }
             if let Some(problem) = task_argument_problem(self.db, param, in_group) {
-                let kind = if in_group { "a task in a `group`" } else { "a task" };
+                let kind = if in_group {
+                    "a task in a `group`"
+                } else {
+                    "a task"
+                };
                 self.push_task_error(
                     call,
                     format!(

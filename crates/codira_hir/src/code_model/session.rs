@@ -43,8 +43,7 @@ use crate::{
     ty::lower::{lower_types, LowerTyMap},
     type_ref::{LocalTypeRefId, TypeRefMap, TypeRefMapBuilder, TypeRefSourceMap},
     visibility::RawVisibility,
-    DefDatabase, DiagnosticSink, HasVisibility, HirDatabase, HirDisplay, Name, Ty,
-    Visibility,
+    DefDatabase, DiagnosticSink, HasVisibility, HirDatabase, HirDisplay, Name, Ty, Visibility,
 };
 
 /// A `session` declaration.

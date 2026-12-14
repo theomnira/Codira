@@ -1,0 +1,190 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - End-to-end tests of values crossing between tasks: `String`s on a
+//!   channel, records of nested arrays and frozen objects as `group` task
+//!   arguments (the arrays copied, so the sender's are unchanged), enums with
+//!   array payloads on a channel, a session carrying `String`s and arrays,
+//!   and the diagnostics for a class with a `var` field and for a task that
+//!   would wait for itself. Programs are built and run by the real `codira`
+//!   binary.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+/// The standard library of this source tree, named explicitly so that the
+/// tests never pick up another checkout's.
+fn std_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../std")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Writes a package whose `src/` holds `files` (`(name, source)` pairs).
+fn package_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("codira_task_values")
+        .tempdir()
+        .unwrap();
+    std::fs::write(
+        dir.path().join("codira.toml"),
+        "[package]\nname = \"app\"\nauthors = []\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    for (name, source) in files {
+        std::fs::write(dir.path().join("src").join(name), source).unwrap();
+    }
+    dir
+}
+
+/// `codira run` of a one-file program: its exit code, stdout and stderr.
+fn run(source: &str) -> (Option<i32>, String, String) {
+    let dir = package_with(&[("mod.code", source)]);
+    let output: Output = Command::new(env!("CARGO_BIN_EXE_codira"))
+        .arg("run")
+        .arg("--manifest-path")
+        .arg(dir.path().join("codira.toml"))
+        .arg("--color")
+        .arg("disable")
+        .env("CODIRA_STD_PATH", std_dir())
+        .output()
+        .expect("failed to spawn codira");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    (
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr),
+    )
+}
+
+const VALUES: &str = r#"
+enum Shape { Circle(f64), Poly([f64]) }
+struct Batch { name: String, items: [[i64]] }
+class Tag { let name: String, let weight: i64 }
+
+func produce(dest: Channel[String], n: i64) {
+    var i = 0
+    while i < n {
+        var s = f"msg-{i}"
+        s += "!"
+        dest <- s
+        i += 1
+    }
+}
+
+func sum_batch(b: Batch, t: Tag) -> i64 {
+    var total = t.weight
+    for xs in b.items { for x in xs { total += x } }
+    b.items[0][0] = 1000
+    total + b.name.len() as i64
+}
+
+func area(s: Shape) -> f64 {
+    match s {
+        Shape.Circle(r) -> r * r,
+        Shape.Poly(xs) -> { var t = 0.0; for x in xs { t += x }; t },
+    }
+}
+
+public func main() {
+    var total = 0
+    scope {
+        let ch = channel(4)
+        spawn produce(ch, 100)
+        var i = 0
+        while i < 100 { let m = <-ch; total += m.len() as i64; i += 1 }
+    }
+    println(total)
+    let b = Batch { name: "batch".to_string(), items: [[1, 2], [3]] }
+    let t = Tag { name: "t".to_string(), weight: 10 }
+    let r = group { spawn sum_batch(b, t); spawn sum_batch(b, t); }
+    println(r[0], " ", r[1], " ", b.items[0][0])
+    scope {
+        let shapes = channel(2)
+        shapes <- Shape.Poly([1.0, 2.5])
+        shapes <- Shape.Circle(2.0)
+        let a = <-shapes
+        let c = <-shapes
+        println(area(a), " ", area(c))
+    }
+}
+"#;
+
+const SESSION: &str = r#"
+session Lookup {
+    send String; recv [String]
+    choose { send i64; recv String } or { send bool }
+}
+
+func server(ep: dual Lookup) {
+    let key = <-ep
+    let hits = [key + "-1", key + "-2"]
+    ep <- hits
+    hits[0] = "changed"
+    offer ep {
+        let n = <-ep
+        ep <- f"{key}:{n}"
+    } or {
+        let b = <-ep
+    }
+}
+
+public func main() {
+    scope {
+        let (me, them) = Lookup.open()
+        spawn server(them)
+        me <- "abc".to_string()
+        let hits = <-me
+        me.choose(0)
+        me <- 42
+        let reply = <-me
+        println(hits[0], " ", hits[1], " ", reply)
+    }
+}
+"#;
+
+#[test]
+fn strings_arrays_enums_and_frozen_objects_cross_between_tasks() {
+    let (code, stdout, stderr) = run(VALUES);
+    assert_eq!(code, Some(0), "{stderr}");
+    // 690: the lengths of `msg-0!` .. `msg-99!`; 21 from each task, and the
+    // sender's array unchanged by the task that wrote to its copy.
+    assert_eq!(stdout, "690\n21 21 1\n3.5 4.0\n");
+}
+
+#[test]
+fn a_session_carries_strings_and_arrays() {
+    let (code, stdout, stderr) = run(SESSION);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "abc-1 abc-2 abc:42\n");
+}
+
+#[test]
+fn a_mutable_class_cannot_cross() {
+    let (code, _, stderr) = run(
+        "class Counter { var n: i64 }\nfunc bump(c: Counter) { c.n += 1 }\npublic func main() { let c = Counter { n: 0 }; scope { spawn bump(c) } }\n",
+    );
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("is a class with the field `n`, which is not declared `let`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_task_that_could_wait_for_itself_is_rejected() {
+    let (code, _, stderr) = run(
+        "session Ping { send i64; recv i64 }\nfunc pong(ep: dual Ping) { let x = <-ep; ep <- x }\npublic func main() { scope { let (a, b) = Ping.open(); a <- 1; spawn pong(b); let y = <-a; } }\n",
+    );
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("the task could wait for itself"),
+        "{stderr}"
+    );
+}

@@ -1020,9 +1020,13 @@ buffer at all. The argument that this is sound:
    library hands the memory to a new thread under a lock, after the old one
    is gone, so the new owner sees everything the old one wrote.
 4. A value reaches another thread only through something that
-   synchronises: Codira tasks share nothing but channels of scalars, so in
-   practice the host (`Runtime::invoke` from two threads with one
-   `StringRef`, or a class instance both reach).
+   synchronises: a channel or session (a lock), `spawn` (the scheduler's
+   queue), a group's join, or the host (`Runtime::invoke` from two threads
+   with one `StringRef`). A frozen object that holds a `String` was built
+   before it crossed. So the thread that receives a value sees every byte
+   below its end that the sender saw, and the thread pointer test in point
+   2 decides who may write above it; a worker that exits and is replaced
+   by one with the same thread pointer is covered by point 3.
 5. A buffer whose owner word is stale -- restored from a heap snapshot of
    another process -- is still matched by at most one thread, which is all
    the argument needs.
@@ -2040,7 +2044,18 @@ class Actor {
     var position: Point
     var health: f64
 }
+
+// Every field `let`: set when built, never assigned again (checked), so a
+// value of it may be shared between tasks.
+class Label {
+    let text: String
+    let size: i64
+}
 ```
+
+A field declared `let` is set only when the value is built
+(`Label { text: t, size: 1 }`); assigning it, or a part of it, later is an
+error. `var` and unmarked fields are assignable.
 
 ### Methods via `extend` (was `impl`)
 
@@ -2848,9 +2863,10 @@ public func sum_of_squares(n: i32) -> i32 {
 - `spawn f(args)` runs a call to a function of the same module on the
   runtime's scheduler. It must be inside a `scope` or a `group` (of the same
   function; a handler arm and a closure count as functions of their own),
-  and belongs to the innermost one; `f` takes only integers, floats, `bool`
-  and `Channel[T]` and declares no effects. Arguments are evaluated by the
-  spawner. In a `scope` the result is discarded -- results come back
+  and belongs to the innermost one; `f` declares no effects, and takes
+  values that may cross between tasks (below: scalars, `String`s, arrays,
+  records, enums, frozen objects), channels and session endpoints.
+  Arguments are evaluated by the spawner. In a `scope` the result is discarded -- results come back
   through channels; in a `group` it is the group's value (below).
 - **No task outlives its block.** That is the only task model: there is no
   unstructured `spawn`. The compiler guarantees it statically (a `spawn`
@@ -2862,12 +2878,12 @@ public func sum_of_squares(n: i32) -> i32 {
   spawning was not added because nothing could then own a task's channels
   or bound its lifetime, and every guarantee below depends on that.
 - `let ch = channel(capacity)` creates a bounded blocking `Channel[T]` of
-  integers, floats or `bool`, owned by the enclosing `scope` and freed when
-  it ends. A channel is only *used*: `ch <- v`, `<-ch`, or passed to a
+  values that may cross between tasks (below), owned by the enclosing
+  `scope` and freed when it ends. A channel is only *used*: `ch <- v`, `<-ch`, or passed to a
   function or `spawn`. It cannot be stored, returned, copied into another
   binding or made the value of a block -- that is what keeps it from
   outliving its scope.
-- Tasks share nothing but channels, so they cannot race on memory. A task
+- Tasks share nothing mutable, so they cannot race on memory. A task
   may allocate; a collection on any thread stops it at its next allocation
   (or finds it parked in a channel operation or join) and scans its stack,
   so its objects stay alive (see "End-to-end status today").
@@ -2912,13 +2928,89 @@ public func sum_of_squares(n: i32) -> i32 {
   per-thread); a task's `print` goes to standard output.
 - A secret (`secret T`) cannot be sent on a channel: what a channel delivers
   is public.
-- What crosses between tasks today: scalars (arguments, channels, sessions)
-  and a finished group task's result, handed over through the join. Letting
-  a `String` (or any heap value) travel to a *running* task -- as an
-  argument or on a channel -- would need the `String` ownership argument
-  (see "Strings") checked again: a worker that exits can have its thread
-  pointer reused by a new worker, and today no `String` can reach a task on
-  another thread except through a join.
+- What crosses between tasks, and how, is the next section.
+
+#### What crosses between tasks
+
+```codira
+class Tag { let name: String, let weight: i64 }      // frozen: every field `let`
+struct Batch { name: String, items: [[i64]] }
+enum Msg { Text(String), Nums([i64]), Stop }
+
+func worker(inbox: Channel[Msg], b: Batch, t: Tag) -> i64 {
+    b.items[0][0] = 99              // its own copy: the spawner's is unchanged
+    ..
+}
+```
+
+A value crosses to another task as a task's argument, on a channel, on a
+session endpoint, or as a `group` task's result. Every crossing is a
+*snapshot*: neither side can change what the other holds afterwards. The
+checker (`codira_hir::send`) decides, per type, how:
+
+| type | crosses | cost |
+|---|---|---|
+| integers, floats, `bool`, `str` | copied | the bytes |
+| `String` | shared | 24 bytes; no copy of the text |
+| `[T]`, `T` crossing | **copied** by the sender | one allocation and copy per array, nested arrays too |
+| records, tuples, `T?`, enums (`Result` included) of crossing types | copied as values | the bytes, plus their arrays' copies |
+| a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
+| a class with a `var` (or unmarked) field | **rejected** | -- |
+| channels, endpoints | only as a task's parameter | -- |
+| function values, `Iter`, generic `T` | rejected | -- |
+
+*Shareable* means "crosses without a copy": scalars, `str`, `String`, frozen
+classes, and records, tuples, optionals and enums of those. A frozen class
+may not hold an array (it would share a mutable array), so a class with
+`let items: [i64]` is rejected with a message naming the field.
+
+- **Strings are shared** because the bytes a value covers are never
+  written again and only the buffer's owner thread appends in place (see
+  "String Fabric"); the argument there holds for every crossing, because
+  every crossing synchronises: a channel's lock, the scheduler's queue
+  (`spawn`), a session's channel, a group's join.
+- **Arrays are copied** because an array is a mutable object shared by
+  reference: the sender copies it before the value is published, so the
+  receiver holds an array nobody else can reach. `spawn work(xs)` then
+  `xs[0] = 1` changes only the spawner's array; a task's `xs.push(..)`
+  changes only its own. A group's *result* is not copied: the task has
+  finished, so it is moved.
+- **Frozen objects are shared.** A field declared `let` is set when the
+  value is built (`Tag { name: .., weight: 1 }`) and never assigned again
+  -- the checker rejects `t.weight = 2`, and `t.pos.x = 2` when `pos` is a
+  `let` value-struct field, anywhere. The data-race rule: every write to a
+  frozen object happens before any reference to it exists, every crossing
+  synchronises, and no write happens after, so no two threads ever access
+  one of its fields with one of them writing.
+- **Mutable classes do not cross.** Moving one would need proof that no
+  other reference to it exists, which Codira's types cannot give; there is
+  no `unsafe` way around it. Make the shared part a frozen class, or send a
+  record and rebuild the object on the other side.
+- **The collector.** A value in flight -- a task's arguments from `spawn`
+  until the task has finished, the elements queued in a channel or session
+  -- that holds references is kept in a root region
+  (`codira_memory::gc::root_region`), which the collector scans
+  conservatively, so what it refers to stays alive and is not moved while
+  in flight; relocation moves it again once it is on the receiver's stack
+  or in its heap. A transfer between a stack slot and a queue runs only on
+  a running thread, never inside the blocking region a waiting task is in,
+  so a collection always finds the value on one side or the other.
+  `crates/codira_runtime/tests/fabric_crossing.rs` sends `String`s, arrays,
+  frozen chains and enums through 8 producer/consumer pairs and to 400
+  group tasks while a host thread collects back to back, with relocation
+  off and on (measured in the debug build: 73 rounds, 51 collections,
+  3,912 objects moved, every value as sent); the gate also runs under
+  `CODIRA_GC_STRESS=200` and `CODIRA_GC_ROOTS=conservative`.
+- A plain-scalar channel and a scalar task cost what they did; a channel
+  whose elements hold references, or a task whose arguments do, adds a
+  root-region slot (a lock and a copy of the words) per send or spawn.
+
+Not done: moving a mutable object (needs uniqueness types); eliding the
+copy of an array the sender provably never uses again; `Sync`-style traits
+(when generic traits arrive, "frozen" and "crosses" can become traits a
+generic `T` is bounded by, and generic task functions can follow); maps
+and other `std` collections are classes with `var` fields, so they do not
+cross -- send an array of entries.
 
 #### `group`: tasks that return values
 
@@ -2968,14 +3060,15 @@ func checked(n: i64) -> Result[i64, AnyError] {
   read). `tests/groups.rs` checks it with two failures 50 times over, and
   `crates/codira/tests/task_groups.rs` with `AnyError` and `?`.
 - All tasks must return one type, and not `()` (that is a `scope`), not a
-  `secret`, not a channel or endpoint. They take only integers, floats and
-  `bool` -- no channels: the group does not start the tasks after a failed
-  one, and a task that never runs must not leave a sibling waiting on a
-  channel (a task *may* open a `scope` of its own). A result may hold
+  `secret`, not a channel or endpoint. They take values that cross (above)
+  but no channels or endpoints: the group does not start the tasks after a
+  failed one, and a task that never runs must not leave a sibling waiting
+  on a channel (a task *may* open a `scope` of its own). A result may hold
   anything else, `String`s, arrays, objects: a task's arguments are
-  scalars and there is no module-level state, so everything its result
-  refers to was made by the task, which has finished -- the result is moved
-  to the joining task, not shared. Until then the runtime keeps it in
+  snapshots (arrays copied, everything shared is frozen or a `String`) and
+  there is no module-level state, so every mutable object its result
+  refers to was made by the task, which has finished -- the result is
+  moved to the joining task, not shared. Until then the runtime keeps it in
   memory the collector scans (`codira_memory::gc::root_region`).
 - A group that spawns nothing is an error (its value's type comes from its
   tasks). Every exit from the block -- its end, `return`, `break`, `?`, a
@@ -3135,7 +3228,7 @@ public func buy(item: i64, budget: i64) -> i64 {
   `choose { .. } or { .. } ..` (this side picks a branch) and
   `offer { .. } or { .. } ..` (the other side picks). `;` between steps is
   optional. Steps after a `choose`/`offer` continue every branch. Payloads
-  are integers, floats or `bool`, as on channels. There is no repetition
+  are values that cross between tasks, as on channels. There is no repetition
   (no recursive protocols).
 - Types: `Name` is an endpoint following the protocol as written,
   `dual Name` one following its dual (every `send` a `recv`, every `choose`
@@ -3168,11 +3261,37 @@ public func buy(item: i64, budget: i64) -> i64 {
   on channels only, not endpoints.
 - What that guarantees: **protocol fidelity** for each pair -- every send
   meets a receive of the same type, every `choose` an `offer` with that
-  branch, and neither side stops early. **Deadlock freedom only for a
-  single session between two tasks that block on nothing else.** Tasks
-  that interleave several sessions or channels can still deadlock each
-  other, and one task holding both endpoints of a pair can deadlock itself;
-  neither is checked.
+  branch, and neither side stops early.
+- **Deadlock freedom for sessions**, checked at compile time
+  (`codira_hir`'s `expr::deadlock`; the connectivity-graph argument of
+  LinearActris, Jacobs, Balzer and Krebbers, POPL 2024). Think of tasks as
+  nodes and sessions as edges between the two tasks holding a pair's ends.
+  Each function is checked so that this graph stays a forest:
+  1. a task may not use an endpoint (`<-`, `.choose`, `offer`, or pass it
+     to a function it runs itself) while it still holds the other end of
+     the pair -- it could wait for itself; `spawn` one end away first;
+  2. a `spawn` may not take both ends of one pair;
+  3. a `spawn` may not close a cycle: giving a task the endpoints of two
+     sessions whose other ends the spawner (or tasks connected to it)
+     holds is an error -- each side could wait on a different one. Spawn
+     the far end of a chain first (`spawn sink(s); spawn relay(q, r)`);
+  4. at the end of a `scope`, the task may not hold an endpoint opened
+     outside that scope whose other end a task of the scope can reach: the
+     join would wait for a task that waits for it.
+
+  Endpoint parameters count as leading to separate trees (the spawner
+  checked that). In a forest, following "is blocked on" from a blocked
+  task can never return to it, so some task in any blocked set can move:
+  **a program whose tasks communicate through sessions only cannot
+  deadlock**, assuming the code between operations terminates.
+  Not covered, honestly: **channels** (shared by any number of tasks and
+  carrying no protocol, a channel program can still wait forever -- a
+  receive nobody sends to, a cycle through two channels) and `select`
+  (which waits on channels); a task that mixes channels and sessions can
+  deadlock through the channels. The check is conservative: a `spawn` in a
+  branch counts as holding the endpoints on every path, and rule 4 rejects
+  a pair opened outside an inner scope even when its protocol finished
+  before the join.
 - Runtime: a pair is two one-slot channels, one each way; a step's payload
   size is passed with it. A secret cannot be sent on an endpoint (same rule
   as channels). Cranelift and quantum kernels decline sessions; the

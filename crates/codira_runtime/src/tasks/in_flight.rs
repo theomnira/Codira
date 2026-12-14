@@ -154,11 +154,7 @@ impl WordQueue {
         let at = *head;
         // SAFETY: guaranteed by the caller.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                words[at..].as_ptr().cast::<u8>(),
-                out as *mut u8,
-                size,
-            );
+            std::ptr::copy_nonoverlapping(words[at..].as_ptr().cast::<u8>(), out as *mut u8, size);
         }
         words[at..at + stride].fill(0);
         *head = at + stride;
