@@ -112,6 +112,11 @@ pub(crate) enum Loc {
     Len(Ty),
     /// The allocated identities.
     Alloc,
+    /// The objects of the function's region (`@region(verified)`): the
+    /// linear ghost permission the region is, split off at each allocation
+    /// the escape analysis placed in the frame or the region. Empty on
+    /// entry; no call or havoc changes it.
+    Region,
 }
 
 /// What a function (or a loop body) may write, at the granularity of the
@@ -148,10 +153,11 @@ impl WriteSet {
     }
 
     /// Whether a havoc with this set changes `loc`. `Alloc` is not covered:
-    /// it only ever grows (see [`HeapModel::havoc`]).
+    /// it only ever grows (see [`HeapModel::havoc`]); `Region` is ghost
+    /// state no code writes.
     pub(crate) fn covers(&self, loc: &Loc) -> bool {
         match loc {
-            Loc::Alloc => false,
+            Loc::Alloc | Loc::Region => false,
             _ if self.all => true,
             Loc::Field { class, path } => path
                 .first()

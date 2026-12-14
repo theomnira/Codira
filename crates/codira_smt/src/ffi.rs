@@ -344,6 +344,12 @@ extern "C" {
         body: Z3_ast,
     ) -> Z3_ast;
     pub fn Z3_get_ast_id(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;
+    pub fn Z3_mk_set_intersect(
+        c: Z3_context,
+        num_args: std::ffi::c_uint,
+        args: *const Z3_ast,
+    ) -> Z3_ast;
+    pub fn Z3_mk_set_complement(c: Z3_context, arg: Z3_ast) -> Z3_ast;
     pub fn Z3_mk_set_union(
         c: Z3_context,
         num_args: std::ffi::c_uint,

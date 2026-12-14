@@ -196,6 +196,39 @@ func overwrite(a: Counter, b: Counter) -> i64
     );
 }
 
+/// `@region(verified)` compiles and runs like `@region`, and its region
+/// proof passes `codira check`.
+#[test]
+fn a_verified_region_checks_and_runs() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(
+        project.path(),
+        r#"
+class Cell { value: i64, next: Cell? }
+
+@region(verified)
+public func list_sum(n: i64) -> i64 {
+    var head: Cell? = nil
+    for i in 0..n { head = Cell { value: i, next: head } }
+    var sum: i64 = 0
+    var at = head
+    while let c = at { sum += c.value; at = c.next }
+    sum
+}
+
+@test
+public func sums() -> bool {
+    list_sum(10) == 45
+}
+"#,
+    );
+    let (ok, out) = codira(project.path(), &["check"]);
+    assert!(ok, "{out}");
+    let (ok, out) = codira(project.path(), &["test"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("test sums ... ok"), "{out}");
+}
+
 #[test]
 fn query_lists_functions_that_can_return_a_negative_value() {
     let project = tempfile::tempdir().unwrap();

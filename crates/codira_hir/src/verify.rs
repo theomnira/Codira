@@ -62,7 +62,8 @@
 //! set covers; unknown code makes the whole heap unknown. Bounded
 //! quantifiers get compiler-chosen triggers. A function's `decreases`
 //! measure must drop at every call into its call-graph cycle
-//! (`Termination`).
+//! (`Termination`). A `@region(verified)` function proves its region whole
+//! at every return (`RegionEscape`; see `exec/region.rs`).
 //!
 //! # What is not modelled (and so cannot be proven, only not refuted)
 //!
@@ -220,6 +221,9 @@ pub enum ObligationKind {
     /// A recursive call: the function's `decreases` measure is smaller at
     /// the call than on entry, and not negative.
     Termination { callee: String },
+    /// A return from a `@region(verified)` function: no region object is
+    /// returned or held by an object that existed on entry.
+    RegionEscape,
 }
 
 /// What Z3 said.
@@ -443,6 +447,11 @@ impl Obligation {
             }
             ObligationKind::Modifies => format!(
                 "this writes `{}` of an object the `modifies` clauses do not name",
+                self.clause
+            ),
+            ObligationKind::RegionEscape => format!(
+                "an object of the region of `{}` might outlive it: it may be returned or held \
+                 by an object that existed on entry",
                 self.clause
             ),
             ObligationKind::Termination { callee } => format!(

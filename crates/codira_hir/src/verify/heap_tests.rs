@@ -1060,3 +1060,183 @@ fn a_heap_the_test_cannot_build_says_why() {
         "{diags}"
     );
 }
+
+// ---- regions
+// ------------------------------------------------------------------
+
+const REGION_BENCH: &str = "
+    class Cell { value: i64, next: Cell? }
+    @region(verified)
+    func list_sum_region(n: i64) -> i64 {
+        var head: Cell? = nil
+        for i in 0..n { head = Cell { value: i, next: head } }
+        var sum: i64 = 0
+        var at = head
+        while let c = at { sum += c.value; at = c.next }
+        sum
+    }
+    @region(verified)
+    func scratch_region(n: i64, seed: i64) -> i64 {
+        let xs = array_filled(seed, n as usize)
+        let ys = xs.map(func(x) { x * 3 + 1 })
+        ys.sum() + ys[0]
+    }
+";
+
+const HOLDER: &str = "
+    class Node { value: i64 }
+    class Holder { item: Node }
+";
+
+fn region_kind_proven(r: &VerificationReport) -> bool {
+    r.obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::RegionEscape && o.verdict == Verdict::Proven)
+        && !r
+            .obligations
+            .iter()
+            .any(|o| o.kind == ObligationKind::RegionEscape && o.verdict != Verdict::Proven)
+}
+
+#[test]
+fn a_verified_region_is_whole_at_exit() {
+    for name in ["list_sum_region", "scratch_region"] {
+        let r = report(REGION_BENCH, name);
+        assert!(region_kind_proven(&r), "{name}: {r:#?}");
+    }
+    // A region object may hold heap objects; the parameter keeps its own.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func peek(h: Holder) -> i64 {{
+        let tmp = Holder {{ item: h.item }}
+        tmp.item.value
+    }}"
+        ),
+        "peek",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
+    // Without `verified` there is no obligation.
+    let r = report(
+        &REGION_BENCH.replace("@region(verified)", "@region"),
+        "list_sum_region",
+    );
+    assert!(
+        !r.obligations
+            .iter()
+            .any(|o| o.kind == ObligationKind::RegionEscape),
+        "{r:#?}"
+    );
+}
+
+/// The obligation refutes an escape the escape analysis would have missed:
+/// with every allocation treated as a region object, storing one into a
+/// parameter and returning one are both caught, with a counterexample.
+#[test]
+fn an_escaping_region_object_is_refuted() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::exec::region::region_all_sites::set(false);
+        }
+    }
+    let _reset = Reset;
+    super::exec::region::region_all_sites::set(true);
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func leak(h: Holder) {{
+        h.item = Node {{ value: 1 }}
+    }}"
+        ),
+        "leak",
+    );
+    let cex = refuted(&r, &ObligationKind::RegionEscape).expect("stored into a parameter");
+    assert!(matches!(input(cex, "h"), Value::Ref(_)), "{cex:?}");
+
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func make(v: i64) -> Node {{
+        Node {{ value: v }}
+    }}"
+        ),
+        "make",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::RegionEscape).is_some(),
+        "{r:#?}"
+    );
+
+    // Kept local, the same objects are fine.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func local(h: Holder) -> i64 {{
+        let n = Node {{ value: 1 }}
+        let k = Holder {{ item: n }}
+        k.item.value + h.item.value
+    }}"
+        ),
+        "local",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
+}
+
+/// With the real escape analysis, an object stored into a parameter is on
+/// the heap, not in the region: the analysis rejects the function at
+/// compile time and the obligation agrees that no region object escapes.
+#[test]
+fn the_escape_analysis_and_the_obligation_agree() {
+    let source = format!(
+        "{HOLDER}
+    @region(verified)
+    func leak(h: Holder) {{
+        h.item = Node {{ value: 1 }}
+    }}"
+    );
+    let r = report(&source, "leak");
+    assert!(region_kind_proven(&r), "{r:#?}");
+    let diags = diagnostics(&source);
+    assert!(diags.contains("may outlive the region"), "{diags}");
+}
+
+/// The cost of `@region(verified)`, printed: run with `--ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn region_proof_time() {
+    let sources = [
+        (REGION_BENCH.to_string(), "list_sum_region"),
+        (REGION_BENCH.to_string(), "scratch_region"),
+        (
+            format!(
+                "{HOLDER}
+    @region(verified)
+    func peek(h: Holder) -> i64 {{
+        let tmp = Holder {{ item: h.item }}
+        tmp.item.value
+    }}"
+            ),
+            "peek",
+        ),
+    ];
+    for (source, name) in sources {
+        let time = |text: &str| {
+            let mut best = u128::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let _ = report(text, name);
+                best = best.min(start.elapsed().as_micros());
+            }
+            best
+        };
+        let with = time(&source);
+        let without = time(&source.replace("@region(verified)", "@region"));
+        println!("{name}: @region {without} us, @region(verified) {with} us");
+    }
+}
