@@ -3790,10 +3790,12 @@ func zero(a: [i64])
 - **Counterexamples** about the heap list the objects involved
   (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
   -1]`), and `codira check` writes them into the generated test as literals
-  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
-  test cannot be built -- a cycle of objects, a field or parameter of a
-  type the verifier does not model, an array of more than 64 elements, a
-  method -- the diagnostic says why instead.
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). A
+  method's test builds its receiver and calls the method on it
+  (`obj0.add(k)`, in `Counter_add_counterexample.code`). When a test cannot
+  be built -- a cycle of objects, a field or parameter of a type the
+  verifier does not model, an array of more than 64 elements or of
+  structs, a method of a value struct -- the diagnostic says why instead.
 - **Generic classes and arrays of structs.** A generic class is modelled
   per instantiation: `Box[i64]` and `Box[bool]` never alias, and the fields
   of each are known. Code generic over the class's arguments (`func
