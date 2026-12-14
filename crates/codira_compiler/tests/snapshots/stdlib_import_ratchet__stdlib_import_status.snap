@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-39 of 99 std modules are importable from a program
+41 of 101 std modules are importable from a program
 
 importable:
   std.ai.runtime
@@ -22,6 +22,8 @@ importable:
   std.collections.string
   std.complex.complex
   std.complex.complex_string
+  std.convert.convert
+  std.crypto.aead
   std.crypto.hash
   std.crypto.kdf
   std.crypto.mac
@@ -71,30 +73,30 @@ std.atomic.atomic
     check (23 diagnostics): std/atomic/atomic.code:17: module-level `let` is not supported yet: `RELAXED` would not be defined, and no name can refer to it; write a function returning the value (`func RELAXED() -> T { .. }`), as `std.math.constants` does `public let RELAXED: MemoryOrder = MemoryOrder { _value: 0 };`
     needs: module-level `let` (its orderings), `String`, and in-place parameters (`mut`), none of which the compiler has: it rejects the first and the last
 std.builtin.bool
-    check (18 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
+    check (10 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
 std.builtin.dtype
     check (228 diagnostics): std/builtin/dtype.code:51: cannot apply unary operator `self.is_unsigned()`
 std.builtin.error
-    check (27 diagnostics): std/builtin/error.code:61: undefined value `__intrinsic_to_string`
+    check (19 diagnostics): std/builtin/error.code:61: undefined value `__intrinsic_to_string`
 std.builtin.int
-    check (60 diagnostics): std/builtin/int.code:103: undefined value `__panic`
+    check (52 diagnostics): std/builtin/int.code:103: undefined value `__panic`
 std.builtin.range
-    check (40 diagnostics): std/builtin/range.code:87: mismatched type `self.end`
+    check (32 diagnostics): std/builtin/range.code:87: mismatched type `self.end`
 std.builtin.simd
-    check (90 diagnostics): std/builtin/simd.code:28: undefined type `__simd_storage[T, N]`
+    check (82 diagnostics): std/builtin/simd.code:28: undefined type `__simd_storage[T, N]`
 std.builtin.slice
-    check (56 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
+    check (48 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
 std.builtin.sort
-    check (99 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
+    check (91 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
 std.builtin.string_literal
     check (22 diagnostics): std/ai/tensor/raw.code:72: module-level `let` is not supported yet: `SIZE_F32` would not be defined, and no name can refer to it; write a function returning the value (`func SIZE_F32() -> T { .. }`), as `std.math.constants` does `public let SIZE_F32: usize = 4;`
 std.builtin.swap
-    check (44 diagnostics): std/builtin/swap.code:34: undefined type `Pointer[T]`
+    check (36 diagnostics): std/builtin/swap.code:34: undefined type `Pointer[T]`
 std.builtin.traits
-    check (16 diagnostics): std/builtin/traits.code:124: undefined type `Hasher`
+    check (8 diagnostics): std/builtin/traits.code:124: undefined type `Hasher`
     needs: generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) and `String`
 std.builtin.tuple
-    check (88 diagnostics): std/builtin/tuple.code:79: undefined value `__intrinsic_to_string`
+    check (80 diagnostics): std/builtin/tuple.code:79: undefined value `__intrinsic_to_string`
 std.builtin.types
     check (7 diagnostics): std/builtin/types.code:81: undefined type `f16`
     needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare
@@ -127,13 +129,13 @@ std.gpu.globals
 std.gpu.host_info
     check (78 diagnostics): std/gpu/host_info.code:20: module-level `let` is not supported yet: `KB` would not be defined, and no name can refer to it; write a function returning the value (`func KB() -> T { .. }`), as `std.math.constants` does `public let KB: usize = 1024;`
 std.gpu.id
-    check (510 diagnostics): std/gpu/id.code:32: undefined type `StringLiteral`
+    check (502 diagnostics): std/gpu/id.code:32: undefined type `StringLiteral`
 std.gpu.intrinsics
-    check (697 diagnostics): std/gpu/intrinsics.code:44: module-level `let` is not supported yet: `CACHE_ALWAYS` would not be defined, and no name can refer to it; write a function returning the value (`func CACHE_ALWAYS() -> T { .. }`), as `std.math.constants` does `public let CACHE_ALWAYS: i32 = 0;`
+    check (689 diagnostics): std/gpu/intrinsics.code:44: module-level `let` is not supported yet: `CACHE_ALWAYS` would not be defined, and no name can refer to it; write a function returning the value (`func CACHE_ALWAYS() -> T { .. }`), as `std.math.constants` does `public let CACHE_ALWAYS: i32 = 0;`
 std.gpu.profiler
     check (9 diagnostics): std/gpu/profiler.code:40: method `perf_counter_ns` does not exist `time.perf_counter_ns()`
 std.gpu.warp
-    check (510 diagnostics): std/gpu/warp.code:33: module-level `let` is not supported yet: `_FULL_MASK` would not be defined, and no name can refer to it; write a function returning the value (`func _FULL_MASK() -> T { .. }`), as `std.math.constants` does `public let _FULL_MASK: u64 = ((1 as u64) << globals.WARP_SIZ...`
+    check (502 diagnostics): std/gpu/warp.code:33: module-level `let` is not supported yet: `_FULL_MASK` would not be defined, and no name can refer to it; write a function returning the value (`func _FULL_MASK() -> T { .. }`), as `std.math.constants` does `public let _FULL_MASK: u64 = ((1 as u64) << globals.WARP_SIZ...`
 std.hashlib.hasher
     check (49 diagnostics): std/hashlib/hasher.code:14: undefined type `Array[u8]`
     needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`
@@ -144,18 +146,18 @@ std.math.sequence
     check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
     needs: `List` (std.collections.list)
 std.memory.alloc
-    check (66 diagnostics): std/memory/alloc.code:59: mismatched type `0`
+    check (58 diagnostics): std/memory/alloc.code:59: mismatched type `0`
 std.memory.arc_pointer
-    check (78 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
+    check (70 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
 std.memory.memory
     check (37 diagnostics): std/memory/memory.code:31: undefined value `__intrinsic_memcpy`
 std.memory.owned_pointer
-    check (55 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
+    check (47 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
 std.memory.pointer
-    check (38 diagnostics): std/memory/pointer.code:143: undefined value `__panic`
+    check (30 diagnostics): std/memory/pointer.code:143: undefined value `__panic`
     needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)
 std.memory.unsafe_pointer
-    check (47 diagnostics): std/memory/unsafe_pointer.code:89: undefined type `Pointer[T]`
+    check (39 diagnostics): std/memory/unsafe_pointer.code:89: undefined type `Pointer[T]`
 std.os.env
     check (7 diagnostics): std/os/env.code:19: the name `getenv` is defined multiple times `// Overload that returns an empty string when the variable i...`
 std.os.os
@@ -167,17 +169,17 @@ std.os.process
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (781 diagnostics): std/ai/tensor/raw.code:72: module-level `let` is not supported yet: `SIZE_F32` would not be defined, and no name can refer to it; write a function returning the value (`func SIZE_F32() -> T { .. }`), as `std.math.constants` does `public let SIZE_F32: usize = 4;`
+    check (773 diagnostics): std/ai/tensor/raw.code:72: module-level `let` is not supported yet: `SIZE_F32` would not be defined, and no name can refer to it; write a function returning the value (`func SIZE_F32() -> T { .. }`), as `std.math.constants` does `public let SIZE_F32: usize = 4;`
 std.random.random
     check (87 diagnostics): std/random/random.code:27: module-level `var` is not supported yet: there is no module-level state, so `_global_rng` would not exist at run time; keep the state in a value the functions that use it pass along, or in a class instance `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)
 std.sys.assert_compare
-    check (20 diagnostics): std/sys/assert_compare.code:20: cannot apply `==` to a value of generic type `T`: operators on a type parameter are not supported; declare the operation as a method of a trait, bound `T` by it (`T: Trait`) and call the method `a == b`
+    check (12 diagnostics): std/sys/assert_compare.code:20: cannot apply `==` to a value of generic type `T`: operators on a type parameter are not supported; declare the operation as a method of a trait, bound `T` by it (`T: Trait`) and call the method `a == b`
     needs: operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)
 std.sys.info
     check (56 diagnostics): std/sys/info.code:27: module-level `let` is not supported yet: `os_is_linux` would not be defined, and no name can refer to it; write a function returning the value (`func os_is_linux() -> T { .. }`), as `std.math.constants` does `public let os_is_linux: bool = __intrinsic_target_os() == "l...`
 std.sys.intrinsics
-    check (174 diagnostics): std/sys/intrinsics.code:40: undefined trait `StringLiteral`
+    check (166 diagnostics): std/sys/intrinsics.code:40: undefined trait `StringLiteral`
 std.testing.suite
     check (23 diagnostics): std/testing/suite.code:32: undefined type `Array[TestResult]`
 std.testing.testing

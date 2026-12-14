@@ -28,6 +28,15 @@
 //! - On a `T?` it is the `T`, or it returns `nil`; the enclosing result
 //!   type must be an optional (of any payload).
 //!
+//! - Before all of these, when `F` implements `From[E]` -- a trait declared
+//!   `From` with one parameter and `func from(value: T) -> Self`, such as
+//!   `std.convert.convert`'s -- the error leaves as `F.from(e)`, through
+//!   that implementation. An explicit implementation is the most specific
+//!   statement of how an `E` becomes an `F`, so it wins over a wrapping
+//!   variant and over an `@error_conversion`, which keep working as
+//!   before. Inside a generic body `F` may be a parameter bounded by
+//!   `From[E]`.
+//!
 //! The conversion is found by its attribute rather than by its name or by
 //! where it is declared, so the compiler knows no standard-library path:
 //! any type, a program's own included, can declare one. The rules apply in
@@ -49,6 +58,40 @@ use crate::{
     ty::{infer::diagnostics::InferenceDiagnostic, Ty, TyKind},
     Function, HirDatabase, HirDisplay,
 };
+
+/// The traits `?` converts errors through: every trait declared `From`
+/// with one type parameter and an associated function `from` taking one
+/// value of that parameter and returning `Self` -- `std.convert.convert`'s,
+/// or a program's own of that shape (as for `Result`, the rule is
+/// structural, so `?` names no standard-library path).
+pub fn from_traits(db: &dyn HirDatabase) -> Vec<crate::Trait> {
+    let mut found = Vec::new();
+    for package in crate::Package::all(db) {
+        for module in package.modules(db) {
+            for def in module.declarations(db) {
+                let crate::ModuleDef::Trait(trait_) = def else {
+                    continue;
+                };
+                if trait_.name(db).as_str() != Some("From") || trait_.own_params(db).len() != 1 {
+                    continue;
+                }
+                let Some(from) = trait_.method(db, &crate::name![from]) else {
+                    continue;
+                };
+                let data = from.data(db);
+                let sig = db.callable_sig(from.into());
+                let param = trait_.own_param_tys(db).remove(0);
+                if !data.has_self_param()
+                    && sig.params() == [param]
+                    && *sig.ret() == trait_.self_ty()
+                {
+                    found.push(trait_);
+                }
+            }
+        }
+    }
+    found
+}
 
 /// The `@error_conversion` functions of `ty`: its associated functions (no
 /// `self`) that carry the attribute.
@@ -198,7 +241,9 @@ impl InferenceResultBuilder<'_> {
                 match returned.interned().clone() {
                     TyKind::Enum(r, ret_args) if r == e => {
                         let ret_err = err.field_types_at(self.db, &ret_args).remove(0);
+                        let converted = self.from_conversion(tgt_expr, &ret_err, &err_ty);
                         match self.error_wrap(&ret_err, &err_ty) {
+                            _ if converted => {}
                             Ok(Some(variant)) => {
                                 self.propagation_wraps.insert(tgt_expr, variant);
                             }
@@ -380,12 +425,13 @@ impl InferenceResultBuilder<'_> {
                 continue;
             };
             let arg = self.normalize(arg);
+            let wanted = bound.trait_ref();
             if matches!(arg.interned(), TyKind::InferenceVar(_))
-                || crate::traits::implements(self.db, &arg, bound.trait_, &self.bounds)
+                || crate::traits::implements(self.db, &arg, &wanted, &self.bounds)
             {
                 continue;
             }
-            let trait_name = bound.trait_.name(self.db);
+            let trait_name = wanted.display(self.db);
             self.propagate_error(
                 id,
                 format!(
@@ -401,6 +447,50 @@ impl InferenceResultBuilder<'_> {
         self.record_instantiation(id, conversion, &fresh);
         self.method_resolution.insert(id, conversion.id);
         true
+    }
+
+    /// Passes an error of type `inner` on as an `outer` through an
+    /// implementation of `From[inner]` for `outer`, if there is one: records
+    /// the call of the trait's `from` at `[outer, inner]` (monomorphisation
+    /// replaces it with the implementation) and returns `true`. The types
+    /// must differ and be known; inside a generic body, `outer` may be a
+    /// type parameter bounded by `From[inner]`.
+    fn from_conversion(&mut self, id: ExprId, outer: &Ty, inner: &Ty) -> bool {
+        let outer = self.normalize(outer);
+        let inner = self.normalize(inner);
+        let unknown = |ty: &Ty| matches!(ty.interned(), TyKind::InferenceVar(_) | TyKind::Unknown);
+        if unknown(&outer) || unknown(&inner) || outer == inner {
+            return false;
+        }
+        for trait_ in from_traits(self.db) {
+            let trait_ref = crate::traits::TraitRef {
+                trait_,
+                args: std::iter::once(inner.clone()).collect(),
+            };
+            let implemented = match outer.interned() {
+                TyKind::TypeParam(..) => {
+                    crate::traits::implements(self.db, &outer, &trait_ref, &self.bounds)
+                }
+                _ => crate::traits::find_impl(
+                    self.db,
+                    &trait_ref,
+                    &outer,
+                    &crate::traits::GenericBounds::default(),
+                )
+                .is_some(),
+            };
+            if !implemented {
+                continue;
+            }
+            let Some(from) = trait_.method(self.db, &crate::name![from]) else {
+                continue;
+            };
+            self.instantiations
+                .insert(id, (from, [outer.clone(), inner.clone()].into_iter().collect()));
+            self.method_resolution.insert(id, from.id);
+            return true;
+        }
+        false
     }
 
     fn propagate_error(&mut self, id: ExprId, message: String) {
@@ -489,5 +579,30 @@ mod tests {
         }
         // Each `?` is reported once, by the rule it breaks.
         assert_eq!(diags.lines().count(), 4, "{diags}");
+    }
+
+    /// `?` passes an error on through an implementation of `From[E]` --
+    /// any trait of that shape -- ahead of a wrapping variant; inside a
+    /// generic body, through a bound `F: From[E]`.
+    #[test]
+    fn question_mark_converts_through_from() {
+        let diags = diagnostics(
+            r#"
+    enum Result[T, E] { Ok(T), Err(E) }
+    trait From[T] { func from(value: T) -> Self; }
+    struct Io { code: i64 }
+    enum App { Io(Io), Other }
+    struct Text { n: i64 }
+    extend App: From[Io] { func from(value: Io) -> App { App.Other } }
+    extend Text: From[Io] { func from(value: Io) -> Text { Text { n: value.code } } }
+    func io() -> Result[i64, Io] { Result.Err(Io { code: 2 }) }
+    func app() -> Result[i64, App] { Result.Ok(io()?) }
+    func text() -> Result[i64, Text] { Result.Ok(io()?) }
+    func generic[F: From[Io]]() -> Result[i64, F] { Result.Ok(io()?) }
+    func none() -> Result[i64, bool] { Result.Ok(io()?) }
+    "#,
+        );
+        assert_eq!(diags.lines().count(), 1, "{diags}");
+        assert!(diags.contains("the error types must be the same"), "{diags}");
     }
 }

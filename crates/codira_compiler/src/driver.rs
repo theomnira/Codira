@@ -170,6 +170,9 @@ pub struct Driver {
     /// Whether every library written gets a proof certificate
     /// ([`Driver::set_certify`]).
     certify: bool,
+    /// Loop invariants the compiler inferred and spliced into its copy of
+    /// the source, as (function, clause): the certificate says so.
+    inferred_invariants: Vec<(String, String)>,
     /// Whether every library written has its constant-time functions'
     /// machine code checked ([`Driver::set_check_constant_time`]).
     check_constant_time: bool,
@@ -206,6 +209,7 @@ impl Driver {
             std_source_root: SourceRoot::default(),
             std_loaded: false,
             certify: false,
+            inferred_invariants: Vec::new(),
             check_constant_time: false,
             superoptimize: false,
             is_std_itself: false,
@@ -424,6 +428,14 @@ impl Driver {
     /// function's code and source hashes and its verified obligations as
     /// SMT-LIB2 queries (see `codira_certificate`). Functions keep their
     /// symbols in the library so the certificate can name their code.
+    /// Records that `clause` is a loop invariant of `function` that was
+    /// inferred and spliced into this driver's copy of the source, so a
+    /// certificate marks it as inferred.
+    pub fn note_inferred_invariant(&mut self, function: &str, clause: &str) {
+        self.inferred_invariants
+            .push((function.to_string(), clause.to_string()));
+    }
+
     pub fn set_certify(&mut self, enabled: bool) {
         self.certify = enabled;
         self.update_keep_function_symbols();
@@ -1131,7 +1143,12 @@ impl Driver {
         // this one's, or remove one left by an earlier certified build.
         let certificate = codira_certificate::sidecar_path(&assembly_path);
         if self.certify {
-            crate::certify::write_certificate(&self.db, module_group_id, &assembly_path)?;
+            crate::certify::write_certificate(
+                &self.db,
+                module_group_id,
+                &assembly_path,
+                &self.inferred_invariants,
+            )?;
         } else if certificate.is_file() {
             std::fs::remove_file(&certificate)?;
         }

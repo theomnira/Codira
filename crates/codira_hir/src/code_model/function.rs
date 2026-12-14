@@ -530,10 +530,10 @@ impl Function {
             }
             // A method of a trait is written in terms of the trait's `Self`,
             // so even a default body has one instance per implementing type.
-            ItemContainerId::TraitId(trait_id) => environment.push(TypeParamId {
-                owner: GenericDefId::TraitId(trait_id),
-                index: 0,
-            }),
+            // A generic trait's own parameters follow `Self`.
+            ItemContainerId::TraitId(trait_id) => {
+                environment.extend(crate::Trait::from(trait_id).environment(db));
+            }
             ItemContainerId::ModuleId(_) => {}
         }
         let own = self.data(db).generic_params().len();

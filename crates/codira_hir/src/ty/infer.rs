@@ -524,6 +524,12 @@ struct InferenceResultBuilder<'a> {
     /// The bounds that hold in the body: what its type parameters
     /// implement (see `crate::traits`).
     bounds: Arc<crate::traits::GenericBounds>,
+    /// The arguments a call of a generic trait's method gives the trait's
+    /// own parameters (`[i64]` for `x.conv()` through `T: Conv[i64]`), when
+    /// something other than the call's own types says what they are: the
+    /// bound it goes through, or the one implementation a concrete type
+    /// has.
+    call_trait_args: FxHashMap<ExprId, Substitution>,
 }
 
 impl<'a> InferenceResultBuilder<'a> {
@@ -561,6 +567,7 @@ impl<'a> InferenceResultBuilder<'a> {
             bounds: match body.owner() {
                 DefWithBodyId::FunctionId(f) => db.function_bounds(f),
             },
+            call_trait_args: FxHashMap::default(),
         }
     }
 
@@ -1482,7 +1489,10 @@ impl InferenceResultBuilder<'_> {
                     method_name,
                     AssociationMode::WithSelf,
                 ) {
-                    crate::traits::BoundMethod::Found(method) => method.id,
+                    crate::traits::BoundMethod::Found(method, trait_ref) => {
+                        self.call_trait_args.insert(tgt_expr, trait_ref.args);
+                        method.id
+                    }
                     // Every type has a debug form, generated per
                     // instantiation.
                     crate::traits::BoundMethod::NotFound(_)
@@ -1522,6 +1532,7 @@ impl InferenceResultBuilder<'_> {
                     AssociationMode::WithSelf,
                 );
                 if let [method] = defaults.as_slice() {
+                    self.note_concrete_trait_args(tgt_expr, *method, &receiver_ty);
                     method.id
                 } else {
                     for &arg in args {
@@ -1609,6 +1620,13 @@ impl InferenceResultBuilder<'_> {
             }
         };
 
+        // A method of an implementation of a generic trait is called through
+        // the trait's declaration: a type can implement `Conv[i64]` and
+        // `Conv[f64]`, each with its own `conv`, and which one is meant is
+        // decided by the trait's arguments once inference knows them.
+        let resolved_function =
+            self.through_generic_trait(tgt_expr, resolved_function, &receiver_ty);
+
         // Store the method resolution.
         self.method_resolution.insert(tgt_expr, resolved_function);
 
@@ -1618,6 +1636,45 @@ impl InferenceResultBuilder<'_> {
             Function::from(resolved_function).into(),
             CallReceiver::Value(receiver, receiver_ty),
         )
+    }
+
+    /// `f` itself, or when `f` is the method of an implementation of a
+    /// generic trait, the trait's declaration of it, with the trait's
+    /// arguments noted when `self_ty` has exactly one implementation.
+    fn through_generic_trait(&mut self, call: ExprId, f: FunctionId, self_ty: &Ty) -> FunctionId {
+        let function = Function::from(f);
+        let crate::ids::ItemContainerId::ImplId(impl_id) =
+            crate::ids::Lookup::lookup(&f, self.db).container
+        else {
+            return f;
+        };
+        let name = function.name(self.db);
+        let declaration = crate::traits::impl_traits(self.db, impl_id)
+            .into_iter()
+            .filter_map(|(_, t)| t.ok())
+            .filter(|t| t.trait_.is_generic(self.db))
+            .find_map(|t| t.trait_.method(self.db, &name));
+        let Some(declaration) = declaration else {
+            return f;
+        };
+        self.note_concrete_trait_args(call, declaration, self_ty);
+        declaration.id
+    }
+
+    /// Notes the trait arguments of a call of `method`, a generic trait's
+    /// method, on the concrete type `self_ty`, when the type implements the
+    /// trait exactly once: there is then nothing else they could be.
+    fn note_concrete_trait_args(&mut self, call: ExprId, method: Function, self_ty: &Ty) {
+        let Some(trait_) = method.trait_container(self.db) else {
+            return;
+        };
+        if !trait_.is_generic(self.db) {
+            return;
+        }
+        let self_ty = self.normalize(self_ty);
+        if let [(_, args)] = crate::traits::impls_for(self.db, trait_, &self_ty).as_slice() {
+            self.call_trait_args.insert(call, args.clone());
+        }
     }
 
     /// Handles `Type.assoc_fn(args)` when `receiver` is a bare path naming a
@@ -1706,7 +1763,8 @@ impl InferenceResultBuilder<'_> {
                     method_name,
                     AssociationMode::WithoutSelf,
                 ) {
-                    crate::traits::BoundMethod::Found(method) => {
+                    crate::traits::BoundMethod::Found(method, trait_ref) => {
+                        self.call_trait_args.insert(tgt_expr, trait_ref.args);
                         self.method_resolution.insert(tgt_expr, method.id);
                         return Some(self.infer_call_arguments_and_return(
                             tgt_expr,
@@ -1735,6 +1793,21 @@ impl InferenceResultBuilder<'_> {
             Some(AssociationMode::WithoutSelf),
         )
         .ok()?;
+
+        // `Celsius.from(f)`: an associated function of an implementation
+        // of a generic trait is called through the trait (see
+        // `through_generic_trait`), with `Self` the named type.
+        let through = self.through_generic_trait(tgt_expr, resolved_function, &self_ty);
+        if through != resolved_function {
+            self.method_resolution.insert(tgt_expr, through);
+            let named = self.instantiate_type(&self_ty);
+            return Some(self.infer_call_arguments_and_return(
+                tgt_expr,
+                args,
+                Function::from(through).into(),
+                CallReceiver::TraitSelf(receiver, named),
+            ));
+        }
 
         // Register the resolution the same way a method call does. The
         // receiver's type is recorded by the call below, instantiated along
@@ -1867,7 +1940,7 @@ impl InferenceResultBuilder<'_> {
                  version cannot tell which one is meant",
                 crate::traits::trait_list(self.db, traits)
             ),
-            crate::traits::BoundMethod::Found(_) => return,
+            crate::traits::BoundMethod::Found(..) => return,
         };
         self.diagnostics.push(InferenceDiagnostic::ExprError {
             id: id.into(),
@@ -1931,8 +2004,27 @@ impl InferenceResultBuilder<'_> {
         };
         let mut instantiated: Vec<Ty> = signature.params().to_vec();
         instantiated.extend(receiver_declared.iter().cloned());
-        let (mut param_tys, ret_ty, fresh) =
+        let (mut param_tys, ret_ty, mut fresh) =
             self.instantiate_signature_with_args(&instantiated, signature.ret());
+        // The trait arguments a bound or the one implementation gives a
+        // generic trait's method.
+        if let (Some(trait_args), CallableDef::Function(f)) =
+            (self.call_trait_args.get(&tgt_expr).cloned(), callable)
+        {
+            if let Some(trait_) = f.trait_container(self.db) {
+                for (param, arg) in trait_
+                    .own_params(self.db)
+                    .into_iter()
+                    .zip(trait_args.iter())
+                {
+                    let var = fresh
+                        .entry(param)
+                        .or_insert_with(|| self.type_variables.new_type_var())
+                        .clone();
+                    self.unify(&var, arg);
+                }
+            }
+        }
         let receiver_instantiated = receiver_declared.and_then(|_| param_tys.pop());
 
         match (receiver, receiver_instantiated) {
@@ -2567,6 +2659,7 @@ impl InferenceResultBuilder<'_> {
     }
 
     fn resolve_all(mut self) -> InferenceResult {
+        self.improve_from_impls();
         // FIXME resolve obligations as well (use Guidance if necessary)
         //let mut tv_stack = Vec::new();
         // An unknown type nested in another (a channel no operation uses
@@ -2578,9 +2671,7 @@ impl InferenceResultBuilder<'_> {
         for (expr, ty) in expr_types.iter_mut() {
             let was_unknown = ty.is_unknown() || contains_unknown(ty);
             let resolved = self.type_variables.resolve_ty_completely(ty.clone());
-            if !was_unknown
-                && (is_ambiguous(&resolved) || (clean && contains_unknown(&resolved)))
-            {
+            if !was_unknown && (is_ambiguous(&resolved) || (clean && contains_unknown(&resolved))) {
                 self.report_expr_inference_failure(expr);
             }
             *ty = resolved;
@@ -2607,9 +2698,7 @@ impl InferenceResultBuilder<'_> {
         for (pat, ty) in pat_types.iter_mut() {
             let was_unknown = ty.is_unknown() || contains_unknown(ty);
             let resolved = self.type_variables.resolve_ty_completely(ty.clone());
-            if !was_unknown
-                && (is_ambiguous(&resolved) || (clean && contains_unknown(&resolved)))
-            {
+            if !was_unknown && (is_ambiguous(&resolved) || (clean && contains_unknown(&resolved))) {
                 self.report_pat_inference_failure(pat);
             }
             *ty = resolved;
@@ -2643,6 +2732,47 @@ impl InferenceResultBuilder<'_> {
             propagation_wraps: self.propagation_wraps,
             instantiations,
             iterator_nexts: self.iterator_nexts,
+        }
+    }
+
+    /// Lets an implementation decide a generic trait's arguments where the
+    /// call does not: `make[T: From[U], U](u: U) -> T` called as `let w:
+    /// Wrap[i64] = make(5)` has `U` = `i64`, because `Wrap[T]: From[T]` is
+    /// the one implementation of `From` for `Wrap[i64]` -- not the `i32` the
+    /// literal would default to. Runs before defaults are applied, and only
+    /// where exactly one implementation matches the bounded type.
+    fn improve_from_impls(&mut self) {
+        let calls: Vec<(Function, Substitution)> = self.instantiations.values().cloned().collect();
+        for (callee, args) in calls {
+            let bounds = self.db.function_bounds(callee.id);
+            if bounds.bounds.iter().all(|b| b.args.is_empty()) {
+                continue;
+            }
+            let environment = callee.generic_environment(self.db);
+            for bound in bounds.bounds.iter().filter(|b| !b.args.is_empty()) {
+                let Some(index) = environment.iter().position(|p| *p == bound.param) else {
+                    continue;
+                };
+                let self_arg = self
+                    .type_variables
+                    .resolve_ty_as_far_as_possible(args[index].clone());
+                if matches!(self_arg.interned(), TyKind::InferenceVar(_))
+                    || crate::mono::contains_type_param(&self_arg)
+                {
+                    continue;
+                }
+                let candidates = crate::traits::impls_for(self.db, bound.trait_, &self_arg);
+                let [(_, impl_args)] = candidates.as_slice() else {
+                    continue;
+                };
+                if crate::mono::contains_type_param_any(impl_args) {
+                    continue;
+                }
+                let wanted = bound.trait_ref().substitute(&environment, &args);
+                for (want, have) in wanted.args.iter().zip(impl_args.iter()) {
+                    self.unify(want, have);
+                }
+            }
         }
     }
 
@@ -2701,11 +2831,41 @@ impl InferenceResultBuilder<'_> {
     /// one of the body's own parameters, which implements what its own
     /// bounds say.
     fn check_bounds(&mut self, call: ExprId, callee: Function, args: &Substitution) {
+        let environment = callee.generic_environment(self.db);
+        // A call of a generic trait's method on a concrete type: the type
+        // must implement the trait at the arguments inference found.
+        if let Some(trait_) = callee.trait_container(self.db) {
+            if trait_.is_generic(self.db) {
+                if let Some(self_ty) = args.first() {
+                    let trait_ref = crate::traits::TraitRef {
+                        trait_,
+                        args: args
+                            .iter()
+                            .skip(1)
+                            .take(trait_.own_params(self.db).len())
+                            .cloned()
+                            .collect(),
+                    };
+                    if !crate::traits::implements(self.db, self_ty, &trait_ref, &self.bounds) {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: call.into(),
+                            message: format!(
+                                "the type `{}` does not implement `{}`, which this call of `{}` \
+                                 needs",
+                                self_ty.display(self.db),
+                                trait_ref.display(self.db),
+                                callee.name(self.db)
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
         let bounds = self.db.function_bounds(callee.id);
         if bounds.bounds.is_empty() {
             return;
         }
-        let environment = callee.generic_environment(self.db);
         for bound in &bounds.bounds {
             let Some(arg) = environment
                 .iter()
@@ -2714,7 +2874,8 @@ impl InferenceResultBuilder<'_> {
             else {
                 continue;
             };
-            if crate::traits::implements(self.db, arg, bound.trait_, &self.bounds) {
+            let wanted = bound.trait_ref().substitute(&environment, args);
+            if crate::traits::implements(self.db, arg, &wanted, &self.bounds) {
                 continue;
             }
             let param = bound
@@ -2727,7 +2888,7 @@ impl InferenceResultBuilder<'_> {
                     "the type `{}` does not implement the trait `{}`, which `{}` requires of \
                      its parameter `{param}`",
                     arg.display(self.db),
-                    bound.trait_.name(self.db),
+                    wanted.display(self.db),
                     callee.name(self.db)
                 ),
             });

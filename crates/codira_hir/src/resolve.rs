@@ -594,7 +594,10 @@ impl HasResolver for EnumId {
 
 impl HasResolver for TraitId {
     fn resolver(self, db: &dyn DefDatabase) -> Resolver {
-        self.module(db).resolver(db).push_scope(Scope::Trait(self))
+        self.module(db)
+            .resolver(db)
+            .push_scope(Scope::Trait(self))
+            .push_generic_param_scope(self.into())
     }
 }
 
@@ -657,8 +660,20 @@ fn generic_param(db: &dyn DefDatabase, owner: GenericDefId, name: &Name) -> Opti
             item_tree[loc.id.value].generic_params.clone()
         }
         GenericDefId::ImplId(id) => return impl_generic_param(db, id, name),
-        // A trait's only parameter is `Self`, which `Scope::Trait` resolves.
-        GenericDefId::TraitId(_) => return None,
+        // A trait's parameter 0 is `Self`, which `Scope::Trait` resolves;
+        // its own parameters follow it.
+        GenericDefId::TraitId(id) => {
+            let loc = id.lookup(db);
+            let item_tree = db.item_tree(loc.id.file_id);
+            return item_tree[loc.id.value]
+                .generic_params
+                .iter()
+                .position(|param| param == name)
+                .map(|index| TypeParamId {
+                    owner,
+                    index: index as u32 + 1,
+                });
+        }
         // An enum records its parameters' names only (it rejects bounds).
         GenericDefId::EnumId(id) => {
             let loc = id.lookup(db);
