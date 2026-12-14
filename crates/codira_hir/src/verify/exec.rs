@@ -1877,6 +1877,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     fn solve(self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
         let solver = self.ctx.solver();
         let cache = codira_smt::cache::global();
+        let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
         let mut queries: Vec<Vec<String>> = Vec::new();
         let mut index: FxHashMap<(ObligationKind, InFile<SyntaxNodePtr>, String), usize> =
@@ -1894,6 +1895,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             let mut query = None;
+            let decided_at = std::time::Instant::now();
+            let has_goal = pending.goal.is_ok();
             let verdict = match pending.goal {
                 Err(reason) => Verdict::Unknown(UnknownCause::Unsupported(reason)),
                 Ok(goal) => {
@@ -1902,14 +1905,14 @@ impl<'ctx> Exec<'_, 'ctx> {
                     // negated goal. `unsat` is the proof. The text is also
                     // the proof cache's key, so a changed query never finds
                     // another query's entry.
-                    let text = (record || cache.is_some())
+                    let text = (record || cache.is_some() || fallback)
                         .then(|| self.ctx.to_smtlib2(&[pending.premise], neg_goal));
                     let qkey = cache
                         .as_ref()
                         .zip(text.as_deref())
                         .map(|(_, text)| codira_smt::cache::QueryKey::of(text));
                     if record {
-                        query = text;
+                        query = text.clone();
                     }
                     // A cached proof is replayed, never believed: Z3 decides
                     // the negated goal again with only the premise conjuncts
@@ -1930,7 +1933,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                         let verdict = match solver.check_detailed() {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
-                                    cache.record(self.ctx, key, pending.premise, neg_goal);
+                                    cache.record_text(
+                                        key.clone(),
+                                        text.clone().unwrap_or_default(),
+                                        solver.rlimit_count(),
+                                    );
                                 }
                                 Verdict::Proven
                             }
@@ -1964,11 +1971,26 @@ impl<'ctx> Exec<'_, 'ctx> {
                                     "no model for a satisfiable query".to_string(),
                                 )),
                             },
-                            CheckOutcome::Unknown(UnknownReason::ResourceLimit) => {
-                                Verdict::Unknown(UnknownCause::ResourceLimit)
-                            }
-                            CheckOutcome::Unknown(UnknownReason::Other(reason)) => {
-                                Verdict::Unknown(UnknownCause::Solver(reason))
+                            CheckOutcome::Unknown(reason) => {
+                                // Z3 gave up. An opt-in portfolio of other
+                                // solvers may still prove the same text; a
+                                // proof from one is a proof, a contradiction
+                                // between two is not.
+                                let unknown = match reason {
+                                    UnknownReason::ResourceLimit => UnknownCause::ResourceLimit,
+                                    UnknownReason::Other(reason) => UnknownCause::Solver(reason),
+                                };
+                                match text.as_deref().map(codira_smt::portfolio::fallback) {
+                                    Some(codira_smt::portfolio::Fallback::Proved(_)) => {
+                                        Verdict::Proven
+                                    }
+                                    Some(codira_smt::portfolio::Fallback::Disagreement(what)) => {
+                                        Verdict::Unknown(UnknownCause::Solver(format!(
+                                            "solvers disagree: {what}"
+                                        )))
+                                    }
+                                    _ => Verdict::Unknown(unknown),
+                                }
                             }
                         };
                         solver.pop(1);
@@ -1976,6 +1998,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                 }
             };
+            if has_goal {
+                codira_smt::cache::record_proof_time(decided_at.elapsed());
+            }
             if let Some(&existing) = index.get(&key) {
                 results[existing].verdict = verdict;
                 if record {

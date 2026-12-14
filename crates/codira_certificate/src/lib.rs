@@ -599,11 +599,12 @@ pub enum Recheck {
     Unknown(String),
 }
 
-/// Decides one recorded query -- a script of declarations and exactly two
-/// assertions, the premise and the negated goal -- under `rlimit`, with
-/// nothing but Z3. `Err` says why the text is not such a query. Shared with
-/// `codira_update`, whose obligations have the same shape.
-pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
+/// Confirms `text` is a recorded query -- declarations and exactly two
+/// assertions, no option, no output or file command -- and so safe to hand to
+/// any solver, not only to Z3 here. A certificate is untrusted input: an
+/// SMT-LIB2 script can set output channels and write files, and only this
+/// shape is ever given to a program.
+pub fn validate_query(text: &str) -> Result<(), String> {
     let heads = command_heads(text)?;
     if let Some(bad) = heads
         .iter()
@@ -618,6 +619,15 @@ pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
              negated goal)"
         ));
     }
+    Ok(())
+}
+
+/// Decides one recorded query -- a script of declarations and exactly two
+/// assertions, the premise and the negated goal -- under `rlimit`, with
+/// nothing but Z3. `Err` says why the text is not such a query. Shared with
+/// `codira_update`, whose obligations have the same shape.
+pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
+    validate_query(text)?;
     let ctx = Context::new();
     ctx.set_rlimit(rlimit);
     let assertions = ctx.parse_smtlib2(text)?;
