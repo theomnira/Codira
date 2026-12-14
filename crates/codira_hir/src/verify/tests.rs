@@ -2077,3 +2077,53 @@ fn a_for_loop_without_invariants_is_as_it_was() {
     // Nothing is known about `s` after an unannotated loop.
     assert!(!all_proven(&r), "{r:#?}");
 }
+
+#[test]
+fn an_array_for_loop_counts_with_the_ghost_index() {
+    let r = report(
+        "
+    func count(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant c == index as i64 {
+            c += 1
+        }
+        c
+    }",
+        "count",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn the_ghost_index_is_bounded_by_the_array_length() {
+    let r = report(
+        "
+    func f(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant index <= a.len() && c == index as i64 {
+            c += 1
+        }
+        c
+    }",
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // A wrong claim about it is refuted, not accepted.
+    let r = report(
+        "
+    func g(a: [i64]) -> i64
+    {
+        var c = 0
+        for x in a invariant index < a.len() {
+            c += 1
+        }
+        c
+    }",
+        "g",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some() || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+}

@@ -560,3 +560,21 @@ fn a_false_claim_about_a_for_loop_is_not_proven() {
     );
     assert!(!proven(&r.after), "{}", r.text);
 }
+
+#[test]
+fn an_array_for_loop_gets_an_invariant_over_its_index() {
+    assert_proved_by_inference(
+        r#"
+    func count(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a {
+            c += 1
+        }
+        c
+    }"#,
+        "count",
+        &["index"],
+    );
+}
