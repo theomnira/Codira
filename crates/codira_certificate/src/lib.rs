@@ -159,6 +159,14 @@ pub struct Certificate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope_basis: Option<String>,
     pub functions: Vec<FunctionRecord>,
+    /// Source files (relative to the source directory) the certificate was
+    /// made from with inferred loop invariants spliced in (`codira build
+    /// --certify --infer`). Their text differs from the file on disk, so
+    /// positions and hashes recorded for functions in them cannot be
+    /// compared with it; `codira infer --apply` writes the invariants and
+    /// makes them agree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_files: Vec<String>,
 }
 
 /// The library file the certificate describes.
@@ -185,6 +193,11 @@ pub struct FunctionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_note: Option<String>,
     pub obligations: Vec<ObligationRecord>,
+    /// Loop invariants the compiler inferred for this function (not
+    /// written in the source), as source text. Every one is an
+    /// obligation above, proven like the rest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_invariants: Vec<String>,
     /// Its inferred semantic envelope, key to value (`"allocation":
     /// "none"`, ...), for every checked key: see [`ENVELOPE_BASIS`]. Every
     /// function of a [`FORMAT`] certificate has one; a [`FORMAT_V1`]
@@ -249,7 +262,15 @@ pub struct ObligationRecord {
     pub unproven_because: Option<String>,
     /// Enforced by a run-time check instead (`@runtime_checked`).
     pub runtime_checked: bool,
+    /// The obligation is about a loop invariant the compiler inferred
+    /// rather than one written in the source.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inferred: bool,
     pub queries: Vec<Query>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One Z3 query: premise asserted first, negated goal last.
@@ -599,11 +620,12 @@ pub enum Recheck {
     Unknown(String),
 }
 
-/// Decides one recorded query -- a script of declarations and exactly two
-/// assertions, the premise and the negated goal -- under `rlimit`, with
-/// nothing but Z3. `Err` says why the text is not such a query. Shared with
-/// `codira_update`, whose obligations have the same shape.
-pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
+/// Confirms `text` is a recorded query -- declarations and exactly two
+/// assertions, no option, no output or file command -- and so safe to hand to
+/// any solver, not only to Z3 here. A certificate is untrusted input: an
+/// SMT-LIB2 script can set output channels and write files, and only this
+/// shape is ever given to a program.
+pub fn validate_query(text: &str) -> Result<(), String> {
     let heads = command_heads(text)?;
     if let Some(bad) = heads
         .iter()
@@ -618,6 +640,15 @@ pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
              negated goal)"
         ));
     }
+    Ok(())
+}
+
+/// Decides one recorded query -- a script of declarations and exactly two
+/// assertions, the premise and the negated goal -- under `rlimit`, with
+/// nothing but Z3. `Err` says why the text is not such a query. Shared with
+/// `codira_update`, whose obligations have the same shape.
+pub fn recheck(text: &str, rlimit: u32) -> Result<Recheck, String> {
+    validate_query(text)?;
     let ctx = Context::new();
     ctx.set_rlimit(rlimit);
     let assertions = ctx.parse_smtlib2(text)?;
@@ -830,9 +861,31 @@ pub fn check(certificate: &Certificate, artifact: &[u8], options: &CheckOptions)
         }
     }
 
+    // Inferred invariants are said, not hidden.
+    for function in &certificate.functions {
+        if !function.inferred_invariants.is_empty() {
+            report.notes.push(format!(
+                "`{}`: certified with {} inferred loop invariant(s) that are not in the source: {}",
+                function.name,
+                function.inferred_invariants.len(),
+                function.inferred_invariants.join("; ")
+            ));
+        }
+    }
+    if !certificate.inferred_files.is_empty() {
+        report.notes.push(format!(
+            "source hashes and envelopes of {} were not compared with the files on disk: the \
+             certificate was made from them with inferred invariants spliced in",
+            certificate.inferred_files.join(", ")
+        ));
+    }
+
     // 4. Sources, when asked for.
     if let Some(dir) = &options.source_dir {
         for function in &certificate.functions {
+            if certificate.inferred_files.contains(&function.source.file) {
+                continue;
+            }
             let path = dir.join(&function.source.file);
             let range = CodeRange {
                 offset: function.source.start,
@@ -884,6 +937,9 @@ pub fn check_envelopes(
         let Some(recorded) = &function.envelope else {
             continue;
         };
+        if certificate.inferred_files.contains(&function.source.file) {
+            continue;
+        }
         let found = derived.iter().find(|d| {
             d.name == function.name
                 && d.file == function.source.file
@@ -995,6 +1051,7 @@ mod tests {
             },
             translation_validation: TRANSLATION_VALIDATION_NOT_RUN.to_string(),
             envelope_basis: (format == FORMAT).then(|| ENVELOPE_BASIS.to_string()),
+            inferred_files: Vec::new(),
             functions: vec![FunctionRecord {
                 name: "scale".to_string(),
                 symbol: "scale".to_string(),
@@ -1008,6 +1065,7 @@ mod tests {
                 code: None,
                 code_note: Some("test".to_string()),
                 obligations: Vec::new(),
+                inferred_invariants: Vec::new(),
                 envelope: recorded.map(envelope),
             }],
         }

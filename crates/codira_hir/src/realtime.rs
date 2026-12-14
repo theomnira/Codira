@@ -135,6 +135,7 @@ use crate::{
     StructMemoryKind, TyKind,
 };
 
+pub mod budget;
 pub mod envelope;
 #[cfg(test)]
 mod tests;
@@ -1570,6 +1571,7 @@ pub(crate) fn realtime_diagnostics(
     func: Function,
     sink: &mut DiagnosticSink<'_>,
 ) {
+    budget::budget_diagnostics(db, func, sink);
     let attrs = Attributes::of(db, func);
     let file = func.source(db).file_id;
     for attr in &attrs.deadlines {

@@ -114,6 +114,7 @@ impl Module {
             // their structural validation walks the raw syntax tree
             // directly instead of going through the item tree above.
             crate::supervisor_validator::supervisor_diagnostics(db, file_id, sink);
+            crate::table_derive::table_diagnostics(db, file_id, sink);
 
             // In-place parameters and module-level bindings parse, but
             // would compile to something other than what they say.

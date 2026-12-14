@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-45 of 101 std modules are importable from a program
+46 of 102 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -27,6 +27,7 @@ importable:
   std.complex.complex
   std.complex.complex_string
   std.convert.convert
+  std.crypto.aead
   std.crypto.hash
   std.crypto.kdf
   std.crypto.mac
