@@ -27,12 +27,19 @@
 //
 // What is NOT provided here (the engine has much of it; the runtime does not
 // expose it yet): a general autodiff graph (only the Linear + MSE + SGD path
-// is reachable), other ops (sub, mul, exp, reductions, reshape, transpose,
+// is reachable), other ops (sub, mul, exp, reductions, transpose,
 // log_softmax, cross-entropy), other layers (Embedding, LayerNorm,
 // attention), other optimisers (momentum, Adam), f64 tensors, quantisation,
 // the tokenizer, and any GPU or multithreaded execution. Nothing is freed
 // automatically: the garbage collector does not know these handles, so free
 // every tensor and layer you create.
+//
+// Shapes. The wrappers carry static shapes the compiler checks in the
+// programs that call them (`T shape(..)` and `@shape_op(..)`, see the
+// language guide): `ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax` and
+// `ai_reshape2`/`ai_reshape3` follow the rule of the runtime service they
+// wrap, and `ai_tensor_1d`/`ai_tensor_2d` return the shape they build. A
+// shape describes a valid handle; a negative result is an error code.
 //
 // Handles are positive i64 values; a negative value is an AI_ERR_* code. The
 // runtime keeps generation-checked tables with a kind tag, so a freed,
@@ -65,6 +72,7 @@ extern "C" {
     func codira_ai_tensor_free(tensor: i64) -> i32;
     func codira_ai_matmul(a: i64, b: i64) -> i64;
     func codira_ai_add(a: i64, b: i64) -> i64;
+    func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
     func codira_ai_softmax(tensor: i64, axis: usize) -> i64;
     func codira_ai_linear_new(in_dim: usize, out_dim: usize, seed: u64) -> i64;
@@ -118,7 +126,8 @@ public func ai_tensor_new(data: usize, shape: usize, rank: usize) -> i64 {
 }
 
 // A `[n]` tensor holding a copy of the n f32 values at `data`.
-public func ai_tensor_1d(data: usize, n: usize) -> i64 {
+@shape_trusted
+public func ai_tensor_1d(data: usize, n: usize) -> i64 shape(n) {
     let shape = stack_alloc(8, 8);
     store_u64(shape, n as u64);
     return codira_ai_tensor_new(data, shape, 1);
@@ -126,11 +135,32 @@ public func ai_tensor_1d(data: usize, n: usize) -> i64 {
 
 // A `[rows, cols]` tensor holding a copy of the rows * cols f32 values at
 // `data`, row-major.
-public func ai_tensor_2d(data: usize, rows: usize, cols: usize) -> i64 {
+@shape_trusted
+public func ai_tensor_2d(data: usize, rows: usize, cols: usize) -> i64 shape(rows, cols) {
     let shape = stack_alloc(16, 8);
     store_u64(shape, rows as u64);
     store_u64(shape + 8, cols as u64);
     return codira_ai_tensor_new(data, shape, 2);
+}
+
+// The same elements in shape `[d0, d1]`; the element count must not change
+// (AI_ERR_SHAPE). A new handle, or an AI_ERR_* code.
+@shape_op(reshape)
+public func ai_reshape2(tensor: i64, d0: usize, d1: usize) -> i64 {
+    let shape = stack_alloc(16, 8);
+    store_u64(shape, d0 as u64);
+    store_u64(shape + 8, d1 as u64);
+    return codira_ai_reshape(tensor, shape, 2);
+}
+
+// The same elements in shape `[d0, d1, d2]`.
+@shape_op(reshape)
+public func ai_reshape3(tensor: i64, d0: usize, d1: usize, d2: usize) -> i64 {
+    let shape = stack_alloc(24, 8);
+    store_u64(shape, d0 as u64);
+    store_u64(shape + 8, d1 as u64);
+    store_u64(shape + 16, d2 as u64);
+    return codira_ai_reshape(tensor, shape, 3);
 }
 
 // The rank of a tensor, or AI_ERR_BAD_HANDLE.
@@ -162,22 +192,26 @@ public func ai_tensor_free(tensor: i64) -> i32 {
 
 // `a @ b` over the last two axes (both of rank 2 or more; batch axes
 // broadcast). Returns a new handle or an AI_ERR_* code.
+@shape_op(matmul)
 public func ai_matmul(a: i64, b: i64) -> i64 {
     return codira_ai_matmul(a, b);
 }
 
 // `a + b`, broadcasting. Returns a new handle or an AI_ERR_* code.
+@shape_op(broadcast)
 public func ai_add(a: i64, b: i64) -> i64 {
     return codira_ai_add(a, b);
 }
 
 // `max(x, 0)`. Returns a new handle or AI_ERR_BAD_HANDLE.
+@shape_op(same)
 public func ai_relu(tensor: i64) -> i64 {
     return codira_ai_relu(tensor);
 }
 
 // Softmax along `axis` (stable: exp(x - max) over its sum). Returns a new
 // handle or an AI_ERR_* code.
+@shape_op(softmax)
 public func ai_softmax(tensor: i64, axis: usize) -> i64 {
     return codira_ai_softmax(tensor, axis);
 }

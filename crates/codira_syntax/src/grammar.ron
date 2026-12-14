@@ -202,6 +202,9 @@ Grammar(
         "table",
         "key",
         "index",
+        // Tensor shapes (see `codira_hir`'s `verify::shapes`): `T shape(N, K)`
+        // after a type. Promoted only when `(` follows.
+        "shape",
         "send",
         "recv",
         "offer",
@@ -291,6 +294,8 @@ Grammar(
         "REFINEMENT_TYPE",
         "SECRET_TYPE",
         "UNIT_TYPE",
+        "SHAPE_TYPE",
+        "SHAPE_REST",
 
         "SUPERVISOR_DEF",
         "SUPERVISOR_ITEM_LIST",
@@ -801,6 +806,14 @@ Grammar(
         // `T unit(<dimension>)` -- a unit of measure on a numeric type.
         // Erases to `T` everywhere except the dimension checker.
         "UnitType": (options: [["base", "TypeRef"], ["dimension", "Expr"]]),
+        // `T shape(..S, M, K)` -- the shape of a tensor-like value: dimension
+        // expressions, after an optional leading `..S`. Erases to `T`
+        // everywhere except the shape checker.
+        "ShapeType": (
+            options: [["base", "TypeRef"], "ShapeRest"],
+            collections: [("dims", "Expr")],
+        ),
+        "ShapeRest": (options: ["NameRef"]),
         "TypeRef": (
             enum: [
                 "PathType",
@@ -816,6 +829,7 @@ Grammar(
                 "SecretType",
                 "DualType",
                 "UnitType",
+                "ShapeType",
             ]
         ),
 
