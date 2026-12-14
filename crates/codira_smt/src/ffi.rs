@@ -37,6 +37,7 @@ opaque_handle!(Z3_func_decl);
 opaque_handle!(Z3_app);
 opaque_handle!(Z3_stats);
 opaque_handle!(Z3_fixedpoint);
+opaque_handle!(Z3_pattern);
 
 pub type Z3_string = *const c_char;
 
@@ -314,14 +315,39 @@ extern "C" {
     pub fn Z3_fixedpoint_set_params(c: Z3_context, d: Z3_fixedpoint, p: Z3_params);
     pub fn Z3_params_set_symbol(c: Z3_context, p: Z3_params, k: Z3_symbol, v: Z3_symbol);
     pub fn Z3_params_set_bool(c: Z3_context, p: Z3_params, k: Z3_symbol, v: bool);
+
+    // ---- quantifiers
+    // --------------------------------------------------------- Bound variables
+    // are ordinary constants abstracted by the `_const` constructors; every
+    // quantifier is given its patterns explicitly.
+    pub fn Z3_mk_pattern(
+        c: Z3_context,
+        num_patterns: std::ffi::c_uint,
+        terms: *const Z3_ast,
+    ) -> Z3_pattern;
     pub fn Z3_mk_forall_const(
         c: Z3_context,
         weight: std::ffi::c_uint,
         num_bound: std::ffi::c_uint,
         bound: *const Z3_app,
         num_patterns: std::ffi::c_uint,
-        patterns: *const c_void,
+        patterns: *const Z3_pattern,
         body: Z3_ast,
+    ) -> Z3_ast;
+    pub fn Z3_mk_exists_const(
+        c: Z3_context,
+        weight: std::ffi::c_uint,
+        num_bound: std::ffi::c_uint,
+        bound: *const Z3_app,
+        num_patterns: std::ffi::c_uint,
+        patterns: *const Z3_pattern,
+        body: Z3_ast,
+    ) -> Z3_ast;
+    pub fn Z3_get_ast_id(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;
+    pub fn Z3_mk_set_union(
+        c: Z3_context,
+        num_args: std::ffi::c_uint,
+        args: *const Z3_ast,
     ) -> Z3_ast;
 
     // ---- reading an expression back --------------------------------------
@@ -339,6 +365,11 @@ extern "C" {
     pub fn Z3_get_error_msg(c: Z3_context, err: Z3_error_code) -> Z3_string;
     pub fn Z3_get_full_version() -> Z3_string;
 }
+
+/// The first and last `Z3_decl_kind`s of the boolean structure (`true` ..
+/// `oeq`, including `=` and `ite`), which Z3 rejects inside patterns.
+pub const Z3_OP_TRUE: std::ffi::c_uint = 0x100;
+pub const Z3_OP_OEQ: std::ffi::c_uint = 0x10b;
 
 /// `Z3_BOOL_SORT` of the C `Z3_sort_kind` enum.
 pub const Z3_BOOL_SORT: c_int = 1;
