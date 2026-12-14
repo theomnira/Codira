@@ -180,9 +180,9 @@ public func fan_in_arrays(tasks: i64, per_task: i64) -> i64 {
 // not copied), the results folded in order.
 
 class Particle {
-    let id: i64
-    let a: i64
-    let b: i64
+    let id: i64,
+    let a: i64,
+    let b: i64,
 }
 
 func score(p: Particle) -> i64 {
