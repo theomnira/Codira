@@ -180,6 +180,11 @@ impl Body {
                 collector = ExprCollector::new(def, src.file_id, db);
                 collector.collect_fn_body(&src.value);
             }
+            DefWithBodyId::ConstId(c) => {
+                let src = c.lookup(db).source(db);
+                collector = ExprCollector::new(def, src.file_id, db);
+                collector.collect_const_body(&src.value);
+            }
         }
 
         let (body, source_map) = collector.finish();
@@ -1091,6 +1096,15 @@ impl<'a> ExprCollector<'a> {
         } else {
             self.type_ref_builder.unit()
         };
+        self.ret_type = Some(ret_type);
+    }
+
+    /// The body of a module-level `let`: its initializer, with the declared
+    /// type as the body's result type.
+    fn collect_const_body(&mut self, node: &ast::ConstDef) {
+        let body = self.collect_expr_opt(node.initializer());
+        self.body_expr = Some(body);
+        let ret_type = self.type_ref_builder.alloc_from_node_opt(node.type_ref().as_ref());
         self.ret_type = Some(ret_type);
     }
 

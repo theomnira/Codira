@@ -147,6 +147,8 @@ pub enum SyntaxKind {
     TABLE_KW,
     KEY_KW,
     INDEX_KW,
+    SHAPE_KW,
+    DOMAIN_KW,
     SEND_KW,
     RECV_KW,
     OFFER_KW,
@@ -212,6 +214,9 @@ pub enum SyntaxKind {
     REFINEMENT_TYPE,
     SECRET_TYPE,
     UNIT_TYPE,
+    SHAPE_TYPE,
+    DOMAIN_TYPE,
+    SHAPE_REST,
     SUPERVISOR_DEF,
     SUPERVISOR_ITEM_LIST,
     SUPERVISOR_ENTRY,
@@ -674,6 +679,12 @@ macro_rules! T {
     (index) => {
         $crate::SyntaxKind::INDEX_KW
     };
+    (shape) => {
+        $crate::SyntaxKind::SHAPE_KW
+    };
+    (domain) => {
+        $crate::SyntaxKind::DOMAIN_KW
+    };
     (send) => {
         $crate::SyntaxKind::SEND_KW
     };
@@ -788,6 +799,8 @@ impl SyntaxKind {
         | TABLE_KW
         | KEY_KW
         | INDEX_KW
+        | SHAPE_KW
+        | DOMAIN_KW
         | SEND_KW
         | RECV_KW
         | OFFER_KW
@@ -992,6 +1005,8 @@ impl SyntaxKind {
             TABLE_KW => &SyntaxInfo { name: "TABLE_KW" },
             KEY_KW => &SyntaxInfo { name: "KEY_KW" },
             INDEX_KW => &SyntaxInfo { name: "INDEX_KW" },
+            SHAPE_KW => &SyntaxInfo { name: "SHAPE_KW" },
+            DOMAIN_KW => &SyntaxInfo { name: "DOMAIN_KW" },
             SEND_KW => &SyntaxInfo { name: "SEND_KW" },
             RECV_KW => &SyntaxInfo { name: "RECV_KW" },
             OFFER_KW => &SyntaxInfo { name: "OFFER_KW" },
@@ -1057,6 +1072,9 @@ impl SyntaxKind {
             REFINEMENT_TYPE => &SyntaxInfo { name: "REFINEMENT_TYPE" },
             SECRET_TYPE => &SyntaxInfo { name: "SECRET_TYPE" },
             UNIT_TYPE => &SyntaxInfo { name: "UNIT_TYPE" },
+            SHAPE_TYPE => &SyntaxInfo { name: "SHAPE_TYPE" },
+            DOMAIN_TYPE => &SyntaxInfo { name: "DOMAIN_TYPE" },
+            SHAPE_REST => &SyntaxInfo { name: "SHAPE_REST" },
             SUPERVISOR_DEF => &SyntaxInfo { name: "SUPERVISOR_DEF" },
             SUPERVISOR_ITEM_LIST => &SyntaxInfo { name: "SUPERVISOR_ITEM_LIST" },
             SUPERVISOR_ENTRY => &SyntaxInfo { name: "SUPERVISOR_ENTRY" },

@@ -124,7 +124,9 @@ impl InferenceResultBuilder<'_> {
     ) -> Option<Ty> {
         let elem = match receiver_ty.interned() {
             TyKind::Array(elem) => elem.clone(),
-            TyKind::Struct(..) => match self.infer_iterator_object(tgt_expr, receiver_ty) {
+            TyKind::Struct(..) | TyKind::TypeParam(..) => match self
+                .infer_iterator_object(tgt_expr, receiver_ty)
+            {
                 IteratorObject::No => return None,
                 IteratorObject::Yields(elem) => elem,
                 IteratorObject::Refused => error_type(),
@@ -137,6 +139,9 @@ impl InferenceResultBuilder<'_> {
     /// Whether `ty` is an iterator object (see the module documentation),
     /// recording its `next` method under `key` when it is.
     pub(super) fn infer_iterator_object(&mut self, key: ExprId, ty: &Ty) -> IteratorObject {
+        if let TyKind::TypeParam(param, _) = ty.interned() {
+            return self.infer_bound_iterator(key, ty, *param);
+        }
         let Some(strukt) = ty.as_struct() else {
             return IteratorObject::No;
         };
@@ -206,6 +211,43 @@ impl InferenceResultBuilder<'_> {
         let elem = elem.clone();
         self.record_instantiation(key, function, &fresh);
         self.iterator_nexts.insert(key, next);
+        IteratorObject::Yields(elem)
+    }
+
+    /// A value of a type parameter whose bound declares `next(self) -> T?`
+    /// (`I: Iterator[i64]`) as an iterator: its `next` is the trait's
+    /// declaration, which monomorphisation replaces with the implementation
+    /// for each type `I` stands for.
+    fn infer_bound_iterator(
+        &mut self,
+        key: ExprId,
+        ty: &Ty,
+        param: crate::ids::TypeParamId,
+    ) -> IteratorObject {
+        let name = Name::new("next");
+        let crate::traits::BoundMethod::Found(method, trait_ref) = crate::traits::bound_method(
+            self.db,
+            &self.bounds,
+            param,
+            &name,
+            AssociationMode::WithSelf,
+        ) else {
+            return IteratorObject::No;
+        };
+        let trait_ = trait_ref.trait_;
+        let environment = trait_.environment(self.db);
+        let args = trait_ref.environment_args(ty);
+        let signature = self.db.callable_sig(CallableDef::Function(method));
+        let ret = crate::mono::substitute(signature.ret(), &environment, &args);
+        let TyKind::Optional(elem) = ret.interned() else {
+            return IteratorObject::No;
+        };
+        if !signature.params().is_empty() {
+            return IteratorObject::No;
+        }
+        let elem = elem.clone();
+        self.instantiations.insert(key, (method, args));
+        self.iterator_nexts.insert(key, method.id);
         IteratorObject::Yields(elem)
     }
 

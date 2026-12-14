@@ -38,6 +38,9 @@ hkdf = { workspace = true }
 # AEAD (`native_aead`): RustCrypto's ChaCha20-Poly1305 and AES-GCM.
 chacha20poly1305 = { workspace = true }
 aes-gcm = { workspace = true }
+# Signatures and key exchange (`native_sign`): the dalek-cryptography crates.
+ed25519-dalek = { workspace = true }
+x25519-dalek = { workspace = true }
 # The entropy service (`native_random`): the operating system's generator.
 getrandom = { workspace = true }
 # Shortest round-trip float formatting for `std.json` (`native_json`).

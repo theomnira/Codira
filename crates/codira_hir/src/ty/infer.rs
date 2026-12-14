@@ -69,6 +69,18 @@ impl Default for InternedStandardTypes {
     }
 }
 
+/// How a comparison operator on values of a type parameter calls the method
+/// of a bound: `a == b` is `a.eq(b)`, `a != b` is `!a.eq(b)`, `a < b` is
+/// `a.lt(b)`, `a > b` is `b.lt(a)`, `a <= b` is `!b.lt(a)` and `a >= b` is
+/// `!a.lt(b)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OperatorCall {
+    /// The right operand is the receiver.
+    pub swapped: bool,
+    /// The operator is the method's result negated.
+    pub negated: bool,
+}
+
 /// The result of type inference: A mapping from expressions and patterns to
 /// types.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -142,6 +154,11 @@ pub struct InferenceResult {
     /// instantiation, for a generic class, is in `instantiations` under the
     /// same expression.
     pub(crate) iterator_nexts: FxHashMap<ExprId, FunctionId>,
+    /// Comparisons of values of a type parameter, resolved through a bound:
+    /// `a == b` for `T: Eq` is `a.eq(b)`. The method is recorded as the
+    /// expression's method resolution (and replaced per instance like any
+    /// trait call); this says how its result becomes the operator's.
+    pub(crate) operator_calls: FxHashMap<ExprId, OperatorCall>,
 
     /// Interned Unknown to return references to.
     standard_types: InternedStandardTypes,
@@ -301,6 +318,12 @@ impl InferenceResult {
         self.instantiations.get(&call)
     }
 
+    /// How the comparison `expr` on a type parameter calls its bound's
+    /// method, if it does (see [`OperatorCall`]).
+    pub fn operator_call(&self, expr: ExprId) -> Option<OperatorCall> {
+        self.operator_calls.get(&expr).copied()
+    }
+
     /// The `next` method an iterator object is pulled with, when `expr` is
     /// a `for` loop over such an object or `it.iter()` on one (see
     /// `ty::infer::pipelines`).
@@ -382,6 +405,7 @@ impl InferenceResult {
             indirect_calls: self.indirect_calls.clone(),
             field_calls: self.field_calls.clone(),
             iterator_nexts: self.iterator_nexts.clone(),
+            operator_calls: self.operator_calls.clone(),
         }
     }
 
@@ -390,9 +414,10 @@ impl InferenceResult {
     pub(crate) fn add_diagnostics(
         &self,
         db: &dyn HirDatabase,
-        owner: Function,
+        owner: impl Into<DefWithBodyId>,
         sink: &mut DiagnosticSink<'_>,
     ) {
+        let owner = owner.into();
         self.diagnostics
             .iter()
             .for_each(|it| it.add_to(db, owner, sink));
@@ -408,7 +433,10 @@ pub fn infer_query(db: &dyn HirDatabase, def: DefWithBodyId) -> Arc<InferenceRes
     let mut ctx = InferenceResultBuilder::new(db, &body, resolver);
 
     match def {
-        DefWithBodyId::FunctionId(_) => ctx.infer_signature(),
+        // A module-level `let` has no parameters; its body's result type is
+        // the declared type, which `infer_signature` reads like a return
+        // type.
+        DefWithBodyId::FunctionId(_) | DefWithBodyId::ConstId(_) => ctx.infer_signature(),
     }
 
     ctx.infer_body();
@@ -520,6 +548,7 @@ struct InferenceResultBuilder<'a> {
     instantiations: FxHashMap<ExprId, (Function, Substitution)>,
     /// See [`InferenceResult::iterator_nexts`].
     iterator_nexts: FxHashMap<ExprId, FunctionId>,
+    operator_calls: FxHashMap<ExprId, OperatorCall>,
 
     /// The bounds that hold in the body: what its type parameters
     /// implement (see `crate::traits`).
@@ -564,8 +593,10 @@ impl<'a> InferenceResultBuilder<'a> {
             propagation_wraps: FxHashMap::default(),
             instantiations: FxHashMap::default(),
             iterator_nexts: FxHashMap::default(),
+            operator_calls: FxHashMap::default(),
             bounds: match body.owner() {
                 DefWithBodyId::FunctionId(f) => db.function_bounds(f),
+                DefWithBodyId::ConstId(_) => Arc::default(),
             },
             call_trait_args: FxHashMap::default(),
         }
@@ -575,6 +606,7 @@ impl<'a> InferenceResultBuilder<'a> {
     pub fn module(&self) -> ModuleId {
         match self.body.owner() {
             DefWithBodyId::FunctionId(func) => func.module(self.db),
+            DefWithBodyId::ConstId(c) => c.module(self.db),
         }
     }
 
@@ -909,6 +941,18 @@ impl InferenceResultBuilder<'_> {
                         let ty = self.resolve_ty_as_far_as_possible(ty);
                         self.set_expr_type(tgt_expr, ty.clone());
                         return ty;
+                    }
+                    // `a == b`, `a < b` on a type parameter: through a
+                    // bound's `eq` or `lt`.
+                    if let (BinaryOp::CmpOp(cmp), TyKind::TypeParam(param, _)) =
+                        (op, lhs_ty.interned())
+                    {
+                        if let Some(ty) =
+                            self.infer_bound_comparison(tgt_expr, *cmp, *param, &lhs_ty, *rhs)
+                        {
+                            self.set_expr_type(tgt_expr, ty.clone());
+                            return ty;
+                        }
                     }
                     let rhs_expected = op::binary_op_rhs_expectation(*op, lhs_ty.clone());
                     if matches!(lhs_ty.interned(), TyKind::TypeParam(..))
@@ -1515,6 +1559,24 @@ impl InferenceResultBuilder<'_> {
                         self.call_trait_args.insert(tgt_expr, trait_ref.args);
                         method.id
                     }
+                    // `it.iter()` on an iterator through its bound (`I:
+                    // Iterator[T]`): the source of a pipeline.
+                    crate::traits::BoundMethod::NotFound(_)
+                        if method_name.as_str() == Some("iter") && args.is_empty() =>
+                    {
+                        if let Some(ty) = self.infer_iter_source(tgt_expr, &receiver_ty, args) {
+                            return ty;
+                        }
+                        self.report_bound_method_error(
+                            tgt_expr,
+                            &receiver_ty,
+                            method_name,
+                            &crate::traits::BoundMethod::NotFound(
+                                self.bounds.written_bounds_of(*param),
+                            ),
+                        );
+                        return error_type();
+                    }
                     // Every type has a debug form, generated per
                     // instantiation.
                     crate::traits::BoundMethod::NotFound(_)
@@ -1916,6 +1978,68 @@ impl InferenceResultBuilder<'_> {
         (params, ret, fresh)
     }
 
+    /// `lhs op rhs` for a comparison `op` on values of the type parameter
+    /// `param`, through the method its bounds declare: `eq(self, other:
+    /// Self) -> bool` for `==` and `!=`, `lt(self, other: Self) -> bool` for
+    /// the orderings (`std.cmp.cmp`'s `Eq` and `Ord`, or any trait with
+    /// such a method). `None` when no bound declares one, which the caller
+    /// reports as before.
+    fn infer_bound_comparison(
+        &mut self,
+        tgt_expr: ExprId,
+        op: crate::expr::CmpOp,
+        param: TypeParamId,
+        lhs_ty: &Ty,
+        rhs: ExprId,
+    ) -> Option<Ty> {
+        let (name, call) = match op {
+            crate::expr::CmpOp::Eq { negated } => (
+                "eq",
+                OperatorCall {
+                    swapped: false,
+                    negated,
+                },
+            ),
+            crate::expr::CmpOp::Ord { ordering, strict } => (
+                "lt",
+                match (ordering, strict) {
+                    (crate::expr::Ordering::Less, true) => OperatorCall { swapped: false, negated: false },
+                    (crate::expr::Ordering::Greater, true) => OperatorCall { swapped: true, negated: false },
+                    (crate::expr::Ordering::Less, false) => OperatorCall { swapped: true, negated: true },
+                    (crate::expr::Ordering::Greater, false) => OperatorCall { swapped: false, negated: true },
+                },
+            ),
+        };
+        let crate::traits::BoundMethod::Found(method, trait_ref) = crate::traits::bound_method(
+            self.db,
+            &self.bounds,
+            param,
+            &Name::new(name),
+            AssociationMode::WithSelf,
+        ) else {
+            return None;
+        };
+        let trait_ = trait_ref.trait_;
+        let environment = trait_.environment(self.db);
+        let args = trait_ref.environment_args(lhs_ty);
+        let signature = self.db.callable_sig(CallableDef::Function(method));
+        let params: Vec<Ty> = signature
+            .params()
+            .iter()
+            .map(|ty| crate::mono::substitute(ty, &environment, &args))
+            .collect();
+        let ret = crate::mono::substitute(signature.ret(), &environment, &args);
+        if params.as_slice() != std::slice::from_ref(lhs_ty) || !matches!(ret.interned(), TyKind::Bool)
+        {
+            return None;
+        }
+        self.infer_expr_coerce(rhs, &Expectation::has_type(lhs_ty.clone()));
+        self.method_resolution.insert(tgt_expr, method.id);
+        self.instantiations.insert(tgt_expr, (method, args));
+        self.operator_calls.insert(tgt_expr, call);
+        Some(TyKind::Bool.intern())
+    }
+
     /// Reports an operation applied to a value whose type is a generic
     /// parameter.
     ///
@@ -2084,7 +2208,16 @@ impl InferenceResultBuilder<'_> {
         }
 
         // Verify the argument types
+        let improve = matches!(callable, CallableDef::Function(f)
+            if self.db.function_bounds(f.id).bounds.iter().any(|b| !b.args.is_empty()));
         for (&arg, param_ty) in args.iter().zip(param_tys.iter()) {
+            // A bound at arguments (`I: Iterator[T]`) can decide a
+            // parameter from an earlier argument's implementation before a
+            // later argument -- a closure, whose parameters need their types
+            // -- is checked.
+            if improve {
+                self.improve_call_from_impls(tgt_expr);
+            }
             self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
         }
 
@@ -2149,7 +2282,13 @@ impl InferenceResultBuilder<'_> {
                     args.len(),
                     param_tys.len(),
                 );
+                let improve = matches!(def, CallableDef::Function(f)
+                    if self.db.function_bounds(f.id).bounds.iter().any(|b| !b.args.is_empty()));
                 for (&arg, param_ty) in args.iter().zip(param_tys.iter()) {
+                    // See `infer_call_arguments_and_return`.
+                    if improve {
+                        self.improve_call_from_impls(tgt_expr);
+                    }
                     self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
                 }
 
@@ -2627,6 +2766,8 @@ impl InferenceResultBuilder<'_> {
                         .type_for_def(TypableDef::Function(f.into()), Namespace::Values);
                     Some(ty)
                 }
+                // A module-level `let`: its declared type.
+                ValueNs::ConstId(c) => Some(crate::Const::from(c).ty(self.db)),
                 ValueNs::StructId(s) => {
                     if check_params.is_unit_struct {
                         self.check_unit_struct_lit(id, s.into());
@@ -2754,6 +2895,7 @@ impl InferenceResultBuilder<'_> {
             propagation_wraps: self.propagation_wraps,
             instantiations,
             iterator_nexts: self.iterator_nexts,
+            operator_calls: self.operator_calls,
         }
     }
 
@@ -2764,36 +2906,44 @@ impl InferenceResultBuilder<'_> {
     /// literal would default to. Runs before defaults are applied, and only
     /// where exactly one implementation matches the bounded type.
     fn improve_from_impls(&mut self) {
-        let calls: Vec<(Function, Substitution)> = self.instantiations.values().cloned().collect();
-        for (callee, args) in calls {
-            let bounds = self.db.function_bounds(callee.id);
-            if bounds.bounds.iter().all(|b| b.args.is_empty()) {
+        let calls: Vec<ExprId> = self.instantiations.keys().copied().collect();
+        for call in calls {
+            self.improve_call_from_impls(call);
+        }
+    }
+
+    /// [`Self::improve_from_impls`] for the one call `call`.
+    fn improve_call_from_impls(&mut self, call: ExprId) {
+        let Some((callee, args)) = self.instantiations.get(&call).cloned() else {
+            return;
+        };
+        let bounds = self.db.function_bounds(callee.id);
+        if bounds.bounds.iter().all(|b| b.args.is_empty()) {
+            return;
+        }
+        let environment = callee.generic_environment(self.db);
+        for bound in bounds.bounds.iter().filter(|b| !b.args.is_empty()) {
+            let Some(index) = environment.iter().position(|p| *p == bound.param) else {
+                continue;
+            };
+            let self_arg = self
+                .type_variables
+                .resolve_ty_as_far_as_possible(args[index].clone());
+            if matches!(self_arg.interned(), TyKind::InferenceVar(_))
+                || crate::mono::contains_type_param(&self_arg)
+            {
                 continue;
             }
-            let environment = callee.generic_environment(self.db);
-            for bound in bounds.bounds.iter().filter(|b| !b.args.is_empty()) {
-                let Some(index) = environment.iter().position(|p| *p == bound.param) else {
-                    continue;
-                };
-                let self_arg = self
-                    .type_variables
-                    .resolve_ty_as_far_as_possible(args[index].clone());
-                if matches!(self_arg.interned(), TyKind::InferenceVar(_))
-                    || crate::mono::contains_type_param(&self_arg)
-                {
-                    continue;
-                }
-                let candidates = crate::traits::impls_for(self.db, bound.trait_, &self_arg);
-                let [(_, impl_args)] = candidates.as_slice() else {
-                    continue;
-                };
-                if crate::mono::contains_type_param_any(impl_args) {
-                    continue;
-                }
-                let wanted = bound.trait_ref().substitute(&environment, &args);
-                for (want, have) in wanted.args.iter().zip(impl_args.iter()) {
-                    self.unify(want, have);
-                }
+            let candidates = crate::traits::impls_for(self.db, bound.trait_, &self_arg);
+            let [(_, impl_args)] = candidates.as_slice() else {
+                continue;
+            };
+            if crate::mono::contains_type_param_any(impl_args) {
+                continue;
+            }
+            let wanted = bound.trait_ref().substitute(&environment, &args);
+            for (want, have) in wanted.args.iter().zip(impl_args.iter()) {
+                self.unify(want, have);
             }
         }
     }
@@ -3242,7 +3392,10 @@ impl InferenceResultBuilder<'_> {
                         return;
                     }
                 };
-                if !self.unify(&literal_ty, &ty) {
+                // A string literal matches a `String` by its bytes.
+                let string_by_literal = matches!(literal, Literal::String(_))
+                    && matches!(self.normalize(&ty).interned(), TyKind::String);
+                if !string_by_literal && !self.unify(&literal_ty, &ty) {
                     self.diagnostics.push(InferenceDiagnostic::ExprError {
                         id: pat.into(),
                         message: format!(
@@ -3970,17 +4123,24 @@ mod diagnostics {
         pub(crate) fn add_to(
             &self,
             db: &dyn HirDatabase,
-            owner: Function,
+            owner: crate::ids::DefWithBodyId,
             sink: &mut DiagnosticSink<'_>,
         ) {
-            let source = owner.source(db);
-            let file = source.file_id;
-            let body = owner.body_source_map(db);
+            let (file, owner_node) = match owner {
+                crate::ids::DefWithBodyId::FunctionId(f) => {
+                    let source = Function::from(f).source(db);
+                    (source.file_id, SyntaxNodePtr::new(source.value.syntax()))
+                }
+                crate::ids::DefWithBodyId::ConstId(c) => {
+                    let source = crate::Const::from(c).source(db);
+                    (source.file_id, SyntaxNodePtr::new(source.value.syntax()))
+                }
+            };
+            let body = db.body_with_source_map(owner).1;
             // An expression or type the compiler made itself (desugaring,
             // `self` types, error recovery after a syntax error) has no
             // syntax of its own. Its diagnostic is still an error, so it is
             // reported on the function rather than dropped (or unwrapped).
-            let owner_node = SyntaxNodePtr::new(source.value.syntax());
             let expr_node = |id: ExprId| -> SyntaxNodePtr {
                 body.expr_syntax(id).map_or_else(
                     || owner_node.clone(),
@@ -4281,7 +4441,7 @@ mod diagnostics {
                     });
                 }
                 InferenceDiagnostic::NoSuchField { id, field } => {
-                    let field = owner.body_source_map(db).field_syntax(*id, *field).into();
+                    let field = body.field_syntax(*id, *field).into();
                     sink.push(NoSuchField { file, field });
                 }
                 InferenceDiagnostic::LiteralOutOfRange { id, literal_ty } => {

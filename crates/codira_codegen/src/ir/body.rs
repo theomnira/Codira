@@ -1941,6 +1941,15 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 }
             }
             ValueNs::StructId(_) => self.gen_unit_struct_lit(expr),
+            // A module-level `let` is its compile-time value, emitted as the
+            // literal it evaluates to (type checking rejected one that does
+            // not evaluate).
+            ValueNs::ConstId(c) => {
+                let literal = codira_hir::Const::from(c)
+                    .value(self.db)
+                    .expect("a constant that reached code generation evaluates");
+                self.gen_literal(&literal, expr)
+            }
             ValueNs::FunctionId(_) => panic!("unable to generate path expression from a function"),
         }
     }
@@ -2013,7 +2022,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .pat_to_local
                 .get(&pat)
                 .expect("unresolved local binding"),
-            ValueNs::FunctionId(_) | ValueNs::StructId(_) => {
+            ValueNs::FunctionId(_) | ValueNs::StructId(_) | ValueNs::ConstId(_) => {
                 panic!("no support for module definitions")
             }
         }
@@ -2029,6 +2038,31 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     ) -> Option<BasicValueEnum<'ink>> {
         if let BinaryOp::LogicOp(op) = op {
             return self.gen_short_circuit(lhs, rhs, op);
+        }
+        // A comparison written on a type parameter (`a < b` for `T: Ord`)
+        // calls its bound's method, resolved for this instance.
+        if let (Some(call), Some(method)) = (
+            self.infer.operator_call(tgt_expr),
+            self.infer.method_resolution(tgt_expr),
+        ) {
+            let a = self.gen_expr(lhs)?;
+            let b = self.gen_expr(rhs)?;
+            let (receiver, other) = if call.swapped { (b, a) } else { (a, b) };
+            let result = self
+                .gen_call(
+                    Some(tgt_expr),
+                    codira_hir::Function::from(method),
+                    &[receiver.into(), other.into()],
+                )?
+                .into_int_value();
+            return Some(if call.negated {
+                self.builder
+                    .build_not(result, "not")
+                    .expect("failed to negate a comparison")
+                    .into()
+            } else {
+                result.into()
+            });
         }
         let lhs_type = self.infer[lhs].clone();
         match (lhs_type.interned(), op) {
@@ -3673,7 +3707,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         match &body[pat] {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
-            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value)),
+            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value, &ty)),
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -3756,6 +3790,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         &mut self,
         literal: &Literal,
         value: BasicValueEnum<'ink>,
+        ty: &Ty,
     ) -> IntValue<'ink> {
         match literal {
             Literal::Bool(b) => {
@@ -3786,23 +3821,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .build_float_compare(FloatPredicate::OEQ, float_value, constant, "is_lit")
                     .expect("failed to compare with a literal")
             }
+            // A `str` or, matched against a `String`, its bytes: the same
+            // comparison either way.
             Literal::String(text) => {
-                let literal = self.gen_string_literal(text).into_struct_value();
-                let value = value.into_struct_value();
+                let literal = self.gen_string_literal(text);
+                let str_ty = TyKind::Str.intern();
                 let mut args: Vec<BasicMetadataValueEnum<'ink>> = Vec::with_capacity(4);
-                for string in [value, literal] {
-                    args.push(
-                        self.builder
-                            .build_extract_value(string, 0, "str.data")
-                            .expect("a str has a data pointer")
-                            .into(),
-                    );
-                    args.push(
-                        self.builder
-                            .build_extract_value(string, 1, "str.len")
-                            .expect("a str has a length")
-                            .into(),
-                    );
+                for (string, string_ty) in [(value, ty), (literal, &str_ty)] {
+                    let (data, len) = self.string_text_of(string_ty, string);
+                    args.push(data.into());
+                    args.push(len.into());
                 }
                 let (fn_ty, fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
                     self.external_globals.dispatch_table,

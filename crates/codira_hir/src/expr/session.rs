@@ -115,7 +115,10 @@ pub struct SessionFlow {
 
 pub(crate) fn session_flow_query(db: &dyn HirDatabase, def: DefWithBodyId) -> Arc<SessionFlow> {
     let body = db.body(def);
-    let DefWithBodyId::FunctionId(id) = def;
+    // A constant's initializer opens no session.
+    let DefWithBodyId::FunctionId(id) = def else {
+        return Arc::default();
+    };
     let function = Function::from(id);
 
     let mut checker = Checker {
