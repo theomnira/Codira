@@ -36,6 +36,7 @@ opaque_handle!(Z3_ast_vector);
 opaque_handle!(Z3_func_decl);
 opaque_handle!(Z3_app);
 opaque_handle!(Z3_stats);
+opaque_handle!(Z3_fixedpoint);
 
 pub type Z3_string = *const c_char;
 
@@ -292,6 +293,45 @@ extern "C" {
         args: *const Z3_ast,
     ) -> Z3_ast;
 
+
+    // ---- constrained Horn clauses (Spacer) -----------------------------------
+    // What invariant inference is made of: a loop becomes an unknown
+    // predicate plus clauses, and the fixedpoint engine solves for it.
+    pub fn Z3_mk_fixedpoint(c: Z3_context) -> Z3_fixedpoint;
+    pub fn Z3_fixedpoint_inc_ref(c: Z3_context, d: Z3_fixedpoint);
+    pub fn Z3_fixedpoint_dec_ref(c: Z3_context, d: Z3_fixedpoint);
+    pub fn Z3_fixedpoint_register_relation(c: Z3_context, d: Z3_fixedpoint, f: Z3_func_decl);
+    pub fn Z3_fixedpoint_add_rule(c: Z3_context, d: Z3_fixedpoint, rule: Z3_ast, name: Z3_symbol);
+    pub fn Z3_fixedpoint_query(c: Z3_context, d: Z3_fixedpoint, query: Z3_ast) -> Z3_lbool;
+    pub fn Z3_fixedpoint_get_cover_delta(
+        c: Z3_context,
+        d: Z3_fixedpoint,
+        level: c_int,
+        pred: Z3_func_decl,
+    ) -> Z3_ast;
+    pub fn Z3_fixedpoint_get_reason_unknown(c: Z3_context, d: Z3_fixedpoint) -> Z3_string;
+    pub fn Z3_fixedpoint_set_params(c: Z3_context, d: Z3_fixedpoint, p: Z3_params);
+    pub fn Z3_params_set_symbol(c: Z3_context, p: Z3_params, k: Z3_symbol, v: Z3_symbol);
+    pub fn Z3_params_set_bool(c: Z3_context, p: Z3_params, k: Z3_symbol, v: bool);
+    pub fn Z3_mk_forall_const(
+        c: Z3_context,
+        weight: std::ffi::c_uint,
+        num_bound: std::ffi::c_uint,
+        bound: *const Z3_app,
+        num_patterns: std::ffi::c_uint,
+        patterns: *const c_void,
+        body: Z3_ast,
+    ) -> Z3_ast;
+
+    // ---- reading an expression back --------------------------------------
+    pub fn Z3_get_ast_kind(c: Z3_context, a: Z3_ast) -> c_int;
+    pub fn Z3_get_decl_name(c: Z3_context, d: Z3_func_decl) -> Z3_symbol;
+    pub fn Z3_get_symbol_string(c: Z3_context, s: Z3_symbol) -> Z3_string;
+    pub fn Z3_get_index_value(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;
+    pub fn Z3_get_decl_num_parameters(c: Z3_context, d: Z3_func_decl) -> std::ffi::c_uint;
+    pub fn Z3_get_decl_int_parameter(c: Z3_context, d: Z3_func_decl, idx: std::ffi::c_uint)
+        -> c_int;
+
     // ---- errors and versions ------------------------------------------------
     pub fn Z3_set_error_handler(c: Z3_context, h: Z3_error_handler);
     pub fn Z3_get_error_code(c: Z3_context) -> Z3_error_code;
@@ -305,3 +345,12 @@ pub const Z3_BOOL_SORT: c_int = 1;
 pub const Z3_BV_SORT: c_int = 4;
 /// `Z3_ARRAY_SORT` of the C `Z3_sort_kind` enum.
 pub const Z3_ARRAY_SORT: c_int = 5;
+
+/// `Z3_NUMERAL_AST` of the C `Z3_ast_kind` enum.
+pub const Z3_NUMERAL_AST: c_int = 0;
+/// `Z3_APP_AST`.
+pub const Z3_APP_AST: c_int = 1;
+/// `Z3_VAR_AST`.
+pub const Z3_VAR_AST: c_int = 2;
+/// `Z3_QUANTIFIER_AST`.
+pub const Z3_QUANTIFIER_AST: c_int = 3;
