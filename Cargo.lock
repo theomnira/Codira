@@ -1051,6 +1051,7 @@ dependencies = [
  "codira_memory",
  "codira_project",
  "codira_test",
+ "codira_update",
  "crossbeam-deque",
  "getrandom 0.2.15",
  "itertools 0.12.1",

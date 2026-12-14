@@ -271,3 +271,178 @@ fn a_migration_that_cannot_establish_the_relation_is_refused() {
         "{rejection}"
     );
 }
+
+// ---- the runtime gate ---------------------------------------------------------
+
+use std::time::{Duration, Instant};
+
+use codira_runtime::{Runtime, StructRef, UpdatePolicy};
+
+/// A directory a process runs a library from, and the runtime running it
+/// under the certificate policy.
+struct Deployed {
+    dir: tempfile::TempDir,
+    runtime: Runtime,
+}
+
+impl Deployed {
+    fn start(library: &Path) -> Deployed {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(library, dir.path().join("mod.codiralib")).unwrap();
+        let runtime = unsafe {
+            Runtime::builder(dir.path().join("mod.codiralib"))
+                .update_policy(UpdatePolicy::RequireCertificate)
+                .finish()
+                .unwrap()
+        };
+        Deployed { dir, runtime }
+    }
+
+    /// Puts `library` (and `certificate`, if any) in place of the running
+    /// library as the compiler does -- under the lockfile, the certificate
+    /// first, the library renamed in, then the lockfile released -- and
+    /// waits until the runtime has decided. `Ok` when it swapped,
+    /// `Err(reasons)` when it refused.
+    fn deploy(&mut self, library: &Path, certificate: Option<&Path>) -> Result<(), Vec<String>> {
+        let decided = self.runtime.update_decisions();
+        let lock = self.dir.path().join(codira_project::LOCKFILE_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        let target = self.dir.path().join("mod.codiralib");
+        let sidecar = codira_runtime::update_certificate_path(&target);
+        let _ = std::fs::remove_file(&sidecar);
+        if let Some(certificate) = certificate {
+            std::fs::copy(certificate, &sidecar).unwrap();
+        }
+        let staged = target.with_extension(codira_abi::OUTPUT_TEMP_EXTENSION);
+        std::fs::copy(library, &staged).unwrap();
+        std::fs::rename(&staged, &target).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let started = Instant::now();
+        loop {
+            let swapped = unsafe { self.runtime.update() };
+            if self.runtime.update_decisions() > decided {
+                assert_eq!(swapped, self.runtime.last_update_refusal().is_none());
+                return match self.runtime.last_update_refusal() {
+                    None => Ok(()),
+                    Some(reasons) => Err(reasons.to_vec()),
+                };
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the runtime neither swapped nor refused"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn the_runtime_swaps_only_a_certified_update() {
+    let (fix, status, _) = prove("rate_limiter/v1", "rate_limiter/v2");
+    assert_eq!(status, ExitStatus::Success);
+    let (cosmetic, status, _) = prove("rate_limiter/v2", "rate_limiter/v4_cosmetic");
+    assert_eq!(status, ExitStatus::Success);
+    let old_lib = fix.path().join("old/mod.codiralib");
+    let new_lib = fix.path().join("new/mod.codiralib");
+    let certificate = fix.path().join("update.cert.json");
+
+    let mut process = Deployed::start(&old_lib);
+    // The bug: 65536 * 65536 wraps to 0, so a long-idle client gets nothing.
+    let refill = |runtime: &Runtime| -> i32 {
+        runtime
+            .invoke("refill", (0i32, 65536i32, 65536i32, 1000i32))
+            .unwrap()
+    };
+    assert_eq!(refill(&process.runtime), 0);
+
+    // No certificate: refused, still the old code.
+    let reasons = process.deploy(&new_lib, None).unwrap_err();
+    assert!(reasons[0].contains("no update certificate"), "{reasons:?}");
+    assert_eq!(refill(&process.runtime), 0);
+
+    // A valid certificate for another update (v2 -> v4): the running
+    // library is not its old library.
+    let reasons = process
+        .deploy(
+            &cosmetic.path().join("new/mod.codiralib"),
+            Some(&cosmetic.path().join("update.cert.json")),
+        )
+        .unwrap_err();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("not the file this certificate was made for")),
+        "{reasons:?}"
+    );
+    assert_eq!(refill(&process.runtime), 0);
+
+    // The certified fix is swapped in, and then the next update is checked
+    // against it: v2 -> v4 is now admissible.
+    process.deploy(&new_lib, Some(&certificate)).unwrap();
+    assert_eq!(process.runtime.last_update_refusal(), None);
+    assert_eq!(refill(&process.runtime), 1000);
+    process
+        .deploy(
+            &cosmetic.path().join("new/mod.codiralib"),
+            Some(&cosmetic.path().join("update.cert.json")),
+        )
+        .unwrap();
+    assert_eq!(refill(&process.runtime), 1000);
+}
+
+#[test]
+fn the_runtime_checks_the_migration_premise_on_the_live_heap() {
+    let (dir, status, _) = prove("ledger/v1", "ledger/v2");
+    assert_eq!(status, ExitStatus::Success);
+    let old_lib = dir.path().join("old/mod.codiralib");
+    let new_lib = dir.path().join("new/mod.codiralib");
+    let certificate = dir.path().join("update.cert.json");
+
+    // A balance that wrapped negative breaks the declared old invariant
+    // `old.balance >= 0`: the update is refused, the heap left alone.
+    let mut process = Deployed::start(&old_lib);
+    let account: StructRef<'_> = process.runtime.invoke("open", (7i64,)).unwrap();
+    let account = account.root();
+    for _ in 0..2 {
+        let () = process
+            .runtime
+            .invoke(
+                "deposit",
+                (account.as_ref(&process.runtime), 2_000_000_000i32),
+            )
+            .unwrap();
+    }
+    assert!(
+        account
+            .as_ref(&process.runtime)
+            .get::<i32>("balance")
+            .unwrap()
+            < 0
+    );
+    let reasons = process.deploy(&new_lib, Some(&certificate)).unwrap_err();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("does not satisfy `old.balance >= 0`")),
+        "{reasons:?}"
+    );
+    assert!(account
+        .as_ref(&process.runtime)
+        .get::<i32>("balance")
+        .is_ok());
+
+    // With every live account satisfying it, the swap happens and the
+    // migrated value is the old one, as the certificate's relation says.
+    let mut process = Deployed::start(&old_lib);
+    let account: StructRef<'_> = process.runtime.invoke("open", (8i64,)).unwrap();
+    let account = account.root();
+    let () = process
+        .runtime
+        .invoke("deposit", (account.as_ref(&process.runtime), 1_234i32))
+        .unwrap();
+    process.deploy(&new_lib, Some(&certificate)).unwrap();
+    let account = account.as_ref(&process.runtime);
+    assert_eq!(account.get::<i64>("cents").unwrap(), 1_234);
+    assert_eq!(account.get::<i64>("id").unwrap(), 8);
+    assert!(!account.get::<bool>("frozen").unwrap());
+}

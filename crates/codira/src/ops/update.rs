@@ -1082,6 +1082,12 @@ fn prove(args: ProveArgs) -> anyhow::Result<ExitStatus> {
     let json = certificate.to_json();
     let cert_path = out_dir.join("update.cert.json");
     std::fs::write(&cert_path, &json)?;
+    // Beside the new library too, where a runtime gated on certificates
+    // (`UpdatePolicy::RequireCertificate`) looks for it.
+    std::fs::write(
+        codira_runtime::update_certificate_path(&out_dir.join("new").join(file_name(&new.library))),
+        &json,
+    )?;
     let bundle = UpdateBundle {
         certificate: json.clone(),
         new_artifact: new.bytes.clone(),
