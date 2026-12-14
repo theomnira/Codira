@@ -4755,7 +4755,13 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
-  - The C API does not expose the policy yet.
+  - From C: `CodiraRuntimeOptions::require_update_certificate`,
+    `codira_runtime_update_decisions`, `codira_runtime_last_update_refusal`
+    (C++: `RuntimeOptions::require_update_certificate`,
+    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`). The C
+    library checks certificates only when built with the runtime's
+    `update-certificates` feature; otherwise it refuses every update while the
+    option is set.
 - **Trusted base:**
   - Z3, the verification-condition generator, the relational verifier, the
     fingerprints, the fact extractor and the recorded layouts.
