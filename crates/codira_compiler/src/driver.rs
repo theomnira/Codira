@@ -508,6 +508,16 @@ impl Driver {
         }
     }
 
+    /// Turns Cascade's ownership operations on or off (`codira build
+    /// --cascade`, or `CODIRA_CASCADE=1`): objects the uniqueness analysis
+    /// proves unique are released at their last use (see
+    /// `codira_hir::uniqueness`).
+    pub fn set_cascade(&mut self, enabled: bool) {
+        if self.db.cascade() != enabled {
+            self.db.set_cascade(enabled);
+        }
+    }
+
     /// The build mode and e-graph bounds this driver compiles with.
     pub fn eidos_options(&self) -> EidosOptions {
         self.db.eidos_options()

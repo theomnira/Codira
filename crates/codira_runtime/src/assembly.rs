@@ -55,6 +55,18 @@ pub enum LinkError {
     /// Failed to link assembly's types
     #[error("Failed to link types: {0:?}")]
     MissingTypes(Vec<String>),
+    /// The assemblies being relinked wait for one another
+    #[error("Assemblies depend on each other in a cycle: {assemblies:?}")]
+    DependencyCycle {
+        /// The assemblies that still waited for a dependency
+        assemblies: Vec<String>,
+    },
+}
+
+/// The name under which the compiler lists `module_path` as a dependency:
+/// the file it wrote the module's assembly to.
+fn dependency_name(module_path: &str) -> String {
+    module_path.replace("::", "$")
 }
 
 /// An error that occurs upon linking of a Codira function prototype.
@@ -398,13 +410,29 @@ impl Assembly {
         fn_cells: &mut FnCells,
         retired: &mut Vec<(PathBuf, Assembly)>,
     ) -> Result<(DispatchTable, TypeTable), LinkError> {
+        // An assembly's dependencies are named by the file the compiler wrote
+        // for them (`hash$hashlib$std`), while an assembly is known by its
+        // module path (`hash::hashlib::std`): compare them in one spelling.
+        // Spelled differently, no nested module ever matched, its dependants
+        // were put back in the queue forever, and the relink -- which runs
+        // with the world stopped -- never returned.
+        let reloaded: std::collections::HashSet<String> = unlinked_assemblies
+            .values()
+            .map(|assembly| dependency_name(assembly.info.symbols.path()))
+            .collect();
+        // Only a dependency that is being relinked now has to be linked
+        // first; one that is not is already linked and stays so.
         let mut dependencies: HashMap<String, Vec<String>> = unlinked_assemblies
             .values()
             .map(|assembly| {
                 let info = &assembly.info;
-                let dependencies: Vec<String> = info.dependencies().map(From::from).collect();
+                let dependencies: Vec<String> = info
+                    .dependencies()
+                    .map(From::from)
+                    .filter(|dependency: &String| reloaded.contains(dependency))
+                    .collect();
 
-                (info.symbols.path().to_owned(), dependencies)
+                (dependency_name(info.symbols.path()), dependencies)
             })
             .filter(|(_, dependencies)| !dependencies.is_empty())
             .collect();
@@ -436,17 +464,28 @@ impl Assembly {
         // the tables -- so the migration can wait until nothing can fail.
         let mut memory_mappings: Vec<(Arc<GarbageCollector>, Mapping)> = Vec::new();
 
+        let mut stalled = 0;
         while let Some(mut entry) = assemblies_to_link.pop_front() {
             let (ref old_assembly, ref mut new_assembly) = entry;
 
-            let new_path = new_assembly.info().symbols.path().to_owned();
+            let new_path = dependency_name(new_assembly.info().symbols.path());
 
             // Are there any dependencies that still need to be loaded?
             if dependencies.contains_key(&new_path) {
+                // Every assembly in the queue is waiting for another one in
+                // it: a dependency cycle, which no order resolves. Say so
+                // instead of going round forever.
+                stalled += 1;
+                if stalled > assemblies_to_link.len() + 1 {
+                    let mut waiting: Vec<String> = dependencies.keys().cloned().collect();
+                    waiting.sort();
+                    return Err(LinkError::DependencyCycle { assemblies: waiting });
+                }
                 assemblies_to_link.push_back(entry);
 
                 continue;
             }
+            stalled = 0;
 
             let old_types: Option<(&Assembly, Vec<Type>)> = old_assembly.map(|old_assembly| {
                 // Remove the old assemblies' types from the type table.

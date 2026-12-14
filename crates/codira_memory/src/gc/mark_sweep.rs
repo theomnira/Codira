@@ -711,8 +711,10 @@ where
     /// objects out of size-class blocks that are at most a quarter full and
     /// releases those blocks, rewriting every reference to a moved object
     /// stored in the heap. An object a stack refers to (precisely or
-    /// conservatively), a rooted object and a pinned object never moves:
-    /// stacks and host-held handles are not rewritten.
+    /// conservatively), a rooted object, a pinned object and an object a
+    /// Cascade mutator holds locally never moves: stacks and host-held
+    /// handles are not rewritten. With Cascade attached, the addresses its
+    /// queues keep are rewritten (`CASCADE.md`, section 10).
     pub fn set_compaction(&self, on: bool) {
         self.core.compaction.store(on, Ordering::Relaxed);
     }
@@ -1064,10 +1066,11 @@ where
             }
         });
 
-        // Relocation is not combined with Cascade yet: the engine keeps object
-        // addresses in its own buffers and queues, which evacuation would not
-        // update. With Cascade enabled, nothing moves.
-        let compaction = self.compaction.load(Ordering::Relaxed) && self.cascade.get().is_none();
+        // With Cascade attached, the objects its API mutators hold are
+        // pinned like stack-referenced ones, and every other address it
+        // keeps is rewritten through the forwarding table after evacuation
+        // (`CASCADE.md`, section 8).
+        let compaction = self.compaction.load(Ordering::Relaxed);
         // Objects that must not move: rooted (and so pinned) ones, whose
         // headers say so, and those a stack refers to, kept here (sorted)
         // so that relocation can look them up without building a set.
@@ -1091,8 +1094,14 @@ where
             }
         }
 
-        // Objects Cascade mutators hold locally are roots too
+        // Objects Cascade mutators hold locally are roots too, and never move
         if let Some(cascade) = self.cascade.get() {
+            if compaction {
+                // Safety: the world is stopped.
+                unsafe { cascade.pinned(&mut stack_objects) };
+                stack_objects.sort_unstable();
+                stack_objects.dedup();
+            }
             // Safety: the world is stopped.
             unsafe {
                 cascade.trace_roots(|object| {
@@ -1142,6 +1151,11 @@ where
                         }
                     });
                 });
+                if let Some(cascade) = self.cascade.get() {
+                    // Safety: the world is stopped, the lock held, and
+                    // `forwarded` is the relocation that just ran.
+                    unsafe { cascade.forward(&forwarded) };
+                }
             }
         }
 

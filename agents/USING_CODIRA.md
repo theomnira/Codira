@@ -2035,21 +2035,21 @@ if unlikely(i >= limit) { .. }       // branch weights for the optimizer
 ```codira
 // Value type: copied on assignment/pass, value semantics.
 struct Point {
-    x: f64
-    y: f64
+    x: f64,
+    y: f64,
 }
 
 // Reference type: heap-allocated, garbage collected, shared mutability.
 class Actor {
-    var position: Point
-    var health: f64
+    var position: Point,
+    var health: f64,
 }
 
 // Every field `let`: set when built, never assigned again (checked), so a
 // value of it may be shared between tasks.
 class Label {
-    let text: String
-    let size: i64
+    let text: String,
+    let size: i64,
 }
 ```
 
@@ -3008,6 +3008,57 @@ may not hold an array (it would share a mutable array), so a class with
   whose elements hold references, or a task whose arguments do, adds a
   root-region slot (a lock and a copy of the words) per send or spawn.
 
+**Measured** (same machine and method as "Measured" below: Intel Xeon @
+2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
+release compiler and runtime; Rust 1.97 `opt-level = 3` with rayon 1.10,
+crossbeam-channel 0.5.17 and tokio 1.47.1; Go 1.24.7; median of 7
+alternating runs, milliseconds, each a warm call; `examples/fabric_bench`,
+all programs print the same check values):
+
+| workload | workers | Codira | Rust | Go |
+|---|---:|---:|---:|---:|
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 240.3 | 468.5 | 126.8 |
+| | 4 | 263.3 | 454.4 | 126.4 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 915.6 | |
+| | 4 | | 1020.1 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.5 | 3.0 | 11.3 |
+| | 4 | 2.8 | 1.9 | 4.3 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 384.2 | 126.0 | 140.6 |
+| | 4 | 320.6 | 79.2 | 77.6 |
+| building the 1M objects alone | 1 | 56.8 | 55.7 | 42.6 |
+| | 4 | 110.2 | 59.4 | 31.5 |
+
+What the numbers say, losses first:
+
+- **Parallel map over objects: 3-4x slower than Rust and Go**, and it
+  hardly scales (1.20x from 1 to 4 workers). The crossing is not the cost:
+  the objects are shared and the slices are made once. The collector is:
+  with a million objects live, each round's 16 MB of slices and results
+  triggers paced collections that mark all of them -- measured with one
+  worker, 3 collections per call, about 63 ms each, about 190 ms of the
+  340 ms. Pacing on allocated payload with a large live heap is the
+  collector's known weakness (see "String Fabric"); Go paces on the live
+  heap (`GOGC`). Building the objects costs what Rust's boxes cost with one
+  worker, and twice as much with four; the build runs on one thread, and
+  why four idle workers double it is not profiled (no `perf` on the
+  benchmark machine).
+- **Strings through a channel: 1.9-2.1x Go**, and faster than Rust here
+  (0.51-0.58x of crossbeam, 0.26x of tokio). Where Rust's time goes is
+  not profiled; it allocates a `String` per message (glibc's allocator)
+  and frees it on the other thread, where Codira's strings come from its
+  plan buffers and cross as a 24-byte element plus a root-region slot,
+  with no copy. Go's channel is cheaper than Codira's, a mutex-guarded
+  queue (the scalar `pipeline` row in "Measured" shows the same).
+- **Fan-out/fan-in returning arrays: 1.15-1.46x rayon, 0.31-0.66x Go.**
+  Results come back through the group's join, which moves them: nothing
+  is copied.
+- **Tasks and channels of scalars cost what they did.** Against `main`
+  just before this work, on the same machine, the same day: the scalar
+  `pipeline_1m` took 189.7 / 184.5 ms there and 183.5 / 180.3 ms here (1 /
+  4 workers); `spawn_join_100k`, 9 alternating runs each, medians 88.5 /
+  114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
+  88 to 140 ms on both).
+
 Not done: moving a mutable object (needs uniqueness types); eliding the
 copy of an array the sender provably never uses again; `Sync`-style traits
 (when generic traits arrive, "frozen" and "crosses" can become traits a
@@ -3340,6 +3391,13 @@ func sum_to(n: i64) -> i64
 }
 ```
 
+- A refinement type on a parameter is assumed in the function's body and
+  proven at every call site (`type Counter = i64 { v | v >= 0 && v < 1 << 53 }`
+  accepts `&`, `|`, `^`, shifts, comparisons and `&&`/`||`/`!`/`==>`). A
+  refinement type is *not* checked when a host calls an `@export("C")`
+  function: the host is trusted, as for `requires`. Export a function over
+  plain integers that tests the range and calls the refined one (see
+  `examples/decision_kernel`, `mandate_check`).
 - Integers are checked with the semantics the compiled code has: fixed
   width, wrapping. `ensures result > x` for `x + 1` fails at `x = i64::MAX`.
 - Inside `ensures`, a parameter means its value on entry.
@@ -3355,10 +3413,49 @@ func sum_to(n: i64) -> i64
 - `ghost let` bindings and all clauses are erased before code generation;
   executable code may not read a ghost binding, and clauses may not call,
   assign or loop.
+- `a ==> b` is logical implication (`!a || b`) and `a <==> b` equivalence
+  of two booleans. Both bind looser than every other operator (`||` and
+  `&&` included), so `result == 0 ==> (has & needs) == needs` and
+  `a && b ==> c || d` read as written. `==>` groups to the right
+  (`a ==> b ==> c` is `a ==> (b ==> c)`), `<==>` to the left, and `<==>`
+  is the loosest. They are operators of the language, not of contracts
+  alone: `a ==> b` in code is `!a || b`.
 - Contract clauses support integer/bool parameters, locals, literals,
   arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else` and `as`. Anything that
   mentions a struct field, array, string, float or a call is reported as
   uncheckable (an error).
+- **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
+  .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
+  write an address the compiler knows nothing about; an access outside the
+  caller's memory, or at an address not aligned for its width, is
+  undefined behaviour. A function with a contract must therefore prove each
+  one, and a function that says `panic: false` (see "Semantic envelopes")
+  may only contain proven ones. The proof is against *regions* the function
+  declares in `requires`, with two predicates that exist only there
+  (declare them in the same `extern "codira-intrinsic"` block:
+  `func readable(base: usize, len: usize) -> bool;` and `writable`):
+
+  ```codira
+  func get(buf: usize, n: usize, i: usize) -> u32
+      requires readable(buf, n * 4)            // n u32s the caller owns
+      requires buf % 4 == 0 && n <= 1 << 40    // aligned; n * 4 cannot wrap
+  {
+      if i >= n { return 0; }
+      load_u32(buf + i * 4)                    // proven inside [buf, buf + n * 4)
+  }
+  ```
+
+  A load must lie inside one declared region (`readable` or `writable`), a
+  store inside a `writable` one, and its address must be a multiple of its
+  width; the sum is compared without wrapping. A region clause must be a
+  whole `requires` clause (not inside `&&`, `||` or `==>`); a region is
+  assumed not to wrap the address space, and is the host's promise, trusted
+  like every other `requires` of an exported function. At a call, the
+  callee's `readable(p, n)` must be covered by one of the caller's regions
+  (`p` and `n` are the call's arguments). An access that is not proven is a
+  verification error in a function that has a contract, and in any function
+  makes `panic` unproven. Nothing else about the access changes: no
+  allocation, no foreign call, no blocking.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
@@ -3601,6 +3698,11 @@ func scale(x: i64, k: i64) -> i64 { x * k + 1 }
 | `concurrency` | `none` | `any` | `scope`, `spawn` |
 | `effects` | `none` | `any` | `perform` |
 | `secrecy` | `none` | `any` | `secret` parameters, results and `let`s, `oblivious`, `declassify` |
+
+`load_*`/`store_*` intrinsics have none of these effects except `panic`: an
+access that is not proven to lie in a region the function declares (see
+"Contracts and verification") makes the function `panic: true`, and a proven one
+leaves `panic: false` and `foreign: none` untouched.
 
 The allowing value checks nothing; it documents intent. On an `extern`
 declaration the envelope is a trusted assertion. Keys from the design that
@@ -5216,6 +5318,193 @@ after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
 
+### Embedding Codira decision kernels from Bun
+
+A *decision kernel* is a library of pure Codira functions over integers and
+caller-owned buffers, exported with the C ABI, called from Bun through
+`bun:ffi`, each decision proven against a contract and shipped with a proof
+certificate. `examples/decision_kernel` is a complete one (an access check,
+a spending-mandate check and a breadth-first search over a CSR graph), and
+`bindings/bun/test/decision_kernel.test.ts` is the test that checks every
+function against a TypeScript twin.
+
+#### The integer ABI
+
+- Every exported function takes `abi: i32` first and returns `900` on a
+  mismatch, so a host built against another ABI fails closed instead of
+  misreading its arguments. `kernel_abi_version()` returns the version the
+  library speaks. The ABI is: arguments and results are `i32`/`u32`/`i64`/
+  `u64`/`usize` only, results are `i32` codes (0 allows, small positive
+  numbers say why not, 9xx are malformed input), and a buffer is an address
+  and a length passed as integers.
+- `bun:ffi` types: `i32`/`u32` bind as `i32`/`u32`; 64-bit integers bind as
+  `i64_fast`/`u64_fast`, which take a `number` and return a `number` while
+  it fits 2^53 and use a `bigint` beyond (pass a `bigint` for a full 64-bit
+  mask); addresses and lengths of buffers bind as `ptr`, and the address of
+  a `TypedArray` is `ptr(array)`. `codira bindgen --runtime bun` writes the
+  bindings with exactly these types.
+- Buffers: the host owns them; the kernel never allocates, keeps no
+  pointer, and touches only `[address, address + length)` as declared by its
+  `requires readable(..)`/`writable(..)`. The host promises the length
+  and the alignment (a `Uint32Array`'s address is 4-aligned); a kernel does
+  not re-check what its contract assumes. Pass non-empty buffers: Bun may
+  hand a null pointer for an empty array.
+- A refinement type (`Counter`) is assumed by the function that takes it
+  and proven at every Codira call, but nothing checks it when Bun calls:
+  export a function over plain `i64`s that range-checks and then calls the
+  refined function.
+
+#### Contracts the kernel states
+
+```codira
+@export("C")
+public func access_check(abi: i32, has: u64, needs: u64, cleared: u64, marked: u64) -> i32
+    ensures result == 0 ==> (has & needs) == needs
+    ensures result == 0 ==> (cleared & marked) == marked
+```
+
+`==>` and `<==>` are operators (loosest of all, `==>` right-associative), so
+the contract reads as the decision does. A sum guarded by a "no limit" value
+is proven overflow-free from the refinement types of its operands
+(`per_hour == -1 || in_hour + amount <= per_hour`, with both counters below
+2^53). A search over a buffer is proven in bounds by its regions and
+terminating by its `decreases` clauses.
+
+#### The envelope
+
+```toml
+# codira.toml
+[envelope]
+allocation = "none"
+blocking = false
+panic = false
+termination = "bounded"
+foreign = "none"
+concurrency = "none"
+effects = "none"
+```
+
+Every `public` function of the package must fit it: `codira check` and
+`codira build` refuse a function that does not, with the call chain to the
+cause, and `codira envelope --check` exits non-zero on a violation (and
+prints the envelope each function was inferred to have). `panic = false`
+includes raw loads and stores: each must be proven inside a declared
+region, as above. It is a statement about the source, not about the machine
+code.
+
+#### Certificates, targets and versioning
+
+```bash
+codira fmt --check                 # exits 1 if a file would change
+codira check                       # contracts and envelope
+codira envelope --check
+codira build --certify --target x86_64-unknown-linux-gnu  --out-dir dist/linux-x64
+codira build --certify --target aarch64-unknown-linux-gnu --out-dir dist/linux-arm64
+codira build --certify --target aarch64-apple-darwin      --out-dir dist/darwin-arm64
+codira certify dist/darwin-arm64/mod.codiralib
+codira api-diff v1.0.0 . --check   # fails unless the version bump covers the API change
+```
+
+- All three targets build from one Linux host: ELF libraries link with the
+  bundled LLD, and a macOS library links against a text stub of
+  `libSystem` written for the link when no SDK is installed (it names
+  `/usr/lib/libSystem.B.dylib` and lists exactly the symbols the library
+  imports; the loader binds them from the real library). Use `--out-dir`:
+  without it every target writes `target/mod.codiralib`.
+- A certificate (`<library>.cert.json`) is for one library on one target: it
+  records the target triple, the library's size and SHA-256, each function's
+  source and machine-code hash, every proof obligation as an SMT-LIB2 query
+  that `codira certify` decides again with Z3, and each function's inferred
+  envelope, which `codira certify` re-derives from the source. It does
+  not prove the machine code correct (`translation_validation` says so
+  in the file), and `codira certify` of a library built for another
+  architecture checks the same things.
+- Version the package in `codira.toml` and gate releases with `codira
+  api-diff <last release> . --check`: any change to an exported signature
+  or a widened envelope is a major change. The `abi` argument is separate:
+  change `kernel_abi_version()` and the constant the host passes together,
+  and only when the meaning of an argument changes.
+
+#### What a call costs
+
+Measured from Bun 1.4 on a 4-core x86-64 VM with `bindings/bun/bench/
+decision_kernel.ts` (500,000 timed calls each, the timer's own cost
+subtracted, library built at the default `-O2`):
+
+| call | median | p99 | p99.9 |
+|------|-------:|----:|------:|
+| `access_check`, `number` masks, raw `bun:ffi` | below the timer (about 2 ns) | 21-30 ns | 75-105 ns |
+| `access_check` through a typed wrapper | 3 ns | 44-51 ns | 211-266 ns |
+| `access_check`, full 64-bit masks as `bigint` | 26 ns | 109-112 ns | 274-282 ns |
+| `mandate_check`, 10 `i64_fast` arguments | 38-40 ns | 132-155 ns | 292-398 ns |
+| `reach`, 64-node graph, 128 edges | 63-84 ns | 164-166 ns | 252-898 ns |
+
+The per-call cost is dominated by `bun:ffi`'s argument conversion, not by
+Codira: ten 64-bit arguments cost about 40 ns where the documentation's
+7-12 ns is for one or two. Every figure is far under a microsecond at p99.9.
+Noisy neighbours move the tail, not the median; rerun on the target host.
+
+#### Driving the runtime C API from Bun
+
+The hot-reloadable runtime (`libcodira_runtime`, header
+`cpp/include/codira/runtime_capi.h`) is also usable from `bun:ffi` with no
+native shim: a handle (`CodiraRuntime`, `CodiraFunction`, an error handle) is
+a one-pointer struct and passes like the pointer; the two-pointer
+`CodiraType` and `CodiraRuntimeOptions` pass as two integer arguments on
+x86-64 and AArch64. `bindings/bun/spike/capi.ts` binds the calls the
+spike needs, `spike/run.ts` is the program, and
+`bindings/bun/test/runtime_capi.test.ts` runs it. The rules it follows:
+
+- `codira_runtime_create(path, options, &handle)` once per library;
+  `codira_runtime_destroy` after every worker has left. Destroying and
+  creating again in the same process is supported (the spike does it three
+  times with eight workers).
+- On every thread that calls Codira code: `codira_thread_enter()`, then
+  `codira_runtime_find_function_definition` and `codira_function_fn_ptr`,
+  then the call through the pointer (`CFunction` of `bun:ffi`), then
+  `codira_thread_leave()`. **Look the function up inside the window that
+  calls it.** A reload runs when no thread is between enter and leave, and
+  replaces the library: a pointer fetched before the window can be the old
+  library's by the time the call is made.
+- An object a call returns is a `CodiraGcPtr`: `codira_gc_root(runtime,
+  obj)` before the thread leaves, `codira_gc_unroot` when done. A thread
+  inside the window is a stack root; outside it only rooted objects live.
+- `codira_runtime_update(runtime, &updated)` from any thread, any time.
+  Under load it holds new calls back for up to 100 ms so the ones in
+  flight can finish; `updated = false` means a call outlasted that or
+  nothing changed, and the next call retries.
+- Never wait on another thread (a lock, a join) between enter and leave.
+
+#### Preemption signal
+
+A collection, and a reload, waits for every thread inside Codira code to
+reach a safepoint (an allocation or a loop poll). Code with neither (a
+counted loop, recursion that allocates nothing) is interrupted: on Linux
+x86-64 and AArch64 the runtime sends the thread `SIGURG` after 1 ms and its
+handler parks the thread if it interrupted Codira code (as Go's runtime
+does since 1.14). A host that uses `SIGURG` itself conflicts with that. Either
+move it or turn it off:
+
+```bash
+CODIRA_PREEMPT_SIGNAL=SIGUSR2   # or USR1, RTMIN+3, a number, ...
+CODIRA_PREEMPT_SIGNAL=off       # no preemption
+```
+
+or, from C (before or after the first runtime), `codira_set_preemption_signal(
+12 /* SIGUSR2 */)` and `codira_set_preemption_signal(0)` for off;
+`codira_preemption_signal()` reads it. With preemption off a collection
+or reload waits for threads to reach an allocation or a loop poll instead,
+so a long pure loop delays them until it ends: fine for a kernel whose
+calls are short, not for one that runs seconds without allocating. If the
+host already has a handler for the chosen signal, the runtime keeps it:
+every signal that did not interrupt Codira code is passed on to it, and it is
+put back when the signal is moved or turned off. A host that installs its
+handler after the first library has loaded replaces the runtime's; call
+`codira_set_preemption_signal` again to put the runtime's back. Pick a
+signal the host does not use: `SIGUSR1` and `SIGUSR2` are often taken, and a
+real-time signal (`RTMIN+n`; the numbers start above the two glibc keeps for
+itself) is usually free.
+
 ### Formatting: `codira fmt`
 
 `codira fmt` formats every `.code` file of the enclosing package (or the
@@ -5634,8 +5923,8 @@ Runtime (hosts embedding `codira_runtime`):
     (x86-64, AArch64) a thread that has not parked a millisecond after a
     collection asked is interrupted with `SIGURG` and parks if it is in
     Codira code, so counted loops and recursion do not hold a collection
-    up either; a host that uses `SIGURG` itself must not embed the
-    runtime. A thread waiting in a channel
+    up either. A host that uses `SIGURG` itself (Go's runtime does) moves it
+    or turns it off, see "Preemption signal". A thread waiting in a channel
     send or receive, a `select`, a scope join or `codira_time_sleep_ns` is
     already parked and never holds up a collection, and so is a thread in
     a call to an `extern` function declared `@noalloc` (`@noalloc extern
@@ -5643,9 +5932,13 @@ Runtime (hosts embedding `codira_runtime`):
     checks, also promises that the function does not call back into Codira
     code.
   - **Hot reload:** `Runtime::update` relinks with the world stopped, and
-    only while no thread is inside Codira code. Otherwise it returns
-    `false` and the next `update` retries, without needing a new file
-    event.
+    only while no thread is inside Codira code. If threads are inside, it
+    closes a gate for up to 100 ms (`RELOAD_DRAIN`): the calls in flight
+    finish, a thread outside Codira code that tries to start one waits, and
+    the reload goes through. A call that outlasts it defers the reload:
+    `update` returns `false` and the next one retries, without needing a new
+    file event. Without the gate a host that keeps its threads busy would
+    never see a moment with nobody inside.
   - **Cost:** an allocation in Codira code checks one flag; entering
     Codira code from the host costs about 14 ns, a channel operation about
     26 ns more; an allocation made by the host outside Codira code costs

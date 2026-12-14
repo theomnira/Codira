@@ -128,8 +128,9 @@ fn score(p: &Particle) -> i64 {
     mix(p.a ^ (p.b * 31)).wrapping_add(p.id)
 }
 
-/// Parallel map over `n` heap objects in `chunks` rayon tasks.
-fn par_map_objects(n: i64, chunks: i64) -> i64 {
+/// Parallel map over `n` heap objects in `chunks` rayon tasks, `rounds`
+/// times over objects built once.
+fn par_map_objects(n: i64, chunks: i64, rounds: i64) -> i64 {
     let ps: Vec<Box<Particle>> = (0..n)
         .map(|i| {
             Box::new(Particle {
@@ -139,14 +140,18 @@ fn par_map_objects(n: i64, chunks: i64) -> i64 {
             })
         })
         .collect();
-    let parts: Vec<Vec<i64>> = (0..chunks)
-        .into_par_iter()
-        .map(|c| {
-            let (lo, hi) = ((n * c / chunks) as usize, (n * (c + 1) / chunks) as usize);
-            ps[lo..hi].iter().map(|p| score(p)).collect()
-        })
-        .collect();
-    fold(&parts)
+    let mut total = 0i64;
+    for _ in 0..rounds {
+        let parts: Vec<Vec<i64>> = (0..chunks)
+            .into_par_iter()
+            .map(|c| {
+                let (lo, hi) = ((n * c / chunks) as usize, (n * (c + 1) / chunks) as usize);
+                ps[lo..hi].iter().map(|p| score(p)).collect()
+            })
+            .collect();
+        total = total.wrapping_mul(31).wrapping_add(fold(&parts));
+    }
+    total
 }
 
 fn main() {
@@ -162,7 +167,10 @@ fn main() {
     time("compute_64x4m", &|| compute(64, 4_000_000));
     time("strings_pipeline_1m", &|| strings_pipeline(1_000_000));
     time("fan_in_arrays_64x16k", &|| fan_in_arrays(64, 16_384));
-    time("par_map_objects_1m", &|| par_map_objects(1_000_000, 64));
+    time("par_map_objects_1m_x10", &|| {
+        par_map_objects(1_000_000, 64, 10)
+    });
+    time("build_objects_1m", &|| par_map_objects(1_000_000, 64, 0));
     let workers = std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|w| w.parse().ok())

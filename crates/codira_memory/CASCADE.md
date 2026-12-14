@@ -10,12 +10,14 @@ reclamation and safe-reclamation epochs).
 
 # Cascade: deferred ownership accounting and cycle reclamation
 
-Status: **experimental, off by default.** Nothing in this document changes
-how compiled Codira programs manage memory today. Programs run on the
-tracing collector (`src/gc/mark_sweep.rs`), and Cascade only runs when a
-host enables it on a heap through `MarkSweep::enable_cascade`. The compiler
-does not emit retains or releases yet. Section 9 lists what that integration
-needs.
+Status: **experimental, off by default.** Programs run on the tracing
+collector (`src/gc/mark_sweep.rs`). Cascade runs when a host enables it on
+a heap through `MarkSweep::enable_cascade`, or when code built with
+`codira build --cascade` (or `CODIRA_CASCADE=1`) first allocates. Such code
+releases the objects the compiler's uniqueness analysis proves unique at
+their last use (Section 12); it emits no retains, releases of shared
+objects or write barriers yet. Section 9 lists what the rest of that
+integration needs.
 
 The code is in `src/gc/cascade/`. Tests are in `tests/cascade.rs`,
 the model-checking tests are in `src/gc/cascade/loom_tests.rs`, and the
@@ -530,11 +532,14 @@ Cascade's collector state; mutator handshakes take only the inbox lock.
 Cascade steps never poll a safepoint while holding a lock, so a
 stop-the-world can always make progress.
 
-## 9. What compiler integration needs (not on this branch)
+## 9. What compiler integration needs
 
-This branch adds no retain or release insertion, and compiled programs keep
-exactly today's behaviour. Integration needs the following, most of it from
-the escape and uniqueness analysis:
+Item 4's `release_unique` is built (Section 12): compiled code built with
+`--cascade` releases unique objects at their last use. Everything else in
+this list is not built yet, and compiled code emits no retains, releases
+of shared objects, write barriers, publications or handshakes. The full
+integration needs the following, most of it from the escape and
+uniqueness analysis:
 
 1. **Allocation:** allocate through the Cascade entry point when the
    program opts in, so the word starts as `UNIQUE`.
@@ -620,21 +625,38 @@ points.
 - **Not measured on other platforms.** Everything was run on x86-64 Linux
   only (Section 11). `loom` does not model weak memory beyond C11, and
   nothing was run on AArch64.
-- **Compaction is off while Cascade is attached.** The experimental
-  compaction (`CODIRA_GC_COMPACT=1`, `MarkSweep::set_compaction`) evacuates
-  sparse blocks and rewrites heap slots. Cascade's thread-local logs, root
+- **Relocation with Cascade attached.** The experimental relocation
+  (`CODIRA_GC_COMPACT=1`, `MarkSweep::set_compaction`) evacuates sparse
+  blocks and rewrites heap slots. Cascade's thread-local logs, root
   snapshots, standing roots, retire list, candidate queue, pending cycle
-  set and local holds all store raw header addresses, and evacuation would
-  not update them. The collector therefore compacts only when no Cascade
-  engine is attached (`compaction && cascade.is_none()` in `collect_impl`).
-  Making the two work together needs one of two designs:
-  - the resynchronisation already runs inside the stop and visits every
-    surviving tracked object, so it could rewrite those addresses through
-    the forwarding table, which every queue would have to be reachable from
-    (today the packets in the inbox and the thread-local structures are);
-  - or Cascade could pin every block that holds an object it names.
+  set and local holds store raw header addresses. The two work together
+  this way (`collect_impl`):
+  - **Local holds are pinned.** They stand in for stack slots, and the Rust
+    code holding them keeps their addresses, exactly as a stack does; like
+    stack-referenced objects they never move (`Cascade::pinned`).
+  - **Everything else is rewritten.** After evacuation has rewritten the
+    heap's slots, `Cascade::forward` rewrites every address the engine
+    keeps through the forwarding table: the packets in the inbox (logs,
+    checks, root snapshots), the collector's phase, held packets, delayed
+    and root decrements, standing snapshots, pending checks, retire list,
+    candidates and pending cycle set, and every thread's logs, zero-count
+    table and candidates. All of these are reachable while the world is
+    stopped. The resynchronisation runs before evacuation (on the old
+    addresses), so most of them are already short.
+  - Compiled code's unique objects need neither: their only references are
+    in stack slots and spill words, which pin them.
 
-  Neither is built.
+  The alternative, pinning every block that holds an object Cascade names,
+  was not taken: after a resynchronisation every surviving published
+  object with a zero count is a pending check, and pinning them all would
+  keep most sparse blocks from being evacuated. Tested by
+  `relocation_moves_objects_while_cascade_is_attached`,
+  `relocated_cycle_candidates_are_still_reclaimed_by_cascade`,
+  `sustained_allocation_with_relocation_on` and
+  `concurrent_stress_with_relocation_never_reclaims_a_held_object` in
+  `tests/cascade.rs`. The second is the negative control: with the
+  rewrite left out it fails (moved cycle candidates fall out of their
+  queue, and only 8 of their 80 objects are reclaimed by Cascade).
 - **Not built:** user-visible destructors (deliberately), cross-thread
   borrows, unpublication, compiled-code self stack scans for snapshots,
   coalescing of the logs (Levanoni–Petrank style: one entry per object per
@@ -754,3 +776,162 @@ before the budget did.
 - Thread CPU time can exceed the lock-held time. It includes the wait for
   the lock and the pressure-triggered tracing collections, neither of which
   is counted as the step's own work.
+
+## 12. Compiled code: unique objects released at their last use
+
+`codira build --cascade` (or `CODIRA_CASCADE=1`; `codira run --cascade`)
+turns on the part of Section 9 that needs no knowledge of stack slots:
+item 4, `release_unique` at the last use of an object the compiler proves
+unique. It is off by default.
+
+**The analysis** (`codira_hir::uniqueness`, query `unique_releases`). A
+`let` binding of a plain name whose initializer is a heap allocation site
+of the function's own code (a class instance, an array literal, an array
+built by `array_filled`, `copy`, `map`, `filter` or a slice) holds the
+only reference to its object if every mention of the binding is a
+*non-copying use*: the base of a field access or an index, the receiver of
+a builtin array method, the iterable of a `for` loop over an array, or an
+argument of a direct call to a function of the same module whose escape
+summary says the parameter neither escapes nor is returned. Any other
+mention -- an assignment, a copy into a binding, field, element, tuple or
+closure, a return, a comparison, a mention inside a closure, `handle` arm
+or `spawn` -- disqualifies it. That rule alone rules out every other
+reference, in a local, the heap, a task, the host or the runtime, so the
+escape analysis's verdict is not required: arrays the runtime grows with
+`push` (which the escape analysis keeps out of frames) qualify. The release
+point is after the last statement of the declaring block that mentions
+the binding, or after the block's tail. A path that leaves the block early
+skips the release and leaves the object to tracing.
+
+**Code generation** (`codira_codegen`'s `ir/body/cascade.rs`). The sites
+the analysis lists allocate through `codira.cascade.new` or
+`codira.cascade.new_array`, which set the ownership word to `UNIQUE`; the
+release calls `codira.cascade.release_unique`. Nothing is emitted for a
+site placed in the frame (`--frame-alloc`) or a region, in a function that
+declares `@noalloc` or `@realtime` (a release takes the heap's lock), or in
+an instance of a generic function. Every other object is allocated and
+collected exactly as without `--cascade`.
+
+**The runtime** (`src/gc/cascade/compiled.rs`). The engine is attached the
+first time such code allocates. `release_compiled` reclaims the object at
+once only if its word is exactly that of a fresh unique object (`UNIQUE`,
+unpublished, no count, no borrow, no queue flag), the cell is allocated,
+and the host does not root it; otherwise it counts a refusal
+(`CascadeStats::unique_fallbacks`) and leaves the object to tracing. The
+release is *shallow*: compiled code maintains no counts, so the objects
+the released one refers to are left to tracing. Stale copies of the
+reference in dead stack slots or spill words are harmless: the collector
+resolves every stack word through the heap's object lookup, precise words
+included, so such a word names a free cell (ignored) or a reused one
+(whose live object it keeps one collection longer).
+
+**Thread locality and publication.** A unique object is never sent to
+another thread: a `spawn`, a channel, a group result or the host would be
+a copying use. Today `spawn` takes scalars only, channels carry scalars,
+and a group's result is the only compiled-code value that crosses threads,
+so publication has nothing to do for unique objects; it becomes necessary
+with counted shared objects, which are not built.
+
+**Tests.** `codira_hir`'s `uniqueness::tests` (one per disqualifying use
+and release point); `crates/codira_runtime/tests/cascade_compiled.rs`
+(results with and without `--cascade`, exact release counts, no refusals,
+early exits, collections forced by a heap limit, fewer collections);
+`frame_alloc_differential::cascade_does_not_change_results` (seeded random
+programs with Cascade off and on, frame allocation off and on, `-O 0`; a
+refusal fails the test, since it would mean the analysis was wrong);
+`tests/cascade.rs`'s `compiled_*` tests (refusals for untracked, rooted
+and counted objects; releases across a collection). Every test program of
+the runtime and compiler suites runs with `--cascade` when the environment
+sets `CODIRA_CASCADE=1` (`codira_test`'s drivers read it), which turns
+those suites into a differential test of Cascade against tracing alone.
+
+**What is not built, and why it is not done piecemeal.** Counting shared
+objects of compiled code (retain and release where an object can be
+shared, plain-store bookkeeping where it is thread-local, publication when
+it reaches another thread) is sound only if *every* creation of a heap
+reference to a counted object is counted. A count that misses one
+reference under-approximates, and the object is reclaimed while reachable.
+That rules out turning barriers on one construct at a time. The pieces it
+needs, all together:
+
+1. A write barrier at every store of a reference into heap memory in
+   generated code: class fields, array elements, value structs, tuples,
+   optionals and enums holding references, record literals, closure
+   environments, `spawn` argument blocks.
+2. The same in the runtime wherever it copies references into objects:
+   `copy`, `map`, `filter`, slices, `append`, `insert`, growth (which moves
+   references and so needs none), group results, snapshots, hot-reload
+   migration, and the host API. Each must count, or make what it touches
+   untracked (sticky) before the copy exists.
+3. A self-scan of the thread's own stack (frame records precisely, the
+   rest conservatively, region root spans) at each handshake, to validate
+   zero-count objects before reclaiming them: compiled code's locals are
+   not counted (deferred counting, Section 4).
+4. Publication of everything a value reaches before it crosses to another
+   thread: today only a group's result does; values crossing tasks will
+   add more.
+
+Until all four exist, compiled code releases only what the uniqueness
+analysis proves has no other reference, which needs none of them.
+
+## 13. Measurements of compiled code with `--cascade`
+
+One cloud VM (4 vCPUs, Linux 6.18, stable Rust 1.97.1), shared, so the
+noise is real. Release builds.
+
+**AURORA kernels** (`scripts/cascade_ab.py`: each workload built with and
+without `--cascade` by the same compiler, run under the AURORA host and the
+suite's heap caps, interleaved in shuffled order, 11 rounds after a
+warm-up; medians, the on/off time ratio with a bootstrap 95% interval; the
+check values agree):
+
+| kernel | on/off time [95% CI] | peak RSS off/on (MiB) | peak GC heap off/on (MiB) | collections off/on | released |
+|---|---|---|---|---|---|
+| graph.binary_trees | 0.993 [0.983, 1.002] | 36.6 / 36.7 | 32.0 / 32.0 | 100 / 100 | 0 |
+| graph.cyclic_graph | 0.994 [0.971, 1.012] | 33.5 / 40.8 | 18.5 / 22.0 | 18 / 15 | 81 objects, 12.5 MiB |
+| graph.linked_list | 0.999 [0.985, 1.007] | 261.3 / 261.3 | 256.0 / 256.0 | 10 / 10 | 0 |
+| server.requests | 0.999 [0.967, 1.045] | 47.8 / 47.8 | 30.3 / 30.3 | 16 / 16 | 3 objects, 1.7 MiB |
+| server.long_run_heap_128 | 0.989 [0.969, 1.017] | 170.6 / 170.7 | 113.2 / 113.2 | 22 / 22 | 3 objects, 8.0 MiB |
+| regions.scratch_arrays_heap | 0.465 [0.451, 0.473] | 8.2 / 4.2 | 4.0 / 0.0 | 196 / 0 | 100,000 objects, 783 MiB |
+
+From an earlier 7-round run (before the resynchronisation fix below, which
+does not affect these kernels' release paths): `collections.push_10m` 1.030
+[0.986, 1.066], `map_filter_sum_eager` 0.998, `map_collect` 0.969 [0.922,
+1.018], `filter_collect` 0.987, `regions.list_heap` 1.012 [0.987, 1.032];
+their peak memory and collection counts did not change.
+
+**Reading these honestly:**
+
+- **It wins where garbage is unique and short-lived:** scratch arrays are
+  reclaimed as they die, so the kernel never collects, its peak heap stays
+  under a block and it runs 2.1 times faster.
+- **It does nothing for object graphs and string churn.** The graph
+  kernels' garbage is trees and cycles stored in fields, and the server's is
+  strings and arrays the runtime builds (`split`): a shallow release frees
+  neither. That needs counting (Section 12, not built).
+- **`graph.cyclic_graph` peaks higher: +7.3 MiB RSS, +3.5 MiB GC heap**,
+  with 3 fewer collections. Releasing its two per-round arrays lowers the
+  payload bytes pacing counts, so tracing collections run later and at
+  other points of each round, while the garbage cycles keep accumulating.
+  This is a loss, not noise (the same in both runs).
+- **A first measurement found `server.requests` 5.9% slower** [1.056,
+  1.071] while releasing three objects: attaching the engine made every
+  tracing collection run the resynchronisation's walk over the whole heap.
+  The engine now skips it when no mutator ever registered (Section 8); the
+  table above is after that fix.
+
+**Cost per release** (`cargo bench -p codira_runtime --bench cascade`, ns
+per loop iteration, median of 15, no limit and 16 MiB limit alike):
+
+| workload | off | on | collections off/on | peak heap off/on (KiB) |
+|---|---|---|---|---|
+| two small objects per iteration | 58.9 | 154.2 | 15 / 0 | 12,416 / 64 |
+| one 4-element array literal | 34.9 | 59.5 | 22 / 0 | 12,416 / 128 |
+| two 256-element arrays | 591.5 | 323.4 | 197 / 0 | 12,416 / 132 |
+
+A release costs about 25 to 48 ns, most of it the heap's write lock. For
+tiny objects that is **slower than leaving them to tracing** (2.6 times on
+the first workload), although the heap stays a few blocks instead of
+12 MiB. Freeing into the thread's own allocation run without the lock is
+the next step; until then Cascade stays opt-in, and it is a clear win only
+on larger unique objects.

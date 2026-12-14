@@ -1057,11 +1057,13 @@ fn prove(args: ProveArgs) -> anyhow::Result<ExitStatus> {
                 file: file_name(&old.library),
                 size: old.bytes.len() as u64,
                 sha256: sha256_hex(&old.bytes),
+                target: None,
             },
             new: ArtifactRecord {
                 file: file_name(&new.library),
                 size: new.bytes.len() as u64,
                 sha256: sha256_hex(&new.bytes),
+                target: None,
             },
             intent_sha256: sha256_hex(intent_text.as_bytes()),
         },

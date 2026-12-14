@@ -376,3 +376,69 @@ fn a_cross_compiled_elf_library_is_certified_too() {
         ExitStatus::Success
     );
 }
+
+/// The client targets linux-x64, linux-arm64 and darwin-arm64 from one
+/// Linux host: each library is built into its own `--out-dir`, has the
+/// object format and architecture of its target, and is certified.
+#[test]
+fn libraries_for_every_shipped_target_are_certified_from_one_host() {
+    let project = tempfile::tempdir().unwrap();
+    let manifest = write_package(project.path(), VERIFIED);
+    // (triple, magic bytes, machine field at the offset the format keeps it)
+    let targets: [(&str, &[u8], fn(&[u8]) -> bool); 3] = [
+        ("x86_64-unknown-linux-gnu", b"\x7fELF", |b| {
+            u16::from_le_bytes([b[18], b[19]]) == 62
+        }),
+        ("aarch64-unknown-linux-gnu", b"\x7fELF", |b| {
+            u16::from_le_bytes([b[18], b[19]]) == 183
+        }),
+        // Mach-O 64-bit little endian, cputype CPU_TYPE_ARM64 (0x0100000c).
+        ("aarch64-apple-darwin", b"\xcf\xfa\xed\xfe", |b| {
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]) == 0x0100_000c
+        }),
+    ];
+    let mut recorded_targets = Vec::new();
+    for (triple, magic, machine_ok) in targets {
+        let out = project.path().join("dist").join(triple);
+        assert_eq!(
+            run(&[
+                "build",
+                "--certify",
+                "--target",
+                triple,
+                "--out-dir",
+                out.to_str().unwrap(),
+                "--manifest-path",
+                manifest.to_str().unwrap()
+            ]),
+            ExitStatus::Success,
+            "{triple}"
+        );
+        let library = out.join("mod.codiralib");
+        let bytes = std::fs::read(&library).unwrap();
+        assert!(bytes.starts_with(magic), "{triple}: object format");
+        assert!(machine_ok(&bytes), "{triple}: architecture");
+        let certificate = certificate_of(&library);
+        // The certificate says which target its library is for.
+        let recorded = certificate.artifact.target.clone().expect("a target");
+        assert!(
+            recorded.starts_with(match triple {
+                "aarch64-apple-darwin" => "arm64-apple",
+                other => other.split('-').next().unwrap(),
+            }),
+            "{triple}: recorded `{recorded}`"
+        );
+        recorded_targets.push(recorded);
+        let report = check(&certificate, &bytes, &CheckOptions::default());
+        assert!(report.passed(), "{triple}: {report}");
+        assert_eq!(report.code_checked, certificate.functions.len(), "{triple}");
+        assert_eq!(
+            run(&["certify", library.to_str().unwrap()]),
+            ExitStatus::Success,
+            "{triple}"
+        );
+    }
+    recorded_targets.sort();
+    recorded_targets.dedup();
+    assert_eq!(recorded_targets.len(), 3, "{recorded_targets:?}");
+}

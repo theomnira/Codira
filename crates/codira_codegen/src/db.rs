@@ -62,6 +62,14 @@ pub trait CodeGenDatabase: codira_hir::HirDatabase {
     #[salsa::input]
     fn frame_allocation(&self) -> bool;
 
+    /// Whether code generation emits Cascade's ownership operations
+    /// (`--cascade`, or `CODIRA_CASCADE=1`; see `codira_hir::uniqueness`
+    /// and `codira_memory`'s `CASCADE.md`): objects the uniqueness analysis
+    /// proves unique are allocated as Cascade objects and released at their
+    /// last use. Experimental, off by default.
+    #[salsa::input]
+    fn cascade(&self) -> bool;
+
     /// The experimental hardware-safety mode generated code is built with
     /// (`--sanitize=memtag`; see [`crate::HardwareSafety`]).
     #[salsa::input]

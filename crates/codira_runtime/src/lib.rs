@@ -58,6 +58,7 @@ use std::{
         mpsc::{channel, Receiver},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 use assembly::LoadError;
@@ -70,7 +71,7 @@ use codira_memory::{
 pub use codira_memory::{
     gc::{
         format_bytes, format_duration,
-        safepoint::{self, blocking, MutatorGuard},
+        preempt, safepoint::{self, blocking, MutatorGuard},
         AllocError, CollectRefused, CollectionCounts, CollectionReport, GcPolicy, PauseSummary,
     },
     Field, FieldData, HasStaticType, PointerType, StructType, Type,
@@ -226,6 +227,11 @@ pub const HEAP_EXHAUSTED_EXIT_STATUS: i32 = 102;
 static EMERGENCY_RESERVE: parking_lot::Mutex<Option<Box<[u8]>>> = parking_lot::const_mutex(None);
 
 /// The size of [`EMERGENCY_RESERVE`].
+/// How long [`Runtime::update`] holds back new calls to let the ones in
+/// flight finish, when a reload finds threads inside Codira code. A call
+/// that runs longer than this defers the reload to the next update.
+pub const RELOAD_DRAIN: Duration = Duration::from_millis(100);
+
 const EMERGENCY_RESERVE_BYTES: usize = 256 * 1024;
 
 fn ensure_emergency_reserve() {
@@ -341,6 +347,59 @@ extern "C" fn new_array(
     }
 }
 
+/// The Cascade engine of `allocator`, attached the first time code built
+/// with `--cascade` allocates through it.
+fn cascade_engine(allocator: &GarbageCollector) -> &gc::cascade::Cascade {
+    if allocator.cascade().is_none() {
+        allocator.enable_cascade(gc::cascade::CascadeConfig::default());
+    }
+    allocator.cascade().expect("the engine was just attached")
+}
+
+/// `new` for an object the compiler may release at its last use (`codira
+/// build --cascade`; see `codira_memory::gc::cascade::compiled`).
+extern "C" fn cascade_new(
+    type_handle: *const ffi::c_void,
+    alloc_handle: *mut ffi::c_void,
+) -> *const *mut ffi::c_void {
+    let handle = new(type_handle, alloc_handle);
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: allocated by this thread just now; nothing refers to it.
+    unsafe { cascade_engine(&allocator).adopt_compiled(gc::GcPtr::from(handle)) };
+    handle
+}
+
+/// `new_array` for an array the compiler may release at its last use.
+extern "C" fn cascade_new_array(
+    type_handle: *const ffi::c_void,
+    length: usize,
+    alloc_handle: *mut ffi::c_void,
+) -> *const *mut ffi::c_void {
+    let handle = new_array(type_handle, length, alloc_handle);
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: allocated by this thread just now; nothing refers to it.
+    unsafe { cascade_engine(&allocator).adopt_compiled(gc::GcPtr::from(handle)) };
+    handle
+}
+
+/// Releases a unique object at the last use the compiler proved (see
+/// `codira_hir::uniqueness`); the runtime re-checks its ownership word.
+extern "C" fn cascade_release_unique(
+    object: *const *mut ffi::c_void,
+    alloc_handle: *mut ffi::c_void,
+) {
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: generated code releases each object it allocated through
+    // `cascade_new*` at most once, after its last use. Without an engine
+    // nothing was adopted, so there is nothing to release.
+    if let Some(cascade) = allocator.cascade() {
+        unsafe { cascade.release_compiled(gc::GcPtr::from(object)) };
+    }
+}
+
 /// Opens a region arena for a `@region` function.
 extern "C" fn region_open(alloc_handle: *mut ffi::c_void) -> *mut ffi::c_void {
     // Safety: see `new`.
@@ -400,6 +459,25 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
             "new_array",
         ),
     ];
+    // Cascade's ownership operations (`codira build --cascade`).
+    functions.push(IntoFunctionDefinition::into(
+        cascade_new
+            as extern "C" fn(*const ffi::c_void, *mut ffi::c_void) -> *const *mut ffi::c_void,
+        "codira.cascade.new",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        cascade_new_array
+            as extern "C" fn(
+                *const ffi::c_void,
+                usize,
+                *mut ffi::c_void,
+            ) -> *const *mut ffi::c_void,
+        "codira.cascade.new_array",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        cascade_release_unique as extern "C" fn(*const *mut ffi::c_void, *mut ffi::c_void),
+        "codira.cascade.release_unique",
+    ));
     // The functions compiled `print`/`println` calls lower to.
     functions.extend(builtins::definitions());
     // Growing arrays, and the array operations generated code delegates.
@@ -1044,6 +1122,14 @@ impl Runtime {
             &mut self.assemblies_to_relink,
         ) || self.relink_deferred;
 
+        // The compiler writes every module's library, also those this
+        // runtime never loaded (a module nothing it runs imports). Such a
+        // file is not an assembly to relink: it is loaded if a reloaded
+        // assembly starts depending on it, and ignored until then.
+        let loaded = &self.assemblies;
+        self.assemblies_to_relink
+            .retain(|old_path, _| loaded.contains_key(old_path));
+
         if requires_relink {
             if self.assemblies_to_relink.is_empty() {
                 debug!("The compiler didn't write a codiralib.");
@@ -1078,67 +1164,85 @@ impl Runtime {
                 // update's heap checks run in the same stop, before anything
                 // changes.
                 let gc = Arc::clone(&self.gc);
-                let relinked = gc::safepoint::exclusive(|| {
-                    if let Some(admitted) = &admitted {
-                        let mut refusals = Vec::new();
-                        for (_, admitted) in admitted {
-                            if let Err(reasons) = update_gate::at_swap(admitted, &gc) {
-                                refusals.extend(reasons);
+                let mut attempt = || {
+                    gc::safepoint::exclusive(|| {
+                        if let Some(admitted) = &admitted {
+                            let mut refusals = Vec::new();
+                            for (_, admitted) in admitted {
+                                if let Err(reasons) = update_gate::at_swap(admitted, &gc) {
+                                    refusals.extend(reasons);
+                                }
+                            }
+                            if !refusals.is_empty() {
+                                return Err(Swap::Refused(refusals));
                             }
                         }
-                        if !refusals.is_empty() {
-                            return Err(Swap::Refused(refusals));
-                        }
+                        let to_commit: Vec<(PathBuf, PathBuf)> = self
+                            .assemblies_to_relink
+                            .iter()
+                            .map(|(old, new)| (old.clone(), new.clone()))
+                            .collect();
+                        // A rollback needs what this swap replaces: the
+                        // tables, the old assemblies (their code stays
+                        // mapped) and the old payloads of every migrated
+                        // object.
+                        let keep = self.update_rollback.then(|| {
+                            self.commit_update_in_stop();
+                            gc.arm_update_undo();
+                            (
+                                self.dispatch_table.clone(),
+                                self.type_table.clone(),
+                                self.library_bytes.clone(),
+                            )
+                        });
+                        let mut retired = Vec::new();
+                        let relinked = relink_assemblies(self, &mut retired);
+                        gc.disarm_update_undo();
+                        relinked
+                            .map(|(dispatch_table, type_table)| {
+                                self.dispatch_table = dispatch_table;
+                                self.type_table = type_table;
+                                self.assemblies_to_relink.clear();
+                                // Function values created before the reload now
+                                // call the reloaded code.
+                                self.fn_cells.refresh(self.assemblies.values());
+                                if let Some((dispatch_table, type_table, library_bytes)) = keep {
+                                    self.pending_rollback = Some(PendingRollback {
+                                        dispatch_table,
+                                        type_table,
+                                        retired: std::mem::take(&mut retired),
+                                        replaced: to_commit
+                                            .iter()
+                                            .map(|(_, new)| new.clone())
+                                            .collect(),
+                                        library_bytes,
+                                    });
+                                }
+                                to_commit
+                            })
+                            .map_err(|e| {
+                                // Nothing was migrated: linking fails before
+                                // the heap is touched.
+                                gc.commit_update();
+                                Swap::Link(e)
+                            })
+                    })
+                };
+                let mut relinked = attempt();
+                if relinked.is_none() {
+                    // Threads are inside Codira code. On a host that keeps
+                    // them busy there is never a moment with none, so close
+                    // the gate: the calls in flight finish, no new one
+                    // starts, and the reload goes through -- or, if a call
+                    // outlasts `RELOAD_DRAIN`, it is deferred as before.
+                    let gate = gc::safepoint::drain_gate();
+                    let deadline = Instant::now() + RELOAD_DRAIN;
+                    while relinked.is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_micros(200));
+                        relinked = attempt();
                     }
-                    let to_commit: Vec<(PathBuf, PathBuf)> = self
-                        .assemblies_to_relink
-                        .iter()
-                        .map(|(old, new)| (old.clone(), new.clone()))
-                        .collect();
-                    // A rollback needs what this swap replaces: the tables,
-                    // the old assemblies (their code stays mapped) and the
-                    // old payloads of every migrated object.
-                    let keep = self.update_rollback.then(|| {
-                        self.commit_update_in_stop();
-                        gc.arm_update_undo();
-                        (
-                            self.dispatch_table.clone(),
-                            self.type_table.clone(),
-                            self.library_bytes.clone(),
-                        )
-                    });
-                    let mut retired = Vec::new();
-                    let relinked = relink_assemblies(self, &mut retired);
-                    gc.disarm_update_undo();
-                    relinked
-                        .map(|(dispatch_table, type_table)| {
-                            self.dispatch_table = dispatch_table;
-                            self.type_table = type_table;
-                            self.assemblies_to_relink.clear();
-                            // Function values created before the reload now
-                            // call the reloaded code.
-                            self.fn_cells.refresh(self.assemblies.values());
-                            if let Some((dispatch_table, type_table, library_bytes)) = keep {
-                                self.pending_rollback = Some(PendingRollback {
-                                    dispatch_table,
-                                    type_table,
-                                    retired: std::mem::take(&mut retired),
-                                    replaced: to_commit
-                                        .iter()
-                                        .map(|(_, new)| new.clone())
-                                        .collect(),
-                                    library_bytes,
-                                });
-                            }
-                            to_commit
-                        })
-                        .map_err(|e| {
-                            // Nothing was migrated: linking fails before
-                            // the heap is touched.
-                            gc.commit_update();
-                            Swap::Link(e)
-                        })
-                });
+                    drop(gate);
+                }
                 self.relink_deferred = relinked.is_none();
                 match relinked {
                     Some(Ok(committed)) => {
