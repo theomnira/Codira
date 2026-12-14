@@ -731,7 +731,10 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         let leaf = self.leaf_sort(&ty)?;
         let comp = Comp {
             loc: Loc::Field {
-                class,
+                class: crate::verify::heap::ClassTy {
+                    strukt: class,
+                    ty: class.ty(self.db),
+                },
                 path: vec![field.index(self.db)].into(),
             },
             name: format!(
