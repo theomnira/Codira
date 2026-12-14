@@ -106,7 +106,9 @@ pub const DB_ERR_TOO_MANY_OPEN: i32 = -13;
 pub const DB_ERR_PATH_TOO_LONG: i32 = -14;
 /// The path is not valid UTF-8.
 pub const DB_ERR_PATH_NOT_UTF8: i32 = -15;
-/// An error of the engine's typed-table layer. Reserved: the key-value
+/// An error of the engine's typed-table layer (see [`table`]): a malformed
+/// schema descriptor, a stored schema that differs from the declared one, an
+/// unknown index or a value of the wrong column type. The key-value
 /// services of this module never return it.
 pub const DB_ERR_SCHEMA: i32 = -16;
 
@@ -587,6 +589,8 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         ),
     ]
 }
+
+pub mod table;
 
 #[cfg(test)]
 mod tests;

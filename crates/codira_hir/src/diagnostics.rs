@@ -910,6 +910,30 @@ impl Diagnostic for EffectAttributeViolation {
     }
 }
 
+/// A `table` declaration that cannot be expanded (see `crate::table_derive`):
+/// no key, an unsupported column type, an index on a column that is not
+/// there, ..
+#[derive(Debug)]
+pub struct InvalidTable {
+    pub file: FileId,
+    pub site: SyntaxNodePtr,
+    pub message: String,
+}
+
+impl Diagnostic for InvalidTable {
+    fn message(&self) -> String {
+        self.message.clone()
+    }
+
+    fn source(&self) -> InFile<SyntaxNodePtr> {
+        InFile::new(self.file, self.site.clone())
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + 'static) {
+        self
+    }
+}
+
 /// An object a `@region` function allocates that may escape the call (see
 /// `crate::escape`).
 #[derive(Debug)]
