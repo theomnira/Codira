@@ -259,3 +259,48 @@ public func main() {
     // a0..a49: 50 + 90 = 140 bytes; bb0..bb49: 100 + 90 = 190; ten `xyz`.
     assert_eq!(stdout, "330 30\n");
 }
+
+#[test]
+fn generic_task_functions_bounded_by_send() {
+    let (code, stdout, stderr) = run(r#"
+import std.task.send.{Send, Share}
+
+class Tag { let name: String, let n: i64 }
+
+func total[T: Send](xs: [T], weight: i64) -> i64 {
+    xs.len() as i64 * weight
+}
+
+func relay[T: Send](source: Channel[T], dest: Channel[T], n: i64) {
+    var i = 0
+    while i < n { let v = <-source; dest <- v; i += 1 }
+}
+
+func pass[T: Send](n: i64, items: [T]) -> i64 {
+    scope {
+        let a = channel(2)
+        let b = channel(2)
+        spawn relay(a, b, n)
+        var got = 0
+        var i = 0
+        while i < n { a <- items[i]; let v = <-b; got += 1; i += 1 }
+        got
+    }
+}
+
+func keep[T: Share](x: T) -> T { x }
+
+public func main() {
+    let xs = [[1, 2], [3]]
+    let r = group { spawn total(xs, 10); spawn total(["a".to_string()], 5); }
+    println(r[0], " ", r[1])
+    println(pass(3, ["x".to_string(), "y".to_string(), "z".to_string()]))
+    println(pass(2, [[1], [2, 3]]))
+    let t = Tag { name: "t".to_string(), n: 4 }
+    let tags = group { spawn total([t, t, t], 1); }
+    println(tags[0], " ", keep(t).n)
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "20 5\n3\n2\n3 4\n");
+}

@@ -286,6 +286,39 @@ impl ast::IndexExpr {
     }
 }
 
+/// Which quantifier a [`ast::QuantifierExpr`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantifierKind {
+    Forall,
+    Exists,
+}
+
+impl ast::QuantifierExpr {
+    /// `forall` or `exists`.
+    pub fn kind(&self) -> QuantifierKind {
+        let exists = self
+            .syntax()
+            .children_with_tokens()
+            .any(|it| it.kind() == T![exists]);
+        if exists {
+            QuantifierKind::Exists
+        } else {
+            QuantifierKind::Forall
+        }
+    }
+
+    /// The range the bound variable ranges over, `lo..hi` in
+    /// `forall i in lo..hi: p`.
+    pub fn range(&self) -> Option<ast::Expr> {
+        children(self).next()
+    }
+
+    /// The quantified predicate, `p` in `forall i in lo..hi: p`.
+    pub fn body(&self) -> Option<ast::Expr> {
+        children(self).nth(1)
+    }
+}
+
 impl ast::RangeExpr {
     /// The lower bound, `a` in `a..b`.
     pub fn start(&self) -> Option<ast::Expr> {

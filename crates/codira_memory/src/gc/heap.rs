@@ -347,6 +347,9 @@ pub(crate) struct HeapInner {
     /// exist.
     retired_bytes_total: u64,
     retired_objects_total: u64,
+    /// Objects and payload bytes that exited threads released into their
+    /// own runs ([`Heap::release_last_cell`]).
+    retired_released: (u64, u64),
     /// Live payload bytes the last sweep found.
     live_after_sweep: usize,
     /// Pacing (see [`crate::gc::GcPolicy`]): grow by this percentage over
@@ -394,6 +397,19 @@ pub(crate) struct ThreadCounters {
     bytes: AtomicUsize,
     /// Objects allocated.
     objects: AtomicUsize,
+    /// Payload bytes of the cells this thread gave back to its own run
+    /// without the heap lock ([`Heap::release_last_cell`]).
+    released: AtomicUsize,
+    /// The number of those cells.
+    released_objects: AtomicUsize,
+}
+
+impl ThreadCounters {
+    /// Payload bytes allocated and not given back: what this thread adds
+    /// to the live bytes since the last sweep.
+    fn net_bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed) - self.released.load(Ordering::Relaxed)
+    }
 }
 
 /// Relocation runs only when it can give back at least this many bytes ...
@@ -431,6 +447,7 @@ impl HeapInner {
             locked_objects_total: 0,
             retired_bytes_total: 0,
             retired_objects_total: 0,
+            retired_released: (0, 0),
             live_after_sweep: 0,
             growth_percent: None,
             min_heap: 0,
@@ -475,6 +492,17 @@ impl HeapInner {
         if self.trigger != usize::MAX && self.allocated_bytes() > self.trigger {
             self.due.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Objects and payload bytes released into the threads' own runs
+    /// without the lock ([`Heap::release_last_cell`]), ever.
+    pub(crate) fn released_into_runs(&self) -> (u64, u64) {
+        self.thread_counters.iter().fold(self.retired_released, |(o, b), c| {
+            (
+                o + c.released_objects.load(Ordering::Relaxed) as u64,
+                b + c.released.load(Ordering::Relaxed) as u64,
+            )
+        })
     }
 
     /// Returns the heap's counters.
@@ -1023,6 +1051,52 @@ impl HeapInner {
         true
     }
 
+    /// Puts back the payload a [`PayloadMigration`] replaced, instead of
+    /// finishing it: the new payload is freed and the header points to the
+    /// old one again (an update rolled back, see
+    /// `MarkSweep::rollback_update`). The caller restores the header's type.
+    ///
+    /// # Safety
+    ///
+    /// `header` must be the object `migration` was begun on, with its new
+    /// payload in place, and the world stopped.
+    pub(crate) unsafe fn undo_payload_migration(
+        &mut self,
+        header: NonNull<ObjectHeader>,
+        migration: PayloadMigration,
+    ) {
+        let hdr = header.as_ptr();
+        let key = hdr as usize;
+        if let Some((buffer, layout)) = self.out_of_line.remove(&key) {
+            std::alloc::dealloc(buffer.as_ptr(), layout);
+            self.committed -= layout.size();
+        }
+        match migration.release {
+            // The old payload had its own buffer: it is still allocated and
+            // still counted, so it simply becomes the payload again.
+            Some((buffer, layout, true)) => {
+                self.out_of_line.insert(key, (buffer, layout));
+                (*hdr).flags |= FLAG_OUT_OF_LINE;
+                (*hdr).data = buffer.as_ptr();
+            }
+            // The old payload was inline and was copied out: copy it back.
+            Some((temp, layout, false)) => {
+                let inline = (*hdr).inline_payload();
+                let size = layout.size().min(self.inline_capacity(&*hdr));
+                std::ptr::copy_nonoverlapping(temp.as_ptr(), inline.as_ptr(), size);
+                std::alloc::dealloc(temp.as_ptr(), layout);
+                (*hdr).flags &= !FLAG_OUT_OF_LINE;
+                (*hdr).data = inline.as_ptr();
+            }
+            // The old payload was inline and the new one went out of line:
+            // the inline area was never written.
+            None => {
+                (*hdr).flags &= !FLAG_OUT_OF_LINE;
+                (*hdr).data = (*hdr).inline_payload().as_ptr();
+            }
+        }
+    }
+
     /// Releases the buffers a [`PayloadMigration`] kept alive for reading.
     pub(crate) fn finish_payload_migration(&mut self, migration: PayloadMigration) {
         if let Some((buffer, layout, committed)) = migration.release {
@@ -1158,11 +1232,7 @@ impl HeapInner {
 
         // Every surviving object has been counted exactly once, so the
         // thread counters can be folded into the exact total.
-        let thread_bytes: usize = self
-            .thread_counters
-            .iter()
-            .map(|c| c.bytes.load(Ordering::Relaxed))
-            .sum();
+        let thread_bytes: usize = self.thread_counters.iter().map(|c| c.net_bytes()).sum();
         self.global_bytes = live_bytes as isize - thread_bytes as isize;
         self.sweeps += 1;
         self.live_after_sweep = live_bytes;
@@ -1467,11 +1537,7 @@ impl HeapInner {
     /// Returns the exact number of payload bytes of live objects: those the
     /// last sweep kept plus everything allocated since.
     fn allocated_bytes(&self) -> usize {
-        let thread_bytes: usize = self
-            .thread_counters
-            .iter()
-            .map(|c| c.bytes.load(Ordering::Relaxed))
-            .sum();
+        let thread_bytes: usize = self.thread_counters.iter().map(|c| c.net_bytes()).sum();
         (self.global_bytes + thread_bytes as isize).max(0) as usize
     }
 
@@ -1625,6 +1691,62 @@ impl Heap {
         }
     }
 
+    /// Gives a dead object's cell back to the calling thread's own run
+    /// without taking the heap lock, if it is the cell the thread
+    /// bump-allocated last in that run: the run's cursor moves back over it
+    /// and the next allocation of its size class takes it again. Returns
+    /// the payload bytes released, or `None` (nothing changed) if the cell
+    /// is anywhere else, is a large object, or has an out-of-line payload;
+    /// the caller then frees it under the lock.
+    ///
+    /// Above the cursor a leased run holds only cells nothing uses: a sweep
+    /// leaves leased cells alone, and ending the lease rescans only the part
+    /// below the cursor. The cell is marked free, so a stale stack word that
+    /// still names it is ignored by the collector's object lookup.
+    ///
+    /// # Safety
+    ///
+    /// `header` must be an allocated object of this heap that no thread can
+    /// still legally access, and the caller must not free it again.
+    pub(crate) unsafe fn release_last_cell(self: &Arc<Self>, header: NonNull<ObjectHeader>) -> Option<usize> {
+        let hdr = header.as_ptr();
+        let class = (*hdr).class;
+        if class == LARGE_CLASS || (*hdr).flags & FLAG_OUT_OF_LINE != 0 {
+            return None;
+        }
+        let cell = hdr as usize;
+        let cell_size = class_size(class);
+        THREAD_CACHES
+            .try_with(|caches| {
+                let mut caches = caches.try_borrow_mut().ok()?;
+                let cache = caches.entries.first_mut()?;
+                if cache.heap_id != self.id {
+                    return None;
+                }
+                let run = &mut cache.runs[class as usize];
+                if run.start == 0 || cell < run.start || cell + cell_size != run.cur {
+                    return None;
+                }
+                let bytes = (*hdr).payload_size();
+                (*hdr).flags = 0;
+                (*hdr).state.store(STATE_FREE, Ordering::Release);
+                run.cur = cell;
+                // Single-writer counters: a load and a store each.
+                let counter = &*cache.counter;
+                counter.released.store(
+                    counter.released.load(Ordering::Relaxed) + bytes,
+                    Ordering::Relaxed,
+                );
+                counter.released_objects.store(
+                    counter.released_objects.load(Ordering::Relaxed) + 1,
+                    Ordering::Relaxed,
+                );
+                Some(bytes)
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Invalidates the thread caches' known-type sets. Must be called after
     /// the type registry was pruned.
     pub(crate) fn bump_type_epoch(&self) {
@@ -1763,9 +1885,11 @@ impl Drop for ThreadHeapCache {
             }
         }
         let bytes = self.counter.bytes.load(Ordering::Relaxed);
-        inner.global_bytes += bytes as isize;
+        inner.global_bytes += self.counter.net_bytes() as isize;
         inner.retired_bytes_total += bytes as u64;
         inner.retired_objects_total += self.counter.objects.load(Ordering::Relaxed) as u64;
+        inner.retired_released.0 += self.counter.released_objects.load(Ordering::Relaxed) as u64;
+        inner.retired_released.1 += self.counter.released.load(Ordering::Relaxed) as u64;
         inner
             .thread_counters
             .retain(|c| !Arc::ptr_eq(c, &self.counter));

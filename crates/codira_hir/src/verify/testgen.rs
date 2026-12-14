@@ -21,7 +21,7 @@
 
 use codira_syntax::SyntaxNodePtr;
 
-use super::{refinement, Counterexample, Obligation, ObligationKind, Verdict};
+use super::{refinement, Counterexample, HeapObject, Obligation, ObligationKind, Value, Verdict};
 use crate::{code_model::Function, in_file::InFile, HirDatabase, Module};
 
 /// A generated counterexample test.
@@ -82,15 +82,142 @@ fn location(db: &dyn HirDatabase, site: &InFile<SyntaxNodePtr>) -> String {
 }
 
 /// The counterexample test for `func`, if it has a refuted obligation and a
-/// signature a test can call: a free function whose parameters are all
-/// integers or booleans.
+/// signature a test can call: a free function whose parameters are
+/// integers, booleans, class instances and arrays the counterexample
+/// describes (see [`build_heap`]).
 pub fn counterexample_test(db: &dyn HirDatabase, func: Function) -> Option<GeneratedTest> {
-    if func.data(db).has_self_param() || !func.data(db).generic_params().is_empty() {
-        return None;
+    counterexample_test_or_reason(db, func).ok().flatten()
+}
+
+/// Why no counterexample test can be written for `func` although it has a
+/// refuted obligation, if that is the case.
+pub fn no_test_reason(db: &dyn HirDatabase, func: Function) -> Option<String> {
+    counterexample_test_or_reason(db, func).err()
+}
+
+/// The statements that build every object the inputs refer to, in an order
+/// where each is built after the objects it refers to, and the name each
+/// object is bound to (`obj<id>`). `Err` says why the heap cannot be built
+/// from Codira source: a cycle, a field of a type the verifier does not
+/// give a value for, or an array whose elements are not listed.
+pub fn build_heap(heap: &[HeapObject], inputs: &[(String, Value)]) -> Result<String, String> {
+    fn name(id: u64) -> String {
+        format!("obj{id}")
     }
+    fn value_source(value: &Value) -> String {
+        match value {
+            Value::Ref(id) => name(*id),
+            other => other.to_source(),
+        }
+    }
+    fn visit(
+        id: u64,
+        heap: &[HeapObject],
+        state: &mut Vec<(u64, bool)>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        if let Some((_, done)) = state.iter().find(|(i, _)| *i == id) {
+            return if *done {
+                Ok(())
+            } else {
+                Err(
+                    "the objects of the counterexample refer to each other in a cycle, which \
+                     a test cannot build with literals"
+                        .to_string(),
+                )
+            };
+        }
+        state.push((id, false));
+        let Some(object) = heap.iter().find(|o| o.id() == id) else {
+            return Err(format!("the counterexample does not describe object #{id}"));
+        };
+        let refs: Vec<u64> = match object {
+            HeapObject::Object { fields, .. } => fields
+                .iter()
+                .filter_map(|(_, v)| match v {
+                    Some(Value::Ref(r)) => Some(*r),
+                    _ => None,
+                })
+                .collect(),
+            HeapObject::Array { elems, .. } => elems
+                .iter()
+                .flatten()
+                .filter_map(|v| match v {
+                    Value::Ref(r) => Some(*r),
+                    _ => None,
+                })
+                .collect(),
+        };
+        for r in refs {
+            visit(r, heap, state, out)?;
+        }
+        match object {
+            HeapObject::Object { class, fields, .. } => {
+                let mut parts = Vec::new();
+                for (field, value) in fields {
+                    let Some(value) = value else {
+                        return Err(format!(
+                            "field `{field}` of `{class}` has a type the verifier gives no value for"
+                        ));
+                    };
+                    parts.push(format!("{field}: {}", value_source(value)));
+                }
+                out.push_str(&format!(
+                    "    let {} = {class} {{ {} }};\n",
+                    name(id),
+                    parts.join(", ")
+                ));
+            }
+            HeapObject::Array {
+                elem, len, elems, ..
+            } => {
+                let Some(elems) = elems else {
+                    return Err(format!(
+                        "the {len} elements of a `[{elem}]` are not modelled or too many to list"
+                    ));
+                };
+                let items: Vec<String> = elems.iter().map(value_source).collect();
+                out.push_str(&format!(
+                    "    let {}: [{elem}] = [{}];\n",
+                    name(id),
+                    items.join(", ")
+                ));
+            }
+        }
+        if let Some(entry) = state.iter_mut().find(|(i, _)| *i == id) {
+            entry.1 = true;
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    let mut state = Vec::new();
+    for (_, value) in inputs {
+        if let Value::Ref(id) = value {
+            visit(*id, heap, &mut state, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The test, `Ok(None)` when there is nothing refuted, `Err` why a refuted
+/// function gets none.
+fn counterexample_test_or_reason(
+    db: &dyn HirDatabase,
+    func: Function,
+) -> Result<Option<GeneratedTest>, String> {
     let report = db.verify_function(func);
-    if report.params.iter().any(|p| p.ty.is_none()) {
-        return None;
+    if !report
+        .obligations
+        .iter()
+        .any(|o| matches!(o.verdict, Verdict::Refuted(_)))
+    {
+        return Ok(None);
+    }
+    if func.data(db).has_self_param() {
+        return Err("a method is not called from a generated test yet".to_string());
+    }
+    if !func.data(db).generic_params().is_empty() {
+        return Err("a generic function is not called from a generated test".to_string());
     }
     let refuted: Vec<(&Obligation, &Counterexample)> = report
         .obligations
@@ -110,10 +237,16 @@ pub fn counterexample_test(db: &dyn HirDatabase, func: Function) -> Option<Gener
             )
         })
         .or_else(|| refuted.first())
-        .copied()?;
+        .copied()
+        .ok_or_else(String::new)?;
     if cex.inputs.len() != report.params.len() {
-        return None;
+        return Err(
+            "a parameter has a type the counterexample gives no value for (a value struct, \
+             a float, a string, ...)"
+                .to_string(),
+        );
     }
+    let objects = build_heap(&cex.heap, &cex.inputs)?;
 
     let name = func.name(db).to_string();
     let module_path = module_path(db, func.module(db));
@@ -134,16 +267,26 @@ pub fn counterexample_test(db: &dyn HirDatabase, func: Function) -> Option<Gener
         out.push_str(&format!("// At the failing point: {}\n", values.join(", ")));
     }
 
-    let bindings: String = cex
-        .inputs
-        .iter()
-        .map(|(param, value)| format!("    let {param} = {};\n", value.to_source()))
-        .collect();
+    let bindings: String = objects
+        + &cex
+            .inputs
+            .iter()
+            .map(|(param, value)| match value {
+                Value::Ref(id) => format!("    let {param} = obj{id};\n"),
+                other => format!("    let {param} = {};\n", other.to_source()),
+            })
+            .collect::<String>();
     let args: Vec<&str> = cex.inputs.iter().map(|(p, _)| p.as_str()).collect();
     let call = format!("{name}({})", args.join(", "));
 
+    // A clause about the entry state or with a quantifier cannot be run.
+    let runnable = |clause: &str| {
+        !clause.contains("old(") && !clause.contains("forall ") && !clause.contains("exists ")
+    };
     let checked_clause = match obligation.kind {
-        ObligationKind::Postcondition if !args.contains(&"result") => {
+        ObligationKind::Postcondition
+            if !args.contains(&"result") && runnable(&obligation.clause) =>
+        {
             Some(("result".to_string(), obligation.clause.clone()))
         }
         ObligationKind::RefinedReturn => refinement::return_refinement(db, func)
@@ -156,7 +299,22 @@ pub fn counterexample_test(db: &dyn HirDatabase, func: Function) -> Option<Gener
     // the function is imported from the parent module instead, which also
     // reaches a private function (a child module sees its parent's items).
     out.push('\n');
-    out.push_str(&format!("import super.{name};\n\n"));
+    out.push_str(&format!("import super.{name};\n"));
+    // The classes the test builds, imported the way the function is.
+    let mut classes: Vec<&str> = cex
+        .heap
+        .iter()
+        .filter_map(|o| match o {
+            HeapObject::Object { class, .. } => Some(class.as_str()),
+            HeapObject::Array { .. } => None,
+        })
+        .collect();
+    classes.sort_unstable();
+    classes.dedup();
+    for class in classes {
+        out.push_str(&format!("import super.{class};\n"));
+    }
+    out.push('\n');
     if let Some((binder, clause)) = checked_clause {
         out.push_str("@test\n");
         out.push_str(&format!("public func {name}_counterexample() -> bool {{\n"));
@@ -172,9 +330,9 @@ pub fn counterexample_test(db: &dyn HirDatabase, func: Function) -> Option<Gener
     }
     out.push_str("}\n");
 
-    Some(GeneratedTest {
+    Ok(Some(GeneratedTest {
         file_name: file_name(&module_path, &name),
         module_path,
         contents: out,
-    })
+    }))
 }

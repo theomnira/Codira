@@ -65,6 +65,12 @@ pub(super) fn ghost_diagnostics(
                 {
                     continue
                 }
+                // `a.len()` reads the heap and has no effect.
+                Expr::MethodCall { .. }
+                    if frame.infer.builtin_call(id) == Some(crate::BuiltinFn::ArrayLen) =>
+                {
+                    continue
+                }
                 Expr::Call { .. } | Expr::MethodCall { .. } => "a call",
                 Expr::Return { .. } => "a `return`",
                 Expr::Break { .. } => "a `break`",

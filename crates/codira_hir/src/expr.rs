@@ -7,7 +7,7 @@
 use std::{borrow::Cow, ops::Index, str::FromStr, sync::Arc};
 
 use codira_hir_input::FileId;
-pub use codira_syntax::ast::PrefixOp as UnaryOp;
+pub use codira_syntax::ast::{PrefixOp as UnaryOp, QuantifierKind};
 use codira_syntax::{
     ast,
     ast::{ArgListOwner, BinOp, LoopBodyOwner, NameOwner, TypeAscriptionOwner},
@@ -125,6 +125,12 @@ pub struct BodyContracts {
     pub holes: Vec<ExprId>,
     /// `choose x where pred` expressions, keyed by their `Expr::Missing`.
     pub chooses: FxHashMap<ExprId, Choose>,
+    /// `modifies <expr>` clauses, in source order: the heap locations the
+    /// function may write (see `verify::heap`).
+    pub modifies: Vec<ExprId>,
+    /// The function's own `decreases <expr>` measure, which every
+    /// recursive call must decrease.
+    pub decreases: Option<ExprId>,
 }
 
 /// One `choose binder where predicate` expression.
@@ -151,6 +157,8 @@ impl BodyContracts {
             && self.ghost_lets.is_empty()
             && self.holes.is_empty()
             && self.chooses.is_empty()
+            && self.modifies.is_empty()
+            && self.decreases.is_none()
     }
 }
 
@@ -596,6 +604,22 @@ pub enum Expr {
     /// function of its own: `return` leaves the closure, and the locals of
     /// the enclosing function it mentions are *captured by value* when the
     /// closure is created (see `ty::infer::closures`).
+    /// `old(e)` in an `ensures` clause or a loop invariant: `e` evaluated in
+    /// the state the function was entered in. Only in contract clauses.
+    Old {
+        expr: ExprId,
+    },
+    /// `forall binder in start..end: body` (or `exists`, or `..=`): a
+    /// bounded quantifier over an integer range. Only in contract clauses;
+    /// the verifier chooses its instantiation triggers.
+    Quantifier {
+        kind: QuantifierKind,
+        binder: PatId,
+        start: ExprId,
+        end: ExprId,
+        inclusive: bool,
+        body: ExprId,
+    },
     Closure {
         /// One pattern per parameter, with its written type, if any. A
         /// missing type is taken from the function type the closure is
@@ -853,8 +877,33 @@ impl Expr {
             // calls or uses sees inside closures; analyses for which the
             // body is a separate function stop here themselves.
             Expr::Closure { body, .. } => f(*body),
+            Expr::Old { expr } => f(*expr),
+            Expr::Quantifier {
+                start, end, body, ..
+            } => {
+                f(*start);
+                f(*end);
+                f(*body);
+            }
         }
     }
+}
+
+/// Whether `call` is `old(e)`: a call of the bare name `old` with one
+/// argument. Inside a contract clause that is the pre-state operator.
+fn is_old_call(call: &ast::CallExpr) -> bool {
+    let Some(ast::ExprKind::PathExpr(path_expr)) = call.expr().map(|e| e.kind()) else {
+        return false;
+    };
+    let Some(path) = path_expr.path() else {
+        return false;
+    };
+    path.qualifier().is_none()
+        && path
+            .segment()
+            .and_then(|s| s.name_ref())
+            .is_some_and(|n| n.text() == "old")
+        && call.arg_list().is_some_and(|args| args.args().count() == 1)
 }
 
 /// Similar to `ast::PatKind`
@@ -907,6 +956,9 @@ pub(crate) struct ExprCollector<'a> {
     diagnostics: Vec<ExprDiagnostic>,
     contracts: BodyContracts,
     immutable_pats: FxHashSet<PatId>,
+    /// How many contract clauses or ghost initializers enclose the
+    /// expression being lowered: inside one, `old(e)` is [`Expr::Old`].
+    ghost_depth: u32,
 }
 
 impl<'a> ExprCollector<'a> {
@@ -926,6 +978,7 @@ impl<'a> ExprCollector<'a> {
             diagnostics: Vec::new(),
             contracts: BodyContracts::default(),
             immutable_pats: FxHashSet::default(),
+            ghost_depth: 0,
         }
     }
 
@@ -935,7 +988,9 @@ impl<'a> ExprCollector<'a> {
     /// slots between the two lengths.
     fn collect_ghost_expr(&mut self, expr: Option<ast::Expr>) -> ExprId {
         let start = self.exprs.len();
+        self.ghost_depth += 1;
         let id = self.collect_expr_opt(expr);
+        self.ghost_depth -= 1;
         let end = self.exprs.len();
         for raw in start..end {
             let raw = u32::try_from(raw).expect("expression arena overflow");
@@ -1024,6 +1079,16 @@ impl<'a> ExprCollector<'a> {
         for clause in ensures {
             let id = self.collect_ghost_expr(clause.expr());
             self.contracts.ensures.push(id);
+        }
+        for clause in node.modifies_clauses() {
+            for expr in clause.exprs() {
+                let id = self.collect_ghost_expr(Some(expr));
+                self.contracts.modifies.push(id);
+            }
+        }
+        if let Some(clause) = node.decreases_clause() {
+            let id = self.collect_ghost_expr(clause.expr());
+            self.contracts.decreases = Some(id);
         }
 
         let ret_type = if let Some(type_ref) = node.ret_type().and_then(|rt| rt.type_ref()) {
@@ -1479,6 +1544,45 @@ impl<'a> ExprCollector<'a> {
             ast::ExprKind::ChannelSendExpr(e) => self.collect_channel_send(&e, syntax_ptr),
             ast::ExprKind::SelectExpr(e) => self.collect_select(&e, syntax_ptr),
             ast::ExprKind::OfferExpr(e) => self.collect_offer(&e, syntax_ptr),
+            ast::ExprKind::CallExpr(e) if self.ghost_depth > 0 && is_old_call(&e) => {
+                let arg = e.arg_list().and_then(|args| args.args().next());
+                let expr = self.collect_expr_opt(arg);
+                self.alloc_expr(Expr::Old { expr }, syntax_ptr)
+            }
+            ast::ExprKind::QuantifierExpr(e) => {
+                let name = e.name().map_or_else(Name::missing, |n| n.as_name());
+                let binder = self.pats.alloc(Pat::Bind { name });
+                let range = e.range().and_then(|r| match r.kind() {
+                    ast::ExprKind::RangeExpr(range) => Some(range),
+                    _ => None,
+                });
+                let (start, end, inclusive) = match range {
+                    Some(range) => (
+                        self.collect_expr_opt(range.start()),
+                        self.collect_expr_opt(range.end()),
+                        range.is_inclusive(),
+                    ),
+                    None => {
+                        let other = e.range();
+                        // Not a range: lowered for its diagnostics, and the
+                        // verifier reports the quantifier as unsupported.
+                        let start = self.collect_expr_opt(other);
+                        (start, self.exprs.alloc(Expr::Missing), false)
+                    }
+                };
+                let body = self.collect_expr_opt(e.body());
+                self.alloc_expr(
+                    Expr::Quantifier {
+                        kind: e.kind(),
+                        binder,
+                        start,
+                        end,
+                        inclusive,
+                        body,
+                    },
+                    syntax_ptr,
+                )
+            }
             ast::ExprKind::CallExpr(e) => {
                 let callee = self.collect_expr_opt(e.expr());
                 let args = if let Some(arg_list) = e.arg_list() {

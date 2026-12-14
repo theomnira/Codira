@@ -3154,12 +3154,38 @@ What the numbers say, losses first:
   114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
   88 to 140 ms on both).
 
+**Generic code: `Send` and `Share`.** `std.task.send` declares two marker
+traits that name the judgement above, so generic code can cross:
+
+```codira
+import std.task.send.{Send, Share}
+
+func total[T: Send](xs: [T]) -> i64 { xs.len() as i64 }         // may be spawned
+func relay[T: Send](inbox: Channel[T], outbox: Channel[T]) { .. }  // channel of T
+func keep[T: Share](x: T) -> T { x }       // crosses without a copy
+
+let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
+```
+
+- A type implements `Send` when its values can cross (the table above) and
+  `Share` when they cross without a copy -- scalars, `str`, `String`,
+  frozen classes and values of those; not arrays. The compiler decides it
+  from the type; `extend T: Send` is an error. `Share` has `Send` as a
+  supertrait.
+- A generic function can be spawned (one trampoline per instance) when
+  every parameter crosses, with a type parameter counting as crossing when
+  it is bounded by `Send` or `Share`; inside a generic function a channel
+  of `T` needs `T: Send`. An unbounded `T` is an error that says to add the
+  bound. Each call checks the bound at the instance, as for any trait
+  (``the type `Counter` does not implement the trait `Send`, which `total`
+  requires of its parameter `T` ``).
+- The copy at a crossing is generated per instance, from the concrete
+  type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
+
 Not done: moving a mutable object (needs uniqueness types); eliding the
-copy of an array the sender provably never uses again; `Sync`-style traits
-(when generic traits arrive, "frozen" and "crosses" can become traits a
-generic `T` is bounded by, and generic task functions can follow); maps
-and other `std` collections are classes with `var` fields, so they do not
-cross -- send an array of entries.
+copy of an array the sender provably never uses again; maps and other
+`std` collections are classes with `var` fields, so they do not cross --
+send an array of entries.
 
 #### `group`: tasks that return values
 
@@ -3516,9 +3542,12 @@ func sum_to(n: i64) -> i64
   is the loosest. They are operators of the language, not of contracts
   alone: `a ==> b` in code is `!a || b`.
 - Contract clauses support integer/bool parameters, locals, literals,
-  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else` and `as`. Anything that
-  mentions a struct field, array, string, float or a call is reported as
-  uncheckable (an error).
+  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else`, `as`, fields of class
+  instances and value structs (`c.n`, `p.x`, `b.pos.x`), array elements and
+  lengths (`a[i]`, `a.len()`), `old(e)` and bounded quantifiers (below).
+  Anything that mentions a string, a float, an enum, an optional, a field of
+  a generic class or a call (other than `readable`/`writable`, below) is
+  reported as uncheckable (an error).
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3554,6 +3583,116 @@ func sum_to(n: i64) -> i64
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
+
+#### The heap: fields, arrays, `old`, `modifies`
+
+```codira
+class Counter { n: i64 }
+
+func bump(c: Counter)
+    requires c.n < 1000
+    modifies c                              // the only object it writes
+    ensures c.n == old(c.n) + 1             // `old(e)`: `e` on entry
+{
+    c.n = c.n + 1
+}
+
+func zero(a: [i64])
+    modifies a                              // its elements and length
+    ensures forall k in 0..a.len(): a[k] == 0
+{
+    var i: usize = 0
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall k in 0..i: a[k] == 0
+        decreases a.len() - i
+    {
+        a[i] = 0
+        i += 1
+    }
+}
+```
+
+- **The model.** Class instances and arrays are references; each field of a
+  class, the elements of every `[T]` and the lengths of every `[T]` are one
+  SMT array indexed by object identity (the Burstall–Bornat
+  component-as-array model). A store `x.f = v` updates field `f` at `x`, and
+  a read `y.f` sees it exactly when `y` is `x`: two references of one class,
+  or two arrays of one element type, may be the same object, and a
+  counterexample shows it (`a = object#0, b = object#0`). Different fields,
+  different classes and different element types never alias. A new object
+  (`Counter { n: 0 }`, `[1, 2]`, `array_filled`, `copy`) is never any object
+  that existed before it. Value structs are copied values, field by field;
+  a value-struct field of a class is flattened into its scalar leaves.
+- **Bounds.** Every `a[i]` in a function with a contract is an obligation
+  `0 <= i < a.len()`. Proven, the check is known redundant; not proven, the
+  run-time check stays and it is not an error (a panic breaks no contract).
+  `a.unchecked_get(i)` has no check, so its bound must be proven.
+- **`old(e)`** in an `ensures` clause or a loop invariant is `e` evaluated
+  in the state the function was entered in (parameters and heap). It is an
+  error in a `requires` clause.
+- **`modifies a, c, o.f`** lists what a function may write: an array (its
+  elements and length), a class instance (every field) or one field of one.
+  Every write in the body -- assignments, `push`/`pop`/`clear`/`insert`/...,
+  and the writes of the functions it calls -- must be to a named object or
+  to one the function allocated itself (obligation *write within
+  `modifies`*). A call to a function without `modifies` is accepted there
+  only if that function writes no heap at all.
+- **Calls.** A call to a function with `modifies` keeps every fact about
+  objects it does not name. A call to one without `modifies` makes unknown
+  every field, element array and length of the *types* it may write,
+  transitively through the functions it calls (its inferred write set); a
+  call the verifier cannot follow -- through a function value, to an
+  `extern` function, or a builtin that takes a function -- makes the whole
+  heap unknown. Every call may allocate.
+- **Loops** make unknown, at their head, what their body may write: per
+  object when it is written through a local the loop does not reassign
+  (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an
+  `invariant` what must survive.
+- **Quantifiers.** `forall i in lo..hi: p` and `exists i in lo..hi: p`
+  (also `..=`) range over integers and are allowed only in contract
+  clauses. The verifier chooses their instantiation triggers itself (Z3 is
+  never left to guess): the array reads in `p` whose index is exactly the
+  bound variable, such as `a[i]`. A quantifier with no such read is an
+  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
+  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
+  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
+  to trigger. An `exists` you *assume* gives some index, never a chosen
+  one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
+  `exists i in 0..a.len(): a[i] == 9`).
+- **Recursion.** `decreases m` on a function claims it terminates: at every
+  call that can lead back to it -- itself, or another function of the same
+  cycle of the call graph -- the callee's own `decreases` measure, on the
+  call's arguments, must be smaller than `m` on entry and not negative. A
+  function of the cycle without a measure is an error at that call. A
+  recursive function without `decreases` is not checked for termination
+  (its contract is still proven, assuming it returns).
+- **Counterexamples** about the heap list the objects involved
+  (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
+  -1]`), and `codira check` writes them into the generated test as literals
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
+  test cannot be built -- a cycle of objects, a field or parameter of a
+  type the verifier does not model, an array of more than 64 elements, a
+  method -- the diagnostic says why instead.
+- **Still unknown** (never assumed, so never proven *from*): strings,
+  floats, enums and optionals, and what is inside them; fields of generic
+  classes and elements of generic arrays; elements of arrays of value
+  structs; anything a function that spawns tasks or performs effects reads
+  from the heap (other code may write it between any two steps); the
+  result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
+  `copy` and `array_filled`. Class references compared with `==` are an
+  unknown `bool`. Fabric objects are ordinary heap objects to the verifier.
+- **Regions.** `@region(verified)` (see "`@region` functions") also proves
+  that the region is whole when the function returns: the region is a
+  linear ghost permission, empty on entry, split off at every allocation the
+  escape analysis placed in the frame or the region, and at every return the
+  result holds none of those objects and no object that existed on entry
+  refers to one (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Not checked: objects only reachable through the
+  result, and objects callees allocate. It costs about 5 ms of proof per
+  function (measured on `benches/aurora/regions`' two functions and a small
+  one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
 ### Synthesis: `??` and `choose`
 
@@ -4627,6 +4766,9 @@ public func summarize(n: i64) -> i64 {
 }                                            // the region is freed here, all at once
 ```
 
+`@region(verified)` is the same, with a proof that no object of the
+region escapes (see "Contracts and verification", *Regions*).
+
 `@region` on a function gives it an arena: the objects its own body
 allocates that do not escape but cannot be in its frame -- kept past their
 loop iteration, array literals of more than 16 elements, arrays built by
@@ -5155,15 +5297,43 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
-  - The C API does not expose the policy yet.
+  - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
+    after `codira_runtime_create`; the runtime keeps the bytes of every
+    library it loads), `codira_runtime_update_decisions`,
+    `codira_runtime_last_update_refusal` (free with `codira_string_destroy`).
+    C++: `RuntimeOptions::require_update_certificate`,
+    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`. From Bun:
+    `Runtime.requireUpdateCertificate`, `updateDecisions`, `lastUpdateRefusal`
+    in `bindings/bun/spike/capi.ts` (test: `bindings/bun/test/update_gate.test.ts`).
+    The C library checks certificates only when built with
+    `cargo build -p codira_runtime_capi --features update-certificates` (links
+    Z3); otherwise it refuses every update while a certificate is required.
 - **Trusted base:**
   - Z3, the verification-condition generator, the relational verifier, the
     fingerprints, the fact extractor and the recorded layouts.
   - The SHA-256 binding of queries and machine code to the libraries.
   - The certificate does not show the intent is the right intent, nor that
     machine code matches source. It is not signed.
+- **Rollback:** `RuntimeBuilder::update_rollback(true)` keeps every swap
+  reversible until the host commits it. That covers any hot reload, gated or
+  not, and the host chooses the watch window.
+  - Until then the runtime keeps the replaced libraries (their code stays
+    mapped), the old dispatch and type tables, and the old payload and type of
+    every object the migration changed. Those objects, and everything their old
+    payloads refer to, stay rooted.
+  - `Runtime::rollback_update()` collects, then, with the world stopped and no
+    Codira frame live, puts back the old code and every migrated object as it
+    was at the swap.
+  - Objects of unchanged types keep what the new code did to them; ones
+    created since are given the old version's type.
+  - The rollback is refused, with nothing changed, while an object of a
+    changed type's *new* layout is reachable outside the log, since the old
+    code could not read it. That includes one reachable only through a
+    migrated object's new payload (conservative).
+  - `Runtime::commit_update()`, or the next swap, releases everything.
+  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
 - **Not built:** heap-aware relational proofs, effect-trace comparison,
-  snapshot/rollback/watch window, quiescence by affected frame,
+  automatic rollback on a fault, quiescence by affected frame,
   user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
