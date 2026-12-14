@@ -1229,6 +1229,17 @@ impl Cascade {
         let mut collector = self.collector.lock();
         let collector = &mut *collector;
 
+        // Only mutators log, queue, snapshot or count. If none ever
+        // registered -- the engine serves compiled code alone, whose objects
+        // are unique and never counted (`compiled.rs`) -- every queue is
+        // empty and every tracked count is zero and stays exact, so there is
+        // nothing to recount: skip the walk over the whole heap, which
+        // would otherwise cost every tracing collection a pass.
+        if self.next_thread.load(Ordering::Acquire) == 1 {
+            collector.stats.resyncs += 1;
+            return;
+        }
+
         // Every object some dropped piece of work mentions is examined
         // again at the next boundary (if it survived): a dropped decrement
         // or snapshot decrement may have been what would have made it a
