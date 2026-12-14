@@ -278,6 +278,7 @@ extern "C" {
         pred: Z3_func_decl,
     ) -> Z3_ast;
     pub fn Z3_fixedpoint_get_reason_unknown(c: Z3_context, d: Z3_fixedpoint) -> Z3_string;
+    pub fn Z3_fixedpoint_from_string(c: Z3_context, d: Z3_fixedpoint, s: Z3_string) -> Z3_ast_vector;
     pub fn Z3_fixedpoint_set_params(c: Z3_context, d: Z3_fixedpoint, p: Z3_params);
     pub fn Z3_params_set_symbol(c: Z3_context, p: Z3_params, k: Z3_symbol, v: Z3_symbol);
     pub fn Z3_params_set_bool(c: Z3_context, p: Z3_params, k: Z3_symbol, v: bool);

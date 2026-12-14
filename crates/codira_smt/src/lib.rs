@@ -26,7 +26,7 @@
 mod ffi;
 mod horn;
 
-pub use horn::{Horn, HornVerdict, View};
+pub use horn::{Definition, Horn, HornVerdict, View};
 
 use std::ffi::{c_int, CStr, CString};
 
