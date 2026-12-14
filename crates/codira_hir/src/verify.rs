@@ -4,8 +4,10 @@
 //!
 //! Functionality:
 //! - Static verification of function contracts with Z3: `requires`, `ensures`
-//!   (with `result`), loop `invariant`/`decreases`, `ghost let`, and call-site
-//!   refinement subtyping.
+//!   (with `result` and `old(e)`), `modifies`, function and loop `decreases`,
+//!   loop `invariant`, bounded quantifiers, `ghost let`, and call-site
+//!   refinement subtyping, over integers, booleans and a heap of class
+//!   instances and arrays.
 //!
 //! # What is checked
 //!
@@ -44,26 +46,51 @@
 //! at `x = i64::MAX`, exactly as the compiled code behaves. Inside `ensures`
 //! a parameter name means the parameter's value on entry.
 //!
+//! # The heap
+//!
+//! Class instances and arrays are references into a heap modelled with one
+//! SMT array per class field, per array element type and per array length
+//! type, plus the set of allocated objects (see `heap` for the model and
+//! why it is the Burstall–Bornat component-as-array one). Stores update it,
+//! reads read it, aliasing is the array theory's case split, and a new
+//! object is not allocated before. In a function with a contract every
+//! index is an obligation (`IndexInBounds`; a checked index that fails is
+//! not an error, since it panics), `modifies` clauses are checked at every
+//! write (`Modifies`), clauses can read fields, elements and lengths, and
+//! `old(e)` is `e` in the entry state. A call keeps what its `modifies`
+//! clauses do not name, or makes unknown the components its inferred write
+//! set covers; unknown code makes the whole heap unknown. Bounded
+//! quantifiers get compiler-chosen triggers. A function's `decreases`
+//! measure must drop at every call into its call-graph cycle
+//! (`Termination`).
+//!
 //! # What is not modelled (and so cannot be proven, only not refuted)
 //!
-//! Struct fields, arrays, strings, floats, function values and anything
-//! read through them are fresh unconstrained values at every read. That is
-//! sound -- nothing is assumed about them -- but a clause that *mentions*
-//! one cannot be encoded and is reported as unsupported, never silently
-//! accepted. Calls inside contract clauses are not supported yet (the
-//! clause would need the callee to be pure). A loop without an `invariant`
-//! is havocked: whatever it assigns is unknown afterwards. Shifts by more
-//! than the operand width are LLVM poison; they are modelled as Z3's total
-//! shift, not flagged.
+//! Strings, floats, enums, optionals, function values, fields of generic
+//! classes, elements of generic arrays or of arrays of value structs, and
+//! anything read through them are fresh unconstrained values at every read.
+//! That is sound -- nothing is assumed about them -- but a clause that
+//! *mentions* one cannot be encoded and is reported as unsupported, never
+//! silently accepted. Calls inside contract clauses are not supported yet
+//! (the clause would need the callee to be pure); `a.len()` is the one
+//! builtin a clause may call. A loop without an `invariant` is havocked:
+//! whatever it assigns is unknown afterwards. Shifts by more than the
+//! operand width are LLVM poison; they are modelled as Z3's total shift,
+//! not flagged.
 //!
 //! Every Z3 query runs under the deterministic `rlimit` budget
 //! (`codira_smt::DEFAULT_RLIMIT`); a query that exhausts it is reported as
 //! "unknown (resource limit)", which is an error, never a pass.
 
 pub mod api;
+#[cfg(test)]
+mod corpus_timing;
 pub(crate) mod exec;
 pub(crate) mod flow;
 mod ghost;
+mod heap;
+#[cfg(test)]
+mod heap_tests;
 pub mod infer;
 pub mod query;
 pub(crate) mod refinement;
@@ -185,6 +212,14 @@ pub enum ObligationKind {
     UnverifiedClosure,
     /// The predicate of a `choose x where pred` (synthesis only).
     ChoosePredicate,
+    /// An array index in a verified function: in bounds of the array.
+    IndexInBounds,
+    /// A heap write in a function with `modifies` clauses: to a location
+    /// they name, or to an object the function allocated itself.
+    Modifies,
+    /// A recursive call: the function's `decreases` measure is smaller at
+    /// the call than on entry, and not negative.
+    Termination { callee: String },
 }
 
 /// What Z3 said.
@@ -227,6 +262,37 @@ pub struct Counterexample {
     /// Values at the failing point that explain the failure: the callee's
     /// arguments at a call, `result` at a return.
     pub at_site: Vec<(String, Value)>,
+    /// The objects the inputs refer to, as they are on entry: every object
+    /// reachable from a reference input (up to a bound), by identity.
+    pub heap: Vec<HeapObject>,
+}
+
+/// One object of a counterexample's heap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeapObject {
+    /// A class instance: its class and each field's value, `None` for a
+    /// field whose type the verifier does not model.
+    Object {
+        id: u64,
+        class: String,
+        fields: Vec<(String, Option<Value>)>,
+    },
+    /// An array: its element type, length, and elements (`None` when they
+    /// are not modelled or too many to list).
+    Array {
+        id: u64,
+        elem: String,
+        len: u64,
+        elems: Option<Vec<Value>>,
+    },
+}
+
+impl HeapObject {
+    pub fn id(&self) -> u64 {
+        match self {
+            HeapObject::Object { id, .. } | HeapObject::Array { id, .. } => *id,
+        }
+    }
 }
 
 /// A concrete value from a Z3 model.
@@ -238,6 +304,8 @@ pub enum Value {
         width: u32,
     },
     Bool(bool),
+    /// An object: its identity in the counterexample's heap.
+    Ref(u64),
 }
 
 impl Value {
@@ -258,7 +326,7 @@ impl Value {
                     None
                 }
             }
-            Value::Bool(_) => None,
+            Value::Bool(_) | Value::Ref(_) => None,
         }
     }
 
@@ -291,6 +359,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Value::Bool(b) => write!(f, "{b}"),
+            Value::Ref(id) => write!(f, "object#{id}"),
             Value::Int { bits, signed, .. } => match self.as_i128() {
                 Some(v) if signed || v >= 0 => write!(f, "{v}"),
                 _ => write!(f, "{bits}"),
@@ -369,6 +438,17 @@ impl Obligation {
             ObligationKind::ChoosePredicate => {
                 format!("the chosen value might not satisfy `{}`", self.clause)
             }
+            ObligationKind::IndexInBounds => {
+                format!("index `{}` might be out of bounds", self.clause)
+            }
+            ObligationKind::Modifies => format!(
+                "this writes `{}` of an object the `modifies` clauses do not name",
+                self.clause
+            ),
+            ObligationKind::Termination { callee } => format!(
+                "the call to `{callee}` might not decrease the termination measure `{}`",
+                self.clause
+            ),
         };
         match &self.verdict {
             Verdict::Proven | Verdict::Refuted(_) => what,
@@ -474,16 +554,35 @@ pub(crate) fn contract_diagnostics(
     // excuse one Z3 refuted: that input is a real way to reach the call, and
     // a call whose arguments the optimizer can fold would also be folded
     // past the check.
-    let excused = |o: &&Obligation| o.runtime_checked && matches!(o.verdict, Verdict::Unknown(_));
+    //
+    // A checked index (`a[i]`) is different: out of bounds it panics, which
+    // no contract promises against, so a bound the verifier cannot prove --
+    // or refutes -- keeps its run-time check and is not an error. Proving it
+    // is what lets the check go; `unchecked_get` has no check and must be
+    // proven.
+    let excused = |o: &&Obligation| {
+        o.runtime_checked
+            && (matches!(o.verdict, Verdict::Unknown(_)) || o.kind == ObligationKind::IndexInBounds)
+    };
     // A function without a contract has its raw memory accesses verified so
     // that the effect analysis knows whether it can panic; an access it does
     // not prove is not an error there (nothing asked for the proof).
     let participates = is_participating(db, func);
     let silent = |o: &&Obligation| !participates && o.kind == ObligationKind::MemoryAccess;
+    let mut test_reason_noted = false;
     for obligation in report.failures().filter(|o| !excused(o) && !silent(o)) {
         let mut notes = Vec::new();
         if let Verdict::Refuted(cex) = &obligation.verdict {
             notes.push(format!("counterexample: {}", cex.call(&name)));
+            for object in &cex.heap {
+                notes.push(format!("  where {}", describe_object(object)));
+            }
+            if !test_reason_noted {
+                test_reason_noted = true;
+                if let Some(reason) = testgen::no_test_reason(db, func) {
+                    notes.push(format!("no counterexample test is generated: {reason}"));
+                }
+            }
             if !cex.at_site.is_empty() {
                 let values: Vec<String> = cex
                     .at_site
@@ -499,5 +598,34 @@ pub(crate) fn contract_diagnostics(
             message: obligation.message(),
             notes,
         });
+    }
+}
+
+/// `object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [1, 2]`.
+fn describe_object(object: &HeapObject) -> String {
+    let value = |v: &Option<Value>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
+    match object {
+        HeapObject::Object { id, class, fields } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(n, v)| format!("{n}: {}", value(v)))
+                .collect();
+            format!("object#{id} = {class} {{ {} }}", fields.join(", "))
+        }
+        HeapObject::Array {
+            id,
+            elem,
+            len,
+            elems,
+        } => match elems {
+            Some(elems) => {
+                let items: Vec<String> = elems.iter().map(ToString::to_string).collect();
+                format!(
+                    "object#{id} = [{elem}] of length {len}: [{}]",
+                    items.join(", ")
+                )
+            }
+            None => format!("object#{id} = [{elem}] of length {len}"),
+        },
     }
 }
