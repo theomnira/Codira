@@ -106,6 +106,7 @@ mod pretty;
 pub mod semantics;
 pub mod send;
 pub mod string_escape;
+pub mod uniqueness;
 mod source_analyzer;
 #[cfg(test)]
 mod tests;
