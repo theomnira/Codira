@@ -7,6 +7,7 @@
 mod alloc;
 mod faults;
 mod heap;
+mod parallel_mark;
 mod snapshot;
 mod structs;
 #[macro_use]
