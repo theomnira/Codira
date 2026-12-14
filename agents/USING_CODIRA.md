@@ -3154,12 +3154,38 @@ What the numbers say, losses first:
   114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
   88 to 140 ms on both).
 
+**Generic code: `Send` and `Share`.** `std.task.send` declares two marker
+traits that name the judgement above, so generic code can cross:
+
+```codira
+import std.task.send.{Send, Share}
+
+func total[T: Send](xs: [T]) -> i64 { xs.len() as i64 }         // may be spawned
+func relay[T: Send](inbox: Channel[T], outbox: Channel[T]) { .. }  // channel of T
+func keep[T: Share](x: T) -> T { x }       // crosses without a copy
+
+let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
+```
+
+- A type implements `Send` when its values can cross (the table above) and
+  `Share` when they cross without a copy -- scalars, `str`, `String`,
+  frozen classes and values of those; not arrays. The compiler decides it
+  from the type; `extend T: Send` is an error. `Share` has `Send` as a
+  supertrait.
+- A generic function can be spawned (one trampoline per instance) when
+  every parameter crosses, with a type parameter counting as crossing when
+  it is bounded by `Send` or `Share`; inside a generic function a channel
+  of `T` needs `T: Send`. An unbounded `T` is an error that says to add the
+  bound. Each call checks the bound at the instance, as for any trait
+  (``the type `Counter` does not implement the trait `Send`, which `total`
+  requires of its parameter `T` ``).
+- The copy at a crossing is generated per instance, from the concrete
+  type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
+
 Not done: moving a mutable object (needs uniqueness types); eliding the
-copy of an array the sender provably never uses again; `Sync`-style traits
-(when generic traits arrive, "frozen" and "crosses" can become traits a
-generic `T` is bounded by, and generic task functions can follow); maps
-and other `std` collections are classes with `var` fields, so they do not
-cross -- send an array of entries.
+copy of an array the sender provably never uses again; maps and other
+`std` collections are classes with `var` fields, so they do not cross --
+send an array of entries.
 
 #### `group`: tasks that return values
 

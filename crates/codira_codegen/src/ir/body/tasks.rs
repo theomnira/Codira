@@ -472,12 +472,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         // Every argument crosses to the task: its arrays are copied now, by
         // the spawner, and when it holds references the runtime keeps it
         // where the collector sees it until the task has finished.
-        let params: Vec<Ty> = function
-            .ty(self.db)
-            .callable_sig(self.db)
-            .expect("a function has a signature")
-            .params()
-            .to_vec();
+        // A generic function is spawned at the instance this call infers.
+        let instance = codira_hir::mono::Instance::callee(self.db, &self.infer, call, function)
+            .expect("a well-typed call of a generic function records its instantiation");
+        let params: Vec<Ty> = instance.sig(self.db).params().to_vec();
         let mut rooted = false;
         for ((value, param), arg) in values.iter_mut().zip(&params).zip(args.iter()) {
             rooted |= self.crossing(param).references;
@@ -491,9 +489,9 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .expect("the task validator rejects a `spawn` outside a `scope`");
         let in_group = self.tasks.kinds.last() == Some(&OwnerKind::Group);
         let trampoline = if in_group {
-            self.group_trampoline(function)
+            self.group_trampoline(&instance)
         } else {
-            self.task_trampoline(function)
+            self.task_trampoline(&instance)
         };
 
         let field_types: Vec<BasicTypeEnum<'ink>> =
@@ -531,10 +529,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
     /// `f.group_task(args, out)`: loads `f`'s arguments from the struct
     /// `args` points at, calls `f`, stores its result at `out` and returns
     /// 1 if it is an `Err` of a `Result` (0 otherwise).
-    fn group_trampoline(&self, function: codira_hir::Function) -> FunctionValue<'ink> {
+    fn group_trampoline(&self, instance: &codira_hir::mono::Instance) -> FunctionValue<'ink> {
         let target = *self
             .function_map
-            .get(&codira_hir::mono::Instance::of(function))
+            .get(instance)
             .expect("the task validator only allows functions of this module");
         let name = format!("{}.group_task", target.get_name().to_string_lossy());
         if let Some(existing) = self.module.get_function(&name) {
@@ -557,10 +555,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .get_nth_param(1)
             .expect("a group trampoline takes its result pointer")
             .into_pointer_value();
-        let sig = function
-            .ty(self.db)
-            .callable_sig(self.db)
-            .expect("a function has a signature");
+        let sig = instance.sig(self.db);
         let param_types: Vec<BasicTypeEnum<'ink>> = sig
             .params()
             .iter()
@@ -620,10 +615,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
 
     /// `f.task(ptr)`: loads `f`'s arguments from the struct `ptr` points at
     /// and calls `f` with them, discarding its result.
-    fn task_trampoline(&self, function: codira_hir::Function) -> FunctionValue<'ink> {
+    fn task_trampoline(&self, instance: &codira_hir::mono::Instance) -> FunctionValue<'ink> {
         let target = *self
             .function_map
-            .get(&codira_hir::mono::Instance::of(function))
+            .get(instance)
             .expect("the task validator only allows functions of this module");
         let name = format!("{}.task", target.get_name().to_string_lossy());
         if let Some(existing) = self.module.get_function(&name) {
@@ -641,10 +636,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .get_nth_param(0)
             .expect("a trampoline takes its argument pointer")
             .into_pointer_value();
-        let param_types: Vec<BasicTypeEnum<'ink>> = function
-            .ty(self.db)
-            .callable_sig(self.db)
-            .expect("a function has a signature")
+        let param_types: Vec<BasicTypeEnum<'ink>> = instance
+            .sig(self.db)
             .params()
             .iter()
             .map(|ty| {
