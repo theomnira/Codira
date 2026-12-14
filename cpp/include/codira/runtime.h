@@ -227,7 +227,6 @@ inline std::optional<Runtime> make_runtime(std::string_view library_path,
     runtime_options.functions =
         function_definitions.empty() ? nullptr : function_definitions.data();
     runtime_options.num_functions = static_cast<uint32_t>(function_definitions.size());
-    runtime_options.require_update_certificate = options.require_update_certificate;
 
     CodiraRuntime handle;
     if (auto error = Error(codira_runtime_create(library_path.data(), runtime_options, &handle));
@@ -236,6 +235,16 @@ inline std::optional<Runtime> make_runtime(std::string_view library_path,
             *out_error = std::move(error);
         }
         return std::nullopt;
+    }
+
+    if (options.require_update_certificate) {
+        if (auto error = Error(codira_runtime_set_update_policy(handle, true)); error.is_error()) {
+            Error(codira_runtime_destroy(handle));
+            if (out_error) {
+                *out_error = std::move(error);
+            }
+            return std::nullopt;
+        }
     }
 
     return Runtime(handle);

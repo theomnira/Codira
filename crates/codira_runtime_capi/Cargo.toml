@@ -23,6 +23,11 @@ codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime" }
 codira_capi_utils = { version = "0.6.0-dev", path = "../codira_capi_utils", features=["insta"]}
 insta = { workspace = true, features = ["ron"] }
 
+[features]
+# The runtime re-checks update certificates (links Z3); see
+# `codira_runtime_set_update_policy`.
+update-certificates = ["codira_runtime/update-certificates"]
+
 [dev-dependencies]
 codira_compiler = { path="../codira_compiler" }
 paste = { workspace = true }

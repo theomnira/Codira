@@ -977,11 +977,11 @@ impl Runtime {
         )?;
 
         for (library_path, assembly) in loaded {
-            if self.update_policy == UpdatePolicy::RequireCertificate {
-                let bytes = std::fs::read(&library_path)
-                    .map_err(|e| LinkError::LoadAssembly(LoadError::Other(e)))?;
-                self.library_bytes.insert(library_path.clone(), bytes);
-            }
+            // What a later update is checked against: the file on disk
+            // may be overwritten by the next build before it is checked.
+            let bytes = std::fs::read(&library_path)
+                .map_err(|e| LinkError::LoadAssembly(LoadError::Other(e)))?;
+            self.library_bytes.insert(library_path.clone(), bytes);
             self.watcher
                 .watch(library_path.parent().unwrap(), RecursiveMode::NonRecursive)
                 .expect("Path must exist as we just loaded the library");
@@ -1264,13 +1264,13 @@ impl Runtime {
                 self.relink_deferred = relinked.is_none();
                 match relinked {
                     Some(Ok(committed)) => {
-                        if self.update_policy == UpdatePolicy::RequireCertificate {
-                            // The next update is checked against what runs now.
-                            for (old_path, new_path) in committed {
-                                if let Ok(bytes) = std::fs::read(&new_path) {
-                                    self.library_bytes.insert(old_path, bytes);
-                                }
+                        // The next update is checked against what runs now.
+                        for (old_path, new_path) in committed {
+                            if let Ok(bytes) = std::fs::read(&new_path) {
+                                self.library_bytes.insert(old_path, bytes);
                             }
+                        }
+                        if self.update_policy == UpdatePolicy::RequireCertificate {
                             self.last_update_refusal = None;
                             self.update_decisions += 1;
                         }
@@ -1311,6 +1311,13 @@ impl Runtime {
             admitted.push((old_path.clone(), admission));
         }
         Ok(admitted)
+    }
+
+    /// Changes what a rebuilt library needs before it is swapped in (see
+    /// [`RuntimeBuilder::update_policy`]). The runtime keeps the bytes of
+    /// every library it loads, so the policy can be set after it started.
+    pub fn set_update_policy(&mut self, policy: UpdatePolicy) {
+        self.update_policy = policy;
     }
 
     /// Whether the last swap can still be rolled back (see

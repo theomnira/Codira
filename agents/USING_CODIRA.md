@@ -5297,13 +5297,17 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
-  - From C: `CodiraRuntimeOptions::require_update_certificate`,
-    `codira_runtime_update_decisions`, `codira_runtime_last_update_refusal`
-    (C++: `RuntimeOptions::require_update_certificate`,
-    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`). The C
-    library checks certificates only when built with the runtime's
-    `update-certificates` feature; otherwise it refuses every update while the
-    option is set.
+  - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
+    after `codira_runtime_create`; the runtime keeps the bytes of every
+    library it loads), `codira_runtime_update_decisions`,
+    `codira_runtime_last_update_refusal` (free with `codira_string_destroy`).
+    C++: `RuntimeOptions::require_update_certificate`,
+    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`. From Bun:
+    `Runtime.requireUpdateCertificate`, `updateDecisions`, `lastUpdateRefusal`
+    in `bindings/bun/spike/capi.ts` (test: `bindings/bun/test/update_gate.test.ts`).
+    The C library checks certificates only when built with
+    `cargo build -p codira_runtime_capi --features update-certificates` (links
+    Z3); otherwise it refuses every update while a certificate is required.
 - **Trusted base:**
   - Z3, the verification-condition generator, the relational verifier, the
     fingerprints, the fact extractor and the recorded layouts.
