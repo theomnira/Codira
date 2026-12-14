@@ -692,6 +692,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Expr::Missing => unreachable!(
                 "`Expr::Missing` reached code generation; `validate_codegen_support` should have reported it"
             ),
+            // Contract-only: `validate_codegen_support` reports one in
+            // executable code, and contract clauses never reach here.
+            Expr::Old { .. } | Expr::Quantifier { .. } => unreachable!(
+                "a contract-only expression reached code generation; `validate_codegen_support` should have reported it"
+            ),
         }
     }
 
@@ -1867,6 +1872,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                         self.builder
                             .build_store(ptr, value)
                             .expect("failed to build store for let binding");
+                        self.gen_cascade_adopt(pat, value);
                     };
                 }
             }

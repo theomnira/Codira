@@ -65,12 +65,46 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             && !self.is_region_allocation(expr)
     }
 
+    /// After the `let` of `binding` stored `value`: adopts the array a
+    /// runtime function built for it, when the binding is released (see
+    /// [`codira_hir::uniqueness::UniqueRelease::runtime_built`]).
+    pub(super) fn gen_cascade_adopt(
+        &mut self,
+        binding: codira_hir::PatId,
+        value: inkwell::values::BasicValueEnum<'ink>,
+    ) {
+        let Some(uniqueness) = self.uniqueness.clone() else {
+            return;
+        };
+        if !uniqueness
+            .release_of(binding)
+            .is_some_and(|r| r.runtime_built)
+        {
+            return;
+        }
+        let allocator = self.get_allocator_handle_ptr();
+        let (fn_ty, fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
+            self.external_globals.dispatch_table,
+            &self.builder,
+            &intrinsics::cascade_adopt,
+        );
+        let args: [BasicMetadataValueEnum<'ink>; 2] = [value.into(), allocator.into()];
+        self.builder
+            .build_indirect_call(fn_ty, fn_ptr, &args, "")
+            .expect("failed to adopt a runtime-built array");
+    }
+
     /// Emits the releases due at `point` of `block`.
     pub(super) fn gen_cascade_releases(&mut self, block: ExprId, point: ReleasePoint) {
         let Some(uniqueness) = self.uniqueness.clone() else {
             return;
         };
-        for release in uniqueness.releases_at(block, point) {
+        // Latest binding first: the objects come back in the reverse of the
+        // order they were allocated in, so each is the last cell of its
+        // thread's run and is freed without the heap's lock.
+        let mut due: Vec<_> = uniqueness.releases_at(block, point).collect();
+        due.sort_by_key(|r| std::cmp::Reverse(u32::from(r.binding.into_raw())));
+        for release in due {
             if !self.is_cascade_allocation(release.site) {
                 continue;
             }

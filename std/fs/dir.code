@@ -1,0 +1,119 @@
+// =============================================================================
+// std/fs/dir.code — Directories, metadata and temporary files
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - Create and remove directories, read a path's metadata, list a directory
+//   one name at a time, and create a uniquely named temporary file, over the
+//   runtime's file services (codira_runtime::native_fs). The companion
+//   std/fs/fs.code has the byte-level file calls and the FS_ERR_* codes;
+//   std/fs/file.code has the `Result` layer (`list_dir`, `metadata`, ...).
+//
+// Conventions are those of std/fs/fs.code: a call returns a value or a
+// negative FS_ERR_* code, nothing panics, paths are `str` (UTF-8, at most
+// 4096 bytes, not empty, without NUL), and every call may block, so none is
+// `@noblock`.
+//
+// Metadata. `fs_stat` writes a 32-byte record to memory the caller owns
+// (`stack_alloc(32, 8)` will do), read with the `stat_*` accessors: the kind
+// (FS_KIND_FILE, FS_KIND_DIR, FS_KIND_SYMLINK, FS_KIND_OTHER), the size in
+// bytes, the modification time in whole seconds since the Unix epoch plus
+// nanoseconds, and whether the file is read-only. A symbolic link is followed
+// unless `follow` is false. The time is 0 on a platform without one.
+//
+// Listing. `fs_dir_open` gives a handle; `fs_dir_next` copies the next
+// entry's name (not a path; never "." or "..") to a buffer and returns its
+// length, 0 at the end. The order is the operating system's, not sorted. An
+// entry whose name is not UTF-8 gives FS_ERR_PATH_NOT_UTF8 and the listing
+// goes on at the next call. Close the handle with `fs_dir_close`.
+//
+// Temporary files. `fs_temp_file` creates `.codira-<16 hex digits>` with
+// O_CREAT | O_EXCL (mode 0600 on Unix), so it never opens a file that was
+// already there, and returns an open read-write handle and the path. It is
+// NOT removed for you: remove it with `fs_remove`, or rename it into place.
+// =============================================================================
+
+
+extern "C" {
+    func codira_fs_mkdir(path_addr: usize, path_len: usize, recursive: u32) -> i32;
+    func codira_fs_rmdir(path_addr: usize, path_len: usize) -> i32;
+    func codira_fs_stat(path_addr: usize, path_len: usize, follow: u32, dst_addr: usize) -> i32;
+    func codira_fs_dir_open(path_addr: usize, path_len: usize) -> i64;
+    func codira_fs_dir_next(dir: i64, buf_addr: usize, cap: usize) -> i64;
+    func codira_fs_dir_close(dir: i64) -> i32;
+    func codira_fs_temp_file(dir_addr: usize, dir_len: usize, path_addr: usize,
+                             path_cap: usize, len_addr: usize) -> i64;
+}
+
+extern "codira-intrinsic" {
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+    func load_u64(addr: usize) -> u64;
+}
+
+// Kinds in a metadata record.
+public func FS_KIND_FILE() -> u64 { return 1; }
+public func FS_KIND_DIR() -> u64 { return 2; }
+public func FS_KIND_SYMLINK() -> u64 { return 3; }
+public func FS_KIND_OTHER() -> u64 { return 4; }
+
+// The size in bytes of a metadata record.
+public func FS_STAT_LEN() -> usize { return 32; }
+
+// Creates a directory. Returns 0 or a negative FS_ERR_* code.
+public func fs_mkdir(path: str) -> i32 {
+    return codira_fs_mkdir(str_data(path), str_len(path), 0);
+}
+
+// Creates a directory and any missing parents; an existing directory is not
+// an error.
+public func fs_mkdir_all(path: str) -> i32 {
+    return codira_fs_mkdir(str_data(path), str_len(path), 1);
+}
+
+// Removes an empty directory.
+public func fs_rmdir(path: str) -> i32 {
+    return codira_fs_rmdir(str_data(path), str_len(path));
+}
+
+// Writes the 32-byte metadata record of `path` to `dst`. `follow` chooses
+// stat (true) or lstat (false). Returns 0 or a negative FS_ERR_* code.
+public func fs_stat(path: str, follow: bool, dst: usize) -> i32 {
+    let flag: u32 = if follow { 1 } else { 0 };
+    return codira_fs_stat(str_data(path), str_len(path), flag, dst);
+}
+
+// Accessors for a record `fs_stat` wrote.
+public func stat_kind(record: usize) -> u64 { return load_u64(record); }
+public func stat_size(record: usize) -> u64 { return load_u64(record + 8); }
+public func stat_mtime_secs(record: usize) -> i64 { return load_u64(record + 16) as i64; }
+public func stat_mtime_nanos(record: usize) -> u32 { return (load_u64(record + 24) >> 32) as u32; }
+public func stat_readonly(record: usize) -> bool { return (load_u64(record + 24) & 1) == 1; }
+
+// Opens a directory for listing: a positive handle or a negative FS_ERR_*.
+public func fs_dir_open(path: str) -> i64 {
+    return codira_fs_dir_open(str_data(path), str_len(path));
+}
+
+// The next entry's name copied to [buf, buf + cap): its length, 0 at the end,
+// or a negative FS_ERR_* code.
+public func fs_dir_next(dir: i64, buf: usize, cap: usize) -> i64 {
+    return codira_fs_dir_next(dir, buf, cap);
+}
+
+// Closes a listing. Returns 0 or FS_ERR_BAD_HANDLE.
+public func fs_dir_close(dir: i64) -> i32 {
+    return codira_fs_dir_close(dir);
+}
+
+// Creates a temporary file in the directory `dir` (the system's temporary
+// directory when `dir` is empty). Returns its open read-write handle, with
+// the path written to [path_buf, path_buf + path_cap) and its length to the
+// u64 at `len_addr`; or a negative FS_ERR_* code.
+public func fs_temp_file(dir: str, path_buf: usize, path_cap: usize, len_addr: usize) -> i64 {
+    return codira_fs_temp_file(str_data(dir), str_len(dir), path_buf, path_cap, len_addr);
+}

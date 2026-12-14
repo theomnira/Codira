@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (104 files, the prelude included)
+its way. One row per module that exists (106 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 48 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 50 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 50 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 48 importable modules, 42 are run end to end by a program against
+Of the 50 importable modules, 44 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -103,7 +103,8 @@ path is given.
 | `std.db.db` | importable | snapshot-isolation transactions, commit, conflict, reopen (`db_and_ai.rs`: `the_std_wrappers_compile_and_work`, `a_codira_program_commits_reopens_and_reads_back`, `a_codira_program_observes_a_write_write_conflict`) | — | Experimental. Snapshot isolation, not serializable (write skew). One process per directory, no lock file. Whole data set in memory. | L+CI |
 | `std.error.error` | importable | the `Error` trait (`message`, `source`, `into_any`), `AnyError` (a root cause, contexts, the original error's type name; `to_string` writes `outer: inner: root`), `context`/`with_context` on `Result[T, E: Error]`, and `?` converting any `E: Error` to `AnyError` through its `@error_conversion`; `FileError` and `ParseError` implement `Error` (`crates/codira/tests/error_context.rs`: `a_three_level_context_chain_through_question_mark_and_read_file`, `question_mark_converts_every_error_type_and_passes_any_error_on`, `main_returning_an_err_prints_the_chain_and_exits_with_status_1`) | — | An `AnyError` keeps the original error's message and type name, not the error itself (no trait objects): it cannot be downcast. Adding a context copies the context array. | L+CI |
 | `std.format.format` | importable | `format(template, [args])` with `{}` and `{0}`, `format_int`/`format_uint` in a base, `hex`/`bin`/`oct`, `pad_left`/`pad_right`/`center` (`std_string_modules_work`) | — | A template is read at run time: an unmatched placeholder is kept as written, not an error (`f".."` is checked at compile time). | L+CI |
-| `std.fs.file` | importable | `read_file(path) -> Result[[u8], FileError]` (`NotFound`, `PermissionDenied`, `IsADirectory`, `Other(code)`), errors passed on with `?`; `FileError` implements `std.error.error`'s `Error` (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`) | — | Reads the whole file into memory; no size limit. The file is closed on every path. No writing: use `std.fs.fs`. | L+CI |
+| `std.fs.dir` | importable | mkdir, mkdir -p, rmdir, `stat`/`lstat` into a 32-byte record, directory listing by handle, uniquely named temporary file (`O_CREAT\|O_EXCL`, 0600) (runtime: `directories_are_made_listed_and_removed`, `stat_reports_kind_size_time_and_permissions`, `temp_files_are_new_private_and_open`; `files_directories_and_metadata_work_through_std_fs`) | — | Raw addresses and negative codes, like `std.fs.fs`. Listing order is the OS's. A temporary file is not removed for you. Linux tested; macOS and Windows build the same calls but are not run in CI here. | L+CI |
+| `std.fs.file` | importable | `read_file(path) -> Result[[u8], FileError]` (`NotFound`, `PermissionDenied`, `IsADirectory`, `AlreadyExists`, `NotADirectory`, `DirectoryNotEmpty`, `NotUtf8`, `Other(code)`), errors passed on with `?`; `read_to_string`, `write_file`, `write_string` (whole-file, replacing), `create_dir_all`, `remove_dir`, `list_dir`, `metadata`/`symlink_metadata` (`Metadata`, `FileKind`), `exists` (`files_directories_and_metadata_work_through_std_fs`, `crates/codira/tests/fs_services.rs`); `FileError` implements `std.error.error`'s `Error` (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`) | — | Reads the whole file into memory; no size limit. The file is closed on every path. No writing: use `std.fs.fs`. | L+CI |
 | `std.fs.fs` | importable | open, read, write, seek, size, fsync, close, remove, rename, directory sync (`a_program_writes_and_reads_a_file_through_std_fs`; `fs_and_hash.rs`: `a_codira_program_writes_reads_renames_and_removes_a_file`) | — | Raw addresses: the runtime checks length and non-null only. Errors are negative codes, not `Result`. Durability claimed on Linux only; `fs_sync_dir` unsupported on Windows. Handles are never closed automatically. | L+CI |
 | `std.hashlib.hash` | importable | SipHash-1-3 and SipHash-2-4 (`siphash13`, `siphash13_str`, `siphash13_u64`, `siphash24_*`), `HashKey` (`random()` from the runtime's entropy service), `SipHasher13`; `Hashable` with `hash_keyed` (SipHash) and `hash_value` (unkeyed: the MurmurHash3 finalizer for integers, FNV-1a for `str` and `String`); FNV-1a 64 over bytes, integers, floats, bools; combiners (`std_siphash_matches_the_reference` against a reference checked with the authors' vector and Rust's SipHash; `std_hashlib_hash_is_fnv1a`) | — | SipHash is DoS-resistant under a secret key, **not** a cryptographic hash for integrity; FNV-1a and `hash_value` are **not DoS-resistant**. `combine_hash` mixes weakly. Bytes read as little-endian words on little-endian targets only. | L+CI |
 | `std.hashlib.string_hash` | importable | `hash_string`, `hash_string_bytes`: FNV-1a 64, compared with Rust's (`std_string_modules_work`) | — | **Not cryptographic, not DoS-resistant.** | L+CI |
@@ -117,6 +118,7 @@ path is given.
 | `std.result.result` | importable | `Result[T, E]` with `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`, `expect`, `unwrap`, `from_optional`; `?` on it (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `crates/codira/tests/generic_enums.rs`) | — | `unwrap`, `expect` and `expect_err` panic. Cranelift `--jit` refuses `?`. A postcondition about a returned `Result` comes back Unknown from the verifier. | L+CI |
 | `std.sys.arg` | importable | `args`, `argv`, `program_name`, `has_flag`, `get_option`, `positional_arg`, `env_get`, `env_has` as `String`/`String?` (`std_string_modules_work`) | — | Under `codira run` the arguments are the `codira` command line's, not the program's. | L+CI |
 | `std.sys.terminate` | importable | `panic` writes `panic: <message>` and aborts; `assert`, `write_stderr` (`std_sys_terminate_panics_with_its_message`) | — | `debug_assert` follows the runtime's build, not the program's. | L+CI |
+| `std.task.send` | importable | the marker traits `Send` (values cross between tasks) and `Share` (they cross without a copy), implemented by the compiler from a type's structure, as bounds on generic task functions and channel elements (`crates/codira/tests/task_values.rs`: `generic_task_functions_bounded_by_send`; `codira_hir`'s `validator::tasks` tests) | — | Not implementable by hand. | L+CI |
 | `std.text.ascii` | importable | `is_space`, `is_digit`, `next_word`, `parse_i64` with a `ParseError` naming the offending byte's index, which implements `std.error.error`'s `Error`; all four `@inline`, compiled into their callers (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`; `error_propagation.rs`) | — | ASCII only. `parse_i64` reports overflow as an error, not a wrap. | L+CI |
 | `std.time.time` | importable | `Duration` arithmetic, monotonic `Instant`, sleep, wall clock (`std_time_measures_and_sleeps`) | — | Duration arithmetic wraps on overflow (except `duration_sub`, which saturates). Wall clock is an `f64` of seconds. | L+CI |
 | `std.ai.algorithm.functional` | importable | map/zip/reduce helpers over raw `f32` tensor buffers (imported by the import ratchet; not run) | — | Raw addresses, caller-owned memory. | — |
@@ -235,7 +237,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net`, `std.io` | TLS verified by default | — |
 | `std.time.date` | planned | application: civil dates and times, UTC offsets, formatting; time zones from the system database | `String`, `Result` | — | — |
 | `std.cli` | planned | application: command-line argument parsing | `std.env`, derive (optional) | — | — |
-| `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | richer task payloads (strings, arrays, classes across `spawn`) | — | — |
+| `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | task payloads (strings, arrays, frozen classes across `spawn`: done, with `std.task.send`) | — | — |
 | `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | richer channel element types | — | — |
 | `std.stream` | planned | advanced: iterators over channels and I/O | `std.iter`, `std.task` | — | — |
 | `std.serde` | planned | advanced: serialization framework used by `std.json`/`std.toml` | derive, generic traits | — | — |
@@ -315,6 +317,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | area | services | wrapped by |
 |---|---|---|
 | files | `codira_fs_open`, `_read`, `_write`, `_seek`, `_size`, `_fsync`, `_close`, `_remove`, `_rename`, `_sync_dir`, `_last_os_error` | `std.fs.fs` |
+| directories, metadata, temp files | `codira_fs_mkdir`, `_rmdir`, `_stat`, `_dir_open`, `_dir_next`, `_dir_close`, `_temp_file` | `std.fs.dir`, `std.fs.file` |
 | hashes | `codira_hash_sha256`, `_sha512`, `_blake3` | `std.crypto.hash` |
 | streaming hashes, MAC, KDF | `codira_crypto_hasher_new`, `_hmac_new`, `_update`, `_finish`, `_free`, `_hmac`, `_hmac_verify`, `_hkdf` | `std.crypto.stream`, `std.crypto.mac`, `std.crypto.kdf` |
 | AEAD | `codira_aead_seal`, `_open` | `std.crypto.aead` |

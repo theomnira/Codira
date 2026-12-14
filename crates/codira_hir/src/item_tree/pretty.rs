@@ -93,6 +93,7 @@ impl Printer<'_> {
                     generic_params,
                     items,
                     ast_id: _,
+                    marker: _,
                 } = &self.tree[it];
                 self.print_visibility(*visibility)?;
                 write!(self, "trait {name}")?;

@@ -1,0 +1,30 @@
+// =============================================================================
+// std/task/send.code — the marker traits for values that cross between tasks
+// =============================================================================
+//
+// A value crosses to another task as a `spawn`ed function's argument, on a
+// channel or session, or as a `group` task's result. The compiler decides
+// from a type's structure whether its values can, and how (see "What crosses
+// between tasks" in agents/USING_CODIRA.md): scalars and `String`s cross,
+// arrays are copied by the sender, records, tuples, optionals and enums cross
+// when what they hold does, and a class crosses only when it is frozen
+// (every field `let`, of types that cross without a copy).
+//
+// These two traits name that judgement so generic code can ask for it:
+//
+//     import std.task.send.{Send}
+//     func work[T: Send](x: T) -> i64 { .. }       // may be spawned
+//     func relay[T: Send](inbox: Channel[T], ..)   // may carry `T`
+//
+// Nothing implements them by hand -- an `extend X: Send` is an error. A type
+// implements `Send` when its values can cross at all, and `Share` when they
+// cross without a copy (no array in them outside a frozen object), so a
+// `Share` value may be handed to many tasks at once at no cost.
+
+/// Values of the type can cross between tasks.
+@marker(send)
+public trait Send {}
+
+/// Values of the type cross between tasks without a copy: they are shared.
+@marker(share)
+public trait Share: Send {}

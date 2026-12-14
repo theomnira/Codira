@@ -532,6 +532,11 @@ impl Elaborator<'_> {
         let body = Arc::clone(&frame.body);
         match &body[id] {
             Expr::Missing => Err(self.error(frame, id, "incomplete expression".into())),
+            Expr::Old { .. } | Expr::Quantifier { .. } => Err(self.error(
+                frame,
+                id,
+                "contract-only expressions have no meaning in a quantum kernel".into(),
+            )),
             Expr::Literal(lit) => match lit {
                 Literal::Int(i) => i64::try_from(i.value)
                     .map(Value::Int)

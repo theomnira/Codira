@@ -383,6 +383,17 @@ pub const CASCADE_NEW_ARRAY: RuntimeFunction = RuntimeFunction::pure(
 )
 .allocating_gc();
 
+/// `codira.cascade.adopt`.
+pub const CASCADE_ADOPT: RuntimeFunction = RuntimeFunction::pure(
+    "codira.cascade.adopt",
+    Group::Gc,
+    &[("object", Object), ("alloc_handle", MutHandle)],
+    Unit,
+    "Marks an array a runtime function has just built and returned (`split`, `lines`, \
+     `chars`, `bytes`), which nothing else refers to, as a unique Cascade object, so that \
+     `codira.cascade.release_unique` may reclaim it at its last use.",
+);
+
 /// `codira.cascade.release_unique`.
 pub const CASCADE_RELEASE_UNIQUE: RuntimeFunction = RuntimeFunction {
     // Takes the heap's lock to return the cell; never parks.
@@ -1472,6 +1483,7 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     CASCADE_NEW,
     CASCADE_NEW_ARRAY,
     CASCADE_RELEASE_UNIQUE,
+    CASCADE_ADOPT,
     ARRAY_GROW,
     PANIC,
     PANIC_INDEX_OUT_OF_BOUNDS,

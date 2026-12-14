@@ -80,6 +80,10 @@ impl ExprScopes {
                 compute_expr_scopes(clause, body, &mut scopes, ensures_scope);
             }
         }
+        // `modifies` and the function's `decreases` see the parameters.
+        for &clause in contracts.modifies.iter().chain(contracts.decreases.iter()) {
+            compute_expr_scopes(clause, body, &mut scopes, root);
+        }
         scopes
     }
 
@@ -254,6 +258,21 @@ fn compute_expr_scopes(expr: ExprId, body: &Body, scopes: &mut ExprScopes, scope
         // A closure's parameters are visible only in its body; the body
         // still sees everything around the literal (that is what it
         // captures).
+        // A quantifier's bounds see the enclosing scope; its predicate also
+        // sees the bound variable.
+        Expr::Quantifier {
+            binder,
+            start,
+            end,
+            body: predicate,
+            ..
+        } => {
+            compute_expr_scopes(*start, body, scopes, scope);
+            compute_expr_scopes(*end, body, scopes, scope);
+            let inner = scopes.new_scope(scope);
+            scopes.add_bindings(body, inner, *binder);
+            compute_expr_scopes(*predicate, body, scopes, inner);
+        }
         Expr::Closure {
             params,
             body: closure_body,

@@ -95,6 +95,24 @@ impl ExprValidator<'_> {
             if let Expr::Missing = expr {
                 self.report_missing_expr(expr_id, file, sink);
             }
+            // A quantifier is a contract-only expression: it has no code.
+            if matches!(expr, Expr::Quantifier { .. } | Expr::Old { .. })
+                && !self.body.contracts().ghost_exprs.contains(&expr_id)
+            {
+                if let Some(node) = self.body_source_map.expr_syntax(expr_id).map(|ptr| {
+                    ptr.value
+                        .either(|it| it.syntax_node_ptr(), |it| it.syntax_node_ptr())
+                }) {
+                    sink.push(UnsupportedByCodegen {
+                        file,
+                        node,
+                        what: "a quantifier".to_string(),
+                        because: "`forall` and `exists` are only allowed in contract clauses \
+                                  and ghost code"
+                            .to_string(),
+                    });
+                }
+            }
         }
     }
 
