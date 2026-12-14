@@ -22,6 +22,25 @@ pub struct Manifest {
     native: NativeSources,
     envelope: Option<EnvelopeTable>,
     runtime: RuntimeSettings,
+    capabilities: CapabilitySettings,
+}
+
+/// The manifest's `[capabilities]` table:
+///
+/// ```toml
+/// [capabilities]
+/// mode = "enforce"
+/// ```
+///
+/// In `enforce` mode the package may use the runtime's outside-world
+/// services (files, the clock, the process, the environment, the network and
+/// foreign code) only in functions that hold the capability for each; see
+/// `codira_hir::capability::ambient_authority_violations`. The default,
+/// `off`, checks nothing, so existing packages keep compiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapabilitySettings {
+    /// `mode = "enforce"`.
+    pub enforce: bool,
 }
 
 /// How the runtime runs the package, from the manifest's `[runtime]` table:
@@ -170,6 +189,12 @@ impl Manifest {
     /// Returns the native (C, C++, assembly) sources of the package
     pub fn native(&self) -> &NativeSources {
         &self.native
+    }
+
+    /// Returns the package's `[capabilities]` settings (not enforced if it
+    /// has no such table).
+    pub fn capabilities(&self) -> CapabilitySettings {
+        self.capabilities
     }
 
     /// Returns the package's `[envelope]` table, if it has one
@@ -432,5 +457,24 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(wrong_type.contains("[runtime] heap-limit"), "{wrong_type}");
+    }
+
+    #[test]
+    fn capabilities_table() {
+        let on: Manifest =
+            "[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\nmode = \"enforce\"\n"
+                .parse()
+                .unwrap();
+        assert!(on.capabilities().enforce);
+        let off: Manifest = "[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\nmode = \"off\"\n"
+            .parse()
+            .unwrap();
+        assert!(!off.capabilities().enforce);
+        let none: Manifest = "[package]\nname=\"test\"\nversion=\"0.2.0\"\n".parse().unwrap();
+        assert!(!none.capabilities().enforce);
+        for bad in ["mode = \"strict\"", "enforce = true", "mode = true"] {
+            let text = format!("[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\n{bad}\n");
+            assert!(text.parse::<Manifest>().is_err(), "{bad}");
+        }
     }
 }

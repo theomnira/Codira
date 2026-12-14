@@ -233,8 +233,12 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
             if let codira_hir::Expr::Call { callee, .. } = &body[*call] {
                 if let Some(codira_hir::CallableDef::Function(f)) = infer[*callee].as_callable_def()
                 {
-                    if let Some(sig) = f.ty(self.db).callable_sig(self.db) {
-                        for param in sig.params() {
+                    // At the instance the call reaches (a generic task
+                    // function's parameters are concrete only there).
+                    if let Some(instance) =
+                        codira_hir::mono::Instance::callee(self.db, infer, *call, f)
+                    {
+                        for param in instance.sig(self.db).params() {
                             self.collect_crossing_arrays(param);
                         }
                     }

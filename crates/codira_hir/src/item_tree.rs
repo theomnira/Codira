@@ -444,6 +444,9 @@ pub struct Trait {
     pub generic_params: Box<[Name]>,
     pub items: Box<[AssociatedItem]>,
     pub ast_id: FileAstId<ast::TraitDef>,
+    /// `@marker(send)` or `@marker(share)`: one of the standard library's
+    /// marker traits for values that cross between tasks (`crate::send`).
+    pub marker: Option<crate::send::CrossingMarker>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

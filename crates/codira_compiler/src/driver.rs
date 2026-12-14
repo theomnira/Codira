@@ -498,6 +498,19 @@ impl Driver {
         }
     }
 
+    /// Turns run-time enforcement of `@budget(.., check: runtime)` on or off
+    /// (`codira build --enforce-budgets`). Turning it on turns fuel
+    /// instrumentation on too: a fuel budget is enforced through the fuel
+    /// counter.
+    pub fn set_budget_enforcement(&mut self, enabled: bool) {
+        if self.db.budget_enforcement() != enabled {
+            self.db.set_budget_enforcement(enabled);
+        }
+        if enabled {
+            self.set_fuel_instrumentation(true);
+        }
+    }
+
     /// Turns frame allocation on or off for the code this driver generates
     /// (`codira build --frame-alloc`): objects the escape analysis proves
     /// never outlive their call are placed in the stack frame instead of
@@ -617,6 +630,9 @@ impl Driver {
         module.diagnostics(&self.db, sink);
         if self.db.fuel_instrumentation() {
             codira_hir::realtime::fuel_diagnostics(&self.db, module, sink);
+        }
+        if !self.db.budget_enforcement() {
+            codira_hir::realtime::budget::unenforced_diagnostics(&self.db, module, sink);
         }
     }
 

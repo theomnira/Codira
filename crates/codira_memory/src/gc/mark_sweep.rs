@@ -26,6 +26,7 @@ use crate::{
         array::ArrayHeader,
         cascade::{Cascade, CascadeConfig, CascadeHost, Mutator, StepReport},
         frames,
+        parallel_mark::{mark_parallel, PARALLEL_MIN_LIVE_BYTES},
         heap::{
             array_payload_layout, handle_of, header_of, AllocError, Heap, HeapInner, ObjectHeader,
             PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE,
@@ -111,6 +112,73 @@ pub(crate) unsafe fn for_each_reference_slot(
     }
 }
 
+/// Whether an object of `header`'s type can hold references at all. A
+/// marker only needs to color an object that cannot: it has nothing to
+/// trace.
+///
+/// # Safety
+///
+/// `header` must be an allocated object.
+#[inline]
+pub(crate) unsafe fn may_hold_references(header: &ObjectHeader) -> bool {
+    let ty = header.type_data();
+    match ty.array_element() {
+        Some(element) => element.is_reference() || !element.ref_offsets().is_empty(),
+        None => !ty.ref_offsets().is_empty(),
+    }
+}
+
+/// The length of `header` if it is an array whose elements may hold
+/// references, else `None`.
+///
+/// # Safety
+///
+/// `header` must be an allocated object.
+pub(crate) unsafe fn reference_array_length(header: &ObjectHeader) -> Option<usize> {
+    let element = header.type_data().array_element()?;
+    (element.is_reference() || !element.ref_offsets().is_empty())
+        .then(|| (*header.data.cast::<ArrayHeader>()).length)
+}
+
+/// [`for_each_reference`] over the elements `lo..hi` of the array `header`
+/// only (see [`reference_array_length`]).
+///
+/// # Safety
+///
+/// `header` must be an allocated array, `hi` at most its length, and no
+/// thread may write it meanwhile.
+pub(crate) unsafe fn for_each_reference_in(
+    header: &ObjectHeader,
+    lo: usize,
+    hi: usize,
+    mut f: impl FnMut(NonNull<ObjectHeader>),
+) {
+    let element = header
+        .type_data()
+        .array_element()
+        .expect("for_each_reference_in takes an array");
+    let elements = header.data.add(array_data_offset(element));
+    let stride = element.reference_layout().pad_to_align().size();
+    let mut visit = |slot: *mut u8| {
+        if let Some(child) = NonNull::new(*slot.cast::<*mut ObjectHeader>()) {
+            f(child);
+        }
+    };
+    if element.is_reference() {
+        for index in lo..hi {
+            visit(elements.add(index * stride));
+        }
+    } else {
+        let offsets = element.ref_offsets();
+        for index in lo..hi {
+            let element_ptr = elements.add(index * stride);
+            for &offset in offsets {
+                visit(element_ptr.add(offset as usize));
+            }
+        }
+    }
+}
+
 /// An iterator over all GC objects referenced by another object.
 pub struct Trace {
     references: std::vec::IntoIter<GcPtr>,
@@ -186,7 +254,26 @@ where
     fault_countdown: AtomicU64,
     /// Allocations that fault injection made fail.
     injected_failures: AtomicU64,
+    /// What the last hot-reload migration replaced, while an update may
+    /// still be rolled back (see [`MarkSweep::arm_update_undo`]).
+    update_undo: Mutex<UpdateUndo>,
 }
+
+/// The undo log of a hot-reload migration: every replaced payload with the
+/// object's old type, every object whose type pointer alone changed, and the
+/// objects kept alive (rooted) so that none of them, and nothing the old
+/// payloads refer to, is freed before the update is committed or rolled back.
+#[derive(Default)]
+struct UpdateUndo {
+    armed: bool,
+    payloads: Vec<(usize, Type, PayloadMigration)>,
+    retypes: Vec<(usize, Type)>,
+    rooted: Vec<GcPtr>,
+}
+
+// Safety: the raw addresses in the log are only dereferenced with the world
+// stopped, by the thread that holds the stop.
+unsafe impl Send for UpdateUndo {}
 
 /// What a collection needs, shared with [`MarkSweep::request_collection`]'s
 /// thread.
@@ -302,6 +389,7 @@ where
             limit_note: Mutex::new(None),
             fault_countdown: AtomicU64::new(0),
             injected_failures: AtomicU64::new(0),
+            update_undo: Mutex::new(UpdateUndo::default()),
         }
     }
 
@@ -1094,7 +1182,22 @@ where
             }
         }
 
-        // Trace everything reachable from the roots
+        // Trace everything reachable from the roots: on several threads when
+        // the heap is large (see `parallel_mark`), the result is the same.
+        let markers = if inner.allocated_bytes() >= PARALLEL_MIN_LIVE_BYTES {
+            marker_threads()
+        } else {
+            1
+        };
+        if markers > 1 {
+            #[cfg(debug_assertions)]
+            let check = |child: usize| assert!(known.contains(&child), "found invalid reference");
+            #[cfg(not(debug_assertions))]
+            let check = |_: usize| {};
+            // Safety: the world is stopped, the lock held, and every object
+            // on `stack` is an allocated object already colored black.
+            unsafe { mark_parallel(std::mem::take(&mut stack), markers, &check) };
+        }
         while let Some(object) = stack.pop() {
             unsafe {
                 for_each_reference(object.as_ref(), |child| {
@@ -1106,7 +1209,10 @@ where
                     let child_header = child.as_ptr();
                     if (*child_header).color == COLOR_WHITE {
                         (*child_header).color = COLOR_BLACK;
-                        stack.push(child);
+                        // Nothing to trace in an object without references.
+                        if may_hold_references(child.as_ref()) {
+                            stack.push(child);
+                        }
                     }
                 });
             }
@@ -1182,6 +1288,22 @@ where
     fn cascade_collect(&self) -> bool {
         self.collect_blocking().is_ok()
     }
+}
+
+/// How many threads mark a large heap: the machine's parallelism, at most
+/// 8; `CODIRA_GC_MARKERS` overrides it (1 marks on the collecting thread
+/// alone).
+fn marker_threads() -> usize {
+    static MARKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MARKERS.get_or_init(|| {
+        std::env::var("CODIRA_GC_MARKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+            })
+            .max(1)
+    })
 }
 
 /// [`MarkSweep::collect_blocking`] refused to collect: a thread inside
@@ -1628,6 +1750,154 @@ impl<O> MarkSweep<O>
 where
     O: Observer<Event = Event>,
 {
+    /// Makes the next hot-reload migrations keep an undo log: the old payload
+    /// and type of every object they change, with every such object and
+    /// everything its old payload refers to rooted, so that
+    /// [`MarkSweep::rollback_update`] can put the heap back. A log still
+    /// pending from an earlier update is committed first. Call
+    /// [`MarkSweep::disarm_update_undo`] once the migrations of this update
+    /// are done.
+    pub fn arm_update_undo(&self) {
+        self.commit_update();
+        self.update_undo.lock().armed = true;
+    }
+
+    /// Stops recording; the log, if any, stays for a rollback.
+    pub fn disarm_update_undo(&self) {
+        self.update_undo.lock().armed = false;
+    }
+
+    /// Whether a migration can be rolled back.
+    pub fn has_update_undo(&self) -> bool {
+        let undo = self.update_undo.lock();
+        !undo.payloads.is_empty() || !undo.retypes.is_empty() || !undo.rooted.is_empty()
+    }
+
+    /// Discards the undo log: the old payloads are freed and the objects it
+    /// kept alive are unrooted.
+    pub fn commit_update(&self) {
+        let mut undo = std::mem::take(&mut *self.update_undo.lock());
+        let mut inner = self.heap.inner.write();
+        for (_, _, migration) in undo.payloads.drain(..) {
+            inner.finish_payload_migration(migration);
+        }
+        drop(inner);
+        for handle in undo.rooted.drain(..) {
+            self.unroot(handle);
+        }
+    }
+
+    /// Puts every object the logged migrations changed back to its old type
+    /// and its old payload, as it was at the swap, frees the new payloads,
+    /// and unroots the objects the log kept alive. `forward` is the mapping
+    /// of the swap being undone (old types to new): an object allocated since
+    /// the swap whose type is unchanged (or an array of one) is given the
+    /// old version's type again; one whose type changed layout cannot be
+    /// read by the old code, so its presence refuses the rollback with
+    /// nothing changed. Objects of unchanged types otherwise keep what the
+    /// new code did to them. Returns how many logged objects were restored.
+    ///
+    /// The caller should collect first, so that only reachable objects
+    /// count; an object kept alive through a migrated object's *new*
+    /// payload still counts, which can refuse a rollback that would have
+    /// been safe.
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped (`safepoint::exclusive`) and no code that
+    /// expects the new layouts may run afterwards: the caller puts the old
+    /// code back in the same stop.
+    pub unsafe fn rollback_update(&self, forward: &Mapping) -> Result<usize, String> {
+        let changed: HashMap<Type, ()> = forward
+            .struct_mappings
+            .values()
+            .map(|m| (m.new_ty.clone(), ()))
+            .collect();
+        let identical: HashMap<Type, Type> = forward
+            .identical
+            .iter()
+            .map(|(old, new)| (new.clone(), old.clone()))
+            .collect();
+        let innermost = |ty: &Type| {
+            let mut element = ty.clone();
+            let mut depth = 0;
+            while let Some(array) = element.as_array() {
+                element = array.element_type();
+                depth += 1;
+            }
+            (element, depth)
+        };
+
+        let mut undo = self.update_undo.lock();
+        let mut inner = self.heap.inner.write();
+        let logged: FxHashSet<usize> = undo.payloads.iter().map(|(a, _, _)| *a).collect();
+        let objects = inner.objects();
+        let mut refusing: Vec<String> = Vec::new();
+        let mut retype: Vec<(NonNull<ObjectHeader>, Type)> = Vec::new();
+        for &object in &objects {
+            if logged.contains(&(object.as_ptr() as usize)) {
+                continue;
+            }
+            let ty: Type = (*object.as_ref().type_view()).clone();
+            let (element, depth) = innermost(&ty);
+            if changed.contains_key(&element) {
+                let name = element.name().to_string();
+                if !refusing.contains(&name) {
+                    refusing.push(name);
+                }
+            } else if let Some(old) = identical.get(&element) {
+                let mut old = old.clone();
+                for _ in 0..depth {
+                    old = old.array_type();
+                }
+                retype.push((object, old));
+            }
+        }
+        if !refusing.is_empty() {
+            return Err(format!(
+                "objects of the new layout of {} are still reachable; the old code could not \
+                 read them",
+                refusing
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+
+        let undo = std::mem::take(&mut *undo);
+        let UpdateUndo {
+            payloads,
+            retypes,
+            rooted,
+            ..
+        } = undo;
+        let restored = payloads.len() + retypes.len();
+        for (address, old_ty, migration) in payloads.into_iter().rev() {
+            let header = NonNull::new_unchecked(address as *mut ObjectHeader);
+            inner.undo_payload_migration(header, migration);
+            inner.register_type(&old_ty);
+            (*header.as_ptr()).ty = old_ty.data_ptr().as_ptr();
+        }
+        for (address, old_ty) in retypes.into_iter().rev() {
+            inner.register_type(&old_ty);
+            (*(address as *mut ObjectHeader)).ty = old_ty.data_ptr().as_ptr();
+        }
+        for (object, old_ty) in retype {
+            inner.register_type(&old_ty);
+            (*object.as_ptr()).ty = old_ty.data_ptr().as_ptr();
+        }
+        if let Some(cascade) = self.core.cascade.get() {
+            cascade.resync(&inner);
+        }
+        drop(inner);
+        self.heap.bump_type_epoch();
+        for handle in rooted {
+            self.unroot(handle);
+        }
+        Ok(restored)
+    }
+
     /// The type and payload address of every allocated object whose type is
     /// the struct named `type_name`, for a check of the live heap before a
     /// hot reload (`codira_update`'s heap checks). `Err` when values of the
@@ -1679,12 +1949,21 @@ where
             .map(|o| handle_of(*o))
             .collect();
 
+        let mut undo = self.update_undo.lock();
+        let recording = undo.armed;
+        let mut retyped_objects = Vec::new();
+
         // Update the types of objects whose type didn't change
         let identical: HashMap<Type, Type> = mapping.identical.iter().cloned().collect();
         for object in &objects {
             let header = object.as_ptr();
             let new_ty = identical.get(&*unsafe { (*header).type_view() });
             if let Some(new_ty) = new_ty {
+                if recording {
+                    let old_ty: Type = (*unsafe { (*header).type_view() }).clone();
+                    undo.retypes.push((header as usize, old_ty));
+                    retyped_objects.push(*object);
+                }
                 inner.register_type(new_ty);
                 unsafe { (*header).ty = new_ty.data_ptr().as_ptr() };
             }
@@ -1731,6 +2010,30 @@ where
             }
         }
 
+        // With an undo log armed, every object this migration touches, and
+        // everything its old payload refers to, stays alive until the update
+        // is committed or rolled back.
+        if recording {
+            let touched = struct_migrations
+                .iter()
+                .map(|(object, _)| *object)
+                .chain(array_migrations.iter().map(|(object, _, _)| *object))
+                .chain(retyped_arrays.iter().map(|(object, _)| *object))
+                .chain(retyped_objects.iter().copied());
+            for object in touched {
+                let handle = handle_of(object);
+                self.root(handle);
+                undo.rooted.push(handle);
+                unsafe {
+                    for_each_reference(object.as_ref(), |child| {
+                        let child = handle_of(child);
+                        self.root(child);
+                        undo.rooted.push(child);
+                    });
+                }
+            }
+        }
+
         let mut ctx = MigrationContext {
             inner: &mut inner,
             conversions: &mapping.struct_mappings,
@@ -1762,8 +2065,14 @@ where
         let migrated: FxHashSet<usize> = migrations.keys().copied().collect();
         for (address, (migration, new_ty)) in migrations {
             inner.register_type(&new_ty);
+            let old_ty: Option<Type> = recording
+                .then(|| (*unsafe { (*(address as *const ObjectHeader)).type_view() }).clone());
             unsafe { (*(address as *mut ObjectHeader)).ty = new_ty.data_ptr().as_ptr() };
-            inner.finish_payload_migration(migration);
+            if let Some(old_ty) = old_ty {
+                undo.payloads.push((address, old_ty, migration));
+            } else {
+                inner.finish_payload_migration(migration);
+            }
         }
         for (object, new_ty) in retyped_arrays {
             // An array whose element type changed shape (e.g. `[[T]]` to
@@ -1772,9 +2081,14 @@ where
             if migrated.contains(&(object.as_ptr() as usize)) {
                 continue;
             }
+            if recording {
+                let old_ty: Type = (*unsafe { object.as_ref().type_view() }).clone();
+                undo.retypes.push((object.as_ptr() as usize, old_ty));
+            }
             inner.register_type(&new_ty);
             unsafe { (*object.as_ptr()).ty = new_ty.data_ptr().as_ptr() };
         }
+        drop(undo);
 
         // Types no live object uses anymore no longer need to be kept alive
         inner.prune_types();

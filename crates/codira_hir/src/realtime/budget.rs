@@ -216,6 +216,9 @@ pub struct Budget {
     pub alloc: Option<u64>,
     pub fuel: Option<u64>,
     pub stack: Option<u64>,
+    /// `check: runtime`: a limit whose bound cannot be proved is enforced at
+    /// run time in a build with `--enforce-budgets`, not an error.
+    pub runtime: bool,
     pub errors: Vec<String>,
 }
 
@@ -294,6 +297,18 @@ impl Budget {
     }
 
     fn limit(&mut self, name: &str, value: &str) {
+        if name == "check" {
+            match value {
+                "runtime" => self.runtime = true,
+                "static" => self.runtime = false,
+                _ => self.errors.push(format!(
+                    "`@budget` key `check` takes `static` (the default: prove every limit) or \
+                     `runtime` (enforce a limit that cannot be proved, in a build with \
+                     `--enforce-budgets`), not `{value}`"
+                )),
+            }
+            return;
+        }
         let Some(measure) = Measure::ALL.into_iter().find(|m| m.key() == name) else {
             if let Some((_, needs)) = UNCHECKED_KEYS.iter().find(|(k, _)| *k == name) {
                 self.errors.push(format!(
@@ -708,6 +723,16 @@ pub(crate) fn budget_diagnostics(
                 }
                 push(first, message);
             }
+            // Enforced at run time instead: see `runtime_limits`.
+            Bound::Unknown(_) if budget.runtime && measure != Measure::Stack => {}
+            Bound::Unknown(why) if budget.runtime => push(
+                first,
+                format!(
+                    "`{name}` is `@budget({}: {limit}, check: runtime)` but `stack` cannot be \
+                     enforced at run time, and no bound on its stack depth can be proved: {why}",
+                    measure.key()
+                ),
+            ),
             Bound::Unknown(why) => push(
                 first,
                 format!(
@@ -719,4 +744,105 @@ pub(crate) fn budget_diagnostics(
             ),
         }
     }
+}
+
+/// The limits of `func`'s `@budget(.., check: runtime)` that the build
+/// enforces at run time because the analysis could not prove them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeLimits {
+    /// Fuel units, enforced through the fuel counter.
+    pub fuel: Option<u64>,
+    /// Allocating operations, enforced by charging every allocating construct.
+    pub alloc: Option<u64>,
+}
+
+/// What `func` needs enforced at run time, if anything: a `check: runtime`
+/// limit whose bound is unknown. A limit that is proved needs nothing, and
+/// one that is proved *exceeded* is an error, not a run-time matter.
+pub fn runtime_limits(db: &dyn HirDatabase, func: Function) -> Option<RuntimeLimits> {
+    let budget = declared_budget(db, func)?;
+    if !budget.runtime || func.is_extern(db) {
+        return None;
+    }
+    let cost = function_cost(db, func);
+    let unproved = |measure: Measure| {
+        budget
+            .get(measure)
+            .filter(|_| matches!(measure.pick(&cost), Bound::Unknown(_)))
+    };
+    let limits = RuntimeLimits {
+        fuel: unproved(Measure::Fuel),
+        alloc: unproved(Measure::Alloc),
+    };
+    (limits.fuel.is_some() || limits.alloc.is_some()).then_some(limits)
+}
+
+/// The diagnostics of a build *without* `--enforce-budgets`: a function
+/// that relies on run-time enforcement would be an unchecked promise.
+pub fn unenforced_diagnostics(db: &dyn HirDatabase, module: crate::Module, sink: &mut DiagnosticSink<'_>) {
+    let mut functions: Vec<Function> = module
+        .declarations(db)
+        .into_iter()
+        .filter_map(|def| match def {
+            crate::ModuleDef::Function(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    for item in module.impls(db) {
+        for associated in item.items(db) {
+            let crate::code_model::AssocItem::Function(f) = associated;
+            functions.push(f);
+        }
+    }
+    for func in functions {
+        let (Some(limits), Some(attr)) = (runtime_limits(db, func), budget_attributes(db, func).into_iter().next())
+        else {
+            continue;
+        };
+        let what: Vec<&str> = [limits.fuel.map(|_| "fuel"), limits.alloc.map(|_| "alloc")]
+            .into_iter()
+            .flatten()
+            .collect();
+        sink.push(EffectAttributeViolation {
+            file: func.source(db).file_id,
+            site: SyntaxNodePtr::new(attr.syntax()),
+            message: format!(
+                "`{}` is `@budget(.., check: runtime)` and its {} cannot be proved, so it is \
+                 enforced at run time, which needs a build with `--enforce-budgets` (without it \
+                 nothing would check the limit)",
+                func.name(db),
+                what.join(" and ")
+            ),
+        });
+    }
+}
+
+/// The expressions of `func` that charge an allocating operation to the open
+/// run-time budgets in a build with `--enforce-budgets`: the constructs the
+/// effect analysis lists as allocating, one charge per construct run.
+pub fn allocation_charge_sites(
+    db: &dyn HirDatabase,
+    func: Function,
+) -> rustc_hash::FxHashSet<ExprId> {
+    let mut out = rustc_hash::FxHashSet::default();
+    if func.is_extern(db) {
+        return out;
+    }
+    let frame = Frame::new(db, func);
+    let sources = db.effect_sources(func);
+    for (id, _) in frame.body.exprs() {
+        let Some(site) = frame.site(id) else { continue };
+        // Counted as the static analysis counts: a source that allocates and
+        // runs code the analysis cannot see charges nothing here (it is
+        // unknown there too).
+        let charges = sources
+            .sources
+            .iter()
+            .filter(|s| s.site == site)
+            .any(|s| s.effects.contains(Effect::Alloc) && !s.effects.contains(Effect::Foreign));
+        if charges {
+            out.insert(id);
+        }
+    }
+    out
 }

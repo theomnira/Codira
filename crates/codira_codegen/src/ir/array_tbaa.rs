@@ -59,8 +59,13 @@
 //! bytes are only ever accessed as that field. A class instance is its own
 //! allocation, so it never overlaps an array payload or another object, and
 //! the language has no reference to a field or to an element (arguments are
-//! passed by copy; `inout` and `&mut` are rejected), so a pointer to the
-//! field cannot reach it under another name. Fields of inline value structs
+//! passed by copy; `&mut` is rejected), so a pointer to the field cannot
+//! reach it under another name. An in-place (`inout`/`mut`) argument is
+//! passed as an address, but only of the caller's own stack storage: a
+//! local, or a field of a value struct or tuple held in one, never a class
+//! field or an array element (`codira_hir::ty::infer::inout` rejects
+//! those). Such storage is never tagged, so the address aliases no tagged
+//! access. Fields of inline value structs
 //! and tuples are not tagged, because an array element can hold such a
 //! value and the element class would then overlap the field. Every access
 //! that is not tagged (struct literals, pattern bindings, runtime calls,

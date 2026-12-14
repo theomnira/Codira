@@ -707,6 +707,26 @@ previous main.
 | `alloc` + `release_unique` | 72.77 (60.61) |
 | `MarkSweep` alloc, tracing every 64K objects | 30.55 (28.08) |
 
+**After the lock-free release and runtime-built arrays** (`split`,
+`lines`, `chars`, `bytes` adopted and released; same method, 11 rounds):
+
+| kernel | on/off time [95% CI] | peak RSS off/on (MiB) | peak GC heap off/on (MiB) | collections off/on | released |
+|---|---|---|---|---|---|
+| server.requests | 0.934 [0.889, 0.958] | 47.8 / 42.1 | 30.3 / 30.6 | 16 / 11 | 400,003 objects, 44.4 MiB |
+| server.long_run_heap_128 | 0.891 [0.855, 0.919] | 170.8 / 148.6 | 113.2 / 113.5 | 22 / 15 | 2,000,003 objects, 221.6 MiB |
+| graph.cyclic_graph | 0.942 [0.927, 0.989] | 31.6 / 41.4 | 18.4 / 22.2 | 20 / 18 | 81 objects, 12.5 MiB |
+| regions.scratch_arrays_heap | 0.489 [0.472, 0.512] | 8.3 / 4.3 | 4.0 / 0.0 | 196 / 0 | 100,000 objects, 783 MiB |
+
+The server now gains: each request's two `split` results are released, a
+third of the collections go, and the peak resident set falls 12-13%.
+`graph.cyclic_graph` still peaks higher (+9.8 MiB RSS). Releases lower
+the payload bytes pacing counts, so a first guess was that collections run
+later while garbage cycles pile up. Counting the released bytes toward
+pacing as if still allocated was measured (7 rounds) and is not the
+explanation: the peak stayed higher (31.7 -> 38.6 MiB RSS) with *more*
+collections than without Cascade (23 against 20), and server.requests
+lost half its speedup (0.968 against 0.919). The cause is not found.
+
 **Reading these honestly:**
 
 - **Unpublished counting wins** against single-thread atomic RC: 10.6 ns
@@ -921,17 +941,34 @@ their peak memory and collection counts did not change.
   table above is after that fix.
 
 **Cost per release** (`cargo bench -p codira_runtime --bench cascade`, ns
-per loop iteration, median of 15, no limit and 16 MiB limit alike):
+per loop iteration, median of 15; the 16 MiB-limit runs are within 2% of
+these):
 
-| workload | off | on | collections off/on | peak heap off/on (KiB) |
-|---|---|---|---|---|
-| two small objects per iteration | 58.9 | 154.2 | 15 / 0 | 12,416 / 64 |
-| one 4-element array literal | 34.9 | 59.5 | 22 / 0 | 12,416 / 128 |
-| two 256-element arrays | 591.5 | 323.4 | 197 / 0 | 12,416 / 132 |
+| workload | off | on, heap lock | on, lock-free | collections off/on | peak heap off/on (KiB) |
+|---|---|---|---|---|---|
+| two small objects per iteration | 62.7 | 154.2 | 58.8 | 15 / 0 | 12,416 / 64 |
+| one 4-element array literal | 38.0 | 59.5 | 31.2 | 22 / 0 | 12,416 / 128 |
+| two 256-element arrays | 638 | 323 | 358 | 197 / 0 | 12,416 / 132 |
 
-A release costs about 25 to 48 ns, most of it the heap's write lock. For
-tiny objects that is **slower than leaving them to tracing** (2.6 times on
-the first workload), although the heap stays a few blocks instead of
-12 MiB. Freeing into the thread's own allocation run without the lock is
-the next step; until then Cascade stays opt-in, and it is a clear win only
-on larger unique objects.
+The first release path took the heap's write lock per object and was 2.6
+times slower than tracing on tiny objects. The release now gives a cell
+back to the thread's own allocation run when it is the last cell the
+thread bump-allocated there (`Heap::release_last_cell`): the run's cursor
+moves back over it, with no lock and no atomic read-modify-write (the
+counts go to the thread's single-writer counters). Code generation emits
+the releases due at one point latest binding first, so a loop's
+temporaries come back in the reverse of their allocation order. Any other
+cell (not last in the run, large, or with an out-of-line payload) is freed
+under the lock as before. With it, Cascade is faster than tracing on all
+three workloads; the two 256-element runs differ only within the noise of
+this shared VM (their arrays are large objects, released under the lock in
+both builds).
+
+Accounting stays exact: live bytes are what the last sweep kept plus each
+thread's allocated bytes minus the bytes it released into its run, and
+`CascadeStats::unique_reclaimed` adds the threads' counts (read before the
+collector's lock, keeping the lock order).
+
+The AURORA table above was measured with the locked release. The kernels
+it helps (`regions.scratch_arrays_heap`) release large arrays, which still
+take the lock.

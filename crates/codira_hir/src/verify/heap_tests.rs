@@ -957,14 +957,12 @@ fn only_an_unchecked_index_must_be_proven() {
 
 fn generated(source: &str, name: &str) -> Result<Option<String>, String> {
     let (db, _) = MockDatabase::with_single_file(source);
+    // Methods too: every function of every module.
     let func = Package::all(&db)
         .iter()
         .flat_map(|pkg| pkg.modules(&db))
-        .flat_map(|module| module.declarations(&db))
-        .find_map(|def| match def {
-            ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
-            _ => None,
-        })
+        .flat_map(|module| module.all_functions(&db))
+        .find(|f| f.name(&db).to_string() == name)
         .unwrap();
     match super::testgen::no_test_reason(&db, func) {
         Some(reason) => Err(reason),
@@ -1138,11 +1136,11 @@ fn an_escaping_region_object_is_refuted() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            super::exec::region::region_all_sites::set(false);
+            super::exec::region::region_all_sites::set(None);
         }
     }
     let _reset = Reset;
-    super::exec::region::region_all_sites::set(true);
+    super::exec::region::region_all_sites::set(Some("*"));
     let r = report(
         &format!(
             "{HOLDER}
@@ -1239,4 +1237,258 @@ fn region_proof_time() {
         let without = time(&source.replace("@region(verified)", "@region"));
         println!("{name}: @region {without} us, @region(verified) {with} us");
     }
+}
+
+// ---- generic classes and arrays of value structs ----------------------------
+
+const BOX: &str = "
+    class Box[T] { val: T }
+";
+
+#[test]
+fn a_generic_class_is_modelled_per_instantiation() {
+    let source = |stored: &str| {
+        format!(
+            "{BOX}
+    func set(b: Box[i64], v: i64)
+        modifies b
+        ensures b.val == v
+    {{
+        b.val = {stored}
+    }}"
+        )
+    };
+    assert!(all_proven(&report(&source("v"), "set")));
+    let r = report(&source("v + 1"), "set");
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("off by one");
+    assert!(matches!(input(cex, "b"), Value::Ref(_)), "{cex:?}");
+
+    // Two instantiations never alias.
+    let r = report(
+        &format!(
+            "{BOX}
+    func f(a: Box[i64], b: Box[bool]) -> i64
+        modifies a, b
+        ensures result == 7
+    {{
+        a.val = 7
+        b.val = true
+        a.val
+    }}"
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+/// Soundness: a generic callee writes the field of every instantiation.
+#[test]
+fn a_generic_callee_writing_a_field_havocs_it() {
+    let r = report(
+        &format!(
+            "{BOX}
+    func put[T](b: Box[T], v: T) {{ b.val = v }}
+    func g(b: Box[i64]) -> i64
+        requires b.val == 0
+        ensures result == 0
+    {{
+        put(b, 5)
+        b.val
+    }}"
+        ),
+        "g",
+    );
+    assert!(not_proven(&r, &ObligationKind::Postcondition), "{r:#?}");
+}
+
+const POINT: &str = "
+    struct P { x: i64, y: i64 }
+";
+
+#[test]
+fn an_array_of_value_structs_is_modelled_per_field() {
+    let source = |stored: &str| {
+        format!(
+            "{POINT}
+    func set_x(a: [P], i: usize)
+        requires i < a.len()
+        modifies a
+        ensures a[i].x == 5 && a[i].y == old(a[i].y)
+    {{
+        a[i].x = {stored}
+    }}"
+        )
+    };
+    let r = report(&source("5"), "set_x");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("6"), "set_x");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+
+    // Whole elements: a literal, read back; a store of a struct value.
+    let r = report(
+        &format!(
+            "{POINT}
+    func f(a: [P]) -> i64
+        requires a.len() > 1
+        modifies a
+        ensures result == 5
+    {{
+        let q = [P {{ x: 1, y: 2 }}, P {{ x: 3, y: 4 }}]
+        a[1] = q[0]
+        a[1].x + q[1].y
+    }}"
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_quantifier_over_a_field_of_struct_elements() {
+    let source = |guard: &str| {
+        format!(
+            "{POINT}
+    func first_x(a: [P]) -> i64
+        requires a.len() > 0
+        requires forall k in 0..a.len(): a[k].x >= {guard}
+        ensures result >= 0
+    {{
+        a[0].x
+    }}"
+        )
+    };
+    let r = report(&source("0"), "first_x");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("-1"), "first_x");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_generic_object_in_a_counterexample_is_built_by_its_bare_name() {
+    let test = generated(
+        &format!(
+            "{BOX}
+    func get(b: Box[i64]) -> i64
+        ensures result == 0
+    {{
+        b.val
+    }}"
+        ),
+        "get",
+    )
+    .expect("buildable")
+    .expect("refuted");
+    assert!(test.contains("import super.Box;\n"), "{test}");
+    assert!(test.contains("    let obj0 = Box { val: "), "{test}");
+}
+
+/// Through the result: an object the function creates outside the region
+/// and returns may not hold a region object either.
+#[test]
+fn a_region_object_reachable_from_the_result_is_refuted() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::exec::region::region_all_sites::set(None);
+        }
+    }
+    let _reset = Reset;
+    // Only the `Node`s are region objects; the returned `Holder` is not.
+    super::exec::region::region_all_sites::set(Some("Node"));
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func wrap(v: i64) -> Holder {{
+        let n = Node {{ value: v }}
+        Holder {{ item: n }}
+    }}"
+        ),
+        "wrap",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::RegionEscape).is_some(),
+        "{r:#?}"
+    );
+    // A `Node` of the region read and dropped, a fresh heap one returned.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    func node(v: i64) -> Node {{ Node {{ value: v }} }}
+    @region(verified)
+    func rewrap(v: i64) -> Holder {{
+        let n = Node {{ value: v }}
+        Holder {{ item: node(n.value) }}
+    }}"
+        ),
+        "rewrap",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
+}
+
+// ---- matching loops ---------------------------------------------------------
+
+/// `forall i: a[i] <= a[i + 1]` triggered on `a[i]` alone instantiates
+/// itself forever; the compiler's multi-pattern `{a[i], a[i + 1]}` does not,
+/// so a false claim is refuted instead of exhausting the budget, and a true
+/// adjacent one is proven.
+#[test]
+fn adjacent_sortedness_does_not_loop() {
+    let source = |ensured: &str| {
+        format!(
+            "
+    func f(a: [i64], j: usize) -> bool
+        requires a.len() > 10 && j < a.len() - 1
+        requires forall i in 0..a.len() - 1: a[i] <= a[i + 1]
+        ensures {ensured}
+    {{
+        true
+    }}"
+        )
+    };
+    let r = report(&source("a[j] <= a[j + 1]"), "f");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("a[5] > a[0]"), "f");
+    let post = r
+        .obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::Postcondition)
+        .expect("a postcondition");
+    assert!(matches!(post.verdict, Verdict::Refuted(_)), "{post:?}");
+}
+
+#[test]
+fn a_method_counterexample_calls_the_method_on_its_receiver() {
+    let test = generated(
+        &with_counter(
+            "
+    extend Counter {
+        func add(self, k: i64) -> i64
+            ensures result > k
+        {
+            self.n + k
+        }
+    }",
+        ),
+        "add",
+    )
+    .expect("buildable")
+    .expect("refuted");
+    assert!(test.contains("import super.Counter;\n"), "{test}");
+    assert!(!test.contains("import super.add;"), "{test}");
+    assert!(test.contains("    let obj0 = Counter { n: "), "{test}");
+    assert!(
+        test.contains("    let result = obj0.add(k);\n    result > k\n"),
+        "{test}"
+    );
+    assert!(
+        test.contains("public func Counter_add_counterexample() -> bool {"),
+        "{test}"
+    );
 }

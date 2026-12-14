@@ -3196,7 +3196,7 @@ checker (`codira_hir::send`) decides, per type, how:
 | `[T]`, `T` crossing | **copied** by the sender | one allocation and copy per array, nested arrays too |
 | records, tuples, `T?`, enums (`Result` included) of crossing types | copied as values | the bytes, plus their arrays' copies |
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
-| a class with a `var` (or unmarked) field | **rejected** | -- |
+| a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
 | function values, `Iter`, generic `T` | rejected | -- |
 
@@ -3226,10 +3226,41 @@ may not hold an array (it would share a mutable array), so a class with
   frozen object happens before any reference to it exists, every crossing
   synchronises, and no write happens after, so no two threads ever access
   one of its fields with one of them writing.
-- **Mutable classes do not cross.** Moving one would need proof that no
-  other reference to it exists, which Codira's types cannot give; there is
-  no `unsafe` way around it. Make the shared part a frozen class, or send a
-  record and rebuild the object on the other side.
+- **Mutable objects are moved, or do not cross.** An object of a class
+  with `var` fields may be given to a `spawn`ed task when it is *moved*
+  (`codira_hir::moves`): the argument is a binding made right there, `let
+  c = Counter { .. }` (or an array built there), whose every other mention
+  never copies the reference -- a field or index base, a builtin array
+  method's receiver, a `for` over it, an argument of a same-module
+  function that keeps nothing -- and the crossing is its last use: in the
+  block that declares it, not inside a loop, closure or handler there, and
+  nothing mentions it afterwards. Then no other reference exists and the
+  sender never touches it again, so the task owns it. The class's fields
+  must all hold shareable values (no array, no object of a class with
+  `var` fields): what a moved object refers to stays shared. Anything else
+  -- a parameter, an object stored somewhere, a use after the `spawn` --
+  is rejected, with a note saying a move would work where it would. A
+  channel may carry such objects (`Channel[Job]`) when every value sent on
+  it -- in any function, a `select` arm included -- is moved; each send is
+  checked. The receiver owns what it receives, but cannot pass it on
+  again: a received object is not a fresh binding. A moved *array* is not
+  copied at all, on a `spawn` or a channel.
+  Under Cascade (`--cascade`) a moved object is never released by the
+  sender: the uniqueness analysis behind Cascade's releases already
+  disqualifies a binding mentioned in a `spawn` or a send, and
+  `crates/codira_runtime/tests/fabric_cascade.rs` checks it -- per loop
+  iteration one local object released, and an object and an array moved
+  to a task that writes them, and the same with objects moved along a
+  channel; the results match a build without Cascade and Cascade releases
+  exactly the local objects (2,000 of 2,000 in each).
+  ```codira
+  class Counter { var n: i64, var label: String }
+  func bump(c: Counter) -> i64 { c.n += 1; c.n }
+
+  let c = Counter { n: 1, label: "c".to_string() }
+  c.n = 5                                  // a field write: not a copy
+  let r = group { spawn bump(c); }         // moved: c is not used again
+  ```
 - **The collector.** A value in flight -- a task's arguments from `spawn`
   until the task has finished, the elements queued in a channel or session
   -- that holds references is kept in a root region
@@ -3300,12 +3331,42 @@ What the numbers say, losses first:
   114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
   88 to 140 ms on both).
 
-Not done: moving a mutable object (needs uniqueness types); eliding the
-copy of an array the sender provably never uses again; `Sync`-style traits
-(when generic traits arrive, "frozen" and "crosses" can become traits a
-generic `T` is bounded by, and generic task functions can follow); maps
-and other `std` collections are classes with `var` fields, so they do not
-cross -- send an array of entries.
+**Generic code: `Send` and `Share`.** `std.task.send` declares two marker
+traits that name the judgement above, so generic code can cross:
+
+```codira
+import std.task.send.{Send, Share}
+
+func total[T: Send](xs: [T]) -> i64 { xs.len() as i64 }         // may be spawned
+func relay[T: Send](inbox: Channel[T], outbox: Channel[T]) { .. }  // channel of T
+func keep[T: Share](x: T) -> T { x }       // crosses without a copy
+
+let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
+```
+
+- A type implements `Send` when its values can cross (the table above) and
+  `Share` when they cross without a copy -- scalars, `str`, `String`,
+  frozen classes and values of those; not arrays. The compiler decides it
+  from the type; `extend T: Send` is an error. `Share` has `Send` as a
+  supertrait.
+- A generic function can be spawned (one trampoline per instance) when
+  every parameter crosses, with a type parameter counting as crossing when
+  it is bounded by `Send` or `Share`; inside a generic function a channel
+  of `T` needs `T: Send`. An unbounded `T` is an error that says to add the
+  bound. Each call checks the bound at the instance, as for any trait
+  (``the type `Counter` does not implement the trait `Send`, which `total`
+  requires of its parameter `T` ``).
+- The copy at a crossing is generated per instance, from the concrete
+  type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
+
+Not done: moving a mutable object along a session (its payload types are
+judged where the session is declared); passing a received object on, or
+a move through any binding that was passed on (a parameter, a field);
+moving
+an object whose fields hold arrays or other mutable objects (it would take
+proof that those are unique too). Maps and other `std` collections are
+classes with `var` fields, so they cross only by a move of a fresh one,
+whose fields (arrays) rule that out -- send an array of entries.
 
 #### `group`: tasks that return values
 
@@ -3774,9 +3835,14 @@ func zero(a: [i64])
   clauses. The verifier chooses their instantiation triggers itself (Z3 is
   never left to guess): the array reads in `p` whose index is exactly the
   bound variable, such as `a[i]`. A quantifier with no such read is an
-  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
-  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
-  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  error ("no trigger"); a read like `a[i + 1]` is no trigger by itself.
+  Where the body also reads the trigger's array at another index of the
+  bound variable (`a[i] <= a[i + 1]`), the trigger alone would instantiate
+  the quantifier again at every instance (a matching loop), so the
+  compiler makes it the multi-pattern of all those reads, `{a[i], a[i +
+  1]}`, which fires only on terms that already exist. Write `forall i in
+  0..n: forall j in i..n: a[i] <= a[j]` for full sortedness (the nested
+  quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
   together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
   to trigger. An `exists` you *assume* gives some index, never a chosen
   one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
@@ -3791,14 +3857,24 @@ func zero(a: [i64])
 - **Counterexamples** about the heap list the objects involved
   (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
   -1]`), and `codira check` writes them into the generated test as literals
-  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
-  test cannot be built -- a cycle of objects, a field or parameter of a
-  type the verifier does not model, an array of more than 64 elements, a
-  method -- the diagnostic says why instead.
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). A
+  method's test builds its receiver and calls the method on it
+  (`obj0.add(k)`, in `Counter_add_counterexample.code`). When a test cannot
+  be built -- a cycle of objects, a field or parameter of a type the
+  verifier does not model, an array of more than 64 elements or of
+  structs, a method of a value struct -- the diagnostic says why instead.
+- **Generic classes and arrays of structs.** A generic class is modelled
+  per instantiation: `Box[i64]` and `Box[bool]` never alias, and the fields
+  of each are known. Code generic over the class's arguments (`func
+  put[T](b: Box[T], v: T)`) cannot read them, but its writes reach its
+  callers, which forget the field for every instantiation. An array of
+  value structs is modelled field by field: `a[i].x = 5` changes that one
+  field of that one element, and `forall k in 0..n: a[k].x >= 0` triggers
+  on `a[k].x`.
 - **Still unknown** (never assumed, so never proven *from*): strings,
-  floats, enums and optionals, and what is inside them; fields of generic
-  classes and elements of generic arrays; elements of arrays of value
-  structs; anything a function that spawns tasks or performs effects reads
+  floats, enums and optionals, and what is inside them; fields read in code
+  generic over the class's arguments and elements of generic arrays;
+  anything a function that spawns tasks or performs effects reads
   from the heap (other code may write it between any two steps); the
   result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
   `copy` and `array_filled`. Class references compared with `==` are an
@@ -3807,10 +3883,12 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects and no object that existed on entry
-  refers to one (obligation *region objects do not escape*). It cross-checks
-  the escape analysis. Not checked: objects only reachable through the
-  result, and objects callees allocate. It costs about 5 ms of proof per
+  result holds none of those objects, and no object outside the region that
+  existed on entry or that the function itself allocated outside a loop
+  refers to one -- so no chain from a parameter or the result reaches the
+  region through such objects (obligation *region objects do not
+  escape*). It cross-checks the escape analysis. Not checked: objects that
+  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
@@ -4156,9 +4234,45 @@ What is *not* checkable, and so is rejected rather than accepted unchecked:
 `time`, `latency` and `energy` (they need a model of the target CPU, as for
 `@deadline`) and `memory` in bytes (frame sizes). Unknown keys, repeated
 keys, non-literal values, `@budget` on an `extern` declaration and a second
-`@budget` on a function are errors. Nothing is enforced at run time: for
-fuel, `--fuel` remains the meter, and a budget that cannot be proved is an
-error, not a promise checked later.
+`@budget` on a function are errors.
+
+**Run-time enforcement: `check: runtime`.** A limit whose bound cannot be
+proved is an error by default. `@budget(fuel: 1000, alloc: 8, check: runtime)`
+instead accepts what cannot be proved and has the *build* enforce it:
+
+```codira
+@budget(fuel: 1000, check: runtime)
+func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n }
+```
+
+- Only a limit that is *unknown* is deferred: one the analysis proves needs
+  nothing, one it proves exceeded is still an error, and `stack` cannot be
+  enforced at run time (frames are not counted by the runtime), so an unknown
+  `stack` stays an error.
+- It needs `codira build --enforce-budgets` (or `codira run
+  --enforce-budgets`; not with `--jit`). Without the flag the function is a
+  compile error, in `check` too: nothing is ever an unchecked promise.
+- **Fuel** is enforced through the `--fuel` counter, which the flag turns on:
+  on entry the counter is capped at the limit, so the call runs dry exactly
+  when it has used the limit and the runtime ends it ("fuel exhausted ..
+  open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
+  Windows, as for `--fuel`). On every return the counter becomes what was
+  left on entry minus what the call used, so budgets nest and an enclosing
+  budget pays for the calls inside it. With the flag, `for` iterations are
+  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
+  loops, although this section's "loop iteration" says every loop: a gap in
+  `--fuel`, left as it is).
+- **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
+  construct of the code the flag builds (not only inside the budgeted
+  function: its callees' allocations are charged to it). Each call charges
+  every open budget of the thread, and the runtime ends the call with
+  "the `@budget(alloc: N)` of `f` is exhausted" when one is over.
+- **Cost and limits.** A build without the flag contains none of this. With
+  it, a budgeted function pays a few instructions and a runtime call on entry
+  and on each return, and every allocating construct pays a call. Only code
+  compiled with the flag is charged: an allocation inside a library built
+  without it is not counted. A thread's budgets are not cleared if a handler
+  catches the exhaustion and resumes.
 
 ```text
 error: `count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved:
@@ -4168,15 +4282,16 @@ error: `three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations
 
 **Design notes.** A budget is a claim about the source, proved through
 everything the function calls like `@noalloc`; one that cannot be proved is an
-error that says where a count is missing, never a check deferred to run time
-(making a limit a run-time check needs per-call counters in both code
-generators, a different feature from a promise the compiler proves). The
+error that says where a count is missing, unless the program asks for
+`check: runtime` and builds with `--enforce-budgets`, in which case the
+build checks it while the program runs (a different promise from a proved
+one, and never silent). The
 analysis (`crates/codira_hir/src/realtime/budget.rs`) walks each body once and
 reuses the effect analysis for allocation sites, call edges and opaque code,
 so what is unknown there is unknown here. Bounds are upper bounds: `if` and
 `match` take the worst branch, a loop multiplies its body only when its count
 is a literal, a zero-cost body is free however often it runs. Not done:
-run-time enforcement, counts from `const`s or from the verifier's facts
+run-time enforcement of `stack`, counts from `const`s or from the verifier's facts
 (`requires n <= 8`), and budgets in the package envelope or in certificates.
 
 ### Tensor shapes: `T shape(..)`
@@ -4364,6 +4479,38 @@ func sneaky() -> u64 { codira_time_monotonic_ns() }
   checked statement about a package. `codira envelope` reports the key, and
   proof certificates record it.
 
+**The runtime's services: `[capabilities] mode = "enforce"`.** An opt-in
+package mode (default `off`, so existing packages keep compiling) that gates
+the runtime's outside-world services by *name*, so no declaration needs a
+`@gated`:
+
+```toml
+[capabilities]
+mode = "enforce"
+```
+
+Every call of a service must be in a function that holds, as a parameter, a
+`@capability` struct *named* for the service:
+
+| service (symbol) | capability |
+|---|---|
+| `codira_fs_*`, `codira_db_open` | `Fs` |
+| `codira_time_*` | `Clock` |
+| `codira_process_*`, `codira_exit`, `codira_abort` | `Process` |
+| `codira_env_*` | `Env` |
+| `codira_net_*` | `Net` |
+| any other `extern` function that is not a `codira_*` runtime service (C, libm, ..) | `Ffi` |
+
+The runtime's computation, memory, hashing, tensor and in-memory database
+services need nothing. `codira check` and `codira build` report each call
+that has no capability in scope ("`f` calls `codira_fs_open` (line 9), which
+uses the file system, but holds no `Fs` capability"), and a build that has any
+writes no library. The capability types are the package's own (or a library's:
+the match is by name, and only the host or a `@mints` function can make a
+value), so a program with `fn main(fs: Fs)` is one whose host decided what it
+may touch. The standard library's modules are not gated yet; gating
+`std.fs` is a change of its surface that belongs with its owner.
+
 **Limits.** The check is by *type*: two capabilities of one type are
 interchangeable, so a program that must tell `/tmp` from `/` gives them
 different types, or one type and attenuating `@mints` functions. A `@gated`
@@ -4372,8 +4519,8 @@ declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
 `foreign: none` does). A capability captured by a closure is passed by
 capturing it. Nothing is enforced at run time, and a host calling in through the
 runtime is trusted to pass only the capabilities the program should have.
-Neither the standard library's services nor the runtime's are gated yet:
-gating them would change every caller's signature.
+The standard library's modules are not gated yet; the package mode above gates
+the runtime's services in the packages that ask for it.
 
 **Design notes.** A capability is an ordinary nominal type, so passing, storing
 and attenuating it use no new machinery; only construction and gated calls are
@@ -4409,7 +4556,7 @@ is an error at the call:
 | the columns | `struct Users { id: i64, name: String, score: f64, active: bool }`: a row; build one with a record literal |
 | the table | `Users.create_table(txn) -> i64`: creates the table if the database has none, and checks that an existing one has exactly these columns, key and indexes (`0`, or `DB_ERR_SCHEMA` `-16`) |
 | | `row.insert(txn) -> i64`, `row.upsert(txn) -> i64`: write a row (`0`, or a `DB_ERR_*` code; `-17` from `insert` when the key exists) |
-| | `Users.get(txn, id) -> Users?`: the row, or `nil` |
+| | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
 | `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
@@ -4440,10 +4587,24 @@ handle is bad or the stored table is not the declared one: those are bugs in
 the program, not data; `nil` from `get` means only that the key is absent.
 
 **Columns.** `i64`, `f64`, `bool` and `String` (stored as UTF-8 text); any
-other type is an error naming these four. There is no `NULL`: every column
-of every row has a value. The key is one column, `i64`, `bool` or `String`
-(never `f64`, which has no equality to look up by); an index is on one other
-column. Floats in an index order as `f64::total_cmp` orders them (`-0.0`
+other type is an error naming these four. A column written as an optional
+(`note: String?`) may be NULL, which is `nil` in the row; any other column
+has a value in every row. A key column is `i64`, `bool` or `String` (never
+`f64`, which has no equality to look up by) and never optional; an index is on
+one non-key column, and on an optional column it finds NULLs with `nil`
+(`Users.by_note(txn, nil)`) and sorts them before every value.
+
+**Composite keys.** Several `key` columns make a composite key, ordered by the
+first column, then the second, and so on: `table Events { key day: i64, key
+who: String, .. }`. `get` and `delete` take every key column in order
+(`Events.get(txn, 1, "ann")`), a duplicate *whole* key is a duplicate, `all`
+returns rows in key order, and `Events.with_day(txn, 1)` (`with_day_who` for
+three columns, and so on) returns the rows whose first key columns are those
+values; `between` is for a single-column key only. The encoding is
+self-delimiting, so `"an"` is not a prefix match of `"ann"`.
+
+A `str` literal does not convert to an optional `String` where a nullable
+column is queried or built: bind it first (`let x: String = "x"`). Floats in an index order as `f64::total_cmp` orders them (`-0.0`
 before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 `all`, `between` and `self` cannot be column or index names.
 
@@ -4463,7 +4624,7 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite keys and indexes, `NULL`, joins, a query language,
+**Not here:** composite indexes, joins, a query language,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
@@ -5426,15 +5587,43 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
-  - The C API does not expose the policy yet.
+  - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
+    after `codira_runtime_create`; the runtime keeps the bytes of every
+    library it loads), `codira_runtime_update_decisions`,
+    `codira_runtime_last_update_refusal` (free with `codira_string_destroy`).
+    C++: `RuntimeOptions::require_update_certificate`,
+    `Runtime::update_decisions()`, `Runtime::last_update_refusal()`. From Bun:
+    `Runtime.requireUpdateCertificate`, `updateDecisions`, `lastUpdateRefusal`
+    in `bindings/bun/spike/capi.ts` (test: `bindings/bun/test/update_gate.test.ts`).
+    The C library checks certificates only when built with
+    `cargo build -p codira_runtime_capi --features update-certificates` (links
+    Z3); otherwise it refuses every update while a certificate is required.
 - **Trusted base:**
   - Z3, the verification-condition generator, the relational verifier, the
     fingerprints, the fact extractor and the recorded layouts.
   - The SHA-256 binding of queries and machine code to the libraries.
   - The certificate does not show the intent is the right intent, nor that
     machine code matches source. It is not signed.
+- **Rollback:** `RuntimeBuilder::update_rollback(true)` keeps every swap
+  reversible until the host commits it. That covers any hot reload, gated or
+  not, and the host chooses the watch window.
+  - Until then the runtime keeps the replaced libraries (their code stays
+    mapped), the old dispatch and type tables, and the old payload and type of
+    every object the migration changed. Those objects, and everything their old
+    payloads refer to, stay rooted.
+  - `Runtime::rollback_update()` collects, then, with the world stopped and no
+    Codira frame live, puts back the old code and every migrated object as it
+    was at the swap.
+  - Objects of unchanged types keep what the new code did to them; ones
+    created since are given the old version's type.
+  - The rollback is refused, with nothing changed, while an object of a
+    changed type's *new* layout is reachable outside the log, since the old
+    code could not read it. That includes one reachable only through a
+    migrated object's new payload (conservative).
+  - `Runtime::commit_update()`, or the next swap, releases everything.
+  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
 - **Not built:** heap-aware relational proofs, effect-trace comparison,
-  snapshot/rollback/watch window, quiescence by affected frame,
+  automatic rollback on a fault, quiescence by affected frame,
   user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py

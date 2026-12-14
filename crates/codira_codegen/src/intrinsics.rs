@@ -60,11 +60,20 @@ runtime_functions! {
     /// `codira_hir::uniqueness`); the runtime re-checks the word and
     /// otherwise leaves the object to tracing.
     pub fn cascade_release_unique(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) -> () = "codira.cascade.release_unique";
+
+    /// Marks a fresh array a runtime function returned as a unique Cascade
+    /// object.
+    pub fn cascade_adopt(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) -> () = "codira.cascade.adopt";
 }
 
 /// The runtime functions code built with `--cascade` calls.
-pub fn cascade_functions() -> [&'static dyn Intrinsic; 3] {
-    [&cascade_new, &cascade_new_array, &cascade_release_unique]
+pub fn cascade_functions() -> [&'static dyn Intrinsic; 4] {
+    [
+        &cascade_new,
+        &cascade_new_array,
+        &cascade_release_unique,
+        &cascade_adopt,
+    ]
 }
 
 /// The runtime functions a `@region` function calls.
@@ -104,6 +113,17 @@ runtime_functions! {
     /// zero. The runtime ends the call (see `codira_runtime`); if a host's
     /// handler returns, execution continues with the counter still negative.
     pub fn fuel_exhausted() -> () = "codira.fuel_exhausted";
+
+    /// Opens the run-time budget of a `@budget(.., check: runtime)` function
+    /// (`--enforce-budgets`): `alloc_limit` allocating operations, or none
+    /// enforced when it is negative.
+    pub fn budget_enter(name: *const u8, name_len: usize, alloc_limit: i64) -> () = "codira.budget_enter";
+
+    /// Closes the innermost run-time budget before its function returns.
+    pub fn budget_exit() -> () = "codira.budget_exit";
+
+    /// Charges one allocating operation to every open run-time budget.
+    pub fn budget_alloc() -> () = "codira.budget_alloc";
 
     /// Parks the thread for a call to an `extern` function declared
     /// `@noalloc`: a collection need not wait for it. `low` is the stack
@@ -495,6 +515,9 @@ pub fn runtime_function_declarations() -> Vec<&'static dyn Intrinsic> {
         &str_eq,
         &panic_index_out_of_bounds,
         &fuel_exhausted,
+        &budget_enter,
+        &budget_exit,
+        &budget_alloc,
         &gc_foreign_enter,
         &gc_foreign_leave,
     ];
