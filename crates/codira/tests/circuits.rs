@@ -352,8 +352,12 @@ fn attest_builds_proves_and_verifies_and_rejects_a_wrong_reveal() {
     let proof_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&proof).unwrap()).unwrap();
     assert_eq!(proof_json["reveal"], expected.to_string());
-    // The proof file does not contain the private inputs.
-    let text = std::fs::read_to_string(&proof).unwrap();
+    // The proof file does not contain the private inputs. The proof bytes
+    // are random hex, which may contain the digits `1234` by chance, so
+    // they are left out of the search.
+    let mut without_proof = proof_json.clone();
+    without_proof["proof"] = serde_json::Value::Null;
+    let text = without_proof.to_string();
     assert!(!text.contains("1234") && !text.contains("-7,"), "{text}");
 
     let vk = out.join("score.vk");

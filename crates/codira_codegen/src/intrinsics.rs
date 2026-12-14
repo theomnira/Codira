@@ -114,6 +114,17 @@ runtime_functions! {
     /// handler returns, execution continues with the counter still negative.
     pub fn fuel_exhausted() -> () = "codira.fuel_exhausted";
 
+    /// Opens the run-time budget of a `@budget(.., check: runtime)` function
+    /// (`--enforce-budgets`): `alloc_limit` allocating operations, or none
+    /// enforced when it is negative.
+    pub fn budget_enter(name: *const u8, name_len: usize, alloc_limit: i64) -> () = "codira.budget_enter";
+
+    /// Closes the innermost run-time budget before its function returns.
+    pub fn budget_exit() -> () = "codira.budget_exit";
+
+    /// Charges one allocating operation to every open run-time budget.
+    pub fn budget_alloc() -> () = "codira.budget_alloc";
+
     /// Parks the thread for a call to an `extern` function declared
     /// `@noalloc`: a collection need not wait for it. `low` is the stack
     /// pointer at the call. See `codira_memory::gc::safepoint::enter_foreign`.
@@ -504,6 +515,9 @@ pub fn runtime_function_declarations() -> Vec<&'static dyn Intrinsic> {
         &str_eq,
         &panic_index_out_of_bounds,
         &fuel_exhausted,
+        &budget_enter,
+        &budget_exit,
+        &budget_alloc,
         &gc_foreign_enter,
         &gc_foreign_leave,
     ];

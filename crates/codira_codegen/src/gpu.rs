@@ -196,6 +196,7 @@ pub fn compile_gpu_kernels(
         // Fuel counts against a counter the host runtime owns; a kernel has
         // no such counter, so it is never instrumented.
         fuel: false,
+        enforce_budgets: false,
         // PTX is not a library a certificate describes.
         keep_function_symbols: false,
         // Likewise for the hardware-safety modes: they guard host memory.

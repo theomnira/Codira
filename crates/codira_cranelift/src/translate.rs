@@ -281,6 +281,12 @@ impl<'a, 'db> Translator<'a, 'db> {
         if self.infer.variant_of_expr(id).is_some() {
             return self.unsupported("an enum variant");
         }
+        if self.infer.dyn_coercion(id).is_some()
+            || self.infer.dyn_call(id).is_some()
+            || self.infer.dyn_downcast(id).is_some()
+        {
+            return self.unsupported("a trait object");
+        }
         let mut value = self.expr_inner(id)?;
         // A `str` used where a `String` is expected becomes a `String` copy.
         if self.infer.is_string_conversion(id) && !value.is_empty() {

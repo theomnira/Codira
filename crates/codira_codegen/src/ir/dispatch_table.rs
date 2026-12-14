@@ -365,6 +365,8 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
                 None if infer.is_indirect_call(expr_id) => (),
                 None => panic!("expected a callable expression"),
             }
+        } else if infer.dyn_call(expr_id).is_some() {
+            // A call through a trait object's vtable: no callee to link.
         } else if matches!(expr, Expr::MethodCall { .. } | Expr::Propagate { .. })
             || (matches!(expr, Expr::BinaryOp { .. }) && infer.operator_call(expr_id).is_some())
         {

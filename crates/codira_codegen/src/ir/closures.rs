@@ -78,6 +78,16 @@ pub(crate) enum TargetKind {
     Closure { owner: Instance, expr: ExprId },
     /// A thunk that calls the named function.
     Item(codira_hir::Function),
+    /// A method of a trait object made from a value of `value_ty`: the code
+    /// in slot `slot` of the object's vtable, which reads the value out of
+    /// the object and calls `callee` (the implementation for `value_ty`, or
+    /// the trait's default body) with it. See `ir::dyn_objects`.
+    DynMethod {
+        value_ty: Ty,
+        object_ty: Ty,
+        slot: usize,
+        callee: Instance,
+    },
 }
 
 /// One captured binding of a closure.
@@ -130,6 +140,13 @@ pub(crate) struct FnValueTargets {
     /// The guid strings of the function types the group mentions, sorted so
     /// their definitions come out in a stable order.
     fn_types: BTreeSet<String>,
+    /// The trait object types the group mentions, by guid string, with how
+    /// many methods (code cells) their objects start with.
+    dyn_types: std::collections::BTreeMap<String, usize>,
+    /// Every pairing of a value type with a trait object type the group
+    /// makes objects of (see `ir::dyn_objects`).
+    dyn_impls: Vec<super::dyn_objects::DynImpl>,
+    dyn_impl_index: HashMap<(Ty, Ty), usize>,
 }
 
 impl FnValueTargets {
@@ -183,7 +200,7 @@ impl FnValueTargets {
                     .collect();
                 targets.push(
                     FnValueTarget {
-                        key: key(db, &symbol, &fn_ty),
+                        key: key_of(db, &symbol, &fn_ty),
                         symbol,
                         kind: TargetKind::Closure {
                             owner: unit.instance.clone(),
@@ -206,7 +223,7 @@ impl FnValueTargets {
                 let symbol = format!("{}#fn@{}", item.full_name(db), module_group.name);
                 targets.push(
                     FnValueTarget {
-                        key: key(db, &symbol, &fn_ty),
+                        key: key_of(db, &symbol, &fn_ty),
                         symbol,
                         kind: TargetKind::Item(item),
                         fn_ty,
@@ -216,6 +233,12 @@ impl FnValueTargets {
                     },
                     db,
                 );
+            }
+
+            // Every value made into a trait object: one vtable thunk per
+            // method, and a layout for its objects.
+            for (_, (value_ty, object_ty)) in infer.dyn_coercions() {
+                targets.note_dyn_impl(db, unit, &value_ty, &object_ty);
             }
 
             // Every function type the body or signature mentions needs
@@ -261,6 +284,7 @@ impl FnValueTargets {
             TargetKind::Item(item) => {
                 self.items.insert(*item, idx);
             }
+            TargetKind::DynMethod { .. } => {}
         }
         self.note_fn_types(db, &target.fn_ty.clone());
         for capture in target.captures.clone() {
@@ -271,13 +295,101 @@ impl FnValueTargets {
 
     fn note_fn_types(&mut self, db: &dyn HirDatabase, ty: &Ty) {
         use codira_hir::TypeWalk;
-        ty.walk(&mut |inner| {
-            if matches!(inner.interned(), TyKind::Function(_)) {
+        ty.walk(&mut |inner| match inner.interned() {
+            TyKind::Function(_) => {
                 if let Some(name) = inner.guid_string(db) {
                     self.fn_types.insert(name);
                 }
             }
+            TyKind::Dyn(trait_, args) => {
+                if let Some(name) = inner.guid_string(db) {
+                    let object = codira_hir::traits::TraitRef {
+                        trait_: *trait_,
+                        args: args.clone(),
+                    };
+                    let cells = codira_hir::traits::dyn_methods(db, &object)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    self.dyn_types.insert(name, cells);
+                }
+            }
+            _ => {}
         });
+    }
+
+    /// Records the objects of `object_ty` made from values of `value_ty`:
+    /// their layout and one thunk target per method.
+    fn note_dyn_impl(&mut self, db: &dyn HirDatabase, unit: &CodeUnit, value_ty: &Ty, object_ty: &Ty) {
+        let key = (value_ty.clone(), object_ty.clone());
+        if self.dyn_impl_index.contains_key(&key) {
+            return;
+        }
+        let callees = mono::dyn_method_instances(db, value_ty, object_ty);
+        if callees.is_empty() {
+            return;
+        }
+        let symbol = super::dyn_objects::DynImpl::symbol(db, value_ty, object_ty);
+        let TyKind::Dyn(trait_, args) = object_ty.interned() else {
+            return;
+        };
+        let object = codira_hir::traits::TraitRef {
+            trait_: *trait_,
+            args: args.clone(),
+        };
+        let methods = codira_hir::traits::dyn_methods(db, &object).unwrap_or_default();
+        let mut slots = Vec::with_capacity(methods.len());
+        for (slot, (method, callee)) in methods.iter().zip(callees).enumerate() {
+            let Some(callee) = callee else {
+                return;
+            };
+            let fn_ty = super::dyn_objects::method_fn_ty(db, &method.method, &method.trait_ref, object_ty);
+            let target_symbol = format!("{symbol}#{}", method.method.name(db));
+            slots.push(self.targets.len());
+            self.push(
+                FnValueTarget {
+                    key: key_of(db, &target_symbol, &fn_ty),
+                    symbol: target_symbol,
+                    kind: TargetKind::DynMethod {
+                        value_ty: value_ty.clone(),
+                        object_ty: object_ty.clone(),
+                        slot,
+                        callee,
+                    },
+                    fn_ty,
+                    captures: Vec::new(),
+                    creator: unit.instance.clone(),
+                    creator_infer: unit.infer.clone(),
+                },
+                db,
+            );
+        }
+        self.note_fn_types(db, object_ty);
+        self.note_fn_types(db, value_ty);
+        self.dyn_impl_index.insert(key, self.dyn_impls.len());
+        self.dyn_impls.push(super::dyn_objects::DynImpl {
+            value_ty: value_ty.clone(),
+            object_ty: object_ty.clone(),
+            symbol,
+            targets: slots,
+        });
+    }
+
+    /// The objects of `object_ty` made from values of `value_ty`, if the
+    /// group makes any.
+    pub fn dyn_impl(&self, value_ty: &Ty, object_ty: &Ty) -> Option<&super::dyn_objects::DynImpl> {
+        self.dyn_impl_index
+            .get(&(value_ty.clone(), object_ty.clone()))
+            .map(|&idx| &self.dyn_impls[idx])
+    }
+
+    /// The target at `index` (as `DynImpl::targets` lists them).
+    pub fn target(&self, index: usize) -> &FnValueTarget {
+        &self.targets[index]
+    }
+
+    /// Every pairing of a value type with a trait object type.
+    pub fn dyn_impls(&self) -> &[super::dyn_objects::DynImpl] {
+        &self.dyn_impls
     }
 
     /// Every target, in collection order.
@@ -347,6 +459,26 @@ impl FnValueTargets {
                 ir_type: cell_only,
             })
             .collect();
+        // A trait object type: one cell per method, which every object of
+        // it starts with.
+        for (name, &cells) in &self.dyn_types {
+            let fields = (0..cells)
+                .map(|i| (format!("cell{i}"), usize_id.clone()))
+                .collect();
+            let ir_type = hir_types
+                .context()
+                .struct_type(&vec![hir_types.get_usize_type().into(); cells], false);
+            structs.push(SyntheticStruct {
+                name: name.clone(),
+                guid: Guid::from_str(name),
+                fields,
+                ir_type,
+            });
+        }
+        // The objects made from each value type.
+        for dyn_impl in &self.dyn_impls {
+            structs.push(dyn_impl.synthetic_struct(db, hir_types));
+        }
         for target in &self.targets {
             if target.captures.is_empty() {
                 continue;
@@ -370,7 +502,7 @@ impl FnValueTargets {
 }
 
 /// The identity cells are keyed by: the symbol and the signature.
-fn key(db: &dyn HirDatabase, symbol: &str, fn_ty: &Ty) -> String {
+fn key_of(db: &dyn HirDatabase, symbol: &str, fn_ty: &Ty) -> String {
     let signature = fn_ty
         .guid_string(db)
         .expect("a function value's type has a guid string");
