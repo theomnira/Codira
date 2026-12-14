@@ -709,6 +709,61 @@ struct CodiraErrorHandle codira_runtime_get_type_info_by_id(struct CodiraRuntime
 struct CodiraErrorHandle codira_runtime_update(struct CodiraRuntime runtime, bool *updated);
 
 /**
+ * Sets what a rebuilt library needs before the runtime swaps it in: with
+ * `require_certificate`, a valid update certificate beside it
+ * (`<library>.update.json`, written by `codira update prove`), re-checked
+ * against the library running now; otherwise the update is refused and the
+ * process keeps running the old version (see
+ * [`codira_runtime_last_update_refusal`]). Without it, any rebuilt library
+ * is swapped in, as before. It can be called at any time; an update is
+ * checked against the bytes of the library as it was loaded or last
+ * updated.
+ *
+ * Checking needs a runtime library built with the `update-certificates`
+ * feature (which links Z3); without it every update is refused while a
+ * certificate is required.
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_set_update_policy(struct CodiraRuntime runtime,
+                                                          bool require_certificate);
+
+/**
+ * How many updates the runtime has decided, admitted or refused, while it
+ * requires update certificates. A host that deployed a library calls
+ * [`codira_runtime_update`] until this grows, then reads
+ * [`codira_runtime_last_update_refusal`].
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_update_decisions(struct CodiraRuntime runtime,
+                                                         uint64_t *decisions);
+
+/**
+ * Why the last update was refused while the runtime requires update
+ * certificates, one reason per line; null when the last decided update was
+ * admitted or none was refused.
+ *
+ * A non-null `reasons` must be freed with [`codira_string_destroy`].
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_last_update_refusal(struct CodiraRuntime runtime,
+                                                            const char **reasons);
+
+/**
  * Registers the calling thread as running Codira code, until the matching
  * [`codira_thread_leave`]. Calls nest.
  */

@@ -187,3 +187,29 @@ fn releases_reduce_collections_under_a_heap_limit() {
         "collections with --cascade: {on_collections}, without: {off_collections}"
     );
 }
+
+const RUNTIME_BUILT: &str = r#"
+public func run() -> i64 {
+    var total = 0
+    var i = 0
+    while i < 5000 {
+        let line = "GET /users/" + i.to_string() + "/items/7 HTTP/1.1"
+        let words = line.split(" ")
+        let parts = words[1].split("/")
+        let cs = parts[2].chars()
+        let bs = words[2].bytes()
+        total += parts[2].parse_i64()! + cs.len() as i64 + bs[0] as i64 + words.len() as i64
+        i += 1
+    }
+    total
+}
+"#;
+
+#[test]
+fn arrays_the_runtime_builds_are_adopted_and_released() {
+    let (off, on, stats) = both(RUNTIME_BUILT, "run", None);
+    assert_eq!(off, on);
+    // Four runtime-built arrays per iteration: words, parts, cs, bs.
+    assert_eq!(stats.unique_reclaimed, 4 * 5000, "{stats:?}");
+    assert_eq!(stats.unique_fallbacks, 0, "{stats:?}");
+}
