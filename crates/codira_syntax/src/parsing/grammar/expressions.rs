@@ -13,9 +13,9 @@ use super::{
     HANDLER_ARM_LIST, HANDLE_EXPR, HOLE_EXPR, IDENT, IF_EXPR, INDEX, INDEX_EXPR, INT_NUMBER,
     INVARIANT_CLAUSE, LET_STMT, LITERAL, LOOP_EXPR, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR,
     OFFER_EXPR, PARAM, PARAM_LIST, PAREN_EXPR, PATH_EXPR, PATH_TYPE, PERFORM_EXPR, PREFIX_EXPR,
-    PROPAGATE_EXPR, RANGE_EXPR, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_LIT, RETURN_EXPR, RET_TYPE,
-    SCOPE_EXPR, SELECT_ARM, SELECT_ARM_LIST, SELECT_EXPR, SPAWN_EXPR, STRING, TRANSFER_EXPR,
-    TRY_EXPR, TUPLE_EXPR, WHILE_EXPR,
+    PROPAGATE_EXPR, QUANTIFIER_EXPR, RANGE_EXPR, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_LIT,
+    RETURN_EXPR, RET_TYPE, SCOPE_EXPR, SELECT_ARM, SELECT_ARM_LIST, SELECT_EXPR, SPAWN_EXPR,
+    STRING, TRANSFER_EXPR, TRY_EXPR, TUPLE_EXPR, WHILE_EXPR,
 };
 use crate::{parsing::grammar::paths::PATH_FIRST, SyntaxKind::METHOD_CALL_EXPR};
 
@@ -588,6 +588,27 @@ fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, Bl
         p.bump(T![where]);
         expr_bp(p, r, 1);
         return Some((m.complete(p, CHOOSE_EXPR), BlockLike::NotBlock));
+    }
+
+    // `forall i in lo..hi: p` / `exists i in lo..hi: p` -- a bounded
+    // quantifier (contract clauses only; lowering rejects it elsewhere).
+    // Contextual: only `forall IDENT in` is promoted.
+    if (p.at_contextual_kw("forall") || p.at_contextual_kw("exists"))
+        && p.nth(1) == IDENT
+        && p.nth_at(2, T![in])
+    {
+        let m = p.start();
+        if p.at_contextual_kw("forall") {
+            p.bump_remap(T![forall]);
+        } else {
+            p.bump_remap(T![exists]);
+        }
+        super::name(p);
+        p.bump(T![in]);
+        expr_bp(p, r, 1);
+        p.expect(T![:]);
+        expr_bp(p, r, 1);
+        return Some((m.complete(p, QUANTIFIER_EXPR), BlockLike::NotBlock));
     }
 
     if p.at_contextual_kw("continue") && continue_stands_alone(p) {

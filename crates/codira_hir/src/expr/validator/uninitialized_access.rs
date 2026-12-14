@@ -67,6 +67,21 @@ impl ExprValidator<'_> {
     ) {
         let body = self.body.clone();
         match &body[expr] {
+            Expr::Old { expr } => {
+                self.validate_expr_access(sink, initialized_patterns, *expr, expr_side);
+            }
+            Expr::Quantifier {
+                binder,
+                start,
+                end,
+                body: predicate,
+                ..
+            } => {
+                self.validate_expr_access(sink, initialized_patterns, *start, expr_side);
+                self.validate_expr_access(sink, initialized_patterns, *end, expr_side);
+                initialized_patterns.insert(*binder);
+                self.validate_expr_access(sink, initialized_patterns, *predicate, expr_side);
+            }
             Expr::Call { callee, args } => {
                 self.validate_expr_access(sink, initialized_patterns, *callee, expr_side);
                 for arg in args.iter() {
