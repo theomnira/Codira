@@ -1947,7 +1947,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 // a runtime reference handle.
                 let reference =
                     unsafe { RuntimeReferenceValue::from_ptr_unchecked(handle, struct_ty) };
-                return reference.get_data_ptr(&self.builder);
+                let data = reference.get_data_ptr(&self.builder);
+                array_tbaa::tag_value(data, ArrayAccess::Handle);
+                return data;
             }
         }
         place_ptr
@@ -2689,7 +2691,27 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn tag_if_indexed(&self, place_expr: ExprId, store: inkwell::values::InstructionValue<'ink>) {
         if matches!(self.body[place_expr], Expr::Index { .. }) {
             array_tbaa::tag(store, ArrayAccess::Element);
+        } else if let Some((class, index)) = self.class_field_of(place_expr) {
+            array_tbaa::tag_field(store, &class, index);
         }
+    }
+
+    /// When `place_expr` is `receiver.name` with a receiver of class type
+    /// (a heap object, reached through its handle), the class's name and the
+    /// field's index. Fields of inline value structs and tuples are not
+    /// classified: an element of an array can hold such a value, and the
+    /// array's element class would then overlap the field.
+    fn class_field_of(&self, place_expr: ExprId) -> Option<(String, u32)> {
+        let Expr::Field { expr, name } = &self.body[place_expr] else {
+            return None;
+        };
+        let ty = &self.infer[*expr];
+        let class = ty.as_struct()?;
+        if class.data(self.db).memory_kind != codira_hir::StructMemoryKind::Gc {
+            return None;
+        }
+        let index = class.field(self.db, name)?.index(self.db);
+        Some((class.name(self.db).to_string(), index))
     }
 
     fn gen_place_expr(&mut self, expr: ExprId) -> Option<PointerValue<'ink>> {
@@ -4185,6 +4207,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .builder
                     .build_load(element_basic_ty, element_ptr, "element")
                     .expect("failed to load a for loop element");
+                array_tbaa::tag_value(element, ArrayAccess::Element);
                 match pair_ty {
                     None => element,
                     Some(pair_ty) => {
@@ -4206,7 +4229,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
     fn gen_field(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         receiver_expr: ExprId,
         name: &Name,
     ) -> Option<BasicValueEnum<'ink>> {
@@ -4249,11 +4272,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             let field_ty = struct_ty
                 .get_field_type_at_index(field_idx)
                 .expect("field index out of bounds");
-            Some(
-                self.builder
-                    .build_load(field_ty, field_ptr, field_ir_name)
-                    .expect("failed to build load for struct field"),
-            )
+            let load = self
+                .builder
+                .build_load(field_ty, field_ptr, field_ir_name)
+                .expect("failed to build load for struct field");
+            if let Some((class, index)) = self.class_field_of(expr) {
+                if let Some(instruction) = inkwell::values::BasicValue::as_instruction_value(&load) {
+                    array_tbaa::tag_field(instruction, &class, index);
+                }
+            }
+            Some(load)
         } else {
             let receiver_value = self.gen_expr(receiver_expr)?;
             let receiver_value = self.opt_deref_value(receiver_expr, receiver_value);
@@ -4731,6 +4759,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 let reference =
                     unsafe { RuntimeReferenceValue::from_ptr_unchecked(*handle, *struct_ty) };
                 let data = reference.get_data_ptr(&self.builder);
+                array_tbaa::tag_value(data, ArrayAccess::Handle);
                 self.builder
                     .build_struct_gep(*struct_ty, data, *index, "field")
                     .expect("could not get the address of a field")
@@ -4784,6 +4813,12 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .expect("failed to build a load");
                 if matches!(saved, SavedPlace::Element { .. }) {
                     array_tbaa::tag_value(old, ArrayAccess::Element);
+                } else if let (SavedPlace::ObjectField { .. }, Some((class, index)), Some(load)) = (
+                    &saved,
+                    self.class_field_of(lhs_expr),
+                    inkwell::values::BasicValue::as_instruction_value(&old),
+                ) {
+                    array_tbaa::tag_field(load, &class, index);
                 }
                 Some(old)
             }

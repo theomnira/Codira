@@ -102,6 +102,8 @@ rayon = "1"
 rustc-demangle = "0.1"
 sha1 = "0.11"
 sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
 uuid = { version = "1.27", default-features = false, features = ["v4"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zlib-rs = { version = "0.6.8", default-features = false }
