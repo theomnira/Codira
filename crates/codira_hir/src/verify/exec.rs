@@ -2261,7 +2261,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // The entry clause describes the state the loop is entered in: before
         // its heap is havocked.
         let inferred = if contract.invariants.is_empty() && !self.contains_break(loop_expr) {
-            self.begin_inferred_loop(state, loop_expr, &assigned)
+            self.begin_inferred_loop(state, loop_expr, &assigned, None)
         } else {
             None
         };
@@ -2499,6 +2499,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         state: &State<'ctx>,
         loop_expr: ExprId,
         assigned: &[PatId],
+        loop_var: Option<PatId>,
     ) -> Option<usize> {
         self.infer.as_ref()?;
         let index = self.infer.as_ref()?.loops.len();
@@ -2520,7 +2521,17 @@ impl<'ctx> Exec<'_, 'ctx> {
                 columns.push(Column { name, ty, arg });
                 sources.push(source);
             };
-            add(ColumnSource::Var(pat), self.expressible_name(loop_expr, pat), ty);
+            // A `for` loop's own variable is in scope in its invariants even
+            // though it is not where the loop starts.
+            let name = if loop_var == Some(pat) {
+                match &self.frame.body[pat] {
+                    Pat::Bind { name } => Some(name.to_string()),
+                    _ => None,
+                }
+            } else {
+                self.expressible_name(loop_expr, pat)
+            };
+            add(ColumnSource::Var(pat), name, ty);
             if let Some(entry) = self.entry_vars.get(&pat) {
                 let same = match (sym, *entry) {
                     (Sym::Int(a, _), Sym::Int(b, _)) => a.is_identical(b),
@@ -2726,6 +2737,20 @@ impl<'ctx> Exec<'_, 'ctx> {
             _ => None,
         };
         let entry_state = state.clone();
+        let mut inferred: Option<usize> = None;
+        if self.infer.is_some()
+            && contract.invariants.is_empty()
+            && !self.contains_break(for_expr)
+        {
+            if let Some((start, _, _, ty)) = counter {
+                let mut at_start = entry_state.clone();
+                self.bind(&mut at_start, pat, Sym::Int(start, ty));
+                let mut assigned: Vec<PatId> =
+                    self.assigned_locals(for_expr).into_iter().collect();
+                assigned.sort_by_key(|p| u32::from(p.into_raw()));
+                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(pat));
+            }
+        }
         if self.check_own {
             for &inv in &contract.invariants {
                 let value = counter.map(|(start, _, _, ty)| Sym::Int(start, ty));
@@ -2780,6 +2805,29 @@ impl<'ctx> Exec<'_, 'ctx> {
                 body_state.pc = body_state.pc.and(b);
             }
         }
+        if let (Some(k), Some((start, end, inclusive, ty)), Sym::Int(i, _)) =
+            (inferred, counter, element)
+        {
+            let signed = ty.signedness.is_signed();
+            let from = if signed { start.sle(i) } else { start.ule(i) };
+            let to = match (inclusive, signed) {
+                (false, true) => i.slt(end),
+                (false, false) => i.ult(end),
+                (true, true) => i.sle(end),
+                (true, false) => i.ule(end),
+            };
+            let mut at_head = body_state.clone();
+            self.bind(&mut at_head, pat, element);
+            if let (Some(atom), Some(terms)) =
+                (self.inferred_atom(k, &at_head), self.inferred_terms(k, &at_head))
+            {
+                body_state.pc = body_state.pc.and(atom);
+                if let Some(infer) = self.infer.as_mut() {
+                    infer.loops[k].head = terms;
+                    infer.loops[k].cond = Some(from.and(to));
+                }
+            }
+        }
         self.bind(&mut body_state, pat, element);
 
         // The end of the body and every `continue` lead to the next
@@ -2789,7 +2837,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.loops.push(LoopFrame::default());
         let end_of_body = self.eval(&mut body_state, loop_body);
         let LoopFrame { breaks, continues } = self.loops.pop().unwrap_or_default();
-        if self.check_own && !contract.invariants.is_empty() {
+        if (self.check_own && !contract.invariants.is_empty()) || inferred.is_some() {
             let back_edges = end_of_body.map(|_| body_state).into_iter().chain(continues);
             for edge in back_edges {
                 let next = match (counter, element) {
@@ -2799,6 +2847,14 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                     _ => None,
                 };
+                if let (Some(k), Some(next)) = (inferred, next) {
+                    let mut at_next = edge.clone();
+                    self.bind(&mut at_next, pat, next);
+                    self.inferred_step(k, &at_next);
+                }
+                if !self.check_own {
+                    continue;
+                }
                 for &inv in &contract.invariants {
                     let goal = self.for_invariant(&edge, pat, next, inv);
                     let text = self.frame.text(self.db, inv);
@@ -2819,7 +2875,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // iteration (`end`, or `start` when nothing ran); a `break` leaves
         // from anywhere, so then the havocked head state stands, as it does
         // without invariants.
-        if !contract.invariants.is_empty() && breaks.is_empty() {
+        if (!contract.invariants.is_empty() || inferred.is_some()) && breaks.is_empty() {
             let mut exit = entry_state;
             self.havoc_loop_heap(&mut exit, for_expr, &assigned_set_again);
             for local in assigned_sorted {
@@ -2848,6 +2904,13 @@ impl<'ctx> Exec<'_, 'ctx> {
             for &inv in &contract.invariants {
                 if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, pat, last, inv) {
                     exit.pc = exit.pc.and(b);
+                }
+            }
+            if let (Some(k), Some(last)) = (inferred, last) {
+                let mut at_exit = exit.clone();
+                self.bind(&mut at_exit, pat, last);
+                if let Some(atom) = self.inferred_atom(k, &at_exit) {
+                    exit.pc = exit.pc.and(atom);
                 }
             }
             *state = exit;

@@ -3681,6 +3681,23 @@ func sum_to(n: i64) -> i64
   Anything that mentions a string, a float, an enum, an optional, a field of
   a generic class or a call (other than `readable`/`writable`, below) is
   reported as uncheckable (an error).
+- **Inferred loop invariants.** `codira infer` proposes `invariant` clauses
+  for the `while`, `loop` and range `for` loops that have none, where that
+  turns an unproved obligation into a proven one. It encodes each loop as a
+  constrained Horn clause problem over the symbolic executor's own
+  obligations (array lengths, scalar fields and `old(field)` are columns
+  too), and solves it by filtering mined candidate clauses and with Z3's
+  Spacer. Nothing it says is trusted: every proposal is spliced into an
+  in-memory copy of the source and checked by the ordinary checker, and is
+  shown only if it proves every inferred clause and strictly fewer
+  obligations fail. Nothing is written without `--apply` (which asks first;
+  `--yes` skips the question). A loop with a `break` is left alone.
+  `codira check --infer` checks the source as if those clauses were written
+  and lists them as inferred; `codira build --certify --infer` marks them as
+  inferred in the certificate. `--oracle "<command>"` also asks an external
+  program for candidate clauses (one boolean expression per line, over the
+  variables the prompt lists); the engine keeps only the inductive ones, and
+  without an oracle everything still works.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
