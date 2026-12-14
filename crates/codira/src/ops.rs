@@ -34,3 +34,4 @@ pub mod start;
 pub mod infer;
 pub mod synth;
 pub mod test;
+pub mod update;

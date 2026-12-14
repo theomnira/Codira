@@ -1,0 +1,13 @@
+[update]
+name = "refill no longer wraps"
+
+# The fix keeps the published contract.
+[[function]]
+name = "refill"
+relation = "refines"
+
+# `admits` depends on more than refill's contract (it compares the refilled
+# amount with `cost`), so its behaviour changes with refill's: it is named.
+[[function]]
+name = "admits"
+relation = "refines"

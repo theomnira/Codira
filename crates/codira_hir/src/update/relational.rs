@@ -1315,6 +1315,7 @@ pub fn prove_equivalence(
     }
     let mut inputs = Vec::new();
     let mut names = BTreeMap::new();
+    let mut input_names = Vec::new();
     for (idx, ((old_pat, _), (new_pat, _))) in old_frame
         .body
         .params()
@@ -1334,7 +1335,9 @@ pub fn prove_equivalence(
                 construct: format!("parameter {idx} changed its type"),
             };
         }
-        names.insert(exec::pat_name(&new_frame.body, *new_pat, idx), n);
+        let name = exec::pat_name(&new_frame.body, *new_pat, idx);
+        input_names.push(name.clone());
+        names.insert(name, n);
         inputs.push(n);
     }
     let mut premise = requires_over(old_db, &ctx, old_fn, &inputs)
@@ -1380,7 +1383,6 @@ pub fn prove_equivalence(
     }
     let exact = !old.abstracted && !new.abstracted;
     let func_name = new_fn.full_name(new_db);
-    let input_names: Vec<String> = names.keys().cloned().collect();
     let explain = |model: &codira_smt::Model<'_>| {
         let args: Vec<String> = input_names
             .iter()

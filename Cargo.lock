@@ -673,6 +673,7 @@ dependencies = [
  "codira_smt",
  "codira_syntax",
  "codira_target",
+ "codira_update",
  "llvm-sys",
  "log",
  "pretty_env_logger",
