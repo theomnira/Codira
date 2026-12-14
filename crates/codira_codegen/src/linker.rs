@@ -542,6 +542,11 @@ impl Linker for LdLinker {
 struct Ld64Linker {
     args: Vec<String>,
     target: spec::Target,
+    /// The object files added so far, for the stub `libSystem` written when
+    /// there is no SDK (see [`Ld64Linker::add_stub_sdk`]).
+    objects: Vec<PathBuf>,
+    /// The directory of that stub, kept until the link has run.
+    stub_sdk: Option<tempfile::TempDir>,
 }
 
 impl Ld64Linker {
@@ -557,6 +562,8 @@ impl Ld64Linker {
         Ld64Linker {
             args,
             target: target.clone(),
+            objects: Vec::new(),
+            stub_sdk: None,
         }
     }
 
@@ -583,9 +590,66 @@ impl Ld64Linker {
             }
         };
 
-        let sdk_root = get_apple_sdk_root(sdk_name).map_err(LinkerError::PlatformSdkMissing)?;
+        let sdk_root = match get_apple_sdk_root(sdk_name) {
+            Ok(root) => root,
+            // No SDK on this machine (a Linux host cross-building a macOS
+            // library): link against a stub `libSystem` instead.
+            Err(err) if sdk_name == "macosx" => {
+                return self.add_stub_sdk().map_err(|stub| {
+                    LinkerError::PlatformSdkMissing(format!("{err}; and no stub: {stub}"))
+                });
+            }
+            Err(err) => return Err(LinkerError::PlatformSdkMissing(err)),
+        };
         self.args.push(String::from("-syslibroot"));
         self.args.push(format!("{}", sdk_root.display()));
+        Ok(())
+    }
+
+    /// A sysroot holding only `usr/lib/libSystem.tbd`, a text stub of the
+    /// system library exporting exactly the global symbols the objects leave
+    /// undefined. A Codira assembly brings its own runtime and leaves
+    /// nothing undefined but libc/libSystem functions, so the stub is all
+    /// the linker needs from an SDK: it records `libSystem.B.dylib` as the
+    /// dependency, exactly as linking against the real one does, and the
+    /// loader binds the symbols from the real library.
+    fn add_stub_sdk(&mut self) -> Result<(), String> {
+        use object::{Object, ObjectSymbol};
+        let arch = match self.target.arch.as_ref() {
+            "aarch64" => "arm64-macos",
+            "x86_64" => "x86_64-macos",
+            other => return Err(format!("no stub libSystem for `{other}`")),
+        };
+        let mut undefined = std::collections::BTreeSet::new();
+        for path in &self.objects {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
+            for symbol in file.symbols() {
+                if symbol.is_undefined() && symbol.is_global() {
+                    if let Ok(name) = symbol.name() {
+                        undefined.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let lib_dir = dir.path().join("usr/lib");
+        std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+        let symbols = undefined
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tbd = format!(
+            "--- !tapi-tbd\ntbd-version: 4\ntargets: [ {arch} ]\n\
+             install-name: '/usr/lib/libSystem.B.dylib'\n\
+             current-version: 1\ncompatibility-version: 1\n\
+             exports:\n  - targets: [ {arch} ]\n    symbols: [ {symbols} ]\n...\n"
+        );
+        std::fs::write(lib_dir.join("libSystem.tbd"), tbd).map_err(|e| e.to_string())?;
+        self.args.push(String::from("-syslibroot"));
+        self.args.push(dir.path().display().to_string());
+        self.stub_sdk = Some(dir);
         Ok(())
     }
 }
@@ -605,6 +669,7 @@ impl Linker for Ld64Linker {
             .ok_or_else(|| LinkerError::PathError(path.to_owned()))?
             .to_owned();
         self.args.push(path_str);
+        self.objects.push(path.to_owned());
         Ok(())
     }
 

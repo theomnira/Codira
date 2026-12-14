@@ -21,13 +21,14 @@ pretty_env_logger = { workspace = true }
 codira_abi = { version = "0.6.0-dev", path = "../codira_abi" }
 codira_certificate = { version = "0.6.0-dev", path = "../codira_certificate" }
 codira_compiler = { version = "0.6.0-dev", path = "../codira_compiler" }
+codira_update = { version = "0.6.0-dev", path = "../codira_update" }
 codira_doc = { version = "0.6.0-dev", path = "../codira_doc" }
 codira_fmt = { version = "0.6.0-dev", path = "../codira_fmt" }
 codira_hir = { version = "0.6.0-dev", path = "../codira_hir" }
 codira_hir_input = { version = "0.6.0-dev", path = "../codira_hir_input" }
 codira_compiler_daemon = { version = "0.6.0-dev", path = "../codira_compiler_daemon" }
 codira_cranelift = { version = "0.6.0-dev", path = "../codira_cranelift" }
-codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime" }
+codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime", features = ["update-certificates"] }
 codira_healing = { version = "0.6.0-dev", path = "../codira_healing" }
 codira_language_server = { version = "0.6.0-dev", path = "../codira_language_server" }
 codira_project = { version = "0.6.0-dev", path = "../codira_project" }

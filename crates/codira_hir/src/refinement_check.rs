@@ -136,6 +136,9 @@ fn lower_expr<'ctx>(
                 (BinOp::BooleanOr, SmtValue::Bool(l), SmtValue::Bool(r)) => {
                     Some(SmtValue::Bool(l.or(r)))
                 }
+                (BinOp::Implies, SmtValue::Bool(l), SmtValue::Bool(r)) => {
+                    Some(SmtValue::Bool(l.not().or(r)))
+                }
                 _ => None,
             }
         }

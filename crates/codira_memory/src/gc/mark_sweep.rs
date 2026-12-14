@@ -24,13 +24,14 @@ use crate::{
     cast,
     gc::{
         array::ArrayHeader,
+        cascade::{Cascade, CascadeConfig, CascadeHost, Mutator, StepReport},
+        frames,
         heap::{
             array_payload_layout, handle_of, header_of, AllocError, Heap, HeapInner, ObjectHeader,
             PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE,
         },
-        cascade::{Cascade, CascadeConfig, CascadeHost, Mutator, StepReport},
         policy::GcPolicy,
-        frames, safepoint,
+        safepoint,
         stats::{CollectionCounts, CollectionReport, GcStats, PauseHistogram, Trigger},
         Array as GcArray, Event, GcPtr, GcRuntime, Observer, Stats, TypeTrace,
     },
@@ -690,8 +691,10 @@ where
     /// objects out of size-class blocks that are at most a quarter full and
     /// releases those blocks, rewriting every reference to a moved object
     /// stored in the heap. An object a stack refers to (precisely or
-    /// conservatively), a rooted object and a pinned object never moves:
-    /// stacks and host-held handles are not rewritten.
+    /// conservatively), a rooted object, a pinned object and an object a
+    /// Cascade mutator holds locally never moves: stacks and host-held
+    /// handles are not rewritten. With Cascade attached, the addresses its
+    /// queues keep are rewritten (`CASCADE.md`, section 10).
     pub fn set_compaction(&self, on: bool) {
         self.core.compaction.store(on, Ordering::Relaxed);
     }
@@ -1043,10 +1046,11 @@ where
             }
         });
 
-        // Relocation is not combined with Cascade yet: the engine keeps object
-        // addresses in its own buffers and queues, which evacuation would not
-        // update. With Cascade enabled, nothing moves.
-        let compaction = self.compaction.load(Ordering::Relaxed) && self.cascade.get().is_none();
+        // With Cascade attached, the objects its API mutators hold are
+        // pinned like stack-referenced ones, and every other address it
+        // keeps is rewritten through the forwarding table after evacuation
+        // (`CASCADE.md`, section 8).
+        let compaction = self.compaction.load(Ordering::Relaxed);
         // Objects that must not move: rooted (and so pinned) ones, whose
         // headers say so, and those a stack refers to, kept here (sorted)
         // so that relocation can look them up without building a set.
@@ -1070,8 +1074,14 @@ where
             }
         }
 
-        // Objects Cascade mutators hold locally are roots too
+        // Objects Cascade mutators hold locally are roots too, and never move
         if let Some(cascade) = self.cascade.get() {
+            if compaction {
+                // Safety: the world is stopped.
+                unsafe { cascade.pinned(&mut stack_objects) };
+                stack_objects.sort_unstable();
+                stack_objects.dedup();
+            }
             // Safety: the world is stopped.
             unsafe {
                 cascade.trace_roots(|object| {
@@ -1121,6 +1131,11 @@ where
                         }
                     });
                 });
+                if let Some(cascade) = self.cascade.get() {
+                    // Safety: the world is stopped, the lock held, and
+                    // `forwarded` is the relocation that just ran.
+                    unsafe { cascade.forward(&forwarded) };
+                }
             }
         }
 
@@ -1606,6 +1621,41 @@ where
         // would race with it; stop the world (a no-op for the thread that
         // already holds the stop, as a reload does).
         safepoint::stop_the_world(|_| self.map_memory_stopped(mapping))
+    }
+}
+
+impl<O> MarkSweep<O>
+where
+    O: Observer<Event = Event>,
+{
+    /// The type and payload address of every allocated object whose type is
+    /// the struct named `type_name`, for a check of the live heap before a
+    /// hot reload (`codira_update`'s heap checks). `Err` when values of the
+    /// type can also live inline in other objects (a value struct), where a
+    /// scan of objects would miss them.
+    ///
+    /// The caller must hold the world stopped (`safepoint::exclusive`):
+    /// the addresses are valid only until a mutator runs again.
+    pub fn struct_objects(&self, type_name: &str) -> Result<Vec<(Type, NonNull<u8>)>, String> {
+        let inner = self.heap.inner.read();
+        let mut found = Vec::new();
+        for object in inner.objects() {
+            let ty = unsafe { object.as_ref().type_view() };
+            if !ty.is_struct() || ty.name() != type_name {
+                continue;
+            }
+            if ty.is_value_type() {
+                return Err(format!(
+                    "`{type_name}` is a value struct: its values also live inline in other \
+                     objects, which a scan of objects does not reach"
+                ));
+            }
+            let payload = unsafe { crate::gc::HasIndirectionPtr::deref::<u8>(&handle_of(object)) };
+            if let Some(payload) = NonNull::new(payload.cast_mut()) {
+                found.push(((*ty).clone(), payload));
+            }
+        }
+        Ok(found)
     }
 }
 

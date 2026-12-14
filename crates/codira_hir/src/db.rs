@@ -63,6 +63,8 @@ pub trait InternDatabase: SourceDatabase {
     fn intern_enum(&self, loc: ids::EnumLoc) -> ids::EnumId;
     #[salsa::interned]
     fn intern_trait(&self, loc: ids::TraitLoc) -> ids::TraitId;
+    #[salsa::interned]
+    fn intern_const(&self, loc: ids::ConstLoc) -> ids::ConstId;
 }
 
 #[salsa::query_group(DefDatabaseStorage)]
@@ -227,6 +229,11 @@ pub trait HirDatabase: DefDatabase {
     /// function's stack frame, and why not. See `crate::escape`.
     #[salsa::invoke(crate::escape::escape_analysis_query)]
     fn escape_analysis(&self, func: Function) -> Arc<crate::escape::FunctionEscapes>;
+
+    /// The bindings of `func` that hold the only reference to a fresh heap
+    /// object, and where each object dies. See `crate::uniqueness`.
+    #[salsa::invoke(crate::uniqueness::unique_releases_query)]
+    fn unique_releases(&self, func: Function) -> Arc<crate::uniqueness::FunctionUniqueness>;
 
     /// Where the `String` values of `func`'s body go: which may be kept
     /// past the call. See `crate::string_escape`.

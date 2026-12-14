@@ -400,3 +400,82 @@ fn failed_reload_does_not_migrate_memory() {
         .expect("Failed to call function");
     assert_eq!(m, 7);
 }
+
+/// The compiler writes a library for every module of the package, also for
+/// one the running program never imports. The runtime never loaded it, so a
+/// change to it is no assembly to relink: it used to be looked up among the
+/// linked assemblies and abort the process ("Assembly must exist.").
+#[test]
+fn a_module_the_runtime_never_loaded_is_ignored_on_update() {
+    let mut compiler = CompileTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    public func main() -> i32 { 1 }
+
+    //- /src/unused.code
+    public func other() -> i32 { 2 }
+    "#,
+    );
+    // Safety: We compiled the library ourselves, therefor loading the codiralib is
+    // safe.
+    let mut runtime =
+        unsafe { Runtime::builder(compiler.lib_path()).finish() }.expect("Failed to build runtime");
+    assert_eq!(runtime.invoke::<i32, _>("main", ()).unwrap(), 1);
+
+    compiler.update_file("unused.code", "public func other() -> i32 { 3 }");
+    // Whether the compiler also rewrote `mod.code`'s library is up to it;
+    // either way the update must neither abort nor change what `main` does.
+    for _ in 0..5 {
+        unsafe { runtime.update() };
+        sleep(Duration::from_millis(20));
+    }
+    assert_eq!(runtime.invoke::<i32, _>("main", ()).unwrap(), 1);
+
+    // A change to the module it does run still reloads.
+    compiler.update_file("mod.code", "public func main() -> i32 { 4 }");
+    update_until(&mut runtime, "mod.code to reload", |updated| updated);
+    assert_eq!(runtime.invoke::<i32, _>("main", ()).unwrap(), 4);
+}
+
+/// A dependency is named by the file the compiler wrote (`b$a`), an assembly
+/// by its module path (`b::a`). Compared as they were, no nested module ever
+/// matched, so its dependants waited for it forever -- inside a relink that
+/// runs with every other thread stopped.
+#[test]
+fn a_reload_through_nested_modules_terminates() {
+    let mut driver = CompileAndRunTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    import root.a.b.deep
+    public func main() -> i32 { deep() }
+
+    //- /src/a/mod.code
+    public func unrelated() -> i32 { 0 }
+
+    //- /src/a/b.code
+    public func deep() -> i32 { 5 }
+    "#,
+        |builder| builder,
+    )
+    .expect("Failed to build test driver");
+    assert_invoke_eq!(i32, 5, driver, "main");
+
+    driver.update_file("a/b.code", "public func deep() -> i32 { 6 }");
+    assert_invoke_eq!(i32, 6, driver, "main");
+
+    driver.update_file(
+        "mod.code",
+        "import root.a.b.deep\npublic func main() -> i32 { deep() + 1 }",
+    );
+    assert_invoke_eq!(i32, 7, driver, "main");
+}

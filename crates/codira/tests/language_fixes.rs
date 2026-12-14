@@ -262,32 +262,22 @@ public func main() {
 // ---- module-level bindings -----------------------------------------------
 
 /// `public let LIMIT: i64 = 10;` used to be dropped without a word, and a
-/// use of it was an undefined name. The binding itself is rejected now,
-/// and the replacement the message suggests works across modules.
+/// use of it was an undefined name. It is a constant now, readable across
+/// modules; a module-level `var` is refused, saying why.
 #[test]
-fn module_level_bindings_are_rejected() {
-    let (ok, stderr) = check(&[(
-        "mod.code",
-        "public let LIMIT: i64 = 10;\npublic func main() {}\n",
-    )]);
-    assert!(!ok);
-    assert!(
-        stderr.contains("module-level `let` is not supported yet: `LIMIT`"),
-        "{stderr}"
-    );
+fn module_level_bindings_are_constants_and_var_is_rejected() {
+    let main = "import limits.{LIMIT}\npublic func main() { println(LIMIT * 2) }\n";
+    let limits = "public let LIMIT: i64 = 10;\n";
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("limits.code", limits)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "20\n");
 
     let (ok, stderr) = check(&[("mod.code", "var COUNT: i64 = 0;\npublic func main() {}\n")]);
     assert!(!ok);
     assert!(
-        stderr.contains("module-level `var` is not supported yet"),
+        stderr.contains("module-level `var` is not supported: `spawn`ed tasks run in parallel"),
         "{stderr}"
     );
-
-    let main = "import limits.{LIMIT}\npublic func main() { println(LIMIT() * 2) }\n";
-    let limits = "public func LIMIT() -> i64 { 10 }\n";
-    let (code, stdout, stderr) = run(&[("mod.code", main), ("limits.code", limits)], &[]);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout, "20\n");
 }
 
 // ---- `let` is immutable -------------------------------------------------

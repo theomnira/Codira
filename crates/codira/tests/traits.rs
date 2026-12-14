@@ -595,3 +595,53 @@ public func main() {
     println(n + m)
 }
 "#;
+
+/// Comparison operators on a type parameter go through its bounds:
+/// `==`/`!=` call `eq`, `<`, `>`, `<=`, `>=` call `lt` (`std.cmp.cmp`'s
+/// `Eq` and `Ord`), with the operands swapped and the result negated as the
+/// operator says, resolved per instance (a struct's implementation, an
+/// integer's, a float's, a `str`'s). Arithmetic on a type parameter is
+/// still an error.
+#[test]
+fn comparison_operators_go_through_eq_and_ord() {
+    let (stdout, _) = run_ok(&[("mod.code", COMPARE_PROGRAM)], &[]);
+    assert_eq!(
+        stdout,
+        "1\n1\n9\n[false, true, false, true, false]\n[true, true, false, false, true]\n"
+    );
+    let stderr = run_err(&[(
+        "mod.code",
+        "import std.cmp.cmp.{Ord}\nfunc add[T: Ord](a: T, b: T) -> T { a + b }\npublic func main() { println(add(1, 2)) }\n",
+    )]);
+    assert!(stderr.contains("operators on a type parameter"), "{stderr}");
+}
+
+const COMPARE_PROGRAM: &str = r#"
+import std.cmp.cmp.{Eq, Ord}
+struct P { x: i64, y: i64 }
+extend P: Eq { func eq(self, other: P) -> bool { self.x == other.x && self.y == other.y } }
+extend P: Ord { func lt(self, other: P) -> bool { self.x < other.x || (self.x == other.x && self.y < other.y) } }
+func max_of[T: Ord](xs: [T]) -> T {
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    best
+}
+func count_eq[T: Eq](xs: [T], v: T) -> i64 {
+    var n: i64 = 0
+    for x in xs { if x == v { n += 1 } }
+    n
+}
+func cmp4[T: Ord](a: T, b: T) -> [bool] { [a < b, a <= b, a > b, a >= b, a != b] }
+public func main() {
+    let ps = [P { x: 1, y: 2 }, P { x: 3, y: 0 }, P { x: 3, y: 1 }]
+    let m = max_of(ps)
+    println(m.y)
+    println(count_eq(ps, P { x: 3, y: 0 }))
+    let ns: [i64] = [4, 9, 2]
+    println(max_of(ns))
+    let r = cmp4(2.5, 2.5)
+    println(f"{r:?}")
+    let s = cmp4("a", "b")
+    println(f"{s:?}")
+}
+"#;

@@ -15,6 +15,11 @@ fn build(source: &str) -> CompileAndRunTestDriver {
     CompileAndRunTestDriver::new(source, |builder| builder).expect("Failed to build test driver")
 }
 
+fn build_without_cascade(source: &str) -> CompileAndRunTestDriver {
+    CompileAndRunTestDriver::with_cascade(source, false, |builder| builder)
+        .expect("Failed to build test driver")
+}
+
 /// A named function is a value: stored in a local, passed to a function,
 /// returned from one, and called through each of those.
 #[test]
@@ -207,7 +212,9 @@ fn nested_closures_and_captured_self() {
 /// keeps them, and the closure still reads them afterwards.
 #[test]
 fn captured_objects_survive_a_collection() {
-    let driver = build(
+    // The garbage must reach the collector, so Cascade (`CODIRA_CASCADE=1`)
+    // must not release it first.
+    let driver = build_without_cascade(
         r"
     class Counter {
         n: i64,

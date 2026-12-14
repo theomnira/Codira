@@ -1,0 +1,20 @@
+[update]
+name = "64-bit balances, frozen accounts"
+
+# Both touch `Account`, whose layout changes. With no heap model yet they
+# cannot be compared with their old versions, so they are declared replaced
+# (they have no contract: the certificate makes no claim about them).
+[[function]]
+name = "open"
+relation = "replaces"
+
+[[function]]
+name = "deposit"
+relation = "replaces"
+
+# What the migration of live accounts must preserve.
+[[type]]
+name = "Account"
+old_invariant = "old.balance >= 0"
+new_invariant = "new.cents >= 0 && !new.frozen"
+relation = "new.cents == old.balance && new.id == old.id"

@@ -50,6 +50,13 @@ memchr = { workspace = true }
 # The database services (`native_db`) and tensor services (`native_ai`).
 codira_db = { version = "0.6.0-dev", path = "../codira_db" }
 codira_ai = { version = "0.6.0-dev", path = "../codira_ai" }
+# The update-certificate checker (`UpdatePolicy::RequireCertificate`). It
+# links Z3, so it is a feature: a runtime without it refuses gated updates.
+codira_update = { version = "0.6.0-dev", path = "../codira_update", optional = true }
+
+[features]
+# Proof-gated live updates: the runtime re-checks update certificates.
+update-certificates = ["dep:codira_update"]
 
 [target.'cfg(unix)'.dependencies]
 # `close(2)` with its error and `F_FULLFSYNC` (`native_fs`).
@@ -70,6 +77,10 @@ harness = false
 
 [[bench]]
 name = "frame_alloc"
+harness = false
+
+[[bench]]
+name = "cascade"
 harness = false
 
 [[bench]]

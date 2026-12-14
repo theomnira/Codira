@@ -1,0 +1,24 @@
+// A ledger of accounts. Version 1.
+
+public class Account {
+    balance: i32,
+    id: i64,
+}
+
+public func open(id: i64) -> Account {
+    Account { balance: 0, id: id }
+}
+
+public func deposit(a: Account, amount: i32) {
+    if amount > 0 {
+        a.balance = a.balance + amount;
+    }
+}
+
+// The fee on a transfer of `amount`: one percent, rounded down.
+public func fee(amount: i64) -> i64
+    requires amount >= 0
+    ensures result >= 0 && result <= amount
+{
+    amount / 100
+}

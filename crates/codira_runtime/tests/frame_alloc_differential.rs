@@ -14,6 +14,9 @@
 //! - The checksum reads every field of every object at the end, so an
 //!   object whose frame slot was reused too early, or a heap object the
 //!   collector freed while a frame object held it, changes the result.
+//! - The same programs with Cascade's ownership operations (`--cascade`)
+//!   off and on: unique objects released at their last use must not
+//!   change the checksum either.
 //! - `CODIRA_FRAME_DIFF_PROGRAMS` and `CODIRA_FRAME_DIFF_SEED` change how many
 //!   programs run and from which seed. On a difference the test fails with
 //!   the seed and the program.
@@ -453,6 +456,105 @@ fn frame_allocation_does_not_change_results() {
     eprintln!(
         "{programs} programs: {moved_total} sites moved to the stack, {collected} \
          frame-allocated runs collected"
+    );
+}
+
+/// What one build of a program with `--cascade` did.
+struct CascadeRun {
+    result: i64,
+    released: u64,
+    fallbacks: u64,
+    collections: usize,
+}
+
+/// Runs `source` with frame allocation `frame` and Cascade `cascade`, at
+/// `-O 0` or the default level, under the heap limit.
+fn run_cascade(source: &str, frame: bool, cascade: bool, opt0: bool) -> CascadeRun {
+    let config = codira_compiler::Config {
+        optimization_lvl: if opt0 {
+            codira_compiler::OptimizationLevel::None
+        } else {
+            codira_compiler::Config::default().optimization_lvl
+        },
+        ..codira_compiler::Config::default()
+    };
+    let driver = codira_test::CompileTestDriver::from_file_with_config(source, config, |d| {
+        d.set_frame_allocation(frame);
+        d.set_cascade(cascade);
+    });
+    let runtime = unsafe {
+        codira_runtime::Runtime::builder(driver.lib_path())
+            .heap_limit(HEAP_LIMIT)
+            .finish()
+    }
+    .expect("the runtime starts");
+    let result: i64 = runtime.invoke("run", ()).unwrap();
+    let stats = runtime
+        .gc()
+        .cascade()
+        .map(|c| c.stats())
+        .unwrap_or_default();
+    CascadeRun {
+        result,
+        released: stats.unique_reclaimed,
+        fallbacks: stats.unique_fallbacks,
+        collections: runtime.gc().emergency_collections(),
+    }
+}
+
+/// The same for Cascade (`--cascade`): each program, with Cascade off and
+/// on, with frame allocation off and on, must return the same checksum;
+/// the uniqueness analysis must release objects, the runtime must never
+/// refuse a release (a refusal means the analysis was wrong), and
+/// collections forced by the heap limit must run between releases.
+#[test]
+fn cascade_does_not_change_results() {
+    let seed = std::env::var("CODIRA_FRAME_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_SEED);
+    let programs = std::env::var("CODIRA_FRAME_DIFF_PROGRAMS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_PROGRAMS);
+    let (mut released, mut collected) = (0u64, 0usize);
+    for index in 0..programs {
+        let program_seed = seed.wrapping_add(index) ^ 0xCA5C;
+        let source = with_region(&generate(program_seed, false), false);
+        let reference = run_cascade(&source, false, false, false).result;
+        let mut results = vec![("off", reference)];
+        for (name, frame, opt0) in [
+            ("cascade", false, false),
+            ("cascade, frame", true, false),
+            ("cascade, -O 0", false, true),
+        ] {
+            if opt0 && index % 3 != 0 {
+                continue;
+            }
+            let on = run_cascade(&source, frame, true, opt0);
+            assert_eq!(
+                on.fallbacks, 0,
+                "seed {program_seed:#x} ({name}): the runtime refused {} releases\n{source}",
+                on.fallbacks
+            );
+            released += on.released;
+            collected += usize::from(on.released > 0 && on.collections > 0);
+            results.push((name, on.result));
+        }
+        if results.iter().any(|(_, r)| *r != reference) {
+            panic!("seed {program_seed:#x}: results differ: {results:?}\n{source}");
+        }
+    }
+    assert!(
+        released >= programs,
+        "only {released} objects released in {programs} programs"
+    );
+    assert!(
+        collected >= programs as usize / 2,
+        "only {collected} releasing runs collected"
+    );
+    eprintln!(
+        "{programs} programs: {released} objects released, {collected} releasing runs collected"
     );
 }
 

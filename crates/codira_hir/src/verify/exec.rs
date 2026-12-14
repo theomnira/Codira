@@ -65,14 +65,14 @@ pub(crate) fn int_width(int: IntTy) -> u32 {
 }
 
 /// What the verifier knows how to model about `ty`.
-enum Kind {
+pub(crate) enum Kind {
     Int(IntTy),
     Bool,
     Unit,
     Other,
 }
 
-fn kind_of(db: &dyn HirDatabase, ty: &Ty) -> Kind {
+pub(crate) fn kind_of(db: &dyn HirDatabase, ty: &Ty) -> Kind {
     match ty.interned() {
         TyKind::Int(int) => Kind::Int(int.resolve(&db.target_data_layout())),
         TyKind::Bool => Kind::Bool,
@@ -150,7 +150,7 @@ impl Frame {
     }
 
     /// The function a call expression's callee names, if it names one.
-    fn callee(&self, callee: ExprId) -> Option<Function> {
+    pub(crate) fn callee(&self, callee: ExprId) -> Option<Function> {
         match self.infer[callee].interned() {
             TyKind::FnDef(CallableDef::Function(f), _) => Some(*f),
             _ => None,
@@ -177,6 +177,78 @@ fn has_call_contract(db: &dyn HirDatabase, func: Function) -> bool {
         || refinement::param_refinements(db, func)
             .iter()
             .any(Option::is_some)
+}
+
+/// A memory intrinsic the verifier gives a meaning to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryIntrinsic {
+    /// `load_<scalar>(addr)`, reading `size` bytes.
+    Load { size: u32 },
+    /// `store_<scalar>(addr, value)`, writing `size` bytes.
+    Store { size: u32 },
+    /// `stack_alloc(size, align)`: `size` bytes of the function's own frame,
+    /// at an address that is a multiple of `align`. The result is a region
+    /// the function may read and write for as long as it runs.
+    StackAlloc,
+    /// `readable(base, len)` / `writable(base, len)`: only meaningful as a
+    /// whole `requires` clause, where it declares a region of memory the
+    /// caller owns.
+    Region { writable: bool },
+}
+
+/// What `func` is, when it is one of the memory intrinsics: a function
+/// declared in an `extern "codira-intrinsic"` block under one of the names
+/// the compiler emits inline (`load_u8` .. `load_f64`, the same for `store_`)
+/// or the contract predicates `readable` and `writable`.
+pub fn memory_intrinsic(db: &dyn HirDatabase, func: Function) -> Option<MemoryIntrinsic> {
+    if !func.is_intrinsic(db) {
+        return None;
+    }
+    let name = func.name(db).to_string();
+    let size = |suffix: &str| match suffix {
+        "u8" | "i8" => Some(1),
+        "u16" | "i16" => Some(2),
+        "u32" | "i32" | "f32" => Some(4),
+        "u64" | "i64" | "f64" => Some(8),
+        _ => None,
+    };
+    if let Some(suffix) = name.strip_prefix("load_") {
+        return size(suffix).map(|size| MemoryIntrinsic::Load { size });
+    }
+    if let Some(suffix) = name.strip_prefix("store_") {
+        return size(suffix).map(|size| MemoryIntrinsic::Store { size });
+    }
+    match name.as_str() {
+        "stack_alloc" => Some(MemoryIntrinsic::StackAlloc),
+        "readable" => Some(MemoryIntrinsic::Region { writable: false }),
+        "writable" => Some(MemoryIntrinsic::Region { writable: true }),
+        _ => None,
+    }
+}
+
+/// `clause` as a region declaration: `(writable, base, len)` when it is a
+/// call of `readable`/`writable`.
+fn region_clause(
+    db: &dyn HirDatabase,
+    frame: &Frame,
+    clause: ExprId,
+) -> Option<(bool, ExprId, ExprId)> {
+    let Expr::Call { callee, args } = &frame.body[clause] else {
+        return None;
+    };
+    let f = frame.callee(*callee)?;
+    match (memory_intrinsic(db, f)?, args.as_slice()) {
+        (MemoryIntrinsic::Region { writable }, [base, len]) => Some((writable, *base, *len)),
+        _ => None,
+    }
+}
+
+/// A region of memory the function's caller owns, from a `requires`.
+#[derive(Clone, Copy)]
+struct Region<'ctx> {
+    base: BvExpr<'ctx>,
+    len: BvExpr<'ctx>,
+    writable: bool,
 }
 
 /// The executor's state at one program point.
@@ -243,6 +315,10 @@ struct Exec<'a, 'ctx> {
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
+    /// The regions this function's `requires` declares `readable` or
+    /// `writable`, over its parameters on entry. They hold for the whole
+    /// body: parameters are not re-read, only their entry values are named.
+    regions: Vec<Region<'ctx>>,
 }
 
 /// Where a column of a loop predicate gets its value from.
@@ -302,7 +378,7 @@ pub(crate) fn verify_recording(
         return empty();
     }
     let check_own = is_participating(db, func);
-    if !check_own && !calls_contracted_function(db, &frame) {
+    if !check_own && !calls_contracted_function(db, &frame) && !uses_memory_intrinsics(db, &frame) {
         return empty();
     }
 
@@ -323,6 +399,7 @@ pub(crate) fn verify_recording(
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
         infer: None,
+        regions: Vec::new(),
     };
     let mut state = exec.entry_state();
     let body_expr = exec.frame.body.body_expr();
@@ -375,6 +452,7 @@ pub(crate) fn synthesis_obligations<'ctx>(
         hole_values: FxHashMap::default(),
         fixed_inputs,
         infer: None,
+        regions: Vec::new(),
     };
     let mut state = exec.entry_state();
     exec.hole_values = holes(&exec.inputs);
@@ -448,6 +526,7 @@ pub(crate) fn contract_terms<'ctx>(
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
         infer: None,
+        regions: Vec::new(),
     };
     let interface = |ty: &Ty, name: &str| interface_value(db, ctx, ty, name);
     let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId| match exec.pure(
@@ -541,6 +620,7 @@ pub(crate) fn return_paths<'ctx>(
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
         infer: None,
+        regions: Vec::new(),
     };
     let mut state = exec.entry_state();
     if has_body {
@@ -576,7 +656,7 @@ pub(crate) fn return_paths<'ctx>(
     })
 }
 
-fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
+pub(crate) fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
     match &body[pat] {
         Pat::Bind { name } => name.to_string(),
         _ => format!("arg{idx}"),
@@ -596,6 +676,20 @@ fn subtree_calls_contracted(db: &dyn HirDatabase, frame: &Frame, expr: ExprId) -
     let mut any = false;
     frame.body[expr].walk_child_exprs(|child| any |= subtree_calls_contracted(db, frame, child));
     any
+}
+
+/// Whether the body calls a raw `load_*`/`store_*`: its accesses are
+/// verified (for the effect analysis) even when the function has no contract.
+fn uses_memory_intrinsics(db: &dyn HirDatabase, frame: &Frame) -> bool {
+    frame.body.exprs().any(|(_, expr)| match expr {
+        Expr::Call { callee, .. } => frame.callee(*callee).is_some_and(|f| {
+            matches!(
+                memory_intrinsic(db, f),
+                Some(MemoryIntrinsic::Load { .. } | MemoryIntrinsic::Store { .. })
+            )
+        }),
+        _ => false,
+    })
 }
 
 fn calls_contracted_function(db: &dyn HirDatabase, frame: &Frame) -> bool {
@@ -619,7 +713,7 @@ fn method_target(db: &dyn HirDatabase, frame: &Frame, call: ExprId) -> Option<Fu
 }
 
 /// Merges two values under a selector: `sel ? a : b`.
-fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
     match (a, b) {
         (Sym::Int(x, ty), Sym::Int(y, _)) if x.is_identical(y) => Sym::Int(x, ty),
         (Sym::Int(x, ty), Sym::Int(y, _)) if x.width() == y.width() => {
@@ -744,6 +838,32 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
         self.entry_vars.clone_from(&vars);
         for &clause in &body.contracts().requires {
+            if let Some((writable, base, len)) = region_clause(self.db, &self.frame, clause) {
+                // A region is a promise about memory, not a fact about
+                // integers: it adds no path condition, only a region the
+                // memory accesses below are proven against.
+                match (
+                    self.pure(&self.frame, &vars, base),
+                    self.pure(&self.frame, &vars, len),
+                ) {
+                    (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) if base.width() == len.width() => {
+                        // A real allocation does not wrap around the
+                        // address space.
+                        pc = pc.and(base.ule(base.add(len)));
+                        self.regions.push(Region {
+                            base,
+                            len,
+                            writable,
+                        });
+                    }
+                    _ => self.uncheckable(
+                        clause,
+                        "a region's base and length must be integers of the same type".to_string(),
+                        pc,
+                    ),
+                }
+                continue;
+            }
             match self.pure(&self.frame, &vars, clause) {
                 Ok(Sym::Bool(b)) => pc = pc.and(b),
                 other => {
@@ -943,12 +1063,28 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let frame = &self.frame;
                 Some(self.literal(frame, expr, lit).unwrap_or(Sym::Opaque))
             }
-            Expr::Path(path) => Some(
-                self.frame
-                    .resolve_local(self.db, expr, path)
-                    .and_then(|pat| state.vars.get(&pat).copied())
-                    .unwrap_or(Sym::Opaque),
-            ),
+            Expr::Path(path) => {
+                // A module-level `let` is its compile-time value.
+                let resolver = crate::resolve::resolver_for_expr(self.db, self.frame.owner, expr);
+                if let Some((crate::resolve::ValueNs::ConstId(c), _)) =
+                    resolver.resolve_path_as_value_fully(self.db, path)
+                {
+                    let frame = &self.frame;
+                    return Some(
+                        crate::Const::from(c)
+                            .value(self.db)
+                            .ok()
+                            .and_then(|lit| self.literal(frame, expr, &lit))
+                            .unwrap_or(Sym::Opaque),
+                    );
+                }
+                Some(
+                    self.frame
+                        .resolve_local(self.db, expr, path)
+                        .and_then(|pat| state.vars.get(&pat).copied())
+                        .unwrap_or(Sym::Opaque),
+                )
+            }
             Expr::UnaryOp { expr: inner, op } => {
                 let value = self.eval(state, *inner)?;
                 Some(unary(*op, value))
@@ -1913,6 +2049,35 @@ impl<'ctx> Exec<'_, 'ctx> {
         Some(Sym::Unit)
     }
 
+    /// Whether the `size` bytes at `addr` lie inside one of this function's
+    /// declared regions (writable ones only when `write`), with `addr` a
+    /// multiple of `align`. The comparison never wraps: `base <= addr` and
+    /// `addr - base <= len - size` after `size <= len`.
+    fn covered(
+        &self,
+        addr: BvExpr<'ctx>,
+        size: BvExpr<'ctx>,
+        align: u32,
+        write: bool,
+    ) -> BoolExpr<'ctx> {
+        let mut inside = self.ctx.bool_false();
+        for region in &self.regions {
+            if region.base.width() != addr.width() || (write && !region.writable) {
+                continue;
+            }
+            inside = inside.or(size
+                .ule(region.len)
+                .and(region.base.ule(addr))
+                .and(addr.sub(region.base).ule(region.len.sub(size))));
+        }
+        if align > 1 {
+            let mask = self.ctx.bv_lit(u128::from(align - 1), addr.width());
+            let zero = self.ctx.bv_lit(0, addr.width());
+            inside = inside.and(addr.bitand(mask).eq(zero));
+        }
+        inside
+    }
+
     /// A call: the callee's `requires` and parameter refinements are
     /// obligations here; its result is a fresh value about which its
     /// `ensures` and return refinement are assumed.
@@ -1938,6 +2103,33 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let site = self.frame.site(call);
+        if let Some(access @ (MemoryIntrinsic::Load { .. } | MemoryIntrinsic::Store { .. })) =
+            memory_intrinsic(self.db, callee)
+        {
+            {
+                let (size, write) = match access {
+                    MemoryIntrinsic::Load { size } => (size, false),
+                    MemoryIntrinsic::Store { size } => (size, true),
+                    MemoryIntrinsic::Region { .. } | MemoryIntrinsic::StackAlloc => unreachable!(),
+                };
+                let goal = match args.first() {
+                    Some(Sym::Int(addr, _)) => {
+                        let len = self.ctx.bv_lit(u128::from(size), addr.width());
+                        Ok(Sym::Bool(self.covered(*addr, len, size, write)))
+                    }
+                    _ => Err("the address is not an integer the verifier can model".to_string()),
+                };
+                let text = self.frame.text(self.db, call);
+                self.oblige(
+                    state,
+                    ObligationKind::MemoryAccess,
+                    site.clone(),
+                    text,
+                    goal,
+                    named_args.clone(),
+                );
+            }
+        }
         for (idx, refinement) in refinement::param_refinements(self.db, callee)
             .into_iter()
             .enumerate()
@@ -1964,6 +2156,26 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         let callee_checked = super::is_runtime_checked(self.db, callee);
         for &clause in &callee_body.contracts().requires {
+            // `requires readable(p, n)`: the caller must own `n` bytes at `p`.
+            if let Some((writable, base, len)) = region_clause(self.db, &callee_frame, clause) {
+                if let (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) = (
+                    self.pure(&callee_frame, &vars, base),
+                    self.pure(&callee_frame, &vars, len),
+                ) {
+                    let goal = Ok(Sym::Bool(self.covered(base, len, 1, writable)));
+                    self.oblige(
+                        state,
+                        ObligationKind::Precondition {
+                            callee: callee_name.clone(),
+                        },
+                        site.clone(),
+                        callee_frame.text(self.db, clause),
+                        goal,
+                        named_args.clone(),
+                    );
+                }
+                continue;
+            }
             // A clause the callee's own diagnostics already reject as
             // uncheckable is not reported again at every call.
             if let Ok(Sym::Bool(b)) = self.pure(&callee_frame, &vars, clause) {
@@ -1987,6 +2199,30 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_for_ty(&ret_ty, &format!("{callee_name}_result"));
+        if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
+            // The frame's own memory: `result` is a fresh address (this
+            // call's own, whatever the path), so a region over it is
+            // reachable only through the value this call returned.
+            if let (Sym::Int(addr, _), [Sym::Int(size, _), Sym::Int(align, _)]) = (result, args) {
+                if size.width() == addr.width() && align.width() == addr.width() {
+                    self.regions.push(Region {
+                        base: addr,
+                        len: *size,
+                        writable: true,
+                    });
+                    // An alloca is aligned as asked, when the alignment is
+                    // a power of two (the only kind there is).
+                    let one = self.ctx.bv_lit(1, addr.width());
+                    let zero = self.ctx.bv_lit(0, addr.width());
+                    let mask = align.sub(one);
+                    let pow2 = align.eq(zero).not().and(align.bitand(mask).eq(zero));
+                    let aligned = addr.bitand(mask).eq(zero);
+                    state.pc = state.pc.and(pow2.not().or(aligned));
+                    // The frame does not wrap the address space.
+                    state.pc = state.pc.and(addr.ule(addr.add(*size)));
+                }
+            }
+        }
         if let Some(result_pat) = callee_body.contracts().result_pat {
             vars.insert(result_pat, result);
         }
@@ -2227,6 +2463,7 @@ pub(crate) fn infer_loops(
         hole_values: FxHashMap::default(),
         fixed_inputs: None,
         infer: Some(InferState::default()),
+        regions: Vec::new(),
     };
     let mut state = exec.entry_state();
     let body_expr = exec.frame.body.body_expr();
@@ -2308,7 +2545,7 @@ pub(crate) fn infer_loops(
     }
 }
 
-fn unary(op: UnaryOp, value: Sym<'_>) -> Sym<'_> {
+pub(crate) fn unary(op: UnaryOp, value: Sym<'_>) -> Sym<'_> {
     match (op, value) {
         (UnaryOp::Neg, Sym::Int(bv, ty)) => Sym::Int(bv.neg(), ty),
         (UnaryOp::BitNot, Sym::Int(bv, ty)) => Sym::Int(bv.bitnot(), ty),
@@ -2322,7 +2559,7 @@ fn unary(op: UnaryOp, value: Sym<'_>) -> Sym<'_> {
 /// (`agents/USING_CODIRA.md`, "Integer arithmetic"). Z3's shifts give 0 (or
 /// all sign bits) for an amount of the width or more, which is not what the
 /// generated code computes.
-fn shift_amount(amount: BvExpr<'_>) -> BvExpr<'_> {
+pub(super) fn shift_amount(amount: BvExpr<'_>) -> BvExpr<'_> {
     let width = amount.width();
     let bits = width.trailing_zeros();
     if bits == 0 || !width.is_power_of_two() {
@@ -2331,7 +2568,7 @@ fn shift_amount(amount: BvExpr<'_>) -> BvExpr<'_> {
     amount.extract(bits - 1, 0).zero_ext(width - bits)
 }
 
-fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     match (l, r) {
         (Sym::Int(a, ty), Sym::Int(b, rty)) => {
             let b = b.resize(a.width(), rty.signedness.is_signed());
@@ -2365,7 +2602,7 @@ fn arith<'ctx>(op: ArithOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     }
 }
 
-fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
+pub(crate) fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
     match (l, r) {
         (Sym::Int(a, ty), Sym::Int(b, _)) if a.width() == b.width() => {
             let signed = ty.signedness.is_signed();
@@ -2395,7 +2632,7 @@ fn compare<'ctx>(op: CmpOp, l: Sym<'ctx>, r: Sym<'ctx>) -> Sym<'ctx> {
 
 /// `value as ty`, for the integer conversions (spec section 18.2: truncate
 /// or extend by the source signedness) and `bool as int`.
-fn cast<'ctx>(
+pub(crate) fn cast<'ctx>(
     db: &dyn HirDatabase,
     ctx: &'ctx Context,
     value: Sym<'ctx>,
