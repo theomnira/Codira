@@ -417,3 +417,45 @@ public func main() {
     );
     assert_eq!(out, "only 12 bytes free\n");
 }
+
+/// An `AnyError` keeps the error it was made from (as a `dyn Error`), through
+/// `?` and `context`: `downcast()` recovers it as its own type, and is `nil`
+/// for another type and for an `AnyError` made from a message.
+#[test]
+fn any_error_keeps_the_original_and_downcasts() {
+    let out = run_ok(ORIGINAL);
+    assert_eq!(out, "checking: 42 is over the limit of 10\n42\ntrue\ntrue\n");
+}
+
+const ORIGINAL: &str = r#"
+import std.error.error.{AnyError, Error}
+import std.result.result.{Result}
+struct Limit { max: i64, got: i64 }
+extend Limit: Error {
+    func message(self) -> String { f"{self.got} is over the limit of {self.max}" }
+}
+struct Other { code: i64 }
+extend Other: Error { func message(self) -> String { "other".to_string() } }
+func check(n: i64) -> Result[i64, Limit] {
+    if n > 10 { Result.Err(Limit { max: 10, got: n }) } else { Result.Ok(n) }
+}
+func run(n: i64) -> Result[i64, AnyError] {
+    let v = check(n).context("checking")?
+    Result.Ok(v)
+}
+public func main() {
+    match run(42) {
+        Result.Ok(v) -> println(v),
+        Result.Err(e) -> {
+            println(e.to_string())
+            let l: Limit? = e.downcast()
+            if let limit = l { println(limit.got) }
+            let o: Other? = e.downcast()
+            println(o == nil)
+        }
+    }
+    let plain = AnyError.new("plain".to_string())
+    let p: Limit? = plain.downcast()
+    println(p == nil)
+}
+"#;

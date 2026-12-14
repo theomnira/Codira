@@ -2829,9 +2829,14 @@ it does not keep it.
   faster than Rust's. What remains on the `Ok` path is the array's
   indirection (a handle to its payload, reloaded per call) and a bounds
   check per byte. An error is expected to be rare.
-- Not done: keeping the original error inside an `AnyError` (that needs
-  trait objects; only its message and type name are kept, so there is no
-  downcasting), a backtrace, `source` returning an error rather than its
+- **The original error** is kept: an `AnyError` made from an error
+  (`?`, `context`, `into_any`, `AnyError.of(e)`) holds it as a `dyn Error`
+  (see "Trait objects"), and `downcast()` recovers it as its own type --
+  `let limit: Limit? = err.downcast()` -- through any number of contexts;
+  `nil` for another type or for an `AnyError` made from a message
+  (`AnyError.new`). `err.original()` is the `dyn Error` itself. Keeping it
+  allocates one object on the `Err` path (the `Ok` path is unchanged).
+- Not done: a backtrace, `source` returning an error rather than its
   message, `?` converting between two different `Result` declarations, and
   `main` reporting an `Err` when it is not the root module's `main` (an
   entry run with `codira run other_entry` that returns a `Result` is refused
