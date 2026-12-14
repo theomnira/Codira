@@ -1,0 +1,53 @@
+// =============================================================================
+// std/crypto/x25519.code — X25519 key exchange
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - X25519 (RFC 7748) public keys and Diffie-Hellman shared secrets over the
+//   runtime's services (codira_runtime::native_sign).
+//
+// Nothing here, and nothing in the runtime, implements the curve. The runtime
+// calls the `x25519-dalek` crate of the dalek-cryptography project, over
+// `curve25519-dalek`. RFC 7748 section 6.1 (Alice and Bob) runs in the
+// runtime's unit tests and in a Codira program end to end
+// (crates/codira/tests/crypto_services.rs).
+//
+// Private keys, public keys and shared secrets are 32 bytes of raw memory
+// (addresses as usize). A private key is any 32 random bytes (draw them with
+// `std.random.rng.os_random_bytes`); the runtime clamps it as RFC 7748 says.
+//
+// `x25519_shared` returns SIGN_ERR_WEAK_KEY (-8), writing nothing, when the
+// shared secret is all zeros, which only a small-order peer key produces.
+// The shared secret is NOT a key: derive keys from it with std.crypto.kdf
+// (HKDF), binding both public keys into `info`, and authenticate the
+// exchange (for example with std.crypto.ed25519): X25519 alone does not
+// authenticate the peer.
+//
+// Secrets: raw memory, not `secret`-typed, not wiped by the runtime.
+// =============================================================================
+
+
+extern "C" {
+    func codira_x25519_public_key(sk_addr: usize, pk_addr: usize) -> i32;
+    func codira_x25519_shared(sk_addr: usize, peer_addr: usize, dst_addr: usize) -> i32;
+}
+
+public func X25519_KEY_LEN() -> usize { return 32; }
+
+public func X25519_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+public func X25519_ERR_WEAK_KEY() -> i32 { return -8; }
+
+// Writes the 32-byte public key of the 32-byte private key at `sk` to `pk`.
+public func x25519_public_key(sk: usize, pk: usize) -> i32 {
+    return codira_x25519_public_key(sk, pk);
+}
+
+// Writes the 32-byte shared secret of private key `sk` and the peer's public
+// key `peer` to `dst`.
+public func x25519_shared(sk: usize, peer: usize, dst: usize) -> i32 {
+    return codira_x25519_shared(sk, peer, dst);
+}
