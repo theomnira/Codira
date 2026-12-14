@@ -134,6 +134,9 @@ pub enum SyntaxKind {
     INVARIANT_KW,
     DECREASES_KW,
     GHOST_KW,
+    MODIFIES_KW,
+    FORALL_KW,
+    EXISTS_KW,
     SECRET_KW,
     OBLIVIOUS_KW,
     SCOPE_KW,
@@ -172,6 +175,7 @@ pub enum SyntaxKind {
     ENSURES_CLAUSE,
     INVARIANT_CLAUSE,
     DECREASES_CLAUSE,
+    MODIFIES_CLAUSE,
     PARAM_LIST,
     PARAM,
     SELF_PARAM,
@@ -264,6 +268,7 @@ pub enum SyntaxKind {
     PROPAGATE_EXPR,
     HOLE_EXPR,
     CHOOSE_EXPR,
+    QUANTIFIER_EXPR,
     TRANSFER_EXPR,
     CHANNEL_RECV_EXPR,
     CHANNEL_SEND_EXPR,
@@ -630,6 +635,15 @@ macro_rules! T {
     (ghost) => {
         $crate::SyntaxKind::GHOST_KW
     };
+    (modifies) => {
+        $crate::SyntaxKind::MODIFIES_KW
+    };
+    (forall) => {
+        $crate::SyntaxKind::FORALL_KW
+    };
+    (exists) => {
+        $crate::SyntaxKind::EXISTS_KW
+    };
     (secret) => {
         $crate::SyntaxKind::SECRET_KW
     };
@@ -761,6 +775,9 @@ impl SyntaxKind {
         | INVARIANT_KW
         | DECREASES_KW
         | GHOST_KW
+        | MODIFIES_KW
+        | FORALL_KW
+        | EXISTS_KW
         | SECRET_KW
         | OBLIVIOUS_KW
         | SCOPE_KW
@@ -962,6 +979,9 @@ impl SyntaxKind {
             INVARIANT_KW => &SyntaxInfo { name: "INVARIANT_KW" },
             DECREASES_KW => &SyntaxInfo { name: "DECREASES_KW" },
             GHOST_KW => &SyntaxInfo { name: "GHOST_KW" },
+            MODIFIES_KW => &SyntaxInfo { name: "MODIFIES_KW" },
+            FORALL_KW => &SyntaxInfo { name: "FORALL_KW" },
+            EXISTS_KW => &SyntaxInfo { name: "EXISTS_KW" },
             SECRET_KW => &SyntaxInfo { name: "SECRET_KW" },
             OBLIVIOUS_KW => &SyntaxInfo { name: "OBLIVIOUS_KW" },
             SCOPE_KW => &SyntaxInfo { name: "SCOPE_KW" },
@@ -1000,6 +1020,7 @@ impl SyntaxKind {
             ENSURES_CLAUSE => &SyntaxInfo { name: "ENSURES_CLAUSE" },
             INVARIANT_CLAUSE => &SyntaxInfo { name: "INVARIANT_CLAUSE" },
             DECREASES_CLAUSE => &SyntaxInfo { name: "DECREASES_CLAUSE" },
+            MODIFIES_CLAUSE => &SyntaxInfo { name: "MODIFIES_CLAUSE" },
             PARAM_LIST => &SyntaxInfo { name: "PARAM_LIST" },
             PARAM => &SyntaxInfo { name: "PARAM" },
             SELF_PARAM => &SyntaxInfo { name: "SELF_PARAM" },
@@ -1092,6 +1113,7 @@ impl SyntaxKind {
             PROPAGATE_EXPR => &SyntaxInfo { name: "PROPAGATE_EXPR" },
             HOLE_EXPR => &SyntaxInfo { name: "HOLE_EXPR" },
             CHOOSE_EXPR => &SyntaxInfo { name: "CHOOSE_EXPR" },
+            QUANTIFIER_EXPR => &SyntaxInfo { name: "QUANTIFIER_EXPR" },
             TRANSFER_EXPR => &SyntaxInfo { name: "TRANSFER_EXPR" },
             CHANNEL_RECV_EXPR => &SyntaxInfo { name: "CHANNEL_RECV_EXPR" },
             CHANNEL_SEND_EXPR => &SyntaxInfo { name: "CHANNEL_SEND_EXPR" },

@@ -656,6 +656,8 @@ impl Collector<'_> {
         match &body[expr] {
             // Nothing of their own; their operands are visited below.
             Expr::Missing
+            | Expr::Old { .. }
+            | Expr::Quantifier { .. }
             | Expr::Literal(_)
             | Expr::If { .. }
             | Expr::UnaryOp { .. }
