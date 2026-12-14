@@ -459,14 +459,14 @@ enum ColumnSource {
     /// heap.
     Field {
         pat: PatId,
-        class: Struct,
+        class: heap::ClassTy,
         field: u32,
     },
     /// A scalar field of a parameter's object as it was on entry
     /// (`old(c.f)`).
     OldField {
         pat: PatId,
-        class: Struct,
+        class: heap::ClassTy,
         field: u32,
     },
 }
@@ -2472,13 +2472,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let Sym::Ref(obj, _) = *state.vars.get(pat)? else {
                     return None;
                 };
-                self.read_field(&state.heap, obj, *class, vec![*field])
+                self.read_field(&state.heap, obj, class, vec![*field])
             }
             ColumnSource::OldField { pat, class, field } => {
                 let Sym::Ref(obj, _) = *self.entry_vars.get(pat)? else {
                     return None;
                 };
-                self.read_field(&self.entry_heap, obj, *class, vec![*field])
+                self.read_field(&self.entry_heap, obj, class, vec![*field])
             }
         };
         matches!(sym, Sym::Int(..) | Sym::Bool(_)).then_some(sym)
@@ -2583,13 +2583,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                         ));
                     }
                 } else if let Some(class) = self.class_of(ty_idx) {
-                    for field in class.fields(self.db) {
+                    for field in class.strukt.fields(self.db) {
                         let index = field.index(self.db);
                         let text = format!("{name}.{}", field.name(self.db));
                         derived.push((
                             ColumnSource::Field {
                                 pat,
-                                class,
+                                class: class.clone(),
                                 field: index,
                             },
                             text.clone(),
@@ -2598,7 +2598,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                             derived.push((
                                 ColumnSource::OldField {
                                     pat,
-                                    class,
+                                    class: class.clone(),
                                     field: index,
                                 },
                                 format!("old({text})"),
