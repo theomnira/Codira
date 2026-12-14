@@ -3426,6 +3426,68 @@ treats a public function whose inferred envelope *widened* (a key moved to
 its allowing value, for instance because a private callee started
 allocating) as a major change, and one that narrowed as a minor change.
 
+### Resource budgets: `@budget`
+
+`@budget(alloc: N, fuel: N, stack: N)` declares how much a function may use,
+and the compiler *proves* it from the source, through everything the function
+calls, or rejects it. Each key is optional; at least one is required, and each
+takes an integer literal.
+
+```codira
+func step(i: i64) -> i64 { i * 2 }
+
+@budget(alloc: 0, fuel: 17, stack: 2)
+public func sum_steps() -> i64 {
+    var total = 0
+    for i in 0..8 { total += step(i) }
+    total
+}
+```
+
+What each limit counts:
+
+- `alloc`: the number of *allocating operations* the function can run: the
+  constructs listed under "Allocates" in the effect analysis above (a `class`
+  construction, an array literal, a `String` operation, `print`, a closure,
+  a cross-module call that boxes its arguments, ..). Each execution of such a
+  construct counts once, however many buffers the runtime uses inside it: the
+  limit bounds constructs run, not bytes. An `extern` function counts zero
+  only when its declaration asserts `@noalloc` (trusted, as elsewhere).
+- `fuel`: steps of Codira code. A call costs one (charged on the callee's
+  entry), and so does every iteration of a `while`, `loop` or `for`. This is
+  at least what `codira build --fuel` meters (that does not meter `for`
+  iterations), so a function proved within `fuel: N` also finishes on `N`
+  units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
+  Codira code and is not counted: fuel is a count of steps, not a duration.
+- `stack`: the deepest chain of calls, the function itself being 1. *Bytes*
+  of stack are not bounded, because frame sizes are decided by LLVM after the
+  analysis; the limit bounds frames.
+
+How the bound is computed: a call costs its callee's bound; an `if` or
+`match` costs its most expensive branch; a `for` over an integer-literal
+range (`0..8`, `1..=4`; `0..n` has no count) or an array literal multiplies
+its body by the count. Everything else has no count, so the measure is *unknown* and a
+limit on it is an error that says where: a `while` or `loop` (a `decreases`
+measure proves it ends, not how often it runs), a `for` over any other value,
+recursion (direct or mutual), a call through a function value, `perform`, an
+`extern` function (for `fuel` and `stack`), and a closure compiled in place
+into an array method or pipeline whose body costs anything (the array's length
+is not known). A construct that costs nothing is free however often it runs.
+
+What is *not* checkable, and so is rejected rather than accepted unchecked:
+`time`, `latency` and `energy` (they need a model of the target CPU, as for
+`@deadline`) and `memory` in bytes (frame sizes). Unknown keys, repeated
+keys, non-literal values, `@budget` on an `extern` declaration and a second
+`@budget` on a function are errors. Nothing is enforced at run time: for
+fuel, `--fuel` remains the meter, and a budget that cannot be proved is an
+error, not a promise checked later.
+
+```text
+error: `count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved:
+       `count_to` (line 3): a `while` loop has no iteration count
+error: `three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations
+```
+
 ### Modules & imports
 
 ```codira
