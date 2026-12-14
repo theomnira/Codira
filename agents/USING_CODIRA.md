@@ -3656,8 +3656,17 @@ func zero(a: [i64])
   from the heap (other code may write it between any two steps); the
   result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
   `copy` and `array_filled`. Class references compared with `==` are an
-  unknown `bool`. `@region` and Fabric objects are ordinary heap objects to
-  the verifier; nothing about region lifetimes is proven yet.
+  unknown `bool`. Fabric objects are ordinary heap objects to the verifier.
+- **Regions.** `@region(verified)` (see "`@region` functions") also proves
+  that the region is whole when the function returns: the region is a
+  linear ghost permission, empty on entry, split off at every allocation the
+  escape analysis placed in the frame or the region, and at every return the
+  result holds none of those objects and no object that existed on entry
+  refers to one (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Not checked: objects only reachable through the
+  result, and objects callees allocate. It costs about 5 ms of proof per
+  function (measured on `benches/aurora/regions`' two functions and a small
+  one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
 ### Synthesis: `??` and `choose`
 
@@ -4730,6 +4739,9 @@ public func summarize(n: i64) -> i64 {
     last.item.value + ys[0]
 }                                            // the region is freed here, all at once
 ```
+
+`@region(verified)` is the same, with a proof that no object of the
+region escapes (see "Contracts and verification", *Regions*).
 
 `@region` on a function gives it an arena: the objects its own body
 allocates that do not escape but cannot be in its frame -- kept past their

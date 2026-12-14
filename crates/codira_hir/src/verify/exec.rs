@@ -33,6 +33,7 @@ use super::{
 };
 mod heap_eval;
 mod heap_ops;
+pub(crate) mod region;
 mod termination;
 
 use super::heap::{self, HeapModel, HeapState, Loc, WriteSet, REF_WIDTH};
@@ -413,6 +414,9 @@ struct Exec<'a, 'ctx> {
     frame_items: Option<Vec<FrameItem<'ctx>>>,
     /// Which functions reach which, for recursion.
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
+    /// For a `@region(verified)` function, the escape analysis whose frame
+    /// and region placements are the region's permission (`exec/region.rs`).
+    region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -478,7 +482,8 @@ pub(crate) fn verify_recording(
     if func.is_extern(db) || matches!(frame.body[frame.body.body_expr()], Expr::Missing) {
         return empty();
     }
-    let check_own = is_participating(db, func);
+    let check_own = is_participating(db, func)
+        || (crate::escape::is_region_function(db, func) && region::is_verified_region(db, func));
     if !check_own && !calls_contracted_function(db, &frame) && !uses_memory_intrinsics(db, &frame) {
         return empty();
     }
@@ -825,7 +830,10 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
                     | Expr::Resume { .. }
             )
         });
-        let heap_relevant = heap_relevant(db, &frame);
+        let region_escapes = (crate::escape::is_region_function(db, frame.func)
+            && region::is_verified_region(db, frame.func))
+        .then(|| db.escape_analysis(frame.func));
+        let heap_relevant = heap_relevant(db, &frame) || region_escapes.is_some();
         Exec {
             db,
             ctx,
@@ -855,6 +863,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             reach_memo: RefCell::default(),
             infer: None,
             regions: Vec::new(),
+            region_escapes,
         }
     }
 }
@@ -1073,11 +1082,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        State {
+        let mut state = State {
             pc,
             vars,
             heap: HeapState::entry(),
-        }
+        };
+        self.region_entry(&mut state);
+        state
     }
 
     /// The environment a clause of this function is evaluated in at
@@ -1589,7 +1600,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                             .enumerate()
                             .map(|(i, v)| (i as u32, *v))
                             .collect();
-                        return Some(self.construct(state, &ty, s, fields));
+                        return Some(self.construct(state, expr, &ty, s, fields));
                     }
                 }
                 Some(match self.frame.callee(*callee) {
@@ -1725,7 +1736,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     self.eval(state, child)?;
                 }
                 let ty = self.frame.infer[expr].clone();
-                Some(self.allocate(state, &ty, "slice"))
+                Some(self.allocate(state, &ty, "slice", Some(expr)))
             }
             Expr::Array(elems) => {
                 let mut values = Vec::with_capacity(elems.len());
@@ -1744,7 +1755,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     Some(e) => Some(self.eval(state, *e)?),
                     None => None,
                 };
-                Some(self.record_literal(state, &ty, values, spread))
+                Some(self.record_literal(state, expr, &ty, values, spread))
             }
             other => {
                 // Tuples, literals of other composite types: evaluate the
@@ -2113,12 +2124,21 @@ impl<'ctx> Exec<'_, 'ctx> {
             return;
         }
         let (objects, whole) = self.loop_writes(root, assigned);
+        let region_before = self.region_escapes.is_some().then(|| {
+            (
+                self.read_loc(&state.heap, &Loc::Region),
+                self.alloc(&state.heap),
+            )
+        });
         for (pat, loc) in objects {
             if let Some(Sym::Ref(r, _)) = state.vars.get(&pat).copied() {
                 self.havoc_object(state, &loc, r);
             }
         }
         self.havoc_heap(state, whole);
+        if let Some((region, alloc)) = region_before {
+            self.region_loop(state, Some(region), Some(alloc));
+        }
     }
 
     /// Every local assigned anywhere inside `root`.
@@ -2807,6 +2827,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         if !self.check_own {
             return;
         }
+        self.region_obligation(state, value);
         let body = Arc::clone(&self.frame.body);
         let mut vars = self.entry_vars.clone();
         if let Some(result_pat) = body.contracts().result_pat {

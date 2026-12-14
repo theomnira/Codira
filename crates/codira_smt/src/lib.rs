@@ -1150,6 +1150,23 @@ impl<'ctx> ArrExpr<'ctx> {
         }
     }
 
+    /// The intersection of two sets (arrays to `bool`). Quantifier-free.
+    pub fn set_intersect(self, other: ArrExpr<'ctx>) -> ArrExpr<'ctx> {
+        let args = [self.raw, other.raw];
+        ArrExpr {
+            ctx: self.ctx,
+            raw: unsafe { ffi::Z3_mk_set_intersect(self.ctx.raw, 2, args.as_ptr()) },
+        }
+    }
+
+    /// The complement of a set (an array to `bool`). Quantifier-free.
+    pub fn set_complement(self) -> ArrExpr<'ctx> {
+        ArrExpr {
+            ctx: self.ctx,
+            raw: unsafe { ffi::Z3_mk_set_complement(self.ctx.raw, self.raw) },
+        }
+    }
+
     /// `self = other` as whole arrays (every index holds the same element).
     pub fn eq(self, other: ArrExpr<'ctx>) -> BoolExpr<'ctx> {
         Term::Array(self).eq(Term::Array(other))
@@ -2023,6 +2040,14 @@ mod tests {
             is_satisfiable(&ctx, in_s1.and(in_union.not())),
             SatResult::Unsat
         );
+        // `s1 \ s2` holds nothing `s2` holds.
+        let Term::Bool(in_diff) = s1.set_intersect(s2.set_complement()).select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        let Term::Bool(in_s2) = s2.select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        assert_eq!(is_satisfiable(&ctx, in_diff.and(in_s2)), SatResult::Unsat);
     }
 
     /// A pattern holding an `ite` is refused here rather than handed to Z3,

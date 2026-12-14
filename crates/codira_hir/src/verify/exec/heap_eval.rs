@@ -75,7 +75,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         values: &[Sym<'ctx>],
     ) -> Sym<'ctx> {
         let ty = self.frame.infer[expr].clone();
-        let array = self.allocate(state, &ty, "array");
+        let array = self.allocate(state, &ty, "array", Some(expr));
         if let (Sym::Ref(r, aty), true) = (array, self.heap_relevant) {
             if let Some(elem) = self.array_elem(aty) {
                 let len = self.ctx.bv_lit(values.len() as u128, 64);
@@ -98,7 +98,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         count: Sym<'ctx>,
     ) -> Sym<'ctx> {
         let ty = self.frame.infer[expr].clone();
-        let array = self.allocate(state, &ty, "filled");
+        let array = self.allocate(state, &ty, "filled", Some(expr));
         if let (Sym::Ref(r, aty), true) = (array, self.heap_relevant) {
             if let Some(elem) = self.array_elem(aty) {
                 if let Sym::Int(n, nty) = count {
@@ -121,6 +121,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     pub(super) fn construct(
         &mut self,
         state: &mut State<'ctx>,
+        site: ExprId,
         ty: &Ty,
         s: Struct,
         given: Vec<(u32, Sym<'ctx>)>,
@@ -139,7 +140,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         };
         match super::kind_of(self.db, ty) {
             Kind::Class => {
-                let object = self.allocate(state, ty, "new");
+                let object = self.allocate(state, ty, "new", Some(site));
                 if let (Sym::Ref(r, rty), true) = (object, self.heap_relevant) {
                     if let Some(class) = self.class_of(rty) {
                         for idx in 0..field_tys.len() as u32 {
@@ -164,6 +165,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     pub(super) fn record_literal(
         &mut self,
         state: &mut State<'ctx>,
+        site: ExprId,
         ty: &Ty,
         values: Vec<(Name, Sym<'ctx>)>,
         spread: Option<Sym<'ctx>>,
@@ -190,7 +192,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        self.construct(state, ty, s, given)
+        self.construct(state, site, ty, s, given)
     }
 
     /// A builtin method call (`xs.len()`, `xs.push(v)`, ...), its operands
@@ -226,7 +228,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 _ => Sym::Opaque,
             };
         let Some((arr, elem)) = array.filter(|_| self.heap_relevant) else {
-            return self.fresh_result(state, &ty);
+            return self.fresh_result(state, &ty, expr);
         };
         let len = self.read_len(&state.heap, arr, &elem);
         let one = self.ctx.bv_lit(1, 64);
@@ -239,7 +241,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 (Some(index), Some(index_expr)) => {
                     self.index_read(state, expr, *index_expr, receiver, *index, false)
                 }
-                _ => self.fresh_result(state, &ty),
+                _ => self.fresh_result(state, &ty, expr),
             },
             BuiltinFn::Array(M::Push) => {
                 self.oblige_frame(state, expr, &elems_loc, arr);
@@ -255,7 +257,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let empty = len.eq(zero);
                 let new_len = empty.ite_bv(len, len.sub(one));
                 self.write_len(&mut state.heap, arr, &elem, new_len);
-                self.fresh_result(state, &ty)
+                self.fresh_result(state, &ty, expr)
             }
             BuiltinFn::Array(M::Clear) => {
                 self.oblige_frame(state, expr, &len_loc, arr);
@@ -264,7 +266,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             BuiltinFn::Array(M::IsEmpty) if self.heap_on => Sym::Bool(len.eq(zero)),
             BuiltinFn::Array(M::Copy) => {
-                let copy = self.allocate(state, &ty, "copy");
+                let copy = self.allocate(state, &ty, "copy", Some(expr));
                 if let Sym::Ref(r, _) = copy {
                     self.write_len(&mut state.heap, r, &elem, len);
                     if self.elem_modelled(&elem) {
@@ -295,17 +297,17 @@ impl<'ctx> Exec<'_, 'ctx> {
                         self.havoc_object(state, &len_loc, *other);
                     }
                 }
-                self.fresh_result(state, &ty)
+                self.fresh_result(state, &ty, expr)
             }
-            _ => self.fresh_result(state, &ty),
+            _ => self.fresh_result(state, &ty, expr),
         }
     }
 
     /// The result of an operation the verifier does not model: a fresh
     /// value, and a new array when it is one (`map`, `filter`, ...).
-    fn fresh_result(&mut self, state: &mut State<'ctx>, ty: &Ty) -> Sym<'ctx> {
+    fn fresh_result(&mut self, state: &mut State<'ctx>, ty: &Ty, expr: ExprId) -> Sym<'ctx> {
         if matches!(super::kind_of(self.db, ty), Kind::Array) {
-            return self.allocate(state, ty, "result");
+            return self.allocate(state, ty, "result", Some(expr));
         }
         let value = self.fresh_value(ty, "result");
         self.assume_allocated(state, value);
