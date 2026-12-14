@@ -2048,8 +2048,8 @@ class Actor {
 // Every field `let`: set when built, never assigned again (checked), so a
 // value of it may be shared between tasks.
 class Label {
-    let text: String
-    let size: i64
+    let text: String,
+    let size: i64,
 }
 ```
 
