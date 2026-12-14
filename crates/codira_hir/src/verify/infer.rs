@@ -1230,10 +1230,22 @@ pub(crate) fn parse_clause<'ctx>(
     text: &str,
     columns: &[Column<'ctx>],
 ) -> Option<BoolExpr<'ctx>> {
+    // Names like `a.len()` or `old(c.n)` are one token: swap each for a
+    // plain identifier first, longest name first.
+    let mut text = text.trim().trim_start_matches("invariant").trim().to_string();
+    let mut order: Vec<usize> = (0..columns.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(columns[i].name.as_ref().map_or(0, String::len)));
+    for i in order {
+        if let Some(name) = &columns[i].name {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                text = text.replace(name.as_str(), &format!("col_{i}_"));
+            }
+        }
+    }
     let mut p = Parser {
         ctx,
         columns,
-        tokens: tokenize(text.trim().trim_start_matches("invariant").trim())?,
+        tokens: tokenize(&text)?,
         at: 0,
     };
     let v = p.or()?;
@@ -1398,10 +1410,17 @@ impl<'a, 'ctx> Parser<'a, 'ctx> {
         if token.chars().next()?.is_ascii_digit() {
             return token.parse::<i128>().ok().map(Val::Lit);
         }
-        let column = self
-            .columns
-            .iter()
-            .find(|c| c.name.as_deref() == Some(token.as_str()))?;
+        let column = match token
+            .strip_prefix("col_")
+            .and_then(|r| r.strip_suffix('_'))
+            .and_then(|r| r.parse::<usize>().ok())
+        {
+            Some(i) => self.columns.get(i)?,
+            None => self
+                .columns
+                .iter()
+                .find(|c| c.name.as_deref() == Some(token.as_str()))?,
+        };
         match (column.ty, column.arg) {
             (ColumnTy::Int { signed, .. }, Term::Bv(x)) => Some(Val::Int(x, signed)),
             (ColumnTy::Bool, Term::Bool(b)) => Some(Val::Bool(b)),

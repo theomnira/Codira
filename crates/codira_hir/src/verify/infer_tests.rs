@@ -354,3 +354,131 @@ fn an_oracle_that_is_wrong_or_garbled_is_filtered_out() {
     assert_eq!(r.outcome.oracle_used, 0);
     assert!(!r.text.contains("i * i + 1"));
 }
+
+// ---- heap facts -------------------------------------------------------------
+
+#[test]
+fn an_array_length_fact_is_inferred_for_an_index_in_a_loop() {
+    let src = r#"
+    func total(a: [i64], n: i64) -> i64
+        requires n >= 0 && n <= a.len() as i64
+        ensures true
+    {
+        var i = 0
+        var s = 0
+        while i < n {
+            s += a[i]
+            i += 1
+        }
+        s
+    }"#;
+    let r = run(src, "total");
+    // The facts about the array are inferred and read in the loop's own heap:
+    // the bound `n <= a.len()` is carried through the iteration.
+    let clauses: Vec<&String> = r.outcome.loops.iter().flat_map(|l| &l.clauses).collect();
+    assert!(
+        clauses.iter().any(|c| c.contains("a.len()")),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.outcome.solved, 1, "{:?}", r.outcome);
+    // Whether the checker then closes the index obligation is bounded by its
+    // small budget for checked indices (`CHECKED_INDEX_RLIMIT`); an inferred
+    // clause is never counted as an improvement unless it does.
+    assert!(
+        r.after
+            .obligations
+            .iter()
+            .all(|o| !matches!(o.verdict, Verdict::Refuted(_))),
+        "{:?}",
+        r.after
+    );
+}
+
+#[test]
+fn a_field_that_counts_in_step_with_the_loop() {
+    let src = r#"
+    class Counter {
+        var n: i64
+    }
+    func bump(c: Counter, k: i64) -> i64
+        requires c.n == 0 && k >= 0 && k <= 1000
+        ensures result == k
+    {
+        var i = 0
+        while i < k {
+            c.n = c.n + 1
+            i += 1
+        }
+        c.n
+    }"#;
+    let r = run(src, "bump");
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("c.n"), "{}", r.text);
+}
+
+
+#[test]
+fn a_field_relative_to_its_value_on_entry() {
+    let src = r#"
+    class Counter {
+        var n: i64
+    }
+    func bump_by(c: Counter, k: i64)
+        requires c.n >= 0 && c.n <= 1000 && k >= 0 && k <= 1000
+        ensures c.n == old(c.n) + k
+    {
+        var i = 0
+        while i < k {
+            c.n = c.n + 1
+            i += 1
+        }
+    }"#;
+    let r = run(src, "bump_by");
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("old(c.n)"), "{}", r.text);
+}
+
+#[test]
+fn an_oracle_can_name_heap_facts() {
+    let src = r#"
+    class Counter {
+        var n: i64
+    }
+    func twice(c: Counter, k: i64)
+        requires c.n >= 0 && c.n <= 1000 && k >= 0 && k <= 1000
+        ensures c.n == old(c.n) + 2 * k
+    {
+        var i = 0
+        while i < k {
+            c.n = c.n + 2
+            i += 1
+        }
+    }"#;
+    let mut ask = |request: &super::infer::OracleRequest| {
+        assert!(request.loops[0].variables.iter().any(|(n, _)| n == "old(c.n)"));
+        vec!["c.n == old(c.n) + 2 * i".to_string()]
+    };
+    let r = run_with_oracle(src, "twice", &mut ask);
+    assert!(proven(&r.after), "{}\n{:?}", r.text, r.outcome);
+}
