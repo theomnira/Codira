@@ -49,9 +49,66 @@
 //! linear; a task gets them as parameters, not as values on a channel),
 //! function values (a closure carries captured references nothing checks),
 //! lazy pipelines, and unresolved generic parameters.
+use codira_syntax::ast;
 use rustc_hash::FxHashSet;
 
-use crate::{code_model::StructMemoryKind, HirDatabase, HirDisplay, Ty, TyKind};
+use crate::{
+    code_model::StructMemoryKind, traits::GenericBounds, HirDatabase, HirDisplay, Ty, TyKind,
+};
+
+/// The standard library's two marker traits for values that cross between
+/// tasks (`std.task.send`), declared `@marker(send) public trait Send {}`
+/// and `@marker(share) public trait Share {}`. Nothing implements them by
+/// hand: a type implements `Send` exactly when [`crossing`] accepts it, and
+/// `Share` when it also crosses without a copy. As bounds they let generic
+/// code cross: `func work[T: Send](x: T)` may be spawned, and a
+/// `Channel[T]` made, for any `T: Send`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CrossingMarker {
+    Send,
+    Share,
+}
+
+impl CrossingMarker {
+    /// The marker an `@marker(send)` or `@marker(share)` attribute on a
+    /// trait declares.
+    pub(crate) fn of(trait_def: &ast::TraitDef) -> Option<CrossingMarker> {
+        use ast::{AstNode, AttributeOwner};
+        trait_def.attribute_list()?.attributes().find_map(|attr| {
+            let is_marker = attr.path().and_then(|p| p.segment()).is_some_and(
+                |s| matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == "marker"),
+            );
+            if !is_marker {
+                return None;
+            }
+            let arg = attr.arg_list()?.args().next()?;
+            match arg.syntax().text().to_string().trim() {
+                "send" => Some(CrossingMarker::Send),
+                "share" => Some(CrossingMarker::Share),
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether a type that crosses as `crossing` implements this marker.
+    pub fn holds(self, crossing: Crossing) -> bool {
+        match self {
+            CrossingMarker::Send => true,
+            CrossingMarker::Share => !crossing.copies,
+        }
+    }
+}
+
+/// Whether `ty` implements the marker trait `marker`, with `env` saying what
+/// the type parameters in it implement.
+pub fn implements_marker(
+    db: &dyn HirDatabase,
+    ty: &Ty,
+    marker: CrossingMarker,
+    env: &GenericBounds,
+) -> bool {
+    crossing_in(db, ty, env).is_ok_and(|c| marker.holds(c))
+}
 
 /// What it takes for a value of a sendable type to cross between tasks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,8 +134,16 @@ impl Crossing {
 /// How `ty` crosses between tasks, or why it cannot: the message names the
 /// part of the type that stops it.
 pub fn crossing(db: &dyn HirDatabase, ty: &Ty) -> Result<Crossing, String> {
+    crossing_in(db, ty, &GenericBounds::default())
+}
+
+/// [`crossing`] inside a generic declaration whose bounds are `env`: a type
+/// parameter crosses when it is bounded by `Send` (as an array might: it
+/// is copied as its instance requires) or `Share` (without a copy).
+pub fn crossing_in(db: &dyn HirDatabase, ty: &Ty, env: &GenericBounds) -> Result<Crossing, String> {
     Judge {
         db,
+        env,
         frozen_in_progress: FxHashSet::default(),
         values_in_progress: FxHashSet::default(),
     }
@@ -131,6 +196,7 @@ pub fn crossing_arrays(db: &dyn HirDatabase, ty: &Ty) -> Vec<Ty> {
 
 struct Judge<'a> {
     db: &'a dyn HirDatabase,
+    env: &'a GenericBounds,
     /// Classes whose frozenness is being decided: a class that refers to
     /// itself (`let next: Node?`) is frozen if everything else is.
     frozen_in_progress: FxHashSet<Ty>,
@@ -233,7 +299,33 @@ impl Judge<'_> {
                 "`{}` is a lazy pipeline: collect it into an array first",
                 self.show(ty)
             )),
-            TyKind::TypeParam(..) | TyKind::InferenceVar(_) => Err(format!(
+            TyKind::TypeParam(param, _) => {
+                let markers: Vec<CrossingMarker> = self
+                    .env
+                    .traits_of(self.db, *param)
+                    .into_iter()
+                    .filter_map(|t| t.crossing_marker(self.db))
+                    .collect();
+                if markers.contains(&CrossingMarker::Share) {
+                    Ok(Crossing {
+                        references: true,
+                        copies: false,
+                    })
+                } else if markers.contains(&CrossingMarker::Send) {
+                    Ok(Crossing {
+                        references: true,
+                        copies: true,
+                    })
+                } else {
+                    Err(format!(
+                        "`{}` is a type parameter that may stand for anything: bound it, `{}: \
+                         Send` (from `std.task.send`), to pass it between tasks",
+                        self.show(ty),
+                        self.show(ty)
+                    ))
+                }
+            }
+            TyKind::InferenceVar(_) => Err(format!(
                 "`{}` is not known here, so nothing proves it safe to share",
                 self.show(ty)
             )),
