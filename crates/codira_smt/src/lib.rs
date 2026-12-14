@@ -23,7 +23,10 @@
 //! discoverable at build time. See `build.rs` for how the real Z3 install
 //! is located and linked.
 
+pub mod cache;
+mod cores;
 mod ffi;
+pub mod stability;
 
 use std::ffi::{c_int, CStr, CString};
 

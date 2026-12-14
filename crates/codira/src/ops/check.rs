@@ -47,6 +47,9 @@ pub struct Args {
     /// obligations are now proven (see `codira test`).
     #[clap(long)]
     no_counterexample_tests: bool,
+
+    #[clap(flatten)]
+    proof: super::proof::ProofArgs,
 }
 
 /// Type-checks sources and reports what the compiler could not accept.
@@ -71,6 +74,8 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         emit_ir: false,
     };
 
+    args.proof.install();
+    let started = std::time::Instant::now();
     let mut package_root = None;
     let mut manifest = None;
     let (driver, what) = if let Some(path) = args.path {
@@ -231,7 +236,16 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         }
     }
 
-    Ok(ExitStatus::from(syntax == 0 && semantic == 0))
+    if args.proof.wants_report() {
+        super::proof::print_cache_report(started.elapsed());
+    }
+    let stable = if args.proof.stability.is_some() {
+        super::proof::stability_report(driver.db(), &args.proof)
+    } else {
+        true
+    };
+
+    Ok(ExitStatus::from(syntax == 0 && semantic == 0 && stable))
 }
 
 /// Replaces the variable parts of a diagnostic message with `_`, so that

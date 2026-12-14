@@ -26,6 +26,7 @@ pub mod init;
 pub mod language_server;
 pub mod lint;
 pub mod new;
+pub mod proof;
 pub mod quantum;
 pub mod query;
 pub mod run;

@@ -1876,6 +1876,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// second vector is empty.
     fn solve(self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
         let solver = self.ctx.solver();
+        let cache = codira_smt::cache::global();
         let mut results: Vec<Obligation> = Vec::new();
         let mut queries: Vec<Vec<String>> = Vec::new();
         let mut index: FxHashMap<(ObligationKind, InFile<SyntaxNodePtr>, String), usize> =
@@ -1896,53 +1897,83 @@ impl<'ctx> Exec<'_, 'ctx> {
             let verdict = match pending.goal {
                 Err(reason) => Verdict::Unknown(UnknownCause::Unsupported(reason)),
                 Ok(goal) => {
+                    let neg_goal = goal.not();
+                    // Exactly what is asserted below: the premise, then the
+                    // negated goal. `unsat` is the proof. The text is also
+                    // the proof cache's key, so a changed query never finds
+                    // another query's entry.
+                    let text = (record || cache.is_some())
+                        .then(|| self.ctx.to_smtlib2(&[pending.premise], neg_goal));
+                    let qkey = cache
+                        .as_ref()
+                        .zip(text.as_deref())
+                        .map(|(_, text)| codira_smt::cache::QueryKey::of(text));
                     if record {
-                        // Exactly what is asserted below: the premise, then
-                        // the negated goal. `unsat` is the proof.
-                        query = Some(self.ctx.to_smtlib2(&[pending.premise], goal.not()));
+                        query = text;
                     }
-                    solver.push();
-                    solver.assert(pending.premise);
-                    solver.assert(goal.not());
-                    let verdict = match solver.check_detailed() {
-                        CheckOutcome::Unsat => Verdict::Proven,
-                        CheckOutcome::Sat => match solver.model() {
-                            Some(model) => {
-                                let read = |values: &[(String, Sym<'ctx>)]| {
-                                    values
-                                        .iter()
-                                        .filter_map(|(name, sym)| {
-                                            let value = match *sym {
-                                                Sym::Int(bv, ty) => Value::Int {
-                                                    bits: model.eval_bv_bits(bv)?,
-                                                    signed: ty.signedness.is_signed(),
-                                                    width: bv.width(),
-                                                },
-                                                Sym::Bool(b) => Value::Bool(model.eval_bool(b)?),
-                                                Sym::Unit | Sym::Opaque => return None,
-                                            };
-                                            Some((name.clone(), value))
-                                        })
-                                        .collect()
-                                };
-                                Verdict::Refuted(Counterexample {
-                                    inputs: read(&self.inputs),
-                                    at_site: read(&pending.at_site),
-                                })
-                            }
-                            None => Verdict::Unknown(UnknownCause::Solver(
-                                "no model for a satisfiable query".to_string(),
-                            )),
-                        },
-                        CheckOutcome::Unknown(UnknownReason::ResourceLimit) => {
-                            Verdict::Unknown(UnknownCause::ResourceLimit)
+                    // A cached proof is replayed, never believed: Z3 decides
+                    // the negated goal again with only the premise conjuncts
+                    // the entry names. `unsat` there proves the whole query.
+                    let replayed = match (&cache, &qkey) {
+                        (Some(cache), Some(key)) => {
+                            cache.replay(self.ctx, key, pending.premise, neg_goal, &pending.clause)
+                                == codira_smt::cache::Replay::Proved
                         }
-                        CheckOutcome::Unknown(UnknownReason::Other(reason)) => {
-                            Verdict::Unknown(UnknownCause::Solver(reason))
-                        }
+                        _ => false,
                     };
-                    solver.pop(1);
-                    verdict
+                    if replayed {
+                        Verdict::Proven
+                    } else {
+                        solver.push();
+                        solver.assert(pending.premise);
+                        solver.assert(neg_goal);
+                        let verdict = match solver.check_detailed() {
+                            CheckOutcome::Unsat => {
+                                if let (Some(cache), Some(key)) = (&cache, &qkey) {
+                                    cache.record(self.ctx, key, pending.premise, neg_goal);
+                                }
+                                Verdict::Proven
+                            }
+                            CheckOutcome::Sat => match solver.model() {
+                                Some(model) => {
+                                    let read = |values: &[(String, Sym<'ctx>)]| {
+                                        values
+                                            .iter()
+                                            .filter_map(|(name, sym)| {
+                                                let value = match *sym {
+                                                    Sym::Int(bv, ty) => Value::Int {
+                                                        bits: model.eval_bv_bits(bv)?,
+                                                        signed: ty.signedness.is_signed(),
+                                                        width: bv.width(),
+                                                    },
+                                                    Sym::Bool(b) => {
+                                                        Value::Bool(model.eval_bool(b)?)
+                                                    }
+                                                    Sym::Unit | Sym::Opaque => return None,
+                                                };
+                                                Some((name.clone(), value))
+                                            })
+                                            .collect()
+                                    };
+                                    Verdict::Refuted(Counterexample {
+                                        inputs: read(&self.inputs),
+                                        at_site: read(&pending.at_site),
+                                    })
+                                }
+                                None => Verdict::Unknown(UnknownCause::Solver(
+                                    "no model for a satisfiable query".to_string(),
+                                )),
+                            },
+                            CheckOutcome::Unknown(UnknownReason::ResourceLimit) => {
+                                Verdict::Unknown(UnknownCause::ResourceLimit)
+                            }
+                            CheckOutcome::Unknown(UnknownReason::Other(reason)) => {
+                                Verdict::Unknown(UnknownCause::Solver(reason))
+                            }
+                        };
+                        solver.pop(1);
+                        verdict
+                    }
                 }
             };
             if let Some(&existing) = index.get(&key) {
