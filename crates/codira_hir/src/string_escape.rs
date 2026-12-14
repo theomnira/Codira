@@ -254,8 +254,7 @@ impl Collector<'_> {
                     || self.infer.variant_of_expr(expr).is_some()
                 {
                     self.all(args, KEPT);
-                } else if let Some(CallableDef::Function(f)) =
-                    self.infer[*callee].as_callable_def()
+                } else if let Some(CallableDef::Function(f)) = self.infer[*callee].as_callable_def()
                 {
                     for (index, &arg) in args.iter().enumerate() {
                         self.flow(arg, &[Sink::Arg(f, index as u32)]);
@@ -264,7 +263,9 @@ impl Collector<'_> {
                     self.all(args, KEPT);
                 }
             }
-            Expr::MethodCall { receiver, args, .. } => self.method_call(expr, *receiver, args, sinks),
+            Expr::MethodCall { receiver, args, .. } => {
+                self.method_call(expr, *receiver, args, sinks)
+            }
             Expr::If {
                 condition,
                 then_branch,
@@ -476,17 +477,14 @@ impl Collector<'_> {
             self.flow(receiver, KEPT);
             return self.all(args, KEPT);
         };
-        let method = Function::from(method);
-        let on_type_param = method.trait_container(self.db).is_some()
-            && self
-                .infer
-                .instantiation(expr)
-                .and_then(|args| args.first())
-                .is_none_or(crate::mono::contains_type_param);
-        if on_type_param {
+        let Some(method) = crate::traits::concrete_target(
+            self.db,
+            Function::from(method),
+            self.infer.instantiation(expr),
+        ) else {
             self.flow(receiver, NOWHERE);
             return self.all(args, NOWHERE);
-        }
+        };
         let first = if self.db.fn_data(method.id).has_self_param() {
             self.flow(receiver, &[Sink::Arg(method, 0)]);
             1

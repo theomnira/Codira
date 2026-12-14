@@ -162,6 +162,7 @@ pub(crate) fn certificate(
                     proven,
                     unproven_because,
                     runtime_checked: obligation.runtime_checked,
+                    inferred: false,
                     queries,
                 }
             })
@@ -179,6 +180,7 @@ pub(crate) fn certificate(
             code,
             code_note,
             obligations,
+            inferred_invariants: Vec::new(),
             envelope: Some(envelope),
         });
     }
@@ -199,6 +201,7 @@ pub(crate) fn certificate(
         translation_validation: codira_certificate::TRANSLATION_VALIDATION_NOT_RUN.to_string(),
         envelope_basis: Some(codira_certificate::ENVELOPE_BASIS.to_string()),
         functions: records,
+        inferred_files: Vec::new(),
     })
 }
 
@@ -207,9 +210,45 @@ pub(crate) fn write_certificate(
     db: &dyn CodeGenDatabase,
     module_group: ModuleGroupId,
     library: &Path,
+    inferred: &[(String, String)],
 ) -> anyhow::Result<()> {
-    let certificate = certificate(db, module_group, library)?;
+    let mut certificate = certificate(db, module_group, library)?;
+    mark_inferred(&mut certificate, inferred);
     let path = codira_certificate::sidecar_path(library);
     std::fs::write(&path, certificate.to_json())
         .with_context(|| format!("could not write '{}'", path.display()))
+}
+
+/// Marks what the compiler inferred: the loop-invariant obligations whose
+/// clause is one of `inferred` (function name, clause text), the functions
+/// they belong to, and the files they were spliced into.
+fn mark_inferred(certificate: &mut Certificate, inferred: &[(String, String)]) {
+    if inferred.is_empty() {
+        return;
+    }
+    for function in &mut certificate.functions {
+        let mut found: Vec<String> = Vec::new();
+        for (name, clause) in inferred {
+            if *name != function.symbol {
+                continue;
+            }
+            for obligation in &mut function.obligations {
+                let is_invariant = obligation.kind.starts_with("loop invariant")
+                    || obligation.kind.contains("invariant");
+                if is_invariant && obligation.clause.trim() == clause.trim() {
+                    obligation.inferred = true;
+                    if !found.contains(clause) {
+                        found.push(clause.clone());
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            let file = function.source.file.clone();
+            function.inferred_invariants = found;
+            if !certificate.inferred_files.contains(&file) {
+                certificate.inferred_files.push(file);
+            }
+        }
+    }
 }

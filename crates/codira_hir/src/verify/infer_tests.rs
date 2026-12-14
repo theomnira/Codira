@@ -1,0 +1,356 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - End-to-end tests of invariant inference: a source without loop
+//!   invariants goes in, the inferred clauses are spliced into the text, and
+//!   the ordinary checker has to prove the result.
+
+use codira_hir_input::{SourceDatabase, WithFixture};
+
+use super::{
+    infer::{apply_edits, edits, infer_function, InferOutcome},
+    Verdict, VerificationReport,
+};
+use crate::{mock::MockDatabase, HirDatabase, ModuleDef, Package};
+
+struct Run {
+    outcome: InferOutcome,
+    before: VerificationReport,
+    after: VerificationReport,
+    text: String,
+}
+
+fn find(db: &MockDatabase, name: &str) -> crate::Function {
+    Package::all(db)
+        .iter()
+        .flat_map(|pkg| pkg.modules(db))
+        .flat_map(|module| module.declarations(db))
+        .find_map(|def| match def {
+            ModuleDef::Function(f) if f.name(db).to_string() == name => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no function `{name}` in fixture"))
+}
+
+/// Infers invariants for `name`, splices them in, and verifies the result.
+fn run(source: &str, name: &str) -> Run {
+    let (db, file) = MockDatabase::with_single_file(source);
+    let func = find(&db, name);
+    let before = (*db.verify_function(func)).clone();
+    let outcome = infer_function(&db, func);
+    let original = db.file_text(file).to_string();
+    let (text, _) = apply_edits(&original, &edits(&db, &outcome, &original));
+    let (db2, _) = MockDatabase::with_single_file(&text);
+    let func2 = find(&db2, name);
+    let after = (*db2.verify_function(func2)).clone();
+    Run {
+        outcome,
+        before,
+        after,
+        text,
+    }
+}
+
+fn proven(report: &VerificationReport) -> bool {
+    !report.obligations.is_empty() && report.failures().next().is_none()
+}
+
+#[test]
+fn a_counting_loop_gets_its_bound() {
+    let r = run(
+        r#"
+    func count(n: i64) -> i64
+        requires n >= 0
+        ensures result == n
+    {
+        var i = 0
+        while i < n {
+            i += 1
+        }
+        i
+    }
+    "#,
+        "count",
+    );
+    assert!(!proven(&r.before), "needs an invariant: {:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("invariant"), "{}", r.text);
+    let _ = Verdict::Proven;
+}
+
+fn assert_proved_by_inference(source: &str, name: &str, expect: &[&str]) {
+    let r = run(source, name);
+    assert!(!proven(&r.before), "{name} needed no invariant: {:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "{name}: inferred {:?}\n{}\nstill failing {:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    for want in expect {
+        assert!(r.text.contains(want), "missing `{want}` in\n{}", r.text);
+    }
+}
+
+#[test]
+fn a_running_total_is_bounded_by_its_counter() {
+    assert_proved_by_inference(
+        r#"
+    func sum_to(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result >= 0
+    {
+        var i = 0
+        var s = 0
+        while i < n {
+            i += 1
+            s += i
+        }
+        s
+    }"#,
+        "sum_to",
+        &["invariant i <= n"],
+    );
+}
+
+#[test]
+fn nested_loops_each_get_their_own_invariant() {
+    assert_proved_by_inference(
+        r#"
+    func nested(n: i64) -> i64
+        requires n >= 0 && n <= 100
+        ensures result == n * n
+    {
+        var total = 0
+        var i = 0
+        while i < n {
+            var j = 0
+            while j < n {
+                total += 1
+                j += 1
+            }
+            i += 1
+        }
+        total
+    }"#,
+        "nested",
+        &["invariant total =="],
+    );
+}
+
+#[test]
+fn a_boolean_flag_is_kept() {
+    assert_proved_by_inference(
+        r#"
+    func flag(n: i64) -> bool
+        requires n >= 0
+        ensures result
+    {
+        var i = 0
+        var ok = true
+        while i < n {
+            ok = ok && i >= 0
+            i += 1
+        }
+        ok
+    }"#,
+        "flag",
+        &["invariant ok"],
+    );
+}
+
+#[test]
+fn a_false_postcondition_is_never_proven_by_inference() {
+    let r = run(
+        r#"
+    func wrong(n: i64) -> i64
+        requires n >= 0
+        ensures result == n + 1
+    {
+        var i = 0
+        while i < n {
+            i += 1
+        }
+        i
+    }"#,
+        "wrong",
+    );
+    assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn a_loop_with_a_break_is_left_alone() {
+    let r = run(
+        r#"
+    func first(n: i64) -> i64
+        requires n >= 0
+        ensures result >= 0
+    {
+        var i = 0
+        while i < n {
+            if i > 5 { break }
+            i += 1
+        }
+        i
+    }"#,
+        "first",
+    );
+    assert!(r.outcome.loops.is_empty(), "{:?}", r.outcome);
+}
+
+#[test]
+fn a_second_counter_that_moves_in_lockstep() {
+    assert_proved_by_inference(
+        r#"
+    func two_counters(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var a = 0
+        var b = 0
+        while a < n {
+            a += 1
+            b += 2
+        }
+        b
+    }"#,
+        "two_counters",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_difference_between_two_counters_is_kept() {
+    assert_proved_by_inference(
+        r#"
+    func countdown_pair(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == n
+    {
+        var i = n
+        var done = 0
+        while i > 0 {
+            i -= 1
+            done += 1
+        }
+        done
+    }"#,
+        "countdown_pair",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn an_inferred_invariant_is_a_source_clause_the_checker_proves() {
+    // The splice is ordinary source: every clause shows up as an invariant
+    // obligation of the re-checked function, and each is proven.
+    let r = run(
+        r#"
+    func count(n: i64) -> i64
+        requires n >= 0
+        ensures result == n
+    {
+        var i = 0
+        while i < n {
+            i += 1
+        }
+        i
+    }"#,
+        "count",
+    );
+    let kinds: Vec<_> = r.after.obligations.iter().map(|o| o.kind.clone()).collect();
+    assert!(kinds.contains(&super::ObligationKind::InvariantOnEntry));
+    assert!(kinds.contains(&super::ObligationKind::InvariantPreserved));
+    assert!(r
+        .after
+        .obligations
+        .iter()
+        .all(|o| matches!(o.verdict, Verdict::Proven)));
+}
+
+const ODD_SUM: &str = r#"
+    func odd_sum(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == n * n
+    {
+        var i = 0
+        var s = 0
+        while i < n {
+            s += 2 * i + 1
+            i += 1
+        }
+        s
+    }"#;
+
+fn run_with_oracle(
+    source: &str,
+    name: &str,
+    ask: &mut dyn FnMut(&super::infer::OracleRequest) -> Vec<String>,
+) -> Run {
+    let (db, file) = MockDatabase::with_single_file(source);
+    let func = find(&db, name);
+    let before = (*db.verify_function(func)).clone();
+    let outcome = super::infer::infer_function_with_oracle(&db, func, ask, 3);
+    let original = db.file_text(file).to_string();
+    let (text, _) = apply_edits(&original, &edits(&db, &outcome, &original));
+    let (db2, _) = MockDatabase::with_single_file(&text);
+    let after = (*db2.verify_function(find(&db2, name))).clone();
+    Run {
+        outcome,
+        before,
+        after,
+        text,
+    }
+}
+
+#[test]
+fn without_an_oracle_the_squares_loop_is_out_of_reach() {
+    let r = run(ODD_SUM, "odd_sum");
+    assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn an_oracle_clause_that_is_inductive_closes_the_proof() {
+    let mut asked = 0;
+    let mut ask = |request: &super::infer::OracleRequest| {
+        asked += 1;
+        assert!(request.loops[0].variables.iter().any(|(n, _)| n == "s"));
+        assert_eq!(request.round, asked);
+        vec!["s == i * i".to_string()]
+    };
+    let r = run_with_oracle(ODD_SUM, "odd_sum", &mut ask);
+    assert!(proven(&r.after), "{}\n{:?}", r.text, r.outcome);
+    assert!(r.outcome.oracle_used > 0);
+    assert!(r.text.contains("s == (i * i)") || r.text.contains("(i * i)"), "{}", r.text);
+}
+
+#[test]
+fn an_oracle_that_is_wrong_or_garbled_is_filtered_out() {
+    let mut ask = |_: &super::infer::OracleRequest| {
+        vec![
+            "s == i * i + 1".to_string(), // not true on entry
+            "s <= 3".to_string(),         // not inductive
+            "this is not an expression (".to_string(),
+            "nonexistent > 0".to_string(),
+        ]
+    };
+    let r = run_with_oracle(ODD_SUM, "odd_sum", &mut ask);
+    assert!(!proven(&r.after), "{}", r.text);
+    assert_eq!(r.outcome.oracle_used, 0);
+    assert!(!r.text.contains("i * i + 1"));
+}

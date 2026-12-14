@@ -47,6 +47,17 @@ pub struct Args {
     /// obligations are now proven (see `codira test`).
     #[clap(long)]
     no_counterexample_tests: bool,
+
+    #[clap(flatten)]
+    proof: super::proof::ProofArgs,
+
+    /// Fill in missing loop invariants for the functions whose contracts
+    /// the checker cannot prove, by inference (see `codira infer`), and
+    /// check the result. The inferred clauses are proven by the same
+    /// checker, listed as `inferred` in the output, and never written to
+    /// the source; the checked text is an in-memory copy.
+    #[clap(long)]
+    infer: bool,
 }
 
 /// Type-checks sources and reports what the compiler could not accept.
@@ -71,9 +82,11 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         emit_ir: false,
     };
 
+    args.proof.install()?;
+    let started = std::time::Instant::now();
     let mut package_root = None;
     let mut manifest = None;
-    let (driver, what) = if let Some(path) = args.path {
+    let (mut driver, what) = if let Some(path) = args.path {
         let label = path.display().to_string();
         (Driver::with_source_directory(&path, config)?, label)
     } else {
@@ -100,6 +113,30 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         manifest = Some(package.manifest().clone());
         (driver, package.name().to_string())
     };
+
+    if args.infer {
+        let outcomes = super::infer::infer_package(
+            &mut driver,
+            &super::infer::Options {
+                only: None,
+                oracle: None,
+                attempts: 0,
+            },
+        );
+        for outcome in &outcomes {
+            if let super::infer::Outcome::Accepted(p) = outcome {
+                for (_, clauses) in &p.loops {
+                    for clause in clauses {
+                        eprintln!(
+                            "note: `{}` ({}): loop invariant `{clause}` is inferred, not written \
+                             in the source; the checker proved it",
+                            p.name, p.file
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Exactly one walk of every module's diagnostics, however the result is
     // reported. `collect_diagnostics` and `emit_diagnostics` each perform
@@ -231,7 +268,19 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         }
     }
 
-    Ok(ExitStatus::from(syntax == 0 && semantic == 0))
+    if args.proof.wants_report() {
+        super::proof::print_cache_report(started.elapsed());
+    }
+    if args.proof.portfolio_bench {
+        super::proof::portfolio_bench(driver.db(), &args.proof);
+    }
+    let stable = if args.proof.stability.is_some() {
+        super::proof::stability_report(driver.db(), &args.proof)
+    } else {
+        true
+    };
+
+    Ok(ExitStatus::from(syntax == 0 && semantic == 0 && stable))
 }
 
 /// Replaces the variable parts of a diagnostic message with `_`, so that

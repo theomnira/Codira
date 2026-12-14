@@ -64,10 +64,13 @@ pub mod api;
 pub(crate) mod exec;
 pub(crate) mod flow;
 mod ghost;
+pub mod infer;
 pub mod query;
 pub(crate) mod refinement;
 pub mod synth;
 pub mod testgen;
+#[cfg(test)]
+mod infer_tests;
 #[cfg(test)]
 mod tests;
 pub(crate) mod domains;

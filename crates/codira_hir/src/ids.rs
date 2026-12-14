@@ -311,8 +311,9 @@ pub enum GenericDefId {
     /// binding occurrences among the extended type's generic arguments --
     /// `T` in `extend Box[T]`, but not `i32` in `extend Box[i32]`.
     ImplId(ImplId),
-    /// A trait. Its one parameter, index 0, is `Self`: the type a method
-    /// of the trait is called on, which is known only per implementation.
+    /// A trait. Its parameter 0 is `Self`: the type a method of the trait
+    /// is called on, which is known only per implementation. The trait's
+    /// own parameters (`T` of `trait From[T]`) follow at 1, 2, ...
     TraitId(TraitId),
     /// A generic enum: the `T, E` of `enum Result[T, E]`.
     EnumId(EnumId),
@@ -368,7 +369,10 @@ impl TypeParamId {
             // (see `resolve::impl_generic_param`), so none is ever owned by
             // the block itself.
             GenericDefId::ImplId(_) => None,
-            GenericDefId::TraitId(_) => (index == 0).then_some(crate::name![Self]),
+            GenericDefId::TraitId(id) => match index {
+                0 => Some(crate::name![Self]),
+                _ => db.trait_data(id).generic_params.get(index - 1).cloned(),
+            },
             GenericDefId::EnumId(id) => db.enum_data(id).generic_params.get(index).cloned(),
         }
     }
