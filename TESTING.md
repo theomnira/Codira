@@ -110,10 +110,31 @@ mode the tests that wait for the heap limit or pacing to collect are
 skipped: stress mode collects first, so their trigger assertions cannot
 hold; every shadow-model and content check still runs.
 
-Cannot catch: Cascade. It tracks only objects allocated through its own
-host-side `Mutator`, which Codira code does not use, so it cannot be
-combined with `@region` code or the graph programs; its own oracles are in
-`crates/codira_memory/tests/cascade.rs`.
+Cannot catch: Cascade; the `cascade` gate below runs these gates with it.
+
+### `cascade`: the GC gates with Cascade's ownership operations
+
+Cascade's own oracles (`crates/codira_memory/tests/cascade.rs`: the
+ownership state machine, randomized graphs against a reachability oracle,
+a concurrent stress with a use-after-reclaim detector, sustained
+allocation, relocation while it is attached, the compiled-code entry
+points), the compiled-code tests (`cascade_compiled.rs`, and
+`frame_alloc_differential`'s `cascade_does_not_change_results` over
+`CODIRA_FRAME_DIFF_PROGRAMS` seeded programs: Cascade off and on, frame
+allocation off and on, `-O 0`; a release the runtime refuses fails it),
+then `gc_stress`, `gc_threads`, `strings_host_gc`, `growable_arrays`,
+`heap_limit`, `memory`, `fault_injection`, `service_soak` and
+`string_fabric_threads` with every test program built with `--cascade`
+(`CODIRA_CASCADE=1`, which `codira_test`'s drivers read), and the mode
+tests again with relocation on as well. The shadow models, digests, fault
+outcomes and soak bounds are unchanged: releasing a unique object early
+must not change any of them. See `crates/codira_memory/CASCADE.md`,
+section 12.
+
+Cannot catch: a missed release (a leak is invisible to these oracles; the
+exact release counts are checked only in `cascade_compiled.rs`), counted
+or published objects of compiled code (not built), and programs the random
+generators do not write.
 
 ### `faults`: every allocation fails once
 
@@ -310,10 +331,11 @@ and a solver bug that Z3, cvc5 and the checker all share.
   or cancels a task mid-allocation; panics inside generated code end the
   process (status 101) and are not resumed.
 - Hot-reload migration under allocation failure or concurrent collection.
-- Escape analysis, stack allocation, precise stack maps, deferred reference
-  counting and cycle collection: the graph stress (cycles included) and the
-  fault gate are written against the runtime's public behaviour and apply
-  unchanged when these land; their own oracles come with them.
+- Escape analysis, stack allocation and precise stack maps: the graph
+  stress (cycles included) and the fault gate are written against the
+  runtime's public behaviour and apply unchanged; their own oracles come
+  with them. Cascade's compiled-code releases run under the `cascade`
+  gate; counted shared objects in compiled code are not built.
 - Big-endian: the Swiss-table `Map`'s keyed SipHash reads words
   little-endian, and every Codira target is little-endian (x86-64,
   AArch64, RISC-V 64, wasm32, NVPTX); a big-endian target would need that
