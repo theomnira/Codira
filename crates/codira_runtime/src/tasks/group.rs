@@ -130,6 +130,16 @@ pub(super) extern "C" fn group_begin(result_size: usize) -> usize {
 }
 
 extern "C" fn group_spawn(group: usize, entry: usize, args: usize, size: usize) {
+    spawn_into_group(group, entry, args, size, false);
+}
+
+/// `group_spawn` for a task whose arguments hold references (see
+/// `in_flight`).
+extern "C" fn group_spawn_rooted(group: usize, entry: usize, args: usize, size: usize) {
+    spawn_into_group(group, entry, args, size, true);
+}
+
+fn spawn_into_group(group: usize, entry: usize, args: usize, size: usize, rooted: bool) {
     if entry == 0 {
         fatal("spawned a task without an entry point");
     }
@@ -143,9 +153,12 @@ extern "C" fn group_spawn(group: usize, entry: usize, args: usize, size: usize) 
     group
         .results
         .with(|words| words.resize((index + 1) * stride, 0));
+    let args = copy_args(args, size);
+    let roots = group.set.hold_args(&args, size, rooted);
     scheduler().push(Job {
         entry,
-        args: copy_args(args, size),
+        args,
+        roots,
         owner: Owner::Group(group),
         index,
         priority: super::scheduler::current_priority(),
@@ -208,6 +221,10 @@ pub(super) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             group_spawn as extern "C" fn(usize, usize, usize, usize),
             "codira.group_spawn",
+        ),
+        IntoFunctionDefinition::into(
+            group_spawn_rooted as extern "C" fn(usize, usize, usize, usize),
+            "codira.group_spawn_rooted",
         ),
         IntoFunctionDefinition::into(
             group_end as extern "C" fn(usize) -> usize,

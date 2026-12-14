@@ -873,6 +873,7 @@ impl InferenceResultBuilder<'_> {
                         }
                         self.check_captured_assignment(tgt_expr, *lhs);
                         self.check_immutable_assignment(tgt_expr, *lhs);
+                        self.check_let_field_assignment(tgt_expr, *lhs);
                     };
                     // `+`, `+=` and comparisons on `String` and `str`.
                     if let Some(ty) = self.infer_string_binary_op(tgt_expr, *op, *rhs, &lhs_ty) {
