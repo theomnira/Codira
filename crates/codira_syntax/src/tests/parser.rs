@@ -2036,3 +2036,16 @@ fn a_malformed_shape_is_an_error_not_a_panic() {
         assert_eq!(parse.tree().syntax().text().to_string(), source);
     }
 }
+
+#[test]
+fn domain_qualifiers() {
+    // `domain` is contextual: a qualifier only directly before `(` after a
+    // type, an ordinary name everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        func up(h: usize domain(host), n: usize) -> usize domain(device) { h }
+        func domain(domain: i64) -> i64 { domain }
+        "#,
+    )
+    .debug_dump());
+}

@@ -105,10 +105,17 @@ pub(crate) struct SecretSignature {
 }
 
 fn is_secret_type(type_ref: Option<ast::TypeRef>) -> bool {
-    matches!(
-        type_ref.map(|t| t.kind()),
-        Some(ast::TypeRefKind::SecretType(_))
-    )
+    type_ref.is_some_and(|t| is_secret_type_ref(&t))
+}
+
+/// `secret T`, or `T domain(secret)`: a value in the secret domain is secret
+/// (see `super::domains`).
+fn is_secret_type_ref(t: &ast::TypeRef) -> bool {
+    match t.kind() {
+        ast::TypeRefKind::SecretType(_) => true,
+        ast::TypeRefKind::DomainType(_) => super::domains::is_secret_domain(t),
+        _ => false,
+    }
 }
 
 pub(crate) fn secret_signature(db: &dyn HirDatabase, func: Function) -> SecretSignature {
@@ -226,7 +233,7 @@ impl Checker<'_> {
                 continue;
             };
             match let_stmt.ascribed_type() {
-                Some(t) if matches!(t.kind(), ast::TypeRefKind::SecretType(_)) => {
+                Some(t) if is_secret_type_ref(&t) => {
                     self.tainted.insert(pat_id);
                 }
                 Some(_) => {

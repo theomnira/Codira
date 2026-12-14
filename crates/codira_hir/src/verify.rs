@@ -70,6 +70,7 @@ pub mod synth;
 pub mod testgen;
 #[cfg(test)]
 mod tests;
+pub(crate) mod domains;
 pub(crate) mod shapes;
 pub(crate) mod units;
 
@@ -446,6 +447,7 @@ pub(crate) fn contract_diagnostics(
     flow::flow_diagnostics(db, func, sink);
     units::unit_diagnostics(db, func, sink);
     shapes::shape_diagnostics(db, func, sink);
+    domains::domain_diagnostics(db, func, sink);
 
     // A function with an unfilled synthesis hole has no meaning to verify
     // yet: report the holes and nothing else.
