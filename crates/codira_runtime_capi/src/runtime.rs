@@ -511,7 +511,9 @@ mod tests {
             if text.is_null() {
                 None
             } else {
-                let owned = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+                let owned = unsafe { CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .into_owned();
                 unsafe { codira_capi_utils::codira_string_destroy(text) };
                 Some(owned)
             }
@@ -534,10 +536,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let reasons = refusal().expect("the refusal is reported");
-        assert!(
-            reasons.contains("certificate"),
-            "{reasons}"
-        );
+        assert!(reasons.contains("certificate"), "{reasons}");
         codira_runtime_destroy(runtime);
     }
 
