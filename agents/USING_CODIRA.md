@@ -185,10 +185,53 @@ against the array as it is then. For other types (`String`, arrays,
 classes, value structs, optionals) the right operand comes first and then
 the place.
 
-Bindings exist only inside functions. A module-level `let` or `var`
-(`public let LIMIT: i64 = 10;`) is rejected ("module-level `let` is not
-supported yet"): write a function returning the value instead, as
-`std.math.constants` does (`public func LIMIT() -> i64 { 10 }`).
+#### Module-level `let`: constants
+
+```codira
+public let KB: usize = 1024
+public let MB: usize = KB * KB          // reads another constant
+let MASK: u8 = ~(1u8 << 7)
+let HALF: f64 = 1.0 / 2.0
+let DEBUG: bool = MB > 1000000 && !(HALF < 0.0)
+public let NAME: str = "limits"
+```
+
+- A module-level `let` is a **constant**: the compiler evaluates its
+  initializer, and every read of its name is that value, as if the
+  literal were written there. The type is required. It is `public`,
+  `internal` or `private` like any item and is imported by name
+  (`import limits.{KB, MB}`).
+- **The initializer** may use literals of the integer and float types,
+  `bool` and `str`; other constants (of any module, cycles are an error);
+  unary `-`, `!`, `~`; arithmetic, bitwise, shift, comparison and logical
+  operators; `as` between numeric types and from `bool`; parentheses and
+  `if`/`else`. Evaluation follows the run-time rules exactly: `+ - *` wrap,
+  `/ %` truncate, shifts are masked, a float-to-integer `as` saturates.
+  A division by zero (or the signed `MIN / -1`) is a compile-time error
+  instead of a panic at every read.
+- **Not a constant**, each an error naming the binding and the reason: an
+  initializer that calls a function (it would have to run when the program
+  starts) and one whose type needs storage at run time (`String`, arrays,
+  structs, classes, enums, optionals). There are no lazily initialised
+  globals yet: compute such a value in a function and call it.
+- **What reading one costs:** nothing; a constant has no storage. So there
+  is nothing for the collector to root or trace, nothing for tasks to race
+  on, and nothing for a hot reload to migrate: a reload recompiles the code
+  that reads a changed constant, with its new value. Reading one has no
+  effect, so `@noalloc`, `@nopanic`, `@noblock` and `@realtime` code may
+  read it; the contract verifier knows its value.
+- **Back ends:** LLVM. `codira run --jit` refuses "a module-level
+  constant" by name and the program runs on LLVM.
+
+#### Module-level `var`: refused by design
+
+A module-level `var` (or `let mut`) is an error: `spawn`ed tasks run in
+parallel on the worker pool, so a global every task could write would be a
+data race, and a global behind a lock would make every access a
+synchronisation the reader cannot see. Mutable state lives in a value the
+code that uses it is given: a class instance passed along (and handed to
+one task at a time, or through a channel), or a `group`'s results. A value
+that never changes is a module-level `let`.
 
 ### Loops and arrays
 
@@ -2697,6 +2740,14 @@ an optional, every variant of an enum, and a `_`/name arm for integers,
 floats and strings -- and the error names a value that is not covered. A
 value no arm matches at run time (only possible for an enum after a hot
 reload removed its variant) stops the program with its location.
+
+A string literal pattern matches a `str` and a `String` alike, by bytes
+(`match line { "quit" -> .., _ -> .. }` for `line: String`), also nested
+in a tuple, inside an optional (`String?`) and in `if let "x" = s`; a
+`_`/name arm is required, as for `str`. Each literal arm is one length
+compare and a byte compare, with no allocation (`@noalloc` code may match
+on a `String`). `codira run --jit` does not compile `match` and runs the
+program on LLVM.
 
 ### Function values and closures
 
@@ -5775,7 +5826,10 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   (`StringRef`), through collections, heap snapshots and hot reload
   (Cranelift `--jit` compiles part of this; see "Strings")
 - optionals (`T?`, `nil`, `if let`, `while let`, postfix `!`, `== nil`) and
-  `match` over literals, tuples, strings and optionals, checked exhaustive
+  `match` over literals, tuples, strings (`str` and `String`) and
+  optionals, checked exhaustive
+- module-level `let` constants of integer, float, `bool` and `str` types,
+  folded at compile time (see "Module-level `let`")
 - `enum` with payloads: construction, `match`/`if let`/`while let` with
   nested variant patterns (checked exhaustive), `==`, methods via `extend`,
   enums in fields, arrays, parameters and results, across modules and hot
@@ -6096,9 +6150,9 @@ types").
 
 Parsed but **not yet lowered** -- the compiler stops with "... is not
 supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: trait objects (dynamic dispatch),
-`match` on a `String`, module-level `let` and `var` (rejected with "module-level `let`
-is not supported yet"), in-place parameters (`inout`/`mut`/`out` and
+all yet: trait objects (dynamic dispatch), lazily initialised module-level values (a
+module-level `let` must be a constant; a module-level `var` is refused by
+design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the
 standard library's
 prelude in programs, and the standard-library modules that are not

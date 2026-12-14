@@ -363,7 +363,11 @@ pub fn division_needs_check(
     if !matches!(infer[*lhs].interned(), TyKind::Int(_)) {
         return false;
     }
-    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner();
+    // A constant's initializer is evaluated by the compiler, which rejects
+    // a division by zero itself: no code, no check.
+    let crate::ids::DefWithBodyId::FunctionId(id) = body.owner() else {
+        return false;
+    };
     !db.effect_sources(Function::from(id))
         .safe_divisions
         .contains(&expr)

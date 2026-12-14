@@ -650,3 +650,55 @@ public func main() {
     );
     assert_eq!(out, "1\n3\n");
 }
+
+/// `match` on a `String` compares its bytes with each string literal arm,
+/// also nested in a tuple, inside an optional and in `if let`; without a
+/// `_` arm it is not exhaustive.
+#[test]
+fn match_on_a_string() {
+    let out = run_ok(
+        r#"
+func kind(s: String, n: i64) -> i64 {
+    match (s, n) {
+        ("a", 0) -> 1,
+        ("bc", _) -> 2,
+        (other, 7) -> other.len() as i64,
+        _ -> 0,
+    }
+}
+func opt(s: String?) -> str {
+    match s {
+        nil -> "none",
+        "" -> "empty",
+        _ -> "some",
+    }
+}
+public func main() {
+    let built = "b" + "c"
+    println(kind(built, 1))
+    println(kind("a".to_string(), 0))
+    println(kind("xyzw".to_string(), 7))
+    println(kind("a".to_string(), 3))
+    println(opt(nil))
+    println(opt("".to_string()))
+    println(opt("q".to_string()))
+    if let "bc" = built { println("if-let") }
+}
+"#,
+    );
+    assert_eq!(out, "2\n1\n4\n0\nnone\nempty\nsome\nif-let\n");
+    let stderr = build_fails(
+        r#"
+func kind(s: String) -> i64 {
+    match s {
+        "a" -> 1,
+    }
+}
+public func main() { println(kind("a".to_string())) }
+"#,
+    );
+    assert!(
+        stderr.contains("any `String` no literal arm matches is not covered"),
+        "{stderr}"
+    );
+}
