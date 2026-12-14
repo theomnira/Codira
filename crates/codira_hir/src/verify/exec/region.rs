@@ -1,0 +1,370 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - `@region(verified)`: the region as a linear ghost permission, in the style
+//!   of Verus's permission tokens, and the proof that it is whole again when
+//!   the function returns -- which cross-checks the escape analysis.
+//!
+//! # The permission
+//!
+//! A `@region` function owns one permission, its region, which starts empty.
+//! Every allocation the escape analysis (`escape.rs`) places in the
+//! function's frame or region splits off a piece -- the new object joins the
+//! ghost set `Loc::Region` -- and no other code can add to or take from it
+//! (calls and havocs leave it alone; see `WriteSet::covers`). When the
+//! function returns, by any path, the region is freed, so the permission
+//! must be whole: no piece of it may have been handed to anything that
+//! outlives the call. That is the obligation `RegionEscape`, at every
+//! return point:
+//!
+//! 1. the returned value holds no region object;
+//! 2. no object that existed when the function was entered -- everything the
+//!    caller can reach through the parameters -- refers to a region object,
+//!    through any field or array element of a type the parameters and the
+//!    result can reach.
+//!
+//! Objects that callees allocate and that the function does not return are
+//! garbage when it returns, and are not checked. Neither are the fields of
+//! objects reachable only through the result. The escape analysis already
+//! rejects every allocation that may escape; this proof re-derives, from the
+//! heap model, that the ones it placed in the frame or region do not, so a
+//! bug in either is caught by the other.
+//!
+//! # Why behind a flag
+//!
+//! The second clause is quantified over every object and is checked once per
+//! return point, with quantified heap well-formedness facts about the entry
+//! state as premises. That costs proof time even in a function that never
+//! touches a parameter's heap, so the check runs only for `@region(verified)`.
+//! (Measured in `region_tests.rs`.)
+
+use codira_smt::{BoolExpr, Term};
+
+use super::{Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
+use crate::{
+    code_model::{Function, Struct},
+    escape::Placement,
+    ExprId, HirDatabase, Ty, TyKind,
+};
+
+/// Whether `func` is `@region(verified)`.
+pub(crate) fn is_verified_region(db: &dyn HirDatabase, func: Function) -> bool {
+    use codira_syntax::ast::{AttributeOwner, PathSegmentKind};
+
+    use crate::HasSource;
+    func.source(db).value.attribute_list().is_some_and(|list| {
+        list.attributes().any(|attr| {
+            let is_region = attr.path().and_then(|p| p.segment()).is_some_and(
+                |s| matches!(s.kind(), Some(PathSegmentKind::Name(n)) if n.text() == "region"),
+            );
+            is_region
+                && attr.arg_list().is_some_and(|args| {
+                    args.args()
+                        .any(|a| codira_syntax::AstNode::syntax(&a).text() == "verified")
+                })
+        })
+    })
+}
+
+impl<'ctx> Exec<'_, 'ctx> {
+    /// Whether the allocation at `site` is a piece of the region's
+    /// permission: the escape analysis placed it in the frame or the region.
+    pub(super) fn in_region(&self, site: ExprId) -> bool {
+        let Some(escapes) = &self.region_escapes else {
+            return false;
+        };
+        if region_all_sites::get() {
+            return true;
+        }
+        matches!(
+            escapes.placement(site),
+            Some(Placement::Frame | Placement::Region(_))
+        )
+    }
+
+    /// The region is empty on entry.
+    pub(super) fn region_entry(&self, state: &mut State<'ctx>) {
+        if self.region_escapes.is_none() {
+            return;
+        }
+        let empty = self.ctx.const_array(
+            &codira_smt::Sort::Bv(REF_WIDTH),
+            Term::Bool(self.ctx.bool_false()),
+        );
+        self.heap.write(&mut state.heap, Loc::Region, empty);
+    }
+
+    /// At the head of an arbitrary loop iteration the region holds what it
+    /// held on entry to the loop and some objects allocated since.
+    pub(super) fn region_loop(
+        &self,
+        state: &mut State<'ctx>,
+        region_before: Option<codira_smt::ArrExpr<'ctx>>,
+        alloc_before: Option<codira_smt::ArrExpr<'ctx>>,
+    ) {
+        let (Some(before), Some(alloc)) = (region_before, alloc_before) else {
+            return;
+        };
+        let sort = codira_smt::Sort::Array(
+            Box::new(codira_smt::Sort::Bv(REF_WIDTH)),
+            Box::new(codira_smt::Sort::Bool),
+        );
+        let Term::Array(added) = self.ctx.var(&self.fresh_name("region+"), &sort) else {
+            unreachable!("a set")
+        };
+        let grown = before.set_union(added.set_intersect(alloc.set_complement()));
+        self.heap.write(&mut state.heap, Loc::Region, grown);
+    }
+
+    /// The ref-typed leaves of every class, and the element types of every
+    /// array type, a value of one of `roots` can reach: where a reference
+    /// into the region could be kept.
+    fn reachable_slots(&self, roots: &[Ty]) -> (Vec<(Struct, Vec<u32>)>, Vec<Ty>) {
+        let mut classes: Vec<Struct> = Vec::new();
+        let mut arrays: Vec<Ty> = Vec::new();
+        let mut stack: Vec<Ty> = roots.to_vec();
+        let mut seen: Vec<Ty> = Vec::new();
+        while let Some(ty) = stack.pop() {
+            let ty = super::unalias(self.db, &ty);
+            if seen.contains(&ty) {
+                continue;
+            }
+            seen.push(ty.clone());
+            match ty.interned() {
+                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => {
+                    if matches!(super::kind_of(self.db, &ty), super::Kind::Class)
+                        && !classes.contains(s)
+                    {
+                        classes.push(*s);
+                    }
+                    stack.extend(self.field_tys(*s));
+                }
+                TyKind::Array(elem) => {
+                    arrays.push(ty.clone());
+                    stack.push(elem.clone());
+                }
+                _ => {}
+            }
+        }
+        // Leaves: ref-typed fields, through value structs.
+        let mut leaves = Vec::new();
+        for class in classes {
+            let mut work = vec![(class, Vec::<u32>::new())];
+            while let Some((owner, prefix)) = work.pop() {
+                for (idx, ty) in self.field_tys(owner).into_iter().enumerate() {
+                    let mut path = prefix.clone();
+                    path.push(idx as u32);
+                    match super::kind_of(self.db, &ty) {
+                        super::Kind::Class | super::Kind::Array => {
+                            leaves.push((class, path));
+                        }
+                        super::Kind::Value(inner) if path.len() < 8 => work.push((inner, path)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let arrays = arrays
+            .into_iter()
+            .filter_map(|a| super::heap::elem_of(&a))
+            .filter(|elem| {
+                matches!(
+                    super::kind_of(self.db, elem),
+                    super::Kind::Class | super::Kind::Array
+                )
+            })
+            .collect();
+        (leaves, arrays)
+    }
+
+    /// A component array as a constant, so it can be in a pattern.
+    fn named(&self, array: codira_smt::ArrExpr<'ctx>, hint: &str) -> codira_smt::ArrExpr<'ctx> {
+        if Term::Array(array).is_const() {
+            return array;
+        }
+        let Term::Array(name) = self
+            .ctx
+            .var(&self.fresh_name(hint), &Term::Array(array).sort())
+        else {
+            unreachable!("an array sort")
+        };
+        self.defs.borrow_mut().push(name.eq(array));
+        name
+    }
+
+    /// `RegionEscape` at a return point returning `value`.
+    pub(super) fn region_obligation(&mut self, state: &State<'ctx>, value: Sym<'ctx>) {
+        if self.region_escapes.is_none() || !self.check_own {
+            return;
+        }
+        let Some(site) = self.frame.site(self.frame.body.body_expr()) else {
+            return;
+        };
+        let region = self.named(self.read_loc(&state.heap, &Loc::Region), "region");
+        let member = |r: codira_smt::BvExpr<'ctx>| match region.select(Term::Bv(r)) {
+            Term::Bool(b) => b,
+            _ => unreachable!("a set holds booleans"),
+        };
+        let mut goal = self.ctx.bool_true();
+        let mut refs = Vec::new();
+        self.refs_in(value, &mut refs);
+        for r in refs {
+            goal = goal.and(member(r).not());
+        }
+
+        let mut roots: Vec<Ty> = self
+            .frame
+            .body
+            .params()
+            .iter()
+            .map(|(pat, _)| self.frame.infer[*pat].clone())
+            .collect();
+        if let Some((pat, _)) = self.frame.body.self_param() {
+            roots.push(self.frame.infer[*pat].clone());
+        }
+        roots.push(self.frame.func.ret_type(self.db));
+        let (leaves, elems) = self.reachable_slots(&roots);
+        let entry = self.entry_heap.clone();
+        let alloc0 = self.alloc(&entry);
+        let in_alloc0 = |r: codira_smt::BvExpr<'ctx>| match alloc0.select(Term::Bv(r)) {
+            Term::Bool(b) => b,
+            _ => unreachable!("a set holds booleans"),
+        };
+        let o = self.ctx.bv_var(&self.fresh_name("o"), REF_WIDTH);
+        let i = self.ctx.bv_var(&self.fresh_name("i"), 64);
+        let mut facts: Vec<BoolExpr<'ctx>> = Vec::new();
+        for (class, path) in &leaves {
+            let loc = Loc::Field {
+                class: *class,
+                path: path.clone().into(),
+            };
+            let at_exit = self.named(self.read_loc(&state.heap, &loc), "field");
+            let at_entry = self.read_loc(&entry, &loc);
+            let (Term::Bv(held), Term::Bv(held0)) =
+                (at_exit.select(Term::Bv(o)), at_entry.select(Term::Bv(o)))
+            else {
+                continue;
+            };
+            let clause = self.ctx.forall(
+                &[Term::Bv(o)],
+                &[vec![at_exit.select(Term::Bv(o))]],
+                in_alloc0(o).implies(member(held).not()),
+            );
+            // The entry heap is closed: a field of an object allocated on
+            // entry refers to an object allocated on entry.
+            let closed = self.ctx.forall(
+                &[Term::Bv(o)],
+                &[vec![at_entry.select(Term::Bv(o))]],
+                in_alloc0(o).implies(in_alloc0(held0)),
+            );
+            match (clause, closed) {
+                (Some(clause), Some(closed)) => {
+                    goal = goal.and(clause);
+                    facts.push(closed);
+                }
+                _ => {
+                    self.region_unknown(state, site.clone(), "a field could not be quantified");
+                    return;
+                }
+            }
+        }
+        for elem in &elems {
+            let at_exit = self.named(
+                self.read_loc(&state.heap, &Loc::Elems(elem.clone())),
+                "elems",
+            );
+            let at_entry = self.read_loc(&entry, &Loc::Elems(elem.clone()));
+            let len_exit = self.named(self.read_loc(&state.heap, &Loc::Len(elem.clone())), "len");
+            let len_entry = self.read_loc(&entry, &Loc::Len(elem.clone()));
+            let sel2 = |a: codira_smt::ArrExpr<'ctx>| match a.select(Term::Bv(o)) {
+                Term::Array(inner) => inner.select(Term::Bv(i)),
+                _ => unreachable!("an element array"),
+            };
+            let len_at = |a: codira_smt::ArrExpr<'ctx>| match a.select(Term::Bv(o)) {
+                Term::Bv(l) => l,
+                _ => unreachable!("a length"),
+            };
+            let (Term::Bv(held), Term::Bv(held0)) = (sel2(at_exit), sel2(at_entry)) else {
+                continue;
+            };
+            let clause = self.ctx.forall(
+                &[Term::Bv(o), Term::Bv(i)],
+                &[vec![sel2(at_exit)]],
+                in_alloc0(o)
+                    .and(i.ult(len_at(len_exit)))
+                    .implies(member(held).not()),
+            );
+            let closed = self.ctx.forall(
+                &[Term::Bv(o), Term::Bv(i)],
+                &[vec![sel2(at_entry)]],
+                in_alloc0(o)
+                    .and(i.ult(len_at(len_entry)))
+                    .implies(in_alloc0(held0)),
+            );
+            match (clause, closed) {
+                (Some(clause), Some(closed)) => {
+                    goal = goal.and(clause);
+                    facts.push(closed);
+                }
+                _ => {
+                    self.region_unknown(state, site.clone(), "an element could not be quantified");
+                    return;
+                }
+            }
+        }
+        let premise = facts.into_iter().fold(state.pc, |pc, f| pc.and(f));
+        let mut at_site = Vec::new();
+        if !matches!(value, Sym::Unit | Sym::Opaque) {
+            at_site.push(("result".to_string(), value));
+        }
+        self.pending.push(Pending {
+            kind: ObligationKind::RegionEscape,
+            site,
+            clause: self.frame.func.name(self.db).to_string(),
+            premise,
+            goal: Ok(goal),
+            at_site,
+            runtime_checked: false,
+        });
+    }
+
+    fn region_unknown(
+        &mut self,
+        state: &State<'ctx>,
+        site: crate::in_file::InFile<codira_syntax::SyntaxNodePtr>,
+        why: &str,
+    ) {
+        self.pending.push(Pending {
+            kind: ObligationKind::RegionEscape,
+            site,
+            clause: self.frame.func.name(self.db).to_string(),
+            premise: state.pc,
+            goal: Err(why.to_string()),
+            at_site: Vec::new(),
+            runtime_checked: false,
+        });
+    }
+}
+
+/// Tests only: treat every allocation of the function as a region object,
+/// whatever the escape analysis decided, to see the obligation refuted.
+#[cfg(test)]
+pub(crate) mod region_all_sites {
+    use std::cell::Cell;
+    thread_local!(static ALL: Cell<bool> = const { Cell::new(false) });
+    pub(crate) fn get() -> bool {
+        ALL.with(Cell::get)
+    }
+    pub(crate) fn set(on: bool) {
+        ALL.with(|c| c.set(on));
+    }
+}
+
+#[cfg(not(test))]
+mod region_all_sites {
+    pub(super) fn get() -> bool {
+        false
+    }
+}

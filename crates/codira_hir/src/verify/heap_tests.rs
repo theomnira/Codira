@@ -1,0 +1,1242 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - Tests of the heap model: class and value-struct fields, arrays and their
+//!   lengths, bounds, `old(e)`, aliasing, frames (`modifies` and inferred write
+//!   sets), quantifiers and their triggers, and recursion termination. Every
+//!   obligation kind has a proven case and a refuted one with its
+//!   counterexample; the soundness tests are contracts that are false and must
+//!   not be proven.
+
+use codira_hir_input::WithFixture;
+
+use super::{ObligationKind, Value, Verdict, VerificationReport};
+use crate::{mock::MockDatabase, utils::tests::diagnostics, HirDatabase, ModuleDef, Package};
+
+fn report(source: &str, name: &str) -> VerificationReport {
+    let (db, _) = MockDatabase::with_single_file(source);
+    let func = Package::all(&db)
+        .iter()
+        .flat_map(|pkg| pkg.modules(&db))
+        .flat_map(|module| module.declarations(&db))
+        .find_map(|def| match def {
+            ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no function `{name}` in fixture"));
+    (*db.verify_function(func)).clone()
+}
+
+fn all_proven(report: &VerificationReport) -> bool {
+    !report.obligations.is_empty() && report.failures().next().is_none()
+}
+
+fn refuted<'a>(
+    report: &'a VerificationReport,
+    kind: &ObligationKind,
+) -> Option<&'a super::Counterexample> {
+    report.obligations.iter().find_map(|o| match &o.verdict {
+        Verdict::Refuted(cex) if &o.kind == kind => Some(cex),
+        _ => None,
+    })
+}
+
+/// Not proven: refuted or unknown, never `Proven`.
+fn not_proven(report: &VerificationReport, kind: &ObligationKind) -> bool {
+    report
+        .obligations
+        .iter()
+        .any(|o| &o.kind == kind && !matches!(o.verdict, Verdict::Proven))
+}
+
+fn input<'a>(cex: &'a super::Counterexample, name: &str) -> &'a Value {
+    &cex.inputs
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("no input `{name}` in {cex:?}"))
+        .1
+}
+
+const COUNTER: &str = "
+    class Counter { n: i64 }
+    class Other { m: i64 }
+";
+
+fn with_counter(source: &str) -> String {
+    format!("{COUNTER}\n{source}")
+}
+
+// ---- fields -----------------------------------------------------------------
+
+#[test]
+fn a_field_store_is_read_back() {
+    let r = report(
+        &with_counter(
+            "
+    func set(c: Counter, v: i64)
+        modifies c
+        ensures c.n == v
+    {
+        c.n = v
+    }",
+        ),
+        "set",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    let r = report(
+        &with_counter(
+            "
+    func set(c: Counter, v: i64)
+        modifies c
+        ensures c.n == v
+    {
+        c.n = v + 1
+    }",
+        ),
+        "set",
+    );
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("off by one");
+    assert!(matches!(input(cex, "c"), Value::Ref(_)), "{cex:?}");
+}
+
+#[test]
+fn old_reads_the_entry_state() {
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter)
+        requires c.n < 1000
+        modifies c
+        ensures c.n == old(c.n) + 1
+    {
+        c.n = c.n + 1
+    }",
+        ),
+        "bump",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter)
+        modifies c
+        ensures c.n == old(c.n) + 1
+    {
+        c.n += 2
+    }",
+        ),
+        "bump",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn old_in_a_precondition_is_an_error() {
+    let r = report(
+        &with_counter(
+            "
+    func f(c: Counter) -> i64
+        requires old(c.n) > 0
+        ensures result > 0
+    {
+        c.n
+    }",
+        ),
+        "f",
+    );
+    assert!(not_proven(&r, &ObligationKind::UncheckableClause), "{r:#?}");
+}
+
+/// Soundness: two references of one class may be the same object.
+#[test]
+fn aliasing_refutes_a_claim_about_another_reference() {
+    let r = report(
+        &with_counter(
+            "
+    func f(a: Counter, b: Counter) -> i64
+        modifies a
+        ensures result == 7
+    {
+        b.n = 7
+        a.n = 1
+        b.n
+    }",
+        ),
+        "f",
+    );
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("a and b may alias");
+    assert_eq!(input(cex, "a"), input(cex, "b"), "{cex:?}");
+}
+
+#[test]
+fn objects_of_different_classes_never_alias() {
+    let r = report(
+        &with_counter(
+            "
+    func f(a: Counter, b: Other) -> i64
+        modifies a, b
+        ensures result == 7
+    {
+        b.m = 7
+        a.n = 1
+        b.m
+    }",
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_new_object_aliases_nothing_that_existed() {
+    let r = report(
+        &with_counter(
+            "
+    func f(c: Counter) -> i64
+        requires c.n == 3
+        ensures result == 3
+    {
+        let d = Counter { n: 0 }
+        d.n = 9
+        c.n
+    }",
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_value_struct_inside_a_class_field() {
+    let source = |assigned: &str| {
+        format!(
+            "
+    struct Point {{ x: i64, y: i64 }}
+    class Body {{ pos: Point }}
+    func place(b: Body)
+        modifies b
+        ensures b.pos.x == 5 && b.pos.y == old(b.pos.y)
+    {{
+        b.pos.x = {assigned}
+    }}"
+        )
+    };
+    assert!(all_proven(&report(&source("5"), "place")));
+    let r = report(&source("6"), "place");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_local_value_struct_field_assignment() {
+    let r = report(
+        "
+    struct Point { x: i64, y: i64 }
+    func f(p: Point) -> i64
+        requires p.y == 2
+        ensures result == 3
+    {
+        var q = p
+        q.x = 1
+        q.x + q.y
+    }",
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+// ---- arrays -----------------------------------------------------------------
+
+#[test]
+fn an_index_must_be_in_bounds() {
+    let r = report(
+        "
+    func first(a: [i64]) -> i64
+        requires a.len() > 0
+        ensures result == a[0]
+    {
+        a[0]
+    }",
+        "first",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    let r = report(
+        "
+    func first(a: [i64]) -> i64
+        ensures result == a[0]
+    {
+        a[0]
+    }",
+        "first",
+    );
+    let cex = refuted(&r, &ObligationKind::IndexInBounds).expect("an empty array");
+    let len = cex
+        .at_site
+        .iter()
+        .find(|(n, _)| n == "length")
+        .and_then(|(_, v)| v.as_i128());
+    assert_eq!(len, Some(0), "{cex:?}");
+}
+
+/// Soundness: an out-of-bounds read is never proven safe.
+#[test]
+fn reading_at_the_length_is_out_of_bounds() {
+    let r = report(
+        "
+    func last(a: [i64]) -> i64
+        requires a.len() > 0
+        ensures true
+    {
+        a[a.len()]
+    }",
+        "last",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::IndexInBounds).is_some(),
+        "{r:#?}"
+    );
+
+    let r = report(
+        "
+    func at(a: [i64], i: i64) -> i64
+        requires i < a.len() as i64
+        ensures true
+    {
+        a[i]
+    }",
+        "at",
+    );
+    let cex = refuted(&r, &ObligationKind::IndexInBounds).expect("a negative index");
+    assert!(input(cex, "i").as_i128().unwrap() < 0, "{cex:?}");
+}
+
+#[test]
+fn an_element_store_is_read_back_and_the_rest_kept() {
+    let r = report(
+        "
+    func put(a: [i64], i: usize, j: usize)
+        requires i < a.len() && j < a.len() && i != j
+        modifies a
+        ensures a[i] == 5 && a[j] == old(a[j]) && a.len() == old(a.len())
+    {
+        a[i] = 5
+    }",
+        "put",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    // Without `i != j` the second element may be the first.
+    let r = report(
+        "
+    func put(a: [i64], i: usize, j: usize)
+        requires i < a.len() && j < a.len()
+        modifies a
+        ensures a[j] == old(a[j])
+    {
+        a[i] = 5
+    }",
+        "put",
+    );
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("i == j");
+    assert_eq!(input(cex, "i"), input(cex, "j"), "{cex:?}");
+}
+
+#[test]
+fn push_grows_the_length_by_one() {
+    let r = report(
+        "
+    func add(a: [i64], v: i64)
+        requires a.len() < 1000
+        modifies a
+        ensures a.len() == old(a.len()) + 1 && a[old(a.len())] == v
+    {
+        a.push(v)
+    }",
+        "add",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    let r = report(
+        "
+    func add(a: [i64], v: i64)
+        modifies a
+        ensures a.len() == old(a.len())
+    {
+        a.push(v)
+    }",
+        "add",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn an_array_literal_has_its_length_and_elements() {
+    let r = report(
+        "
+    func make() -> i64
+        ensures result == 6
+    {
+        let xs = [1, 2, 3]
+        xs[0] + xs[1] + xs[2]
+    }",
+        "make",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    let r = report(
+        "
+    func make() -> i64
+        ensures result == 6
+    {
+        let xs = [1, 2, 3]
+        xs[3]
+    }",
+        "make",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::IndexInBounds).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn arrays_alias_like_objects() {
+    let r = report(
+        "
+    func f(a: [i64], b: [i64]) -> i64
+        requires a.len() > 0 && b.len() > 0
+        modifies a
+        ensures result == 7
+    {
+        b[0] = 7
+        a[0] = 1
+        b[0]
+    }",
+        "f",
+    );
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("a and b may alias");
+    assert_eq!(input(cex, "a"), input(cex, "b"), "{cex:?}");
+}
+
+// ---- frames -----------------------------------------------------------------
+
+#[test]
+fn a_write_outside_modifies_is_refuted() {
+    let r = report(
+        &with_counter(
+            "
+    func f(a: Counter, b: Counter)
+        modifies a
+    {
+        b.n = 1
+    }",
+        ),
+        "f",
+    );
+    let cex = refuted(&r, &ObligationKind::Modifies).expect("b is not in the frame");
+    assert_ne!(input(cex, "a"), input(cex, "b"), "{cex:?}");
+
+    // An object the function allocated itself may always be written.
+    let r = report(
+        &with_counter(
+            "
+    func f(a: Counter) -> i64
+        modifies a
+        ensures result == 1
+    {
+        let d = Counter { n: 0 }
+        d.n = 1
+        a.n = 2
+        d.n
+    }",
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+/// Soundness: a callee without a contract that writes a field.
+#[test]
+fn a_callee_writing_a_field_havocs_it() {
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter) { c.n = c.n + 1 }
+    func g(c: Counter) -> i64
+        requires c.n == 0
+        ensures result == 0
+    {
+        bump(c)
+        c.n
+    }",
+        ),
+        "g",
+    );
+    assert!(not_proven(&r, &ObligationKind::Postcondition), "{r:#?}");
+
+    // Its write set is `Counter.n`: a field of another class is kept.
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter) { c.n = c.n + 1 }
+    func g(c: Counter, o: Other) -> i64
+        requires o.m == 4
+        ensures result == 4
+    {
+        bump(c)
+        o.m
+    }",
+        ),
+        "g",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_callee_modifies_clause_keeps_the_rest_of_the_heap() {
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter)
+        requires c.n < 100
+        modifies c
+        ensures c.n == old(c.n) + 1
+    {
+        c.n = c.n + 1
+    }
+    func g(c: Counter, d: Counter) -> i64
+        requires c.n == 0 && d.n == 5
+        ensures result == 1
+    {
+        bump(c)
+        c.n
+    }",
+        ),
+        "g",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    // `d` may be `c`: its field is not kept across the call.
+    let r = report(
+        &with_counter(
+            "
+    func bump(c: Counter)
+        requires c.n < 100
+        modifies c
+        ensures c.n == old(c.n) + 1
+    {
+        c.n = c.n + 1
+    }
+    func g(c: Counter, d: Counter) -> i64
+        requires d.n == 5
+        ensures result == 5
+    {
+        bump(c)
+        d.n
+    }",
+        ),
+        "g",
+    );
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("d is c");
+    assert_eq!(input(cex, "c"), input(cex, "d"), "{cex:?}");
+}
+
+/// Soundness: code the verifier cannot see may write anything it reaches.
+#[test]
+fn a_call_through_a_function_value_havocs_the_heap() {
+    let r = report(
+        &with_counter(
+            "
+    func g(c: Counter, f: func(Counter) -> ()) -> i64
+        requires c.n == 0
+        ensures result == 0
+    {
+        f(c)
+        c.n
+    }",
+        ),
+        "g",
+    );
+    assert!(not_proven(&r, &ObligationKind::Postcondition), "{r:#?}");
+}
+
+#[test]
+fn a_loop_keeps_what_it_does_not_write() {
+    let r = report(
+        &with_counter(
+            "
+    func f(c: Counter, o: Other, n: i64) -> i64
+        requires o.m == 3 && n >= 0
+        ensures result == 3
+    {
+        var i = 0
+        while i < n
+            invariant i >= 0
+            decreases n - i
+        {
+            c.n = i
+            i += 1
+        }
+        o.m
+    }",
+        ),
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    // What it writes is unknown after it, unless an invariant says.
+    let r = report(
+        &with_counter(
+            "
+    func f(c: Counter, n: i64) -> i64
+        requires c.n == 3 && n >= 0
+        ensures result == 3
+    {
+        var i = 0
+        while i < n
+            invariant i >= 0
+            decreases n - i
+        {
+            c.n = i
+            i += 1
+        }
+        c.n
+    }",
+        ),
+        "f",
+    );
+    assert!(not_proven(&r, &ObligationKind::Postcondition), "{r:#?}");
+}
+
+#[test]
+fn integer_contracts_are_unchanged_by_the_heap_model() {
+    let r = report(
+        "
+    func sum_to(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result >= 0
+    {
+        var i = 0
+        var s = 0
+        while i < n
+            invariant i >= 0 && i <= n
+            invariant s >= 0 && s <= i * 1000
+            decreases n - i
+        {
+            i += 1
+            s += i
+        }
+        s
+    }",
+        "sum_to",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_modifies_clause_that_names_no_heap_is_an_error() {
+    let diags = diagnostics(
+        "
+    func f(x: i64)
+        modifies x
+    {
+    }",
+    );
+    assert!(diags.contains("cannot be checked"), "{diags}");
+}
+
+// ---- quantifiers
+// --------------------------------------------------------------
+
+#[test]
+fn sortedness_gives_the_minimum_and_maximum() {
+    let r = report(
+        "
+    func min_of_sorted(a: [i64]) -> i64
+        requires a.len() > 0
+        requires forall i in 0..a.len(): forall j in i..a.len(): a[i] <= a[j]
+        ensures forall k in 0..a.len(): result <= a[k]
+    {
+        a[0]
+    }",
+        "min_of_sorted",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+
+    // Not sorted: the first element need not be the minimum.
+    let r = report(
+        "
+    func min_of_sorted(a: [i64]) -> i64
+        requires a.len() > 0
+        ensures forall k in 0..a.len(): result <= a[k]
+    {
+        a[0]
+    }",
+        "min_of_sorted",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_partition_around_a_pivot() {
+    let source = |ensured: &str| {
+        format!(
+            "
+    func split_point(a: [i64], p: usize, pivot: i64) -> bool
+        requires p < a.len()
+        requires forall i in 0..p: a[i] <= pivot
+        requires forall j in p..a.len(): a[j] > pivot
+        ensures {ensured}
+    {{
+        a[0] < a[p]
+    }}"
+        )
+    };
+    // With p > 0 both sides are non-empty: the right side is larger.
+    let r = report(&source("p == 0 || result"), "split_point");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("result"), "split_point");
+    let cex = refuted(&r, &ObligationKind::Postcondition).expect("p == 0");
+    assert_eq!(input(cex, "p").as_i128(), Some(0), "{cex:?}");
+}
+
+#[test]
+fn a_loop_fills_an_array_with_a_quantified_invariant() {
+    let source = |stored: &str| {
+        format!(
+            "
+    func zero(a: [i64])
+        modifies a
+        ensures forall k in 0..a.len(): a[k] == 0
+    {{
+        var i: usize = 0
+        while i < a.len()
+            invariant i <= a.len()
+            invariant forall k in 0..i: a[k] == 0
+            decreases a.len() - i
+        {{
+            a[i] = {stored}
+            i += 1
+        }}
+    }}"
+        )
+    };
+    let r = report(&source("0"), "zero");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("1"), "zero");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_quantifier_without_a_trigger_is_an_error() {
+    let r = report(
+        "
+    func f(n: i64) -> i64
+        requires forall i in 0..n: i >= 0
+        ensures result == n
+    {
+        n
+    }",
+        "f",
+    );
+    let unchecked = r
+        .obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::UncheckableClause)
+        .expect("reported");
+    assert!(
+        matches!(&unchecked.verdict, Verdict::Unknown(super::UnknownCause::Unsupported(why)) if why.contains("no trigger")),
+        "{unchecked:?}"
+    );
+}
+
+/// Soundness: an `exists` premise gives some index, not a chosen one.
+#[test]
+fn an_exists_premise_does_not_pick_the_index() {
+    let r = report(
+        "
+    func f(a: [i64]) -> i64
+        requires a.len() > 0
+        requires exists i in 0..a.len(): a[i] == 0
+        ensures result == 0
+    {
+        a[0]
+    }",
+        "f",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+
+    // But it is a witness: some element is zero.
+    let r = report(
+        "
+    func f(a: [i64]) -> bool
+        requires exists i in 0..a.len(): a[i] == 0
+        ensures result
+    {
+        a.len() > 0
+    }",
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+/// Soundness: a `forall` says nothing outside its range, even when the
+/// trigger matches there.
+#[test]
+fn a_forall_is_not_instantiated_outside_its_range() {
+    let r = report(
+        "
+    func f(a: [i64], n: usize) -> i64
+        requires n < a.len()
+        requires forall i in 0..n: a[i] > 0
+        ensures result > 0
+    {
+        a[n]
+    }",
+        "f",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn an_exists_goal_needs_its_witness_mentioned() {
+    let r = report(
+        "
+    func f(a: [i64]) -> i64
+        requires a.len() > 2 && a[2] == 9
+        ensures exists i in 0..a.len(): a[i] == 9
+    {
+        a[2]
+    }",
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+// ---- termination ------------------------------------------------------------
+
+#[test]
+fn a_recursive_function_terminates_by_its_measure() {
+    let source = |arg: &str| {
+        format!(
+            "
+    func count(n: i64) -> i64
+        requires n >= 0
+        decreases n
+        ensures result == 0
+    {{
+        if n == 0 {{ 0 }} else {{ count({arg}) }}
+    }}"
+        )
+    };
+    let r = report(&source("n - 1"), "count");
+    assert!(all_proven(&r), "{r:#?}");
+    let kind = ObligationKind::Termination {
+        callee: "count".to_string(),
+    };
+    assert!(r.obligations.iter().any(|o| o.kind == kind), "{r:#?}");
+
+    let r = report(&source("n"), "count");
+    let cex = refuted(&r, &kind).expect("the measure does not drop");
+    assert!(input(cex, "n").as_i128().unwrap() > 0, "{cex:?}");
+}
+
+#[test]
+fn mutual_recursion_through_the_call_graph() {
+    let source = |odd_arg: &str, odd_measure: &str| {
+        format!(
+            "
+    func is_even(n: i64) -> bool
+        requires n >= 0
+        decreases n
+    {{
+        if n == 0 {{ true }} else {{ is_odd(n - 1) }}
+    }}
+    func is_odd(n: i64) -> bool
+        requires n >= 0
+        {odd_measure}
+    {{
+        if n == 0 {{ false }} else {{ is_even({odd_arg}) }}
+    }}"
+        )
+    };
+    let r = report(&source("n - 1", "decreases n"), "is_even");
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(&source("n - 1", "decreases n"), "is_odd");
+    assert!(all_proven(&r), "{r:#?}");
+
+    // `is_odd` calls back with the same value: its own check fails.
+    let r = report(&source("n", "decreases n"), "is_odd");
+    let kind = ObligationKind::Termination {
+        callee: "is_even".to_string(),
+    };
+    assert!(refuted(&r, &kind).is_some(), "{r:#?}");
+
+    // A function of the cycle without a measure leaves an edge unbounded.
+    let r = report(&source("n - 1", ""), "is_even");
+    let kind = ObligationKind::Termination {
+        callee: "is_odd".to_string(),
+    };
+    assert!(not_proven(&r, &kind), "{r:#?}");
+}
+
+#[test]
+fn a_negative_measure_is_refuted() {
+    let r = report(
+        "
+    func down(n: i64) -> i64
+        decreases n
+        ensures true
+    {
+        if n < -5 { 0 } else { down(n - 1) }
+    }",
+        "down",
+    );
+    let kind = ObligationKind::Termination {
+        callee: "down".to_string(),
+    };
+    let cex = refuted(&r, &kind).expect("n goes below zero");
+    assert!(input(cex, "n").as_i128().unwrap() <= 0, "{cex:?}");
+}
+
+/// A checked index that may be out of bounds panics: that keeps its run-time
+/// check and is no error. An unchecked one is.
+#[test]
+fn only_an_unchecked_index_must_be_proven() {
+    let diags = diagnostics(
+        "
+    func at(a: [i64], i: usize) -> i64
+        ensures true
+    {
+        a[i]
+    }",
+    );
+    assert!(!diags.contains("out of bounds"), "{diags}");
+    let diags = diagnostics(
+        "
+    func at(a: [i64], i: usize) -> i64
+        ensures true
+    {
+        a.unchecked_get(i)
+    }",
+    );
+    assert!(
+        diags.contains("index `i` might be out of bounds"),
+        "{diags}"
+    );
+    assert!(diags.contains("counterexample"), "{diags}");
+}
+
+// ---- counterexample tests
+// -----------------------------------------------------
+
+fn generated(source: &str, name: &str) -> Result<Option<String>, String> {
+    let (db, _) = MockDatabase::with_single_file(source);
+    let func = Package::all(&db)
+        .iter()
+        .flat_map(|pkg| pkg.modules(&db))
+        .flat_map(|module| module.declarations(&db))
+        .find_map(|def| match def {
+            ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    match super::testgen::no_test_reason(&db, func) {
+        Some(reason) => Err(reason),
+        None => Ok(super::testgen::counterexample_test(&db, func).map(|t| t.contents)),
+    }
+}
+
+#[test]
+fn a_heap_counterexample_builds_its_objects() {
+    let test = generated(
+        &with_counter(
+            "
+    func f(a: Counter, b: Counter) -> i64
+        modifies a
+        ensures result == 7
+    {
+        b.n = 7
+        a.n = 1
+        b.n
+    }",
+        ),
+        "f",
+    )
+    .expect("buildable")
+    .expect("refuted");
+    // One object, both parameters bound to it: the aliasing is kept.
+    assert!(test.contains("    let obj0 = Counter { n: "), "{test}");
+    assert!(
+        test.contains("    let a = obj0;\n    let b = obj0;\n"),
+        "{test}"
+    );
+    assert!(
+        test.contains("    let result = f(a, b);\n    result == 7\n"),
+        "{test}"
+    );
+}
+
+#[test]
+fn an_array_counterexample_is_a_literal() {
+    let test = generated(
+        "
+    func second(a: [i64]) -> i64
+        requires a.len() > 1
+        ensures result > 0
+    {
+        a[1]
+    }",
+        "second",
+    )
+    .expect("buildable")
+    .expect("refuted");
+    assert!(test.contains("    let obj0: [i64] = ["), "{test}");
+    assert!(test.contains("    let a = obj0;\n"), "{test}");
+}
+
+#[test]
+fn a_heap_the_test_cannot_build_says_why() {
+    let reason = generated(
+        "
+    class Node { next: Node, v: i64 }
+    func f(x: Node) -> i64
+        ensures result == 0
+    {
+        x.v
+    }",
+        "f",
+    );
+    // Every `Node` refers to a `Node`: the heap is a cycle.
+    assert!(reason.expect_err("a cycle").contains("cycle"));
+    let reason = generated(
+        "
+    class Box { w: f64 }
+    func f(b: Box, k: i64) -> i64
+        ensures result == 0
+    {
+        k
+    }",
+        "f",
+    )
+    .expect_err("a float field has no value");
+    assert!(reason.contains("field `w` of `Box`"), "{reason}");
+    let diags = diagnostics(
+        "
+    class Box { w: f64 }
+    func f(b: Box, k: i64) -> i64
+        ensures result == 0
+    {
+        k
+    }",
+    );
+    assert!(
+        diags.contains("no counterexample test is generated"),
+        "{diags}"
+    );
+}
+
+// ---- regions
+// ------------------------------------------------------------------
+
+const REGION_BENCH: &str = "
+    class Cell { value: i64, next: Cell? }
+    @region(verified)
+    func list_sum_region(n: i64) -> i64 {
+        var head: Cell? = nil
+        for i in 0..n { head = Cell { value: i, next: head } }
+        var sum: i64 = 0
+        var at = head
+        while let c = at { sum += c.value; at = c.next }
+        sum
+    }
+    @region(verified)
+    func scratch_region(n: i64, seed: i64) -> i64 {
+        let xs = array_filled(seed, n as usize)
+        let ys = xs.map(func(x) { x * 3 + 1 })
+        ys.sum() + ys[0]
+    }
+";
+
+const HOLDER: &str = "
+    class Node { value: i64 }
+    class Holder { item: Node }
+";
+
+fn region_kind_proven(r: &VerificationReport) -> bool {
+    r.obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::RegionEscape && o.verdict == Verdict::Proven)
+        && !r
+            .obligations
+            .iter()
+            .any(|o| o.kind == ObligationKind::RegionEscape && o.verdict != Verdict::Proven)
+}
+
+#[test]
+fn a_verified_region_is_whole_at_exit() {
+    for name in ["list_sum_region", "scratch_region"] {
+        let r = report(REGION_BENCH, name);
+        assert!(region_kind_proven(&r), "{name}: {r:#?}");
+    }
+    // A region object may hold heap objects; the parameter keeps its own.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func peek(h: Holder) -> i64 {{
+        let tmp = Holder {{ item: h.item }}
+        tmp.item.value
+    }}"
+        ),
+        "peek",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
+    // Without `verified` there is no obligation.
+    let r = report(
+        &REGION_BENCH.replace("@region(verified)", "@region"),
+        "list_sum_region",
+    );
+    assert!(
+        !r.obligations
+            .iter()
+            .any(|o| o.kind == ObligationKind::RegionEscape),
+        "{r:#?}"
+    );
+}
+
+/// The obligation refutes an escape the escape analysis would have missed:
+/// with every allocation treated as a region object, storing one into a
+/// parameter and returning one are both caught, with a counterexample.
+#[test]
+fn an_escaping_region_object_is_refuted() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::exec::region::region_all_sites::set(false);
+        }
+    }
+    let _reset = Reset;
+    super::exec::region::region_all_sites::set(true);
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func leak(h: Holder) {{
+        h.item = Node {{ value: 1 }}
+    }}"
+        ),
+        "leak",
+    );
+    let cex = refuted(&r, &ObligationKind::RegionEscape).expect("stored into a parameter");
+    assert!(matches!(input(cex, "h"), Value::Ref(_)), "{cex:?}");
+
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func make(v: i64) -> Node {{
+        Node {{ value: v }}
+    }}"
+        ),
+        "make",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::RegionEscape).is_some(),
+        "{r:#?}"
+    );
+
+    // Kept local, the same objects are fine.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func local(h: Holder) -> i64 {{
+        let n = Node {{ value: 1 }}
+        let k = Holder {{ item: n }}
+        k.item.value + h.item.value
+    }}"
+        ),
+        "local",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
+}
+
+/// With the real escape analysis, an object stored into a parameter is on
+/// the heap, not in the region: the analysis rejects the function at
+/// compile time and the obligation agrees that no region object escapes.
+#[test]
+fn the_escape_analysis_and_the_obligation_agree() {
+    let source = format!(
+        "{HOLDER}
+    @region(verified)
+    func leak(h: Holder) {{
+        h.item = Node {{ value: 1 }}
+    }}"
+    );
+    let r = report(&source, "leak");
+    assert!(region_kind_proven(&r), "{r:#?}");
+    let diags = diagnostics(&source);
+    assert!(diags.contains("may outlive the region"), "{diags}");
+}
+
+/// The cost of `@region(verified)`, printed: run with `--ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn region_proof_time() {
+    let sources = [
+        (REGION_BENCH.to_string(), "list_sum_region"),
+        (REGION_BENCH.to_string(), "scratch_region"),
+        (
+            format!(
+                "{HOLDER}
+    @region(verified)
+    func peek(h: Holder) -> i64 {{
+        let tmp = Holder {{ item: h.item }}
+        tmp.item.value
+    }}"
+            ),
+            "peek",
+        ),
+    ];
+    for (source, name) in sources {
+        let time = |text: &str| {
+            let mut best = u128::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let _ = report(text, name);
+                best = best.min(start.elapsed().as_micros());
+            }
+            best
+        };
+        let with = time(&source);
+        let without = time(&source.replace("@region(verified)", "@region"));
+        println!("{name}: @region {without} us, @region(verified) {with} us");
+    }
+}

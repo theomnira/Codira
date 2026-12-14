@@ -1223,6 +1223,8 @@ impl Analysis<'_, '_> {
         let body = Arc::clone(&self.frame.body);
         match &body[expr] {
             Expr::Missing | Expr::Literal(_) | Expr::Continue => Objs::new(),
+            // Contract-only expressions: erased, they never run or allocate.
+            Expr::Old { .. } | Expr::Quantifier { .. } => Objs::new(),
             Expr::Path(path) => self.eval_path(expr, path),
             Expr::If {
                 condition,

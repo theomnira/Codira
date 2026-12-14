@@ -3516,9 +3516,12 @@ func sum_to(n: i64) -> i64
   is the loosest. They are operators of the language, not of contracts
   alone: `a ==> b` in code is `!a || b`.
 - Contract clauses support integer/bool parameters, locals, literals,
-  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else` and `as`. Anything that
-  mentions a struct field, array, string, float or a call is reported as
-  uncheckable (an error).
+  arithmetic, comparisons, `&&`/`||`/`!`, `if`/`else`, `as`, fields of class
+  instances and value structs (`c.n`, `p.x`, `b.pos.x`), array elements and
+  lengths (`a[i]`, `a.len()`), `old(e)` and bounded quantifiers (below).
+  Anything that mentions a string, a float, an enum, an optional, a field of
+  a generic class or a call (other than `readable`/`writable`, below) is
+  reported as uncheckable (an error).
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3554,6 +3557,116 @@ func sum_to(n: i64) -> i64
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
+
+#### The heap: fields, arrays, `old`, `modifies`
+
+```codira
+class Counter { n: i64 }
+
+func bump(c: Counter)
+    requires c.n < 1000
+    modifies c                              // the only object it writes
+    ensures c.n == old(c.n) + 1             // `old(e)`: `e` on entry
+{
+    c.n = c.n + 1
+}
+
+func zero(a: [i64])
+    modifies a                              // its elements and length
+    ensures forall k in 0..a.len(): a[k] == 0
+{
+    var i: usize = 0
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall k in 0..i: a[k] == 0
+        decreases a.len() - i
+    {
+        a[i] = 0
+        i += 1
+    }
+}
+```
+
+- **The model.** Class instances and arrays are references; each field of a
+  class, the elements of every `[T]` and the lengths of every `[T]` are one
+  SMT array indexed by object identity (the Burstall–Bornat
+  component-as-array model). A store `x.f = v` updates field `f` at `x`, and
+  a read `y.f` sees it exactly when `y` is `x`: two references of one class,
+  or two arrays of one element type, may be the same object, and a
+  counterexample shows it (`a = object#0, b = object#0`). Different fields,
+  different classes and different element types never alias. A new object
+  (`Counter { n: 0 }`, `[1, 2]`, `array_filled`, `copy`) is never any object
+  that existed before it. Value structs are copied values, field by field;
+  a value-struct field of a class is flattened into its scalar leaves.
+- **Bounds.** Every `a[i]` in a function with a contract is an obligation
+  `0 <= i < a.len()`. Proven, the check is known redundant; not proven, the
+  run-time check stays and it is not an error (a panic breaks no contract).
+  `a.unchecked_get(i)` has no check, so its bound must be proven.
+- **`old(e)`** in an `ensures` clause or a loop invariant is `e` evaluated
+  in the state the function was entered in (parameters and heap). It is an
+  error in a `requires` clause.
+- **`modifies a, c, o.f`** lists what a function may write: an array (its
+  elements and length), a class instance (every field) or one field of one.
+  Every write in the body -- assignments, `push`/`pop`/`clear`/`insert`/...,
+  and the writes of the functions it calls -- must be to a named object or
+  to one the function allocated itself (obligation *write within
+  `modifies`*). A call to a function without `modifies` is accepted there
+  only if that function writes no heap at all.
+- **Calls.** A call to a function with `modifies` keeps every fact about
+  objects it does not name. A call to one without `modifies` makes unknown
+  every field, element array and length of the *types* it may write,
+  transitively through the functions it calls (its inferred write set); a
+  call the verifier cannot follow -- through a function value, to an
+  `extern` function, or a builtin that takes a function -- makes the whole
+  heap unknown. Every call may allocate.
+- **Loops** make unknown, at their head, what their body may write: per
+  object when it is written through a local the loop does not reassign
+  (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an
+  `invariant` what must survive.
+- **Quantifiers.** `forall i in lo..hi: p` and `exists i in lo..hi: p`
+  (also `..=`) range over integers and are allowed only in contract
+  clauses. The verifier chooses their instantiation triggers itself (Z3 is
+  never left to guess): the array reads in `p` whose index is exactly the
+  bound variable, such as `a[i]`. A quantifier with no such read is an
+  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
+  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
+  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
+  to trigger. An `exists` you *assume* gives some index, never a chosen
+  one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
+  `exists i in 0..a.len(): a[i] == 9`).
+- **Recursion.** `decreases m` on a function claims it terminates: at every
+  call that can lead back to it -- itself, or another function of the same
+  cycle of the call graph -- the callee's own `decreases` measure, on the
+  call's arguments, must be smaller than `m` on entry and not negative. A
+  function of the cycle without a measure is an error at that call. A
+  recursive function without `decreases` is not checked for termination
+  (its contract is still proven, assuming it returns).
+- **Counterexamples** about the heap list the objects involved
+  (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
+  -1]`), and `codira check` writes them into the generated test as literals
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
+  test cannot be built -- a cycle of objects, a field or parameter of a
+  type the verifier does not model, an array of more than 64 elements, a
+  method -- the diagnostic says why instead.
+- **Still unknown** (never assumed, so never proven *from*): strings,
+  floats, enums and optionals, and what is inside them; fields of generic
+  classes and elements of generic arrays; elements of arrays of value
+  structs; anything a function that spawns tasks or performs effects reads
+  from the heap (other code may write it between any two steps); the
+  result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
+  `copy` and `array_filled`. Class references compared with `==` are an
+  unknown `bool`. Fabric objects are ordinary heap objects to the verifier.
+- **Regions.** `@region(verified)` (see "`@region` functions") also proves
+  that the region is whole when the function returns: the region is a
+  linear ghost permission, empty on entry, split off at every allocation the
+  escape analysis placed in the frame or the region, and at every return the
+  result holds none of those objects and no object that existed on entry
+  refers to one (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Not checked: objects only reachable through the
+  result, and objects callees allocate. It costs about 5 ms of proof per
+  function (measured on `benches/aurora/regions`' two functions and a small
+  one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
 ### Synthesis: `??` and `choose`
 
@@ -4626,6 +4739,9 @@ public func summarize(n: i64) -> i64 {
     last.item.value + ys[0]
 }                                            // the region is freed here, all at once
 ```
+
+`@region(verified)` is the same, with a proof that no object of the
+region escapes (see "Contracts and verification", *Regions*).
 
 `@region` on a function gives it an arena: the objects its own body
 allocates that do not escape but cannot be in its frame -- kept past their
