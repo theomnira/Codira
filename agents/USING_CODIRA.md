@@ -3789,10 +3789,18 @@ func zero(a: [i64])
   test cannot be built -- a cycle of objects, a field or parameter of a
   type the verifier does not model, an array of more than 64 elements, a
   method -- the diagnostic says why instead.
+- **Generic classes and arrays of structs.** A generic class is modelled
+  per instantiation: `Box[i64]` and `Box[bool]` never alias, and the fields
+  of each are known. Code generic over the class's arguments (`func
+  put[T](b: Box[T], v: T)`) cannot read them, but its writes reach its
+  callers, which forget the field for every instantiation. An array of
+  value structs is modelled field by field: `a[i].x = 5` changes that one
+  field of that one element, and `forall k in 0..n: a[k].x >= 0` triggers
+  on `a[k].x`.
 - **Still unknown** (never assumed, so never proven *from*): strings,
-  floats, enums and optionals, and what is inside them; fields of generic
-  classes and elements of generic arrays; elements of arrays of value
-  structs; anything a function that spawns tasks or performs effects reads
+  floats, enums and optionals, and what is inside them; fields read in code
+  generic over the class's arguments and elements of generic arrays;
+  anything a function that spawns tasks or performs effects reads
   from the heap (other code may write it between any two steps); the
   result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
   `copy` and `array_filled`. Class references compared with `==` are an
