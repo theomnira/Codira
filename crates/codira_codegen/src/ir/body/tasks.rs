@@ -733,8 +733,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         value: ExprId,
     ) -> Option<BasicValueEnum<'ink>> {
         let handle = self.gen_expr(channel)?;
+        let value_ty = self.infer[value].clone();
         let value = self.gen_expr(value)?;
         if self.is_endpoint(channel) {
+            let value = self.gen_crossing_copy(&value_ty, value);
             self.session_send(handle.into_int_value(), value);
             return Some(self.gen_empty());
         }
@@ -769,7 +771,35 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .build_alloca(usize_ty.array_type(2), "endpoints")
             .expect("failed to allocate the endpoints");
         let address = self.address_of(out);
-        self.call_runtime(&intrinsics::session_open, &[scope.into(), address.into()]);
+        // The channels carry the largest payload, rooted when any payload
+        // holds references (`choose` sends an `i64`).
+        let session = self.infer[expr].as_tuple().and_then(|pair| {
+            pair.iter().find_map(|ty| match ty.interned() {
+                TyKind::Session(session, _) => Some(*session),
+                _ => None,
+            })
+        });
+        let (mut largest, mut rooted) = (8u64, false);
+        for payload in session.map(|s| s.payload_types(self.db)).unwrap_or_default() {
+            rooted |= self.crossing(&payload).references;
+            if let Some(ty) = self.hir_types.get_basic_type(&payload) {
+                largest = largest.max(self.hir_types.target_data().get_abi_size(&ty));
+            }
+        }
+        if rooted || largest > 16 {
+            let usize_ty = self.hir_types.get_usize_type();
+            self.call_runtime(
+                &intrinsics::session_open_sized,
+                &[
+                    scope.into(),
+                    address.into(),
+                    usize_ty.const_int(largest, false).into(),
+                    usize_ty.const_int(u64::from(rooted), false).into(),
+                ],
+            );
+        } else {
+            self.call_runtime(&intrinsics::session_open, &[scope.into(), address.into()]);
+        }
         let tuple_ty = self
             .hir_types
             .get_basic_type(&self.infer[expr])
@@ -935,7 +965,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let ty: &Ty = &self.infer[expr];
         self.hir_types
             .get_basic_type(ty)
-            .expect("a session payload is a scalar")
+            .expect("a session payload has a basic type")
     }
 
     /// `select { arm, .. }`.

@@ -140,6 +140,10 @@ impl ExprValidator<'_> {
         for (expr, message) in &self.db.session_flow(self.body.owner()).errors {
             self.push_task_error(*expr, message.clone(), sink);
         }
+        // Deadlock freedom for sessions (see `expr::deadlock`).
+        for (expr, message) in crate::expr::deadlock::session_graph_errors(self.db, &self.body) {
+            self.push_task_error(expr, message, sink);
+        }
         if !uses_tasks {
             return;
         }
