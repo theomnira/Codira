@@ -2694,21 +2694,48 @@ impl<'ctx> Exec<'_, 'ctx> {
             None
         };
 
-        if let Some(contract) = self.frame.body.contracts().loops.get(&for_expr).cloned() {
-            for clause in contract.invariants {
-                let premise = state.pc;
-                self.uncheckable(
-                    clause,
-                    "an invariant on a `for` loop is not checked yet".to_string(),
-                    premise,
+        let contract = self
+            .frame
+            .body
+            .contracts()
+            .loops
+            .get(&for_expr)
+            .cloned()
+            .unwrap_or_default();
+        // What the invariants say the loop variable is: the index of the
+        // next iteration (see the doc of this function). Only a range of
+        // integers has one.
+        let counter = match range {
+            Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive))
+                if start.width() == end.width() =>
+            {
+                Some((start, end, inclusive, ty))
+            }
+            _ => None,
+        };
+        let entry_state = state.clone();
+        if self.check_own {
+            for &inv in &contract.invariants {
+                let value = counter.map(|(start, _, _, ty)| Sym::Int(start, ty));
+                let goal = self.for_invariant(state, pat, value, inv);
+                let text = self.frame.text(self.db, inv);
+                self.oblige(
+                    state,
+                    ObligationKind::InvariantOnEntry,
+                    self.frame.site(inv),
+                    text,
+                    goal,
+                    vec![],
                 );
             }
         }
 
         let assigned_set = self.assigned_locals(for_expr);
+        let assigned_set_again = assigned_set.clone();
         self.havoc_loop_heap(state, for_expr, &assigned_set);
         let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
+        let assigned_sorted = assigned.clone();
         for local in assigned {
             if let Some(old) = state.vars.get(&local).copied() {
                 let name = pat_name(&self.frame.body, local, 0);
@@ -2735,15 +2762,102 @@ impl<'ctx> Exec<'_, 'ctx> {
                 body_state.pc = body_state.pc.and(from).and(to);
             }
         }
+        for &inv in &contract.invariants {
+            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, pat, counter.and(Some(element)), inv)
+            {
+                body_state.pc = body_state.pc.and(b);
+            }
+        }
         self.bind(&mut body_state, pat, element);
 
         // The end of the body and every `continue` lead to the next
-        // iteration, whose head the havocked state already stands for:
-        // nothing is checked there.
+        // iteration: its index is one more, and the invariants must hold
+        // for it. Without invariants the havocked state already stands for
+        // that head and nothing is checked.
         self.loops.push(LoopFrame::default());
-        self.eval(&mut body_state, loop_body);
-        self.loops.pop();
+        let end_of_body = self.eval(&mut body_state, loop_body);
+        let LoopFrame { breaks, continues } = self.loops.pop().unwrap_or_default();
+        if self.check_own && !contract.invariants.is_empty() {
+            let back_edges = end_of_body.map(|_| body_state).into_iter().chain(continues);
+            for edge in back_edges {
+                let next = match (counter, element) {
+                    (Some((_, _, _, ty)), Sym::Int(i, _)) => {
+                        let one = self.ctx.bv_lit(1, i.width());
+                        Some(Sym::Int(i.add(one), ty))
+                    }
+                    _ => None,
+                };
+                for &inv in &contract.invariants {
+                    let goal = self.for_invariant(&edge, pat, next, inv);
+                    let text = self.frame.text(self.db, inv);
+                    self.oblige(
+                        &edge,
+                        ObligationKind::InvariantPreserved,
+                        self.frame.site(inv),
+                        text,
+                        goal,
+                        vec![],
+                    );
+                }
+            }
+        }
+
+        // After the loop: with invariants and no `break`, the state is a
+        // fresh one that satisfies them at the index one past the last
+        // iteration (`end`, or `start` when nothing ran); a `break` leaves
+        // from anywhere, so then the havocked head state stands, as it does
+        // without invariants.
+        if !contract.invariants.is_empty() && breaks.is_empty() {
+            let mut exit = entry_state;
+            self.havoc_loop_heap(&mut exit, for_expr, &assigned_set_again);
+            for local in assigned_sorted {
+                if let Some(old) = exit.vars.get(&local).copied() {
+                    let name = pat_name(&self.frame.body, local, 0);
+                    let fresh = self.havoc(old, &name);
+                    self.assume_allocated(&mut exit, fresh);
+                    exit.vars.insert(local, fresh);
+                }
+            }
+            let last = counter.map(|(start, end, inclusive, ty)| {
+                let signed = ty.signedness.is_signed();
+                let ran = match (inclusive, signed) {
+                    (false, true) => start.slt(end),
+                    (false, false) => start.ult(end),
+                    (true, true) => start.sle(end),
+                    (true, false) => start.ule(end),
+                };
+                let past = if inclusive {
+                    end.add(self.ctx.bv_lit(1, end.width()))
+                } else {
+                    end
+                };
+                Sym::Int(ran.ite_bv(past, start), ty)
+            });
+            for &inv in &contract.invariants {
+                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, pat, last, inv) {
+                    exit.pc = exit.pc.and(b);
+                }
+            }
+            *state = exit;
+        }
         Some(Sym::Unit)
+    }
+
+    /// An invariant of a `for` loop evaluated in `state`, with the loop
+    /// variable bound to `index` (the next iteration's index) where there is
+    /// one.
+    fn for_invariant(
+        &mut self,
+        state: &State<'ctx>,
+        pat: PatId,
+        index: Option<Sym<'ctx>>,
+        clause: ExprId,
+    ) -> Result<Sym<'ctx>, String> {
+        let mut with_index = state.clone();
+        if let Some(value) = index {
+            self.bind(&mut with_index, pat, value);
+        }
+        self.pure(&self.frame, self.env_at(&with_index.vars, &with_index), clause)
     }
 
     /// Whether the `size` bytes at `addr` lie inside one of this function's
