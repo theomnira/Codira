@@ -1,0 +1,31 @@
+---
+source: crates/codira_hir/src/traits/tests.rs
+expression: instance_calls(GENERIC_TRAITS)
+snapshot_kind: text
+---
+main
+  -> conv
+  -> from
+  -> conv_twice[Celsius, i64] (trait Conv)
+conv
+conv
+from
+eq
+lt
+convert[Celsius, f64]
+  -> conv
+make[Wrap[i64], i64]
+  -> from[i64]
+make[Celsius, Fahrenheit]
+  -> from
+least[Celsius]
+  -> le[Celsius, Celsius] (trait Ord)
+conv_twice[Celsius, i64]
+  -> conv
+  -> conv
+as_i64[Celsius]
+  -> conv
+from[i64]
+le[Celsius, Celsius]
+  -> lt
+  -> eq
