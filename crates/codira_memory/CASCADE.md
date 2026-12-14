@@ -727,7 +727,7 @@ explanation: the peak stayed higher (31.7 -> 38.6 MiB RSS) with *more*
 collections than without Cascade (23 against 20), and server.requests
 lost half its speedup (0.968 against 0.919). The cause is not found.
 
-Remeasured later (11 rounds, after the collector changes of Section 14
+Remeasured later (11 rounds, after the collector changes (leaf objects not traced, parallel marking, the root registry)
 and main's merges), the gap is gone: off/on RSS 41.1 / 41.7 MiB, peak GC
 heap 22.2 / 22.2 MiB, time 0.951 [0.943, 0.963]. It closed because the
 Cascade-off figure is higher, not because Cascade's fell: rebuilt at the
