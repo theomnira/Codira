@@ -60,8 +60,7 @@
 //!
 //! # What is not here
 //!
-//! No `NULL` (a column always has a value; use a sentinel or a second
-//! table), no composite keys or indexes, no joins, no migrations (the
+//! No composite indexes, no joins, no migrations (the
 //! engine has an add-column migration; a declaration does not expose it, so
 //! a changed declaration is a schema mismatch), no indexes added to an
 //! existing table, no query language beyond the methods above, and text
@@ -163,6 +162,8 @@ const RESERVED: &[&str] = &[
 struct Column {
     name: String,
     ty: ColumnTy,
+    /// Written `T?`: the column may be NULL (`nil`).
+    nullable: bool,
 }
 
 #[derive(Debug)]
@@ -177,7 +178,8 @@ struct Table {
     name: String,
     visibility: &'static str,
     columns: Vec<Column>,
-    key: usize,
+    /// The key columns, in the order they are declared.
+    keys: Vec<usize>,
     indexes: Vec<Index>,
 }
 
@@ -241,13 +243,18 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                         .ascribed_type()
                         .map(|t| t.syntax().text().to_string().trim().to_string())
                         .unwrap_or_default();
-                    let Some(ty) = ColumnTy::from_text(&ty_text) else {
+                    let (base_text, nullable) = match ty_text.strip_suffix('?') {
+                        Some(base) => (base.trim().to_string(), true),
+                        None => (ty_text.clone(), false),
+                    };
+                    let Some(ty) = ColumnTy::from_text(&base_text) else {
                         problem(
                             &site,
                             format!(
                                 "column `{cname}` of table `{name}` has type `{ty_text}`, which a \
                                  column cannot have: the column types are `i64`, `f64`, `bool` \
-                                 and `String`"
+                                 and `String`, each also as an optional (`String?`) for a column \
+                                 that may be NULL"
                             ),
                         );
                         continue;
@@ -255,7 +262,11 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                     if column.is_key() {
                         keys.push(columns.len());
                     }
-                    columns.push(Column { name: cname, ty });
+                    columns.push(Column {
+                        name: cname,
+                        ty,
+                        nullable,
+                    });
                 }
                 ast::TableItemKind::TableIndex(index) => {
                     let (Some(iname), Some(column)) = (
@@ -276,32 +287,38 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
             format!("table `{name}` has no columns"),
         );
     }
-    match keys.as_slice() {
-        [] if !columns.is_empty() => problem(
+    if keys.is_empty() && !columns.is_empty() {
+        problem(
             &table_site,
             format!(
                 "table `{name}` has no primary key: write `key` before the column that identifies \
-                 a row, e.g. `key id: i64`"
+                 a row, e.g. `key id: i64` (several `key` columns make a composite key)"
             ),
-        ),
-        [_] | [] => {}
-        _ => problem(
-            &table_site,
-            format!(
-                "table `{name}` has {} `key` columns; a key is a single column (a composite key \
-                 is not supported)",
-                keys.len()
-            ),
-        ),
+        );
     }
-    let key = keys.first().copied().unwrap_or(0);
-    if let Some(column) = columns.get(key) {
-        if keys.len() == 1 && column.ty == ColumnTy::F64 {
+    if keys.len() > 16 {
+        problem(
+            &table_site,
+            format!("table `{name}` has {} `key` columns; a key has at most 16", keys.len()),
+        );
+    }
+    for &key in &keys {
+        let column = &columns[key];
+        if column.ty == ColumnTy::F64 {
             problem(
                 &table_site,
                 format!(
                     "the key `{}` of table `{name}` is an `f64`, which cannot be a key: use \
                      `i64`, `bool` or `String`",
+                    column.name
+                ),
+            );
+        }
+        if column.nullable {
+            problem(
+                &table_site,
+                format!(
+                    "the key `{}` of table `{name}` is optional, but a key is never NULL",
                     column.name
                 ),
             );
@@ -336,12 +353,12 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
             );
             continue;
         };
-        if keys.len() == 1 && position == key {
+        if keys.contains(&position) {
             problem(
                 &here,
                 format!(
-                    "index `{iname}` is on the key `{column}`, which is already ordered: \
-                     `between` finds rows by key"
+                    "index `{iname}` is on the key column `{column}`, which is already ordered: \
+                     `between` (or `with_..` for a composite key) finds rows by key"
                 ),
             );
             continue;
@@ -356,7 +373,7 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
         name,
         visibility: if visibility { "public " } else { "" },
         columns,
-        key,
+        keys,
         indexes,
     });
     Parsed { table, problems }
@@ -419,6 +436,9 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_row_set_bool(row: i64, column: i64, value: i32) -> i32;\n\
          \x20   func codira_dbt_row_set_text(row: i64, column: i64) -> i32;\n\
          \x20   func codira_dbt_row_text_push(row: i64, column: i64, byte: i32) -> i32;\n\
+         \x20   func codira_dbt_row_set_null(row: i64, column: i64) -> i32;\n\
+         \x20   func codira_dbt_row_is_null(row: i64, column: i64) -> i32;\n\
+         \x20   func codira_dbt_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64) -> i64;\n\
          \x20   func codira_dbt_row_i64(row: i64, column: i64) -> i64;\n\
          \x20   func codira_dbt_row_f64(row: i64, column: i64) -> f64;\n\
          \x20   func codira_dbt_row_bool(row: i64, column: i64) -> i32;\n\
@@ -483,26 +503,38 @@ fn expand(t: &Table, out: &mut String) {
     use std::fmt::Write;
     let name = &t.name;
     let vis = t.visibility;
-    let key = &t.columns[t.key];
+    let key_columns: Vec<&Column> = t.keys.iter().map(|&k| &t.columns[k]).collect();
     let descriptor = {
         let columns: Vec<String> = t
             .columns
             .iter()
-            .map(|c| format!("{}:{}", c.name, c.ty.tag()))
+            .map(|c| {
+                let tag = c.ty.tag();
+                format!(
+                    "{}:{}",
+                    c.name,
+                    if c.nullable { tag.to_ascii_uppercase() } else { tag }
+                )
+            })
             .collect();
+        let keys: Vec<&str> = key_columns.iter().map(|c| c.name.as_str()).collect();
         let indexes: Vec<String> = t
             .indexes
             .iter()
             .map(|i| format!("{}:{}", i.name, t.columns[i.column].name))
             .collect();
-        format!("{name};{};{};{}", columns.join(","), key.name, indexes.join(","))
+        format!("{name};{};{};{}", columns.join(","), keys.join(","), indexes.join(","))
+    };
+    // A column's type as written in Codira, and a parameter of that type.
+    let written = |c: &Column| -> String {
+        format!("{}{}", c.ty.codira(), if c.nullable { "?" } else { "" })
     };
 
     // The row type.
     let fields: Vec<String> = t
         .columns
         .iter()
-        .map(|c| format!("{}: {}", c.name, c.ty.codira()))
+        .map(|c| format!("{}: {}", c.name, written(c)))
         .collect();
     let _ = writeln!(out, "\n{vis}struct {name} {{ {} }}", fields.join(", "));
 
@@ -515,15 +547,38 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "func __dbt_{name}_pack(row: {name}) -> i64 {{");
     let _ = writeln!(out, "    let hnd = codira_dbt_row_new({});", t.columns.len());
     for (i, c) in t.columns.iter().enumerate() {
-        let _ = writeln!(out, "    {}", c.ty.set("hnd", i, &format!("row.{}", c.name)));
+        if c.nullable {
+            let _ = writeln!(
+                out,
+                "    if row.{0} == nil {{ codira_dbt_row_set_null(hnd, {i}); }} else {{ {1} }}",
+                c.name,
+                c.ty.set("hnd", i, &format!("row.{}!", c.name))
+            );
+        } else {
+            let _ = writeln!(out, "    {}", c.ty.set("hnd", i, &format!("row.{}", c.name)));
+        }
     }
     let _ = writeln!(out, "    hnd\n}}");
     let _ = writeln!(out, "func __dbt_{name}_unpack(hnd: i64) -> {name} {{");
+    for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| c.nullable) {
+        let _ = writeln!(out, "    var __v{i}: {} = nil;", written(c));
+        let _ = writeln!(
+            out,
+            "    if codira_dbt_row_is_null(hnd, {i}) == 0 {{ __v{i} = {}; }}",
+            c.ty.get("hnd", i)
+        );
+    }
     let values: Vec<String> = t
         .columns
         .iter()
         .enumerate()
-        .map(|(i, c)| format!("{}: {}", c.name, c.ty.get("hnd", i)))
+        .map(|(i, c)| {
+            if c.nullable {
+                format!("{}: __v{i}", c.name)
+            } else {
+                format!("{}: {}", c.name, c.ty.get("hnd", i))
+            }
+        })
         .collect();
     let _ = writeln!(out, "    {name} {{ {} }}\n}}", values.join(", "));
     let _ = writeln!(out, "func __dbt_{name}_collect(rows: i64) -> [{name}] {{");
@@ -539,7 +594,6 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    codira_dbt_rows_free(rows);");
     let _ = writeln!(out, "    items\n}}");
-    // A one-column row holding `value`, for a key or an index bound.
     let _ = writeln!(
         out,
         "func __dbt_{name}_query(txn: i64, index: str, lo: i64, hi: i64, flags: i32) -> [{name}] {{"
@@ -553,29 +607,61 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "    if lo != 0 {{ codira_dbt_row_free(lo); }}");
     let _ = writeln!(out, "    if hi != 0 {{ codira_dbt_row_free(hi); }}");
     let _ = writeln!(out, "    result\n}}");
-    let _ = writeln!(out, "func __dbt_{name}_bound_row(column_type: i32, i: i64, f: f64, b: bool, s: String) -> i64 {{");
-    let _ = writeln!(out, "    let hnd = codira_dbt_row_new(1);");
-    let _ = writeln!(out, "    if column_type == 0 {{ codira_dbt_row_set_i64(hnd, 0, i); }}");
-    let _ = writeln!(out, "    if column_type == 1 {{ codira_dbt_row_set_f64(hnd, 0, f); }}");
-    let _ = writeln!(out, "    if column_type == 2 {{ codira_dbt_row_set_bool(hnd, 0, if b {{ 1 }} else {{ 0 }}); }}");
-    let _ = writeln!(out, "    if column_type == 3 {{ __dbt_text_set(hnd, 0, s); }}");
-    let _ = writeln!(out, "    hnd\n}}");
+    let _ = writeln!(out, "func __dbt_{name}_prefix(txn: i64, prefix: i64) -> [{name}] {{");
+    let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
+    let _ = writeln!(
+        out,
+        "    let rows = codira_dbt_prefix(txn, str_data(schema), str_len(schema), prefix);"
+    );
+    let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
+    let _ = writeln!(out, "    if prefix != 0 {{ codira_dbt_row_free(prefix); }}");
+    let _ = writeln!(out, "    result\n}}");
 
-    // A bound row built from one typed value of column type `ty`.
-    let bound = |ty: ColumnTy, value: &str| -> String {
-        let (code, i, f, b, s) = match ty {
-            ColumnTy::I64 => (0, value, "0.0", "false", "\"\""),
-            ColumnTy::F64 => (1, "0", value, "false", "\"\""),
-            ColumnTy::Bool => (2, "0", "0.0", value, "\"\""),
-            ColumnTy::Text => (3, "0", "0.0", "false", value),
-        };
-        format!("__dbt_{name}_bound_row({code}, {i}, {f}, {b}, {s})")
-    };
+    // A row of the first `n` key columns, for a key or a key prefix.
+    for n in 1..=key_columns.len() {
+        let params: Vec<String> = key_columns[..n]
+            .iter()
+            .map(|c| format!("{}: {}", c.name, c.ty.codira()))
+            .collect();
+        let _ = writeln!(out, "func __dbt_{name}_key{n}({}) -> i64 {{", params.join(", "));
+        let _ = writeln!(out, "    let hnd = codira_dbt_row_new({n});");
+        for (i, c) in key_columns[..n].iter().enumerate() {
+            let _ = writeln!(out, "    {}", c.ty.set("hnd", i, &c.name));
+        }
+        let _ = writeln!(out, "    hnd\n}}");
+    }
+    // A one-column row holding an index bound (`nil` is NULL).
+    for index in &t.indexes {
+        let c = &t.columns[index.column];
+        let _ = writeln!(
+            out,
+            "func __dbt_{name}_bound_{}(v: {}) -> i64 {{",
+            c.name,
+            written(c)
+        );
+        let _ = writeln!(out, "    let hnd = codira_dbt_row_new(1);");
+        if c.nullable {
+            let _ = writeln!(
+                out,
+                "    if v == nil {{ codira_dbt_row_set_null(hnd, 0); }} else {{ {} }}",
+                c.ty.set("hnd", 0, "v!")
+            );
+        } else {
+            let _ = writeln!(out, "    {}", c.ty.set("hnd", 0, "v"));
+        }
+        let _ = writeln!(out, "    hnd\n}}");
+    }
 
     // The operations.
     let _ = writeln!(out, "extend {name} {{");
     let schema = format!("let schema = __dbt_{name}_schema();");
     let sd = "str_data(schema), str_len(schema)";
+    let n_keys = key_columns.len();
+    let key_params: Vec<String> = key_columns
+        .iter()
+        .map(|c| format!("{}: {}", c.name, c.ty.codira()))
+        .collect();
+    let key_args: Vec<&str> = key_columns.iter().map(|c| c.name.as_str()).collect();
     let _ = writeln!(out, "    {vis}func create_table(txn: i64) -> i64 {{");
     let _ = writeln!(out, "        {schema}");
     let _ = writeln!(out, "        codira_dbt_ensure(txn, {sd}) as i64\n    }}");
@@ -587,10 +673,9 @@ fn expand(t: &Table, out: &mut String) {
         let _ = writeln!(out, "        codira_dbt_row_free(hnd);");
         let _ = writeln!(out, "        code\n    }}");
     }
-    let key_ty = key.ty.codira();
-    let _ = writeln!(out, "    {vis}func get(txn: i64, {}: {key_ty}) -> {name}? {{", key.name);
+    let _ = writeln!(out, "    {vis}func get(txn: i64, {}) -> {name}? {{", key_params.join(", "));
     let _ = writeln!(out, "        {schema}");
-    let _ = writeln!(out, "        let key = {};", bound(key.ty, &key.name));
+    let _ = writeln!(out, "        let key = __dbt_{name}_key{n_keys}({});", key_args.join(", "));
     let _ = writeln!(out, "        let hnd = codira_dbt_get(txn, {sd}, key);");
     let _ = writeln!(out, "        codira_dbt_row_free(key);");
     let _ = writeln!(out, "        if hnd == -2 {{ return nil; }}");
@@ -598,35 +683,58 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "        let row = __dbt_{name}_unpack(hnd);");
     let _ = writeln!(out, "        codira_dbt_row_free(hnd);");
     let _ = writeln!(out, "        row\n    }}");
-    let _ = writeln!(out, "    {vis}func delete(txn: i64, {}: {key_ty}) -> i64 {{", key.name);
+    let _ = writeln!(out, "    {vis}func delete(txn: i64, {}) -> i64 {{", key_params.join(", "));
     let _ = writeln!(out, "        {schema}");
-    let _ = writeln!(out, "        let key = {};", bound(key.ty, &key.name));
+    let _ = writeln!(out, "        let key = __dbt_{name}_key{n_keys}({});", key_args.join(", "));
     let _ = writeln!(out, "        let code = codira_dbt_delete(txn, {sd}, key) as i64;");
     let _ = writeln!(out, "        codira_dbt_row_free(key);");
     let _ = writeln!(out, "        code\n    }}");
     let _ = writeln!(out, "    {vis}func all(txn: i64) -> [{name}] {{");
-    let _ = writeln!(out, "        __dbt_{name}_query(txn, \"\", 0, 0, 0)\n    }}");
-    let _ = writeln!(
-        out,
-        "    {vis}func between(txn: i64, lo: {key_ty}, hi: {key_ty}) -> [{name}] {{"
-    );
-    let _ = writeln!(
-        out,
-        "        __dbt_{name}_query(txn, \"\", {}, {}, 5)\n    }}",
-        bound(key.ty, "lo"),
-        bound(key.ty, "hi")
-    );
+    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0)\n    }}");
+    if n_keys == 1 {
+        let c = key_columns[0];
+        let ty = c.ty.codira();
+        let _ = writeln!(
+            out,
+            "    {vis}func between(txn: i64, lo: {ty}, hi: {ty}) -> [{name}] {{"
+        );
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5)\n    }}"
+        );
+    } else {
+        // `with_a(txn, a)`, `with_a_b(txn, a, b)`, ..: the rows whose first
+        // key columns are these.
+        for n in 1..n_keys {
+            let params: Vec<String> = key_columns[..n]
+                .iter()
+                .map(|c| format!("{}: {}", c.name, c.ty.codira()))
+                .collect();
+            let args: Vec<&str> = key_columns[..n].iter().map(|c| c.name.as_str()).collect();
+            let names: Vec<&str> = args.clone();
+            let _ = writeln!(
+                out,
+                "    {vis}func with_{}(txn: i64, {}) -> [{name}] {{",
+                names.join("_"),
+                params.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}))\n    }}",
+                args.join(", ")
+            );
+        }
+    }
     for index in &t.indexes {
         let column = &t.columns[index.column];
-        let ty = column.ty.codira();
+        let ty = written(column);
         let iname = &index.name;
+        let bound = format!("__dbt_{name}_bound_{}", column.name);
         let _ = writeln!(out, "    {vis}func {iname}(txn: i64, value: {ty}) -> [{name}] {{");
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
-            literal(iname),
-            bound(column.ty, "value"),
-            bound(column.ty, "value")
+            "        __dbt_{name}_query(txn, {}, {bound}(value), {bound}(value), 5)\n    }}",
+            literal(iname)
         );
         let _ = writeln!(
             out,
@@ -634,10 +742,8 @@ fn expand(t: &Table, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
-            literal(iname),
-            bound(column.ty, "lo"),
-            bound(column.ty, "hi")
+            "        __dbt_{name}_query(txn, {}, {bound}(lo), {bound}(hi), 5)\n    }}",
+            literal(iname)
         );
     }
     let _ = writeln!(out, "}}");
@@ -688,14 +794,17 @@ mod tests {
     fn every_misuse_of_a_declaration_is_named() {
         for (text, needle) in [
             ("table T { id: i64 }", "no primary key"),
-            ("table T { key a: i64, key b: i64 }", "2 `key` columns"),
+            ("table T { key a: i64?, b: i64 }", "is optional, but a key is never NULL"),
+            ("table T { key a: i64, key b: f64 }", "is an `f64`, which cannot be a key"),
+            ("table T { key a: i64, b: u8? }", "has type `u8?`"),
+            ("table T { key a: i64, b: i64?, index i(a) }", "is on the key column `a`"),
             ("table T { key a: f64 }", "is an `f64`, which cannot be a key"),
             ("table T { key a: i64, b: u8 }", "has type `u8`"),
             ("table T { key a: i64, b: [i64] }", "has type `[i64]`"),
             ("table T { key a: i64, a: bool }", "two columns called `a`"),
             ("table T { }", "has no columns"),
             ("table T { key a: i64, b: i64, index i(c) }", "`c`, which is not a column"),
-            ("table T { key a: i64, b: i64, index i(a) }", "on the key `a`"),
+            ("table T { key a: i64, b: i64, index i(a) }", "on the key column `a`"),
             ("table T { key a: i64, b: i64, index i(b), index i(b) }", "two indexes called `i`"),
             ("table T { key get: i64 }", "name of a method the table declares"),
             ("table T { key a: i64, b: i64, index insert(b) }", "is a method the table declares"),
@@ -707,6 +816,10 @@ mod tests {
             );
         }
         assert_eq!(problems("table T { key a: i64, b: String, index i(b) }"), Vec::<String>::new());
+        assert_eq!(
+            problems("table T { key a: i64, key b: String, c: f64?, index i(c) }"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -747,6 +860,51 @@ mod tests {
     }}"
         );
         assert_eq!(diagnostics(&uses), "");
+    }
+
+    const EVENTS: &str = "
+    table Events {
+        key day: i64,
+        key who: String,
+        note: String?,
+        weight: f64?,
+        index by_note(note),
+    }
+    ";
+
+    #[test]
+    fn composite_keys_and_nullable_columns_type_check() {
+        assert_eq!(diagnostics(EVENTS), "");
+        let uses = format!(
+            "{EVENTS}
+    func demo(txn: i64) -> i64 {{
+        let row = Events {{ day: 1, who: \"ann\", note: nil, weight: 1.5 }};
+        let wrote = row.insert(txn);
+        let found: Events? = Events.get(txn, 1, \"ann\");
+        let gone = Events.delete(txn, 1, \"ann\");
+        let all: [Events] = Events.all(txn);
+        let one_day: [Events] = Events.with_day(txn, 1);
+        // A `str` literal does not convert to an optional `String`: bind it.
+        let x: String = \"x\";
+        let nulls: [Events] = Events.by_note(txn, nil);
+        let some: [Events] = Events.by_note(txn, x);
+        let ranged: [Events] = Events.by_note_between(txn, nil, x);
+        let n: String? = row.note;
+        wrote + gone + all.len() as i64 + one_day.len() as i64 + nulls.len() as i64 + some.len() as i64 + ranged.len() as i64
+    }}"
+        );
+        assert_eq!(diagnostics(&uses), "");
+        let wrong = |body: &str| diagnostics(&format!("{EVENTS}\nfunc demo(txn: i64) {{ {body} }}"));
+        // The whole key, in order and of the right types.
+        assert_ne!(wrong("let r = Events.get(txn, 1);"), "");
+        assert_ne!(wrong("let r = Events.get(txn, \"ann\", 1);"), "");
+        // `between` is for a single key; a composite key has `with_..`.
+        assert_ne!(wrong("let r = Events.between(txn, 1, 2);"), "");
+        assert_ne!(wrong("let r = Events.with_day_who(txn, 1, \"a\");"), "");
+        // A nullable field is an optional: it cannot be used as a plain value.
+        assert_ne!(wrong("let r = Events { day: 1, who: \"a\", note: 3, weight: nil }; let s: String = r.note;"), "");
+        // A missing nullable field is still a missing field.
+        assert_ne!(wrong("let r = Events { day: 1, who: \"a\", note: nil };"), "");
     }
 
     #[test]

@@ -4461,7 +4461,7 @@ is an error at the call:
 | the columns | `struct Users { id: i64, name: String, score: f64, active: bool }`: a row; build one with a record literal |
 | the table | `Users.create_table(txn) -> i64`: creates the table if the database has none, and checks that an existing one has exactly these columns, key and indexes (`0`, or `DB_ERR_SCHEMA` `-16`) |
 | | `row.insert(txn) -> i64`, `row.upsert(txn) -> i64`: write a row (`0`, or a `DB_ERR_*` code; `-17` from `insert` when the key exists) |
-| | `Users.get(txn, id) -> Users?`: the row, or `nil` |
+| | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
 | `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
@@ -4492,10 +4492,24 @@ handle is bad or the stored table is not the declared one: those are bugs in
 the program, not data; `nil` from `get` means only that the key is absent.
 
 **Columns.** `i64`, `f64`, `bool` and `String` (stored as UTF-8 text); any
-other type is an error naming these four. There is no `NULL`: every column
-of every row has a value. The key is one column, `i64`, `bool` or `String`
-(never `f64`, which has no equality to look up by); an index is on one other
-column. Floats in an index order as `f64::total_cmp` orders them (`-0.0`
+other type is an error naming these four. A column written as an optional
+(`note: String?`) may be NULL, which is `nil` in the row; any other column
+has a value in every row. A key column is `i64`, `bool` or `String` (never
+`f64`, which has no equality to look up by) and never optional; an index is on
+one non-key column, and on an optional column it finds NULLs with `nil`
+(`Users.by_note(txn, nil)`) and sorts them before every value.
+
+**Composite keys.** Several `key` columns make a composite key, ordered by the
+first column, then the second, and so on: `table Events { key day: i64, key
+who: String, .. }`. `get` and `delete` take every key column in order
+(`Events.get(txn, 1, "ann")`), a duplicate *whole* key is a duplicate, `all`
+returns rows in key order, and `Events.with_day(txn, 1)` (`with_day_who` for
+three columns, and so on) returns the rows whose first key columns are those
+values; `between` is for a single-column key only. The encoding is
+self-delimiting, so `"an"` is not a prefix match of `"ann"`.
+
+A `str` literal does not convert to an optional `String` where a nullable
+column is queried or built: bind it first (`let x: String = "x"`). Floats in an index order as `f64::total_cmp` orders them (`-0.0`
 before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 `all`, `between` and `self` cannot be column or index names.
 
@@ -4515,7 +4529,7 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite keys and indexes, `NULL`, joins, a query language,
+**Not here:** composite indexes, joins, a query language,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
