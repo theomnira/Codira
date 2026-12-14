@@ -26,9 +26,9 @@ mod function_info;
 pub mod heap_policy;
 mod marshal;
 pub mod memtag;
+pub mod native_aead;
 pub mod native_ai;
 mod native_array;
-pub mod native_aead;
 pub mod native_crypto;
 pub mod native_db;
 pub mod native_fs;
@@ -154,6 +154,9 @@ pub struct RuntimeOptions {
     /// What a rebuilt library needs before it is swapped in. See
     /// [`RuntimeBuilder::update_policy`].
     pub update_policy: UpdatePolicy,
+    /// Whether a swap can be rolled back until it is committed. See
+    /// [`RuntimeBuilder::update_rollback`].
+    pub update_rollback: bool,
 }
 
 /// Environment variable that arms test-only allocation fault injection in
@@ -588,6 +591,7 @@ impl RuntimeBuilder {
                 fuel: None,
                 fail_nth_allocation: None,
                 update_policy: UpdatePolicy::Unchecked,
+                update_rollback: false,
             },
         }
     }
@@ -662,6 +666,21 @@ impl RuntimeBuilder {
     /// refused.
     pub fn update_policy(mut self, policy: UpdatePolicy) -> Self {
         self.options.update_policy = policy;
+        self
+    }
+
+    /// Keeps every hot reload reversible until the host commits it: the
+    /// replaced libraries stay loaded, the old dispatch and type tables are
+    /// kept, and the migration of the heap keeps the old payload and type of
+    /// every object it changes (those objects, and everything their old
+    /// payloads refer to, stay alive). [`Runtime::rollback_update`] then puts
+    /// the old code and those objects back exactly as they were at the swap;
+    /// [`Runtime::commit_update`] (or the next swap) releases it all. This is
+    /// the host's watch window: it decides, after the swap, whether the new
+    /// version behaves, and how long to wait. The cost is the old payloads
+    /// and libraries kept alive until then.
+    pub fn update_rollback(mut self, keep: bool) -> Self {
+        self.options.update_rollback = keep;
         self
     }
 
@@ -764,6 +783,23 @@ pub struct Runtime {
     last_update_refusal: Option<Vec<String>>,
     /// How many gated updates were decided (admitted or refused).
     update_decisions: u64,
+    /// Whether a swap keeps what it replaced until it is committed or
+    /// rolled back (see [`RuntimeBuilder::update_rollback`]).
+    update_rollback: bool,
+    /// What the last swap replaced, while it can still be rolled back.
+    pending_rollback: Option<PendingRollback>,
+}
+
+/// What a swap replaced, kept for [`Runtime::rollback_update`].
+struct PendingRollback {
+    dispatch_table: DispatchTable,
+    type_table: TypeTable,
+    /// The replaced assemblies, by the path they were loaded from; their
+    /// code stays mapped while they are kept.
+    retired: Vec<(PathBuf, Assembly)>,
+    /// The paths the new assemblies are registered under.
+    replaced: Vec<PathBuf>,
+    library_bytes: HashMap<PathBuf, Vec<u8>>,
 }
 
 /// Why a relink inside the stop did not happen.
@@ -839,6 +875,8 @@ impl Runtime {
             library_bytes: HashMap::new(),
             last_update_refusal: None,
             update_decisions: 0,
+            update_rollback: options.update_rollback,
+            pending_rollback: None,
         };
         runtime.gc.set_heap_limit(options.heap_limit);
         runtime.gc.set_heap_limit_note(options.heap_limit_note);
@@ -1029,6 +1067,7 @@ impl Runtime {
     pub unsafe fn update(&mut self) -> bool {
         unsafe fn relink_assemblies(
             runtime: &mut Runtime,
+            retired: &mut Vec<(PathBuf, Assembly)>,
         ) -> Result<(DispatchTable, TypeTable), LinkError> {
             let mut loaded = HashMap::new();
             let to_load = &mut runtime.assemblies_to_relink;
@@ -1091,6 +1130,7 @@ impl Runtime {
                 &runtime.dispatch_table,
                 &runtime.type_table,
                 &mut runtime.fn_cells,
+                retired,
             )
         }
 
@@ -1160,7 +1200,23 @@ impl Runtime {
                             .iter()
                             .map(|(old, new)| (old.clone(), new.clone()))
                             .collect();
-                        relink_assemblies(self)
+                        // A rollback needs what this swap replaces: the
+                        // tables, the old assemblies (their code stays
+                        // mapped) and the old payloads of every migrated
+                        // object.
+                        let keep = self.update_rollback.then(|| {
+                            self.commit_update_in_stop();
+                            gc.arm_update_undo();
+                            (
+                                self.dispatch_table.clone(),
+                                self.type_table.clone(),
+                                self.library_bytes.clone(),
+                            )
+                        });
+                        let mut retired = Vec::new();
+                        let relinked = relink_assemblies(self, &mut retired);
+                        gc.disarm_update_undo();
+                        relinked
                             .map(|(dispatch_table, type_table)| {
                                 self.dispatch_table = dispatch_table;
                                 self.type_table = type_table;
@@ -1168,9 +1224,26 @@ impl Runtime {
                                 // Function values created before the reload now
                                 // call the reloaded code.
                                 self.fn_cells.refresh(self.assemblies.values());
+                                if let Some((dispatch_table, type_table, library_bytes)) = keep {
+                                    self.pending_rollback = Some(PendingRollback {
+                                        dispatch_table,
+                                        type_table,
+                                        retired: std::mem::take(&mut retired),
+                                        replaced: to_commit
+                                            .iter()
+                                            .map(|(_, new)| new.clone())
+                                            .collect(),
+                                        library_bytes,
+                                    });
+                                }
                                 to_commit
                             })
-                            .map_err(Swap::Link)
+                            .map_err(|e| {
+                                // Nothing was migrated: linking fails before
+                                // the heap is touched.
+                                gc.commit_update();
+                                Swap::Link(e)
+                            })
                     })
                 };
                 let mut relinked = attempt();
@@ -1238,6 +1311,105 @@ impl Runtime {
             admitted.push((old_path.clone(), admission));
         }
         Ok(admitted)
+    }
+
+    /// Whether the last swap can still be rolled back (see
+    /// [`RuntimeBuilder::update_rollback`]).
+    pub fn has_pending_rollback(&self) -> bool {
+        self.pending_rollback.is_some()
+    }
+
+    /// Puts back the code and the heap as they were just before the last
+    /// swap: the replaced libraries, the dispatch and type tables, and every
+    /// object the migration changed, with its old layout and the contents it
+    /// had at the swap. Objects of unchanged types keep whatever the new code
+    /// did to them, and objects allocated since stay allocated (reachable
+    /// only if something still refers to them). Returns how many objects were
+    /// restored.
+    ///
+    /// Like a reload, it runs with the world stopped and only when no thread
+    /// is in Codira code; otherwise it returns `Err` and can be retried.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Runtime::update`]: the restored libraries were already loaded
+    /// once, and the host must not keep raw pointers into the code it
+    /// replaces.
+    pub unsafe fn rollback_update(&mut self) -> Result<usize, String> {
+        let Some(pending) = self.pending_rollback.take() else {
+            return Err("no swap is pending a rollback".to_string());
+        };
+        // Only reachable objects should count against a rollback.
+        if let Err(refused) = self.gc.collect_blocking() {
+            debug!("No collection before the rollback: {refused:?}");
+        }
+        // The swap's forward mapping, from the kept and the current tables.
+        let forward = {
+            let mut old_table = pending.type_table.clone();
+            let old_types: Vec<Type> = pending
+                .retired
+                .iter()
+                .flat_map(|(_, assembly)| assembly.info().symbols.types().iter())
+                .filter_map(|ty| old_table.remove_type_by_type_info(ty))
+                .collect();
+            let mut new_table = self.type_table.clone();
+            let new_types: Vec<Type> = pending
+                .replaced
+                .iter()
+                .filter_map(|path| self.assemblies.get(path))
+                .flat_map(|assembly| assembly.info().symbols.types().iter())
+                .filter_map(|ty| new_table.remove_type_by_type_info(ty))
+                .collect();
+            codira_memory::mapping::Mapping::new(&old_types, &new_types)
+        };
+        let gc = Arc::clone(&self.gc);
+        let mut pending = Some(pending);
+        let restored = gc::safepoint::exclusive(|| {
+            let restored = gc.rollback_update(&forward)?;
+            let pending = pending.take().expect("taken once");
+            for path in &pending.replaced {
+                self.assemblies.remove(path);
+            }
+            for (path, assembly) in pending.retired {
+                self.assemblies.insert(path, assembly);
+            }
+            self.dispatch_table = pending.dispatch_table;
+            self.type_table = pending.type_table;
+            self.fn_cells.refresh(self.assemblies.values());
+            self.library_bytes = pending.library_bytes;
+            Ok(restored)
+        });
+        match restored {
+            Some(Ok(restored)) => {
+                info!("Rolled back the last update: {restored} object(s) restored.");
+                Ok(restored)
+            }
+            Some(Err(refused)) => {
+                self.pending_rollback = pending;
+                Err(refused)
+            }
+            None => {
+                self.pending_rollback = pending;
+                Err("another thread is running Codira code; retry".to_string())
+            }
+        }
+    }
+
+    /// Makes the last swap final: the replaced libraries, tables and old
+    /// payloads are released. A no-op when nothing is pending.
+    pub fn commit_update(&mut self) {
+        // Releasing old payloads and unloading the old libraries must not
+        // race with running code either.
+        let committed = gc::safepoint::exclusive(|| self.commit_update_in_stop());
+        if committed.is_none() {
+            debug!("Deferring the commit of the last update: Codira code is running.");
+        }
+    }
+
+    fn commit_update_in_stop(&mut self) {
+        if self.pending_rollback.take().is_some() {
+            self.gc.commit_update();
+        }
     }
 
     /// Records a refused update; the process stays on the old version.
