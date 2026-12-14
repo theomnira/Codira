@@ -247,6 +247,10 @@ pub(crate) fn binary<'ctx>(op: BinOp, lhs: Sym<'ctx>, rhs: Sym<'ctx>) -> Option<
                 BinOp::BitwiseAnd => int(l.bitand(r)),
                 BinOp::BitwiseOr => int(l.bitor(r)),
                 BinOp::BitwiseXor => int(l.bitxor(r)),
+                // The amount is taken modulo the width, as in the compiled code.
+                BinOp::LeftShift => int(l.shl(super::exec::shift_amount(r))),
+                BinOp::RightShift if signed => int(l.ashr(super::exec::shift_amount(r))),
+                BinOp::RightShift => int(l.lshr(super::exec::shift_amount(r))),
                 BinOp::Equals => Sym::Bool(l.eq(r)),
                 BinOp::NotEqual => Sym::Bool(l.eq(r).not()),
                 BinOp::Less if signed => Sym::Bool(l.slt(r)),
@@ -263,7 +267,8 @@ pub(crate) fn binary<'ctx>(op: BinOp, lhs: Sym<'ctx>, rhs: Sym<'ctx>) -> Option<
         (Sym::Bool(l), Sym::Bool(r)) => match op {
             BinOp::BooleanAnd => Sym::Bool(l.and(r)),
             BinOp::BooleanOr => Sym::Bool(l.or(r)),
-            BinOp::Equals => Sym::Bool(l.iff(r)),
+            BinOp::Implies => Sym::Bool(l.not().or(r)),
+            BinOp::Iff | BinOp::Equals => Sym::Bool(l.iff(r)),
             BinOp::NotEqual => Sym::Bool(l.xor(r)),
             _ => return None,
         },

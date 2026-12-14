@@ -1381,3 +1381,105 @@ fn budget_of_an_extern_is_trusted_only_for_asserted_allocation() {
         super::budget::Bound::Unknown(_)
     ));
 }
+
+/// A raw `load_*` is a panic source unless the verifier proved it inside a
+/// region the function declares; it has no other effect (it is emitted
+/// inline: no allocation, no foreign call, no blocking).
+#[test]
+fn a_load_passes_nopanic_only_with_a_proven_region() {
+    let prelude = r#"
+    extern "codira-intrinsic" {
+        func load_u32(addr: usize) -> u32;
+        func readable(base: usize, len: usize) -> bool;
+    }
+    "#;
+    let diags = diagnostics(&format!(
+        "{prelude}{}",
+        r#"
+    @nopanic
+    func proven(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }
+    @nopanic
+    func unchecked_index(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        load_u32(buf + i * 4)
+    }
+    @nopanic
+    func no_contract(buf: usize) -> u32 { load_u32(buf) }
+    "#
+    ));
+    assert!(!diags.contains("`proven`"), "{diags}");
+    assert!(
+        diags.contains("`unchecked_index` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        "{diags}"
+    );
+    assert!(
+        diags.contains("`no_contract` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        "{diags}"
+    );
+
+    // Nothing but the panic: the same function's effects, proven or not.
+    let proven = effects_of(
+        &format!(
+            "{prelude}{}",
+            r#"
+    func proven(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }"#
+        ),
+        "proven",
+    );
+    assert!(proven.is_empty(), "{proven:?}");
+}
+
+/// The memory a function allocates in its own frame is a region it may read
+/// and write: no contract is needed for `@nopanic`, but an access past the
+/// end of it is still not proven.
+#[test]
+fn a_load_from_the_functions_own_stack_memory_is_proven() {
+    let diags = diagnostics(
+        r#"
+    extern "codira-intrinsic" {
+        func stack_alloc(size: usize, align: usize) -> usize;
+        func load_u8(addr: usize) -> u8;
+        func store_u8(addr: usize, v: u8);
+    }
+    @nopanic
+    func inside() -> u8 {
+        let buf = stack_alloc(32, 8);
+        store_u8(buf + 31, 7);
+        load_u8(buf + 31)
+    }
+    @nopanic
+    func past_the_end() -> u8 {
+        let buf = stack_alloc(32, 8);
+        load_u8(buf + 32)
+    }
+    @nopanic
+    func indexed(i: usize) -> u8 {
+        let buf = stack_alloc(32, 8);
+        if i >= 32 { return 0; }
+        load_u8(buf + i)
+    }
+    "#,
+    );
+    assert!(!diags.contains("`inside`"), "{diags}");
+    assert!(!diags.contains("`indexed`"), "{diags}");
+    assert!(
+        diags.contains("`past_the_end` is `@nopanic` but may panic here: `load_u8` is a raw memory access"),
+        "{diags}"
+    );
+    // Not an error without a contract: only `@nopanic` was asked for.
+    assert!(!diags.contains("might touch memory outside"), "{diags}");
+}

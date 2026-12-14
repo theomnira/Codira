@@ -1223,6 +1223,8 @@ impl Analysis<'_, '_> {
         let body = Arc::clone(&self.frame.body);
         match &body[expr] {
             Expr::Missing | Expr::Literal(_) | Expr::Continue => Objs::new(),
+            // Contract-only expressions: erased, they never run or allocate.
+            Expr::Old { .. } | Expr::Quantifier { .. } => Objs::new(),
             Expr::Path(path) => self.eval_path(expr, path),
             Expr::If {
                 condition,
@@ -1239,6 +1241,33 @@ impl Analysis<'_, '_> {
             Expr::UnaryOp { expr: inner, .. } => {
                 self.eval(*inner);
                 Objs::new()
+            }
+            // A comparison on a type parameter calls its bound's `eq` or
+            // `lt` with both operands.
+            Expr::BinaryOp { lhs, rhs, .. } if self.frame.infer.operator_call(expr).is_some() => {
+                let values = vec![self.eval(*lhs), self.eval(*rhs)];
+                let target = self.frame.infer.method_resolution(expr).and_then(|f| {
+                    crate::traits::concrete_target(
+                        self.db,
+                        Function::from(f),
+                        self.frame.infer.instantiation(expr),
+                    )
+                });
+                match target {
+                    Some(f) => self.call(expr, f, values),
+                    None => {
+                        for value in &values {
+                            let reachable = self.reach(value);
+                            self.escape(
+                                &reachable,
+                                Reason::Unknown {
+                                    what: "compared through a bound of a generic type".to_owned(),
+                                },
+                            );
+                        }
+                        Objs::new()
+                    }
+                }
             }
             Expr::BinaryOp { lhs, rhs, op } => self.eval_binary(*lhs, *rhs, *op),
             Expr::Index { base, index } => {
@@ -1322,7 +1351,19 @@ impl Analysis<'_, '_> {
             } => {
                 let source = self.eval(*iterable);
                 let element = if let Some(next) = self.frame.infer.iterator_next(expr) {
-                    self.call(expr, next, vec![source])
+                    match crate::traits::concrete_target(
+                        self.db,
+                        next,
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(next) => self.call(expr, next, vec![source]),
+                        None => {
+                            self.escape(&self.reach(&source), Reason::Unknown {
+                                what: "pulled by an iterator of a generic type".to_owned(),
+                            });
+                            Objs::new()
+                        }
+                    }
                 } else {
                     self.deref(&source)
                 };

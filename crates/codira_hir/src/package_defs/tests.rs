@@ -288,6 +288,10 @@ fn tree_for_module(
                     ));
                 }
             }
+            ItemDefinitionId::ConstId(c) => {
+                let name = crate::Const::from(*c).name(db);
+                node.push(format!("let {name}"));
+            }
             ItemDefinitionId::FunctionId(f) => {
                 let func: Function = (*f).into();
                 let name = func.name(db);

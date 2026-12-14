@@ -52,8 +52,9 @@
 //! Each reported where it is written: generic trait methods, contracts on
 //! trait methods, bounds on a struct's or a trait's own parameters, and a
 //! `where` clause on a trait. There are no associated types and no trait
-//! objects; operators (`a + b`, `a < b`) on a type parameter are not
-//! resolved through traits.
+//! objects. Comparisons on a type parameter go through a bound's `eq` and
+//! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
+//! through traits.
 use std::sync::Arc;
 
 use codira_hir_input::{FileId, PackageId};

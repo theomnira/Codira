@@ -74,6 +74,8 @@ pub enum SyntaxKind {
     PIPEPIPE,
     SHL,
     SHR,
+    IMPLIES,
+    IFF,
     BREAK_KW,
     DO_KW,
     ELSE_KW,
@@ -132,6 +134,9 @@ pub enum SyntaxKind {
     INVARIANT_KW,
     DECREASES_KW,
     GHOST_KW,
+    MODIFIES_KW,
+    FORALL_KW,
+    EXISTS_KW,
     SECRET_KW,
     OBLIVIOUS_KW,
     SCOPE_KW,
@@ -142,6 +147,8 @@ pub enum SyntaxKind {
     TABLE_KW,
     KEY_KW,
     INDEX_KW,
+    SHAPE_KW,
+    DOMAIN_KW,
     SEND_KW,
     RECV_KW,
     OFFER_KW,
@@ -170,6 +177,7 @@ pub enum SyntaxKind {
     ENSURES_CLAUSE,
     INVARIANT_CLAUSE,
     DECREASES_CLAUSE,
+    MODIFIES_CLAUSE,
     PARAM_LIST,
     PARAM,
     SELF_PARAM,
@@ -206,6 +214,9 @@ pub enum SyntaxKind {
     REFINEMENT_TYPE,
     SECRET_TYPE,
     UNIT_TYPE,
+    SHAPE_TYPE,
+    DOMAIN_TYPE,
+    SHAPE_REST,
     SUPERVISOR_DEF,
     SUPERVISOR_ITEM_LIST,
     SUPERVISOR_ENTRY,
@@ -262,6 +273,7 @@ pub enum SyntaxKind {
     PROPAGATE_EXPR,
     HOLE_EXPR,
     CHOOSE_EXPR,
+    QUANTIFIER_EXPR,
     TRANSFER_EXPR,
     CHANNEL_RECV_EXPR,
     CHANNEL_SEND_EXPR,
@@ -448,6 +460,12 @@ macro_rules! T {
     (>>) => {
         $crate::SyntaxKind::SHR
     };
+    (==>) => {
+        $crate::SyntaxKind::IMPLIES
+    };
+    (<==>) => {
+        $crate::SyntaxKind::IFF
+    };
     (break) => {
         $crate::SyntaxKind::BREAK_KW
     };
@@ -622,6 +640,15 @@ macro_rules! T {
     (ghost) => {
         $crate::SyntaxKind::GHOST_KW
     };
+    (modifies) => {
+        $crate::SyntaxKind::MODIFIES_KW
+    };
+    (forall) => {
+        $crate::SyntaxKind::FORALL_KW
+    };
+    (exists) => {
+        $crate::SyntaxKind::EXISTS_KW
+    };
     (secret) => {
         $crate::SyntaxKind::SECRET_KW
     };
@@ -651,6 +678,12 @@ macro_rules! T {
     };
     (index) => {
         $crate::SyntaxKind::INDEX_KW
+    };
+    (shape) => {
+        $crate::SyntaxKind::SHAPE_KW
+    };
+    (domain) => {
+        $crate::SyntaxKind::DOMAIN_KW
     };
     (send) => {
         $crate::SyntaxKind::SEND_KW
@@ -753,6 +786,9 @@ impl SyntaxKind {
         | INVARIANT_KW
         | DECREASES_KW
         | GHOST_KW
+        | MODIFIES_KW
+        | FORALL_KW
+        | EXISTS_KW
         | SECRET_KW
         | OBLIVIOUS_KW
         | SCOPE_KW
@@ -763,6 +799,8 @@ impl SyntaxKind {
         | TABLE_KW
         | KEY_KW
         | INDEX_KW
+        | SHAPE_KW
+        | DOMAIN_KW
         | SEND_KW
         | RECV_KW
         | OFFER_KW
@@ -827,6 +865,8 @@ impl SyntaxKind {
         | PIPEPIPE
         | SHL
         | SHR
+        | IMPLIES
+        | IFF
         )
     }
 
@@ -892,6 +932,8 @@ impl SyntaxKind {
             PIPEPIPE => &SyntaxInfo { name: "PIPEPIPE" },
             SHL => &SyntaxInfo { name: "SHL" },
             SHR => &SyntaxInfo { name: "SHR" },
+            IMPLIES => &SyntaxInfo { name: "IMPLIES" },
+            IFF => &SyntaxInfo { name: "IFF" },
             BREAK_KW => &SyntaxInfo { name: "BREAK_KW" },
             DO_KW => &SyntaxInfo { name: "DO_KW" },
             ELSE_KW => &SyntaxInfo { name: "ELSE_KW" },
@@ -950,6 +992,9 @@ impl SyntaxKind {
             INVARIANT_KW => &SyntaxInfo { name: "INVARIANT_KW" },
             DECREASES_KW => &SyntaxInfo { name: "DECREASES_KW" },
             GHOST_KW => &SyntaxInfo { name: "GHOST_KW" },
+            MODIFIES_KW => &SyntaxInfo { name: "MODIFIES_KW" },
+            FORALL_KW => &SyntaxInfo { name: "FORALL_KW" },
+            EXISTS_KW => &SyntaxInfo { name: "EXISTS_KW" },
             SECRET_KW => &SyntaxInfo { name: "SECRET_KW" },
             OBLIVIOUS_KW => &SyntaxInfo { name: "OBLIVIOUS_KW" },
             SCOPE_KW => &SyntaxInfo { name: "SCOPE_KW" },
@@ -960,6 +1005,8 @@ impl SyntaxKind {
             TABLE_KW => &SyntaxInfo { name: "TABLE_KW" },
             KEY_KW => &SyntaxInfo { name: "KEY_KW" },
             INDEX_KW => &SyntaxInfo { name: "INDEX_KW" },
+            SHAPE_KW => &SyntaxInfo { name: "SHAPE_KW" },
+            DOMAIN_KW => &SyntaxInfo { name: "DOMAIN_KW" },
             SEND_KW => &SyntaxInfo { name: "SEND_KW" },
             RECV_KW => &SyntaxInfo { name: "RECV_KW" },
             OFFER_KW => &SyntaxInfo { name: "OFFER_KW" },
@@ -988,6 +1035,7 @@ impl SyntaxKind {
             ENSURES_CLAUSE => &SyntaxInfo { name: "ENSURES_CLAUSE" },
             INVARIANT_CLAUSE => &SyntaxInfo { name: "INVARIANT_CLAUSE" },
             DECREASES_CLAUSE => &SyntaxInfo { name: "DECREASES_CLAUSE" },
+            MODIFIES_CLAUSE => &SyntaxInfo { name: "MODIFIES_CLAUSE" },
             PARAM_LIST => &SyntaxInfo { name: "PARAM_LIST" },
             PARAM => &SyntaxInfo { name: "PARAM" },
             SELF_PARAM => &SyntaxInfo { name: "SELF_PARAM" },
@@ -1024,6 +1072,9 @@ impl SyntaxKind {
             REFINEMENT_TYPE => &SyntaxInfo { name: "REFINEMENT_TYPE" },
             SECRET_TYPE => &SyntaxInfo { name: "SECRET_TYPE" },
             UNIT_TYPE => &SyntaxInfo { name: "UNIT_TYPE" },
+            SHAPE_TYPE => &SyntaxInfo { name: "SHAPE_TYPE" },
+            DOMAIN_TYPE => &SyntaxInfo { name: "DOMAIN_TYPE" },
+            SHAPE_REST => &SyntaxInfo { name: "SHAPE_REST" },
             SUPERVISOR_DEF => &SyntaxInfo { name: "SUPERVISOR_DEF" },
             SUPERVISOR_ITEM_LIST => &SyntaxInfo { name: "SUPERVISOR_ITEM_LIST" },
             SUPERVISOR_ENTRY => &SyntaxInfo { name: "SUPERVISOR_ENTRY" },
@@ -1080,6 +1131,7 @@ impl SyntaxKind {
             PROPAGATE_EXPR => &SyntaxInfo { name: "PROPAGATE_EXPR" },
             HOLE_EXPR => &SyntaxInfo { name: "HOLE_EXPR" },
             CHOOSE_EXPR => &SyntaxInfo { name: "CHOOSE_EXPR" },
+            QUANTIFIER_EXPR => &SyntaxInfo { name: "QUANTIFIER_EXPR" },
             TRANSFER_EXPR => &SyntaxInfo { name: "TRANSFER_EXPR" },
             CHANNEL_RECV_EXPR => &SyntaxInfo { name: "CHANNEL_RECV_EXPR" },
             CHANNEL_SEND_EXPR => &SyntaxInfo { name: "CHANNEL_SEND_EXPR" },

@@ -12,7 +12,7 @@ use crate::{
     expr::{scope::LocalScopeId, PatId},
     has_module::HasModule,
     ids::{
-        DefWithBodyId, EffectId, EnumId, FunctionId, GenericDefId, ImplId, ItemContainerId,
+        ConstId, DefWithBodyId, EffectId, EnumId, FunctionId, GenericDefId, ImplId, ItemContainerId,
         ItemDefinitionId, Lookup, SessionId, StructId, TraitId, TypeAliasId, TypeParamId,
     },
     item_scope::BUILTIN_SCOPE,
@@ -74,6 +74,8 @@ pub enum ValueNs {
     LocalBinding(PatId),
     FunctionId(FunctionId),
     StructId(StructId),
+    /// A module-level `let`.
+    ConstId(ConstId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -203,6 +205,7 @@ impl Resolver {
         ) -> Option<(ValueNs, Visibility)> {
             let (res, vis) = match per_ns.take_values()? {
                 (ItemDefinitionId::FunctionId(id), vis) => (ValueNs::FunctionId(id), vis),
+                (ItemDefinitionId::ConstId(id), vis) => (ValueNs::ConstId(id), vis),
                 (ItemDefinitionId::StructId(id), vis) => (ValueNs::StructId(id), vis),
                 (
                     ItemDefinitionId::ModuleId(_)
@@ -280,7 +283,8 @@ impl Resolver {
                                     | ItemDefinitionId::FunctionId(_)
                                     | ItemDefinitionId::EffectId(_)
                                     | ItemDefinitionId::SessionId(_)
-                                    | ItemDefinitionId::TraitId(_),
+                                    | ItemDefinitionId::TraitId(_)
+                                    | ItemDefinitionId::ConstId(_),
                                     _,
                                 ) => return None,
                             };
@@ -327,7 +331,8 @@ impl Resolver {
                     | ItemDefinitionId::FunctionId(_)
                     | ItemDefinitionId::EffectId(_)
                     | ItemDefinitionId::SessionId(_)
-                    | ItemDefinitionId::TraitId(_),
+                    | ItemDefinitionId::TraitId(_)
+                    | ItemDefinitionId::ConstId(_),
                     _,
                 ) => {
                     return None;
@@ -617,6 +622,7 @@ impl HasResolver for DefWithBodyId {
     fn resolver(self, db: &dyn DefDatabase) -> Resolver {
         match self {
             DefWithBodyId::FunctionId(f) => f.resolver(db),
+            DefWithBodyId::ConstId(c) => c.module(db).resolver(db),
         }
     }
 }

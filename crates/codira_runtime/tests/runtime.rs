@@ -26,12 +26,15 @@ fn invoke() {
 
 #[test]
 fn arrays_are_collected() {
-    let driver = CompileAndRunTestDriver::new(
+    // The array must reach the collector, so Cascade (`CODIRA_CASCADE=1`)
+    // must not release it first.
+    let driver = CompileAndRunTestDriver::with_cascade(
         r#"
     public func main() {
         let a = [1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,]
     }
     "#,
+        false,
         |builder| builder,
     )
     .expect("Failed to build test driver");

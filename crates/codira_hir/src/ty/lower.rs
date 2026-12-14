@@ -379,7 +379,8 @@ impl From<ModuleDef> for Option<TypableDef> {
             ModuleDef::Module(_)
             | ModuleDef::Effect(_)
             | ModuleDef::Session(_)
-            | ModuleDef::Trait(_) => None,
+            | ModuleDef::Trait(_)
+            | ModuleDef::Const(_) => None,
         }
     }
 }

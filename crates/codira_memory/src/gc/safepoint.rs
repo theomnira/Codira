@@ -76,6 +76,16 @@ use super::{
 /// requested or in progress.
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// A reload is waiting for the threads inside Codira code to finish (see
+/// [`drain_gate`]): a thread that is not inside Codira code does not start a
+/// call until it ends.
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// The longest a thread waits at [`enter`] for a drain to end. A drain has
+/// its own deadline; this only keeps a thread from being held up by a gate
+/// that nobody closes.
+const MAX_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The registered threads, and whether some thread holds the stop.
 static REGISTRY: Mutex<Registry> = const_mutex(Registry {
     records: Vec::new(),
@@ -308,6 +318,9 @@ fn make_idle(record: &Record) {
 pub fn enter() -> MutatorGuard {
     let mode = MODE.with(Cell::get);
     let record = record();
+    if mode == IDLE && DEPTH.with(Cell::get) == 0 && DRAINING.load(Ordering::SeqCst) {
+        wait_for_drain_to_end();
+    }
     if mode == IDLE {
         match &record {
             Some(record) => make_running(record),
@@ -332,6 +345,43 @@ pub fn enter() -> MutatorGuard {
     MutatorGuard {
         resumed: mode == IDLE,
         _not_send: PhantomData,
+    }
+}
+
+/// Holds back every thread that is not inside Codira code from starting a
+/// call, from [`drain_gate`] until the gate is dropped.
+#[must_use = "the gate opens again when it is dropped"]
+pub struct DrainGate(PhantomData<*const ()>);
+
+/// Closes the gate: a thread that tries to [`enter`] Codira code from
+/// outside it waits (at most [`MAX_DRAIN_WAIT`]) until the returned gate is
+/// dropped, while threads already inside, and the calls nested in them, run
+/// on. A reload that was refused because other threads were inside Codira
+/// code closes the gate and retries [`exclusive`] until they have left; on a
+/// host that keeps its threads busy, retrying without the gate never finds a
+/// moment with nobody inside.
+pub fn drain_gate() -> DrainGate {
+    DRAINING.store(true, Ordering::SeqCst);
+    DrainGate(PhantomData)
+}
+
+impl Drop for DrainGate {
+    fn drop(&mut self) {
+        DRAINING.store(false, Ordering::SeqCst);
+        let _registry = REGISTRY.lock();
+        CHANGED.notify_all();
+    }
+}
+
+fn wait_for_drain_to_end() {
+    let deadline = std::time::Instant::now() + MAX_DRAIN_WAIT;
+    let mut registry = REGISTRY.lock();
+    while DRAINING.load(Ordering::SeqCst) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        CHANGED.wait_for(&mut registry, (deadline - now).min(STOP_POLL));
     }
 }
 
@@ -382,6 +432,10 @@ fn park() {
 /// Called by the preemption signal's handler when it interrupted compiled
 /// code (see `preempt`): parks the thread if a stop is requested, its whole
 /// stack scanned conservatively.
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) fn park_preempted() {
     if MODE.with(Cell::get) != RUNNING || !STOP.load(Ordering::SeqCst) {
         return;
@@ -899,6 +953,69 @@ mod tests {
         release.store(true, Ordering::SeqCst);
         assert_eq!(stopper.join().unwrap(), 0, "ran before the worker parked");
         worker.join().unwrap();
+    }
+
+    /// Threads that go in and out of Codira code all the time leave no moment
+    /// with nobody inside; closing the drain gate makes one.
+    #[test]
+    fn a_drain_gate_makes_an_exclusive_reload_possible_on_busy_threads() {
+        let _serial = SERIAL.lock();
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let (stop, calls) = (stop.clone(), calls.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let guard = enter();
+                        // A call that takes a while, with a sliver of idle
+                        // time between two of them.
+                        let until = std::time::Instant::now() + std::time::Duration::from_micros(300);
+                        while std::time::Instant::now() < until {
+                            poll();
+                            std::hint::spin_loop();
+                        }
+                        drop(guard);
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        while calls.load(Ordering::SeqCst) < 20 {
+            std::thread::yield_now();
+        }
+        let gate = drain_gate();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut ran = false;
+        while !ran && std::time::Instant::now() < deadline {
+            ran = exclusive(|| ()).is_some();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        drop(gate);
+        stop.store(true, Ordering::SeqCst);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(ran, "no moment without a thread inside Codira code, gate closed");
+    }
+
+    #[test]
+    fn a_thread_waits_at_a_closed_gate_and_goes_on_when_it_opens() {
+        let _serial = SERIAL.lock();
+        let gate = drain_gate();
+        let entered = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let entered = entered.clone();
+            std::thread::spawn(move || {
+                let _guard = enter();
+                entered.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!entered.load(Ordering::SeqCst), "entered through a closed gate");
+        drop(gate);
+        thread.join().unwrap();
+        assert!(entered.load(Ordering::SeqCst));
     }
 
     #[test]

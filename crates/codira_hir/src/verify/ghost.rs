@@ -54,6 +54,23 @@ pub(super) fn ghost_diagnostics(
                     op: Some(BinaryOp::Assignment { .. }),
                     ..
                 } => "an assignment",
+                // `readable(..)`/`writable(..)` only name a region.
+                Expr::Call { callee, .. }
+                    if frame.callee(*callee).is_some_and(|f| {
+                        matches!(
+                            super::exec::memory_intrinsic(db, f),
+                            Some(super::exec::MemoryIntrinsic::Region { .. })
+                        )
+                    }) =>
+                {
+                    continue
+                }
+                // `a.len()` reads the heap and has no effect.
+                Expr::MethodCall { .. }
+                    if frame.infer.builtin_call(id) == Some(crate::BuiltinFn::ArrayLen) =>
+                {
+                    continue
+                }
                 Expr::Call { .. } | Expr::MethodCall { .. } => "a call",
                 Expr::Return { .. } => "a `return`",
                 Expr::Break { .. } => "a `break`",
