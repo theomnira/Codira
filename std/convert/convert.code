@@ -1,0 +1,48 @@
+// std/convert/convert.code
+// Conversions between types as traits: `From[T]` (`Celsius.from(f)`) and
+// `Into[T]` (`f.into()`), for generic code and for `?`.
+//
+// A type implements `From[T]` once per type it can be made from:
+// `extend Celsius: From[Fahrenheit] { func from(value: Fahrenheit) ->
+// Celsius { .. } }`. In a function returning `Result[_, F]`, `?` on a
+// `Result[_, E]` passes the error on as `F.from(e)` when `F` implements
+// `From[E]`; the compiler recognises any trait of this shape (named
+// `From`, one parameter, `func from(value: T) -> Self`), so a program's
+// own works the same way.
+//
+// There are no blanket implementations, so `Into[T]` is not derived from
+// `From`: a type that wants `x.into()` implements `Into` as well, usually
+// by calling the other side's `from`. Every call is resolved per
+// instantiation: no allocation, no dispatch.
+
+public trait From[T] {
+    func from(value: T) -> Self;
+}
+
+public trait Into[T] {
+    func into(self) -> T;
+}
+
+// Widening integer and float conversions, which never lose a value.
+extend i64: From[i32] { func from(value: i32) -> i64 { value as i64 } }
+extend i64: From[i16] { func from(value: i16) -> i64 { value as i64 } }
+extend i64: From[i8] { func from(value: i8) -> i64 { value as i64 } }
+extend i64: From[u32] { func from(value: u32) -> i64 { value as i64 } }
+extend i64: From[u16] { func from(value: u16) -> i64 { value as i64 } }
+extend i64: From[u8] { func from(value: u8) -> i64 { value as i64 } }
+extend i32: From[i16] { func from(value: i16) -> i32 { value as i32 } }
+extend i32: From[i8] { func from(value: i8) -> i32 { value as i32 } }
+extend i32: From[u16] { func from(value: u16) -> i32 { value as i32 } }
+extend i32: From[u8] { func from(value: u8) -> i32 { value as i32 } }
+extend u64: From[u32] { func from(value: u32) -> u64 { value as u64 } }
+extend u64: From[u16] { func from(value: u16) -> u64 { value as u64 } }
+extend u64: From[u8] { func from(value: u8) -> u64 { value as u64 } }
+extend u32: From[u16] { func from(value: u16) -> u32 { value as u32 } }
+extend u32: From[u8] { func from(value: u8) -> u32 { value as u32 } }
+extend f64: From[f32] { func from(value: f32) -> f64 { value as f64 } }
+extend f64: From[i32] { func from(value: i32) -> f64 { value as f64 } }
+extend f64: From[u32] { func from(value: u32) -> f64 { value as f64 } }
+
+extend i32: Into[i64] { func into(self) -> i64 { self as i64 } }
+extend u32: Into[u64] { func into(self) -> u64 { self as u64 } }
+extend f32: Into[f64] { func into(self) -> f64 { self as f64 } }

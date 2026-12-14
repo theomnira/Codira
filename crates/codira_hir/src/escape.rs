@@ -1357,7 +1357,21 @@ impl Analysis<'_, '_> {
                     self.escape(&reachable, Reason::CapturedByClosure);
                 }
                 if let Some(conversion) = self.frame.infer.method_resolution(expr) {
-                    self.call(expr, Function::from(conversion), vec![value.clone()]);
+                    match crate::traits::concrete_target(
+                        self.db,
+                        Function::from(conversion),
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(target) => {
+                            self.call(expr, target, vec![value.clone()]);
+                        }
+                        None => {
+                            self.unknown_call(
+                                expr,
+                                "passed to a `From` conversion of a generic error type",
+                            );
+                        }
+                    }
                 }
                 value
             }
