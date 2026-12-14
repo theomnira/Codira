@@ -31,6 +31,7 @@ pub mod native_ai;
 mod native_array;
 pub mod native_crypto;
 pub mod native_db;
+pub mod native_env;
 pub mod native_fs;
 mod native_handles;
 pub mod native_hash;
@@ -566,6 +567,9 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_aead::functions());
     // Signatures and key exchange for `std/crypto/{ed25519,x25519}.code`
     functions.extend(native_sign::functions());
+    // Environment variables, current directory and process identity for
+    // `std/env/env.code`
+    functions.extend(native_env::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());
