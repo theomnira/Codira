@@ -220,6 +220,30 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                     }
                 }
             }
+        } else if let codira_hir::Expr::Spawn { call } = expr {
+            // A task's arguments cross to it: the arrays in them are copied.
+            if let codira_hir::Expr::Call { callee, .. } = &body[*call] {
+                if let Some(codira_hir::CallableDef::Function(f)) = infer[*callee].as_callable_def()
+                {
+                    if let Some(sig) = f.ty(self.db).callable_sig(self.db) {
+                        for param in sig.params() {
+                            self.collect_crossing_arrays(param);
+                        }
+                    }
+                }
+            }
+        } else if let codira_hir::Expr::ChannelSend { channel, .. } = expr {
+            if let codira_hir::TyKind::Channel(element) = infer[*channel].interned() {
+                self.collect_crossing_arrays(element);
+            }
+        } else if let codira_hir::Expr::Select { arms } = expr {
+            for arm in arms {
+                if let codira_hir::SelectOp::Send { channel, .. } = arm.op {
+                    if let codira_hir::TyKind::Channel(element) = infer[channel].interned() {
+                        self.collect_crossing_arrays(element);
+                    }
+                }
+            }
         } else if let codira_hir::Expr::Index { index, .. } = expr {
             // A slice, `xs[lo..hi]`, is a new array.
             if matches!(body[*index], codira_hir::Expr::Range { .. }) {
@@ -229,6 +253,17 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
 
         // Recurse further
         expr.walk_child_exprs(|expr_id| self.collect_expr(expr_id, body, infer));
+    }
+
+    /// Collects every array type a value of type `ty` crossing between
+    /// tasks is copied into (see `body::crossing`).
+    fn collect_crossing_arrays(&mut self, ty: &codira_hir::Ty) {
+        if !codira_hir::send::crossing(self.db, ty).is_ok_and(|c| c.copies) {
+            return;
+        }
+        for array in codira_hir::send::crossing_arrays(self.db, ty) {
+            self.collect_type(self.hir_types.type_id(&array));
+        }
     }
 
     /// Collects `TypeInfo` from types in the signature of a function
