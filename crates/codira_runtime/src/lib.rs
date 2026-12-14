@@ -1052,7 +1052,7 @@ impl Runtime {
                 // update's heap checks run in the same stop, before anything
                 // changes.
                 let gc = Arc::clone(&self.gc);
-                let mut attempt = |runtime: &mut Runtime| {
+                let attempt = |runtime: &mut Runtime| {
                     gc::safepoint::exclusive(|| {
                         if let Some(admitted) = &admitted {
                             let mut refusals = Vec::new();
