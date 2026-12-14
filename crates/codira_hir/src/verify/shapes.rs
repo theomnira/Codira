@@ -54,8 +54,10 @@
 //!
 //! # What is checked, and what is not
 //!
-//! Every function that has a `shape`, binds a value with one, or calls a
-//! function that has one. A shape is *required* where a shaped parameter, a
+//! Every function that writes a shape itself -- on a parameter, its result or
+//! a `let` -- and no other: calling a shaped function does not make a caller
+//! opt in, so a library can give its functions shapes without breaking the
+//! programs that use them without. A shape is *required* where a shaped parameter, a
 //! shaped `let` or a shaped result takes a value: a value whose shape the
 //! checker cannot establish (read from a field or an array, returned by an
 //! unshaped function, produced by an unrecognised expression) is an error
@@ -615,12 +617,15 @@ pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut
         errors: Vec::new(),
     };
     let body = Arc::clone(&checker.frame.body);
-    let mentions = sig.annotated
-        || body.pats().any(|(pat, _)| checker.let_shape(pat).is_some())
-        || body.exprs().any(|(id, e)| {
-            matches!(e, Expr::Call { .. })
-                && checker.callee(id).is_some_and(|f| signature(db, f).annotated)
-        });
+    // Opt-in: only a function that writes a shape itself (a parameter, a
+    // result, a `let`) is checked. Calling a shaped function, or an
+    // `@shape_op` one, does not make a function opt in: code that never
+    // mentions shapes keeps working when a library gives its functions
+    // shapes.
+    let mentions = sig.params.iter().any(Option::is_some)
+        || sig.result.is_some()
+        || !sig.problems.is_empty()
+        || body.pats().any(|(pat, _)| checker.let_shape(pat).is_some());
     if !mentions {
         return;
     }
@@ -1249,7 +1254,7 @@ mod tests {
         func zeros(rows: usize, cols: usize) -> i64 shape(rows, cols) { 0 }
         func caller() -> i64 shape(2, 3) { zeros(2, 3) }
         func wrong() -> i64 shape(3, 2) { zeros(2, 3) }
-        func dynamic(n: usize) -> i64 { zeros(n, 3) }
+        func dynamic(n: usize) -> i64 shape(n, 3) { zeros(n, 3) }
         ";
         let d = check(src);
         assert!(d.contains("shape `(2, 3)` does not fit `(3, 2)`"), "{d}");
