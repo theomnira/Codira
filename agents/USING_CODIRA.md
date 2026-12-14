@@ -4386,6 +4386,72 @@ tree and index are not touched. Limits: enums and traits are not compared;
 there is no `codira publish` -- `--check` is the step a CI job or publish
 script runs.
 
+### Fast, stable, independently checked proofs
+
+Everything here is opt-in: without these flags `check`, `build --certify` and
+`certify` behave as described above. None of it can turn an unproven
+obligation into a proven one, and a tool that is not installed is reported as
+missing, never silently skipped.
+
+```bash
+codira check --proof-cache .codira-proofs          # keep and replay proofs
+codira check --proof-cache .codira-proofs --proof-cache-min-cost 3000
+codira check --stability 16 --stability-ci         # reseed/reorder every query 16 times
+codira check --portfolio auto                      # ask cvc5/Bitwuzla/z3 when Z3 gives up
+codira check --portfolio-bench                     # time every installed solver on every query
+codira certify lib.codiralib --independent         # cvc5 proofs, checked by Carcara
+python3 scripts/proof_corpus.py                    # cold/warm/portfolio over the whole corpus
+scripts/install_solvers.sh                         # the optional tools
+```
+
+**Proof cache.** `--proof-cache DIR` (or `CODIRA_PROOF_CACHE`) stores each
+proved query as `DIR/<xx>/<sha256>.proof`: the SHA-256 of the exact SMT-LIB2
+text `--certify` records, and the unsat core of the proof (which conjuncts of
+the premise it used), as F* hints do. A later run does not believe an entry:
+it replays it -- Z3 decides the negated goal again with only the cached
+conjuncts -- and `unsat` there is a proof of the whole query. Because the key
+is the text, a changed contract, body or callee is a different key and cannot
+find a stale entry; a damaged, forged or out-of-date entry is a replay that
+fails, which is reported as a *brittle proof* and solved in full. The
+directory can be shared between machines and CI runs. Recording a core is a
+second solve done on worker threads; `--proof-cache-min-cost UNITS` skips
+proofs cheaper than that many Z3 resource units, which cost more to record
+than replaying them saves.
+
+**Stability.** `--stability N` decides every proven query N times, run 0 as
+written and the rest with a different Z3 seed, the premise's conjuncts
+permuted and the declarations reordered (Mariposa, OOPSLA 2023). A query is
+unstable when some runs prove it and some do not, or when its cost (Z3's
+deterministic `rlimit count`) has a standard deviation above
+`--stability-max-cv` times its mean. `--stability-ci` fails the run on any.
+Runs are reproducible: the permutation of run *i* is a function of the query
+text and *i*.
+
+**Opaque by default.** The verifier already reasons about a call from the
+callee's contract alone and never unfolds a callee's body, so there is no
+definition-unfolding to turn off today. Anything added later that does unfold
+(pure or ghost function definitions, recursive definitions) must be an
+uninterpreted function plus an explicit reveal, or it brings back the
+instability this sweep measures.
+
+**Portfolio.** `--portfolio cvc5,bitwuzla,z3` (or `auto`) consults the other
+solvers, as separate processes on the same query text, only for an
+obligation Z3 gave up on; a proof from any of them is a proof. They run
+under a wall-clock deadline (`--portfolio-timeout`), so what they prove at
+the margin can vary with load, unlike Z3's `rlimit`. Two solvers that
+contradict each other (one `unsat`, one `sat`) make the obligation unproven
+and the message says so. A counterexample always comes from Z3.
+
+**Independent check.** `codira certify --independent` re-proves each
+certificate query with cvc5 in proof mode and has Carcara check the Alethe
+proof. It reports how many proven obligations are covered and lists the rest
+as "still trusts a solver", with the reason (cvc5 declined, the proof was
+holey or rejected, no proof). A covered obligation still trusts the checker
+and that the query encodes the obligation. With `--independent`, a missing
+cvc5 or Carcara fails the command; `--require-independent` also fails on any
+uncovered obligation. A certificate's queries are validated to be plain
+declarations and two assertions before any program sees them.
+
 ### Proof-gated live updates: the `codira_update` crate
 
 A running process should admit a new version of a library only if it carries a

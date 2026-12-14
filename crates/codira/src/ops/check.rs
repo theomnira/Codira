@@ -74,7 +74,7 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         emit_ir: false,
     };
 
-    args.proof.install();
+    args.proof.install()?;
     let started = std::time::Instant::now();
     let mut package_root = None;
     let mut manifest = None;
@@ -238,6 +238,9 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     if args.proof.wants_report() {
         super::proof::print_cache_report(started.elapsed());
+    }
+    if args.proof.portfolio_bench {
+        super::proof::portfolio_bench(driver.db(), &args.proof);
     }
     let stable = if args.proof.stability.is_some() {
         super::proof::stability_report(driver.db(), &args.proof)

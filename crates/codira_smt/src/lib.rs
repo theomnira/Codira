@@ -24,6 +24,8 @@
 //! is located and linked.
 
 pub mod cache;
+pub mod independent;
+pub mod portfolio;
 mod cores;
 mod ffi;
 pub mod stability;

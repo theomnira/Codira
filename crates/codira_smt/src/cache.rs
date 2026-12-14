@@ -33,6 +33,10 @@ const MAGIC: &str = "codira-proof-cache 1";
 /// on the command line.
 pub const ENV_DIR: &str = "CODIRA_PROOF_CACHE";
 
+/// Names the least proof cost worth storing (see
+/// [`ProofCache::set_min_cost`]) for a cache opened from the environment.
+pub const ENV_MIN_COST: &str = "CODIRA_PROOF_CACHE_MIN_COST";
+
 /// The content address of one query: lowercase hex SHA-256 over a version
 /// tag and the exact SMT-LIB2 text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,7 +99,16 @@ pub struct ProofCache {
     misses: AtomicU64,
     brittle: AtomicU64,
     stores: AtomicU64,
+    min_cost: AtomicU64,
     brittle_labels: Mutex<BTreeMap<QueryKey, String>>,
+    recorder: Mutex<Option<Recorder>>,
+}
+
+/// Background workers that take unsat cores and write entries, so that
+/// recording a proof does not hold up the verifier that just found it.
+struct Recorder {
+    queue: std::sync::mpsc::Sender<(QueryKey, String)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// The outcome of [`ProofCache::replay`].
@@ -120,8 +133,17 @@ impl ProofCache {
             misses: AtomicU64::new(0),
             brittle: AtomicU64::new(0),
             stores: AtomicU64::new(0),
+            min_cost: AtomicU64::new(0),
             brittle_labels: Mutex::new(BTreeMap::new()),
+            recorder: Mutex::new(None),
         }
+    }
+
+    /// Only proofs that cost at least `cost` resource units (Z3's `rlimit
+    /// count`) are stored. Taking a core is a second solve, so recording a
+    /// proof that took almost nothing costs more than replaying it can save.
+    pub fn set_min_cost(&self, cost: u64) {
+        self.min_cost.store(cost, Ordering::Relaxed);
     }
 
     pub fn dir(&self) -> &Path {
@@ -227,14 +249,20 @@ impl ProofCache {
     /// Records the proof of `premise /\ neg_goal`, which the caller has just
     /// decided `unsat`: takes an unsat core over the premise's conjuncts and
     /// stores it under `key`. Best effort -- a failure to take the core or to
-    /// write the file only means no entry.
+    /// write the file only means no entry. `cost` is what the full proof
+    /// took (`Solver::rlimit_count`), when known; a proof cheaper than the
+    /// cache's minimum is not stored.
     pub fn record<'c>(
         &self,
         ctx: &'c Context,
         key: &QueryKey,
         premise: BoolExpr<'c>,
         neg_goal: BoolExpr<'c>,
+        cost: Option<u64>,
     ) {
+        if cost.is_some_and(|c| c < self.min_cost.load(Ordering::Relaxed)) {
+            return;
+        }
         let conjuncts = premise.conjuncts();
         let (outcome, core) = ctx.unsat_core(&conjuncts, neg_goal);
         if outcome != CheckOutcome::Unsat {
@@ -248,6 +276,59 @@ impl ProofCache {
                 core,
             },
         );
+    }
+
+    /// Like [`ProofCache::record`], but on a worker thread, from the query's
+    /// text alone: the worker parses it in a context of its own, takes the
+    /// core and writes the entry. Call [`ProofCache::flush`] (the command
+    /// line does) before the process ends, or queued entries are lost. A
+    /// proof cheaper than the cache's minimum is not queued.
+    pub fn record_text(self: &Arc<Self>, key: QueryKey, text: String, cost: Option<u64>) {
+        if cost.is_some_and(|c| c < self.min_cost.load(Ordering::Relaxed)) {
+            return;
+        }
+        let mut guard = self.recorder.lock().unwrap();
+        let recorder = guard.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(QueryKey, String)>();
+            let rx = Arc::new(Mutex::new(rx));
+            let count = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
+            let workers = (0..count)
+                .map(|_| {
+                    let rx = Arc::clone(&rx);
+                    let cache = Arc::clone(self);
+                    std::thread::spawn(move || loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((key, text)) = job else { return };
+                        cache.record_from_text(&key, &text);
+                    })
+                })
+                .collect();
+            Recorder { queue: tx, workers }
+        });
+        let _ = recorder.queue.send((key, text));
+    }
+
+    fn record_from_text(&self, key: &QueryKey, text: &str) {
+        let ctx = Context::new();
+        let Ok(assertions) = ctx.parse_smtlib2(text) else {
+            return;
+        };
+        let [premise, neg_goal] = assertions[..] else {
+            return;
+        };
+        self.record(&ctx, key, premise, neg_goal, None);
+    }
+
+    /// Waits for every queued entry to be written.
+    pub fn flush(&self) {
+        let recorder = self.recorder.lock().unwrap().take();
+        if let Some(Recorder { queue, workers }) = recorder {
+            drop(queue);
+            for worker in workers {
+                let _ = worker.join();
+            }
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -268,9 +349,35 @@ impl ProofCache {
     }
 }
 
+static SOLVE_NANOS: AtomicU64 = AtomicU64::new(0);
+static OBLIGATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Adds one obligation's decision time (query text, cache replay or full
+/// solve, and fallback solvers) to the process-wide proof-time total.
+pub fn record_proof_time(took: std::time::Duration) {
+    SOLVE_NANOS.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    OBLIGATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Time spent deciding obligations in this process, and how many.
+pub fn proof_time() -> (std::time::Duration, u64) {
+    (
+        std::time::Duration::from_nanos(SOLVE_NANOS.load(Ordering::Relaxed)),
+        OBLIGATIONS.load(Ordering::Relaxed),
+    )
+}
+
 static GLOBAL: RwLock<Option<Option<Arc<ProofCache>>>> = RwLock::new(None);
 
 /// Installs (or, with `None`, removes) the cache the verifier consults.
+/// Writes out the global cache's queued entries, if there is a cache.
+pub fn flush() {
+    let installed = GLOBAL.read().unwrap().clone();
+    if let Some(Some(cache)) = installed {
+        cache.flush();
+    }
+}
+
 pub fn set_global(cache: Option<Arc<ProofCache>>) {
     *GLOBAL.write().unwrap() = Some(cache);
 }
@@ -284,6 +391,9 @@ pub fn global() -> Option<Arc<ProofCache>> {
     let from_env = std::env::var_os(ENV_DIR)
         .filter(|d| !d.is_empty())
         .map(|d| Arc::new(ProofCache::open(PathBuf::from(d))));
+    if let (Some(cache), Some(cost)) = (&from_env, std::env::var(ENV_MIN_COST).ok()) {
+        cache.set_min_cost(cost.parse().unwrap_or(0));
+    }
     *GLOBAL.write().unwrap() = Some(from_env.clone());
     from_env
 }
@@ -341,7 +451,7 @@ mod tests {
             cache.replay(&ctx, &key, premise, neg_goal, "t"),
             Replay::Miss
         );
-        cache.record(&ctx, &key, premise, neg_goal);
+        cache.record(&ctx, &key, premise, neg_goal, None);
         assert_eq!(cache.lookup(&key).unwrap().core, vec![0]);
         assert_eq!(
             cache.replay(&ctx, &key, premise, neg_goal, "t"),
