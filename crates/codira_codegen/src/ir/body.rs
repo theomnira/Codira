@@ -668,6 +668,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Expr::Continue => self.gen_continue(),
             Expr::Match { expr: scrutinee, arms, .. } => self.gen_match(expr, *scrutinee, arms),
             Expr::Unwrap { expr: inner } => self.gen_unwrap(expr, *inner),
+            // `x^` is `x`'s value; the binding being dead afterwards is a
+            // compile-time rule.
+            Expr::Transfer { expr: inner } => self.gen_expr(*inner),
             Expr::Propagate { expr: inner } => self.gen_propagate(expr, *inner),
             Expr::Format { .. } => self.gen_format(expr),
             Expr::Range { .. } => unreachable!(

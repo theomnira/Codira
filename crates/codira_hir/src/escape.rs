@@ -1393,7 +1393,7 @@ impl Analysis<'_, '_> {
                 }
                 out
             }
-            Expr::Unwrap { expr: inner } => self.eval(*inner),
+            Expr::Unwrap { expr: inner } | Expr::Transfer { expr: inner } => self.eval(*inner),
             Expr::Propagate { expr: inner } => {
                 let value = self.eval(*inner);
                 // `?` returns the error (or `nil`) early: as a return.
