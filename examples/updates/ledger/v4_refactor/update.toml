@@ -1,0 +1,7 @@
+[update]
+name = "deposit rewritten"
+
+# The same balance is written on every input: proved on the heap.
+[[function]]
+name = "deposit"
+relation = "equal"

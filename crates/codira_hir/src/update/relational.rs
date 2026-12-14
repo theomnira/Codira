@@ -11,15 +11,45 @@
 //!
 //! # The fragment
 //!
-//! Only integer and boolean code is encoded: parameters and the result are
-//! integers (any width up to 128 bits) or `bool`; the body uses literals,
-//! locals, `let`, assignment, unary/binary operators, casts, `if`, blocks,
-//! `return`, `while` loops without `break`/`continue`/`return` inside, and
-//! calls to named functions. Anything else -- a field, an array, a string, a
-//! `match`, a closure, a method call, a builtin, a function value -- is
-//! *unsupported*, with the construct named, and the update is refused. There
-//! is no heap in this encoding; the state of both versions is the values of
-//! their locals.
+//! Parameters, locals and the result are integers (any width up to 128
+//! bits), `bool`s, or references to instances of non-generic classes and to
+//! arrays of integers or `bool`s; the body uses literals, locals, `let`,
+//! assignment, unary/binary operators, casts, `if`, blocks, `return`, `while`
+//! loops without `break`/`continue`/`return` inside, calls to named
+//! functions, and -- the heap level -- reads and writes of class fields and
+//! array elements and `a.len()`. Anything else -- allocation, a string, a
+//! `match`, a closure, a method call, another builtin, a function value, a
+//! `while` loop that touches the heap, a reference passed to a call -- is
+//! *unsupported*, with the construct named, and the update is refused.
+//!
+//! # The heap level
+//!
+//! The heap is the component-as-array model of [`crate::verify::heap`]: one
+//! array per field of a class (object to value), and per element type one
+//! array of element arrays and one of lengths. Both versions start from the
+//! *same* heap: each side has its own [`HeapModel`], whose entry arrays are
+//! named after the component (`Account.balance:i32@entry`,
+//! `elems[i64]@entry`, ...), so a component of one version and the same
+//! component of the other are one constant. A field is named by its class's
+//! path, its own name and its type: a field the update renames, retypes,
+//! adds or drops is a different component on each side, about which neither
+//! version learns anything from the other. That is sound whatever the
+//! runtime's migration does to it, and the reason the proof does not depend
+//! on the migration: a field that survives the swap under the same name and
+//! type keeps its value (the runtime's rule), and every other field is
+//! arbitrary.
+//!
+//! The observable is the result *and the final heap*: every component
+//! either version touched must hold the same array in both final states. Two
+//! reference parameters may be the same object. Every index must be in
+//! bounds, on both sides, like every divisor non-zero. A length is any
+//! 64-bit value, more than a real array can have, so a model of a query
+//! that reads a length is not reported as a counterexample (it may be
+//! spurious). Callees and loops stay heap-free (a callee must be pure in the
+//! sense of [`purity`]; a loop that touches the heap is unsupported), so a
+//! call or a loop summary never has to havoc the heap. A function that may
+//! write the heap is never admitted by its contract: the update does not
+//! compare frames (`modifies`) across versions.
 //!
 //! # The product
 //!
@@ -71,14 +101,17 @@ use std::{
     time::Instant,
 };
 
-use codira_smt::{BoolExpr, BvExpr, CheckOutcome, Context, Sort, Term, UnknownReason};
+use codira_smt::{ArrExpr, BoolExpr, BvExpr, CheckOutcome, Context, Sort, Term, UnknownReason};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     code_model::Function,
     expr::{ArithOp, BinaryOp, LogicOp, Statement},
-    verify::exec::{self, kind_of, Frame, Kind, Sym},
-    Expr, ExprId, HirDatabase, IntTy, Literal, Pat, PatId, TyKind,
+    verify::{
+        exec::{self, kind_of, Frame, Kind, Sym},
+        heap::{elem_of, HeapModel, HeapState, Loc, REF_WIDTH},
+    },
+    Expr, ExprId, HirDatabase, HirDisplay, IntTy, Literal, Pat, PatId, TyKind,
 };
 
 /// A predicate of an intent (`when`), over the function's parameter names.
@@ -179,8 +212,50 @@ fn scalar_or_unit(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
     matches!(kind_of(db, ty), Kind::Int(_) | Kind::Bool | Kind::Unit)
 }
 
-/// Why `func` is outside the fragment, or `None` when it is inside.
+/// A reference the heap level models: a non-generic class instance, or an
+/// array of integers or `bool`s.
+fn heap_ref(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
+    match kind_of(db, ty) {
+        Kind::Class => matches!(
+            ty.interned(),
+            TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(db)
+        ),
+        Kind::Array => crate::verify::heap::elem_of(ty).is_some_and(|e| scalar(db, &e)),
+        _ => false,
+    }
+}
+
+/// A value the product encodes: an integer, a `bool`, or (at the heap level)
+/// a modelled reference.
+fn modelled(db: &dyn HirDatabase, ty: &crate::Ty, heap: bool) -> bool {
+    scalar(db, ty) || (heap && heap_ref(db, ty))
+}
+
+fn touches_heap(frame: &Frame, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        let node = &frame.body[e];
+        if matches!(
+            node,
+            Expr::Field { .. } | Expr::Index { .. } | Expr::MethodCall { .. }
+        ) {
+            return true;
+        }
+        node.walk_child_exprs(|c| stack.push(c));
+    }
+    false
+}
+
+/// Why `func` is outside the fragment the relational verifier encodes, or
+/// `None` when it is inside. The fragment includes the heap level: fields of
+/// non-generic classes and elements of integer and `bool` arrays, read and
+/// written through references.
 pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String> {
+    fragment_violation_in(db, func, true)
+}
+
+/// As [`fragment_violation`], at the heap level or not.
+fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Option<String> {
     if func.is_extern(db) {
         return Some("an `extern` declaration (no body to compare)".to_string());
     }
@@ -192,14 +267,14 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
         return Some("a method (its receiver is not an integer or `bool`)".to_string());
     }
     for (pat, _) in frame.body.params() {
-        if !scalar(db, &frame.infer[*pat]) {
+        if !modelled(db, &frame.infer[*pat], heap) {
             return Some(format!(
                 "a parameter of type `{}`",
                 crate::HirDisplay::display(&frame.infer[*pat], db)
             ));
         }
     }
-    if !scalar_or_unit(db, &func.ret_type(db)) {
+    if !scalar_or_unit(db, &func.ret_type(db)) && !(heap && heap_ref(db, &func.ret_type(db))) {
         return Some(format!(
             "a result of type `{}`",
             crate::HirDisplay::display(&func.ret_type(db), db)
@@ -224,6 +299,7 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
                 ..
             } => match &frame.body[*lhs] {
                 Expr::Path(path) if frame.resolve_local(db, *lhs, path).is_some() => None,
+                Expr::Field { .. } | Expr::Index { .. } if heap => None,
                 _ => Some("an assignment to something other than a local".to_string()),
             },
             Expr::BinaryOp { .. } => None,
@@ -250,11 +326,26 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
                 }
             }
             Expr::Literal(_) => Some("a literal that is not an integer or `bool`".to_string()),
+            Expr::MethodCall { .. }
+                if heap && frame.infer.builtin_call(id) == Some(crate::BuiltinFn::ArrayLen) =>
+            {
+                None
+            }
             Expr::MethodCall { .. } => Some("a method call".to_string()),
-            Expr::Index { .. } => Some("indexing (no heap model yet)".to_string()),
-            Expr::Field { .. } => Some("a field access (no heap model yet)".to_string()),
-            Expr::RecordLit { .. } => Some("a struct literal (no heap model yet)".to_string()),
-            Expr::Array(_) => Some("an array literal (no heap model yet)".to_string()),
+            Expr::Index { base, .. } if heap && heap_ref(db, &frame.infer[*base]) => None,
+            Expr::Field { expr: base, .. }
+                if heap
+                    && heap_ref(db, &frame.infer[*base])
+                    && matches!(kind_of(db, &frame.infer[*base]), Kind::Class) =>
+            {
+                None
+            }
+            Expr::Index { .. } => Some("indexing".to_string()),
+            Expr::Field { .. } => Some("a field access".to_string()),
+            Expr::RecordLit { .. } => {
+                Some("a struct literal (allocation is not modelled)".to_string())
+            }
+            Expr::Array(_) => Some("an array literal (allocation is not modelled)".to_string()),
             Expr::Match { .. } => Some("a `match` (or `if let`)".to_string()),
             Expr::Loop { .. } => Some("a `loop` (only `while` is paired)".to_string()),
             Expr::For { .. } => Some("a `for` loop (only `while` is paired)".to_string()),
@@ -267,6 +358,7 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
         }
         if !matches!(expr, Expr::Path(_))
             && !scalar_or_unit(db, &frame.infer[id])
+            && !(heap && heap_ref(db, &frame.infer[id]))
             && !matches!(frame.infer[id].interned(), TyKind::Never)
         {
             return Some(format!(
@@ -279,7 +371,7 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
         if !matches!(p, Pat::Bind { .. }) {
             return Some("a destructuring pattern".to_string());
         }
-        if !scalar(db, &frame.infer[pat]) {
+        if !modelled(db, &frame.infer[pat], heap) {
             return Some(format!(
                 "a local of type `{}`",
                 crate::HirDisplay::display(&frame.infer[pat], db)
@@ -288,9 +380,12 @@ pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String
     }
     // `break`, `continue`, `return` inside a `while` are not paired.
     for (_, expr) in frame.body.exprs() {
-        if let Expr::While { body, .. } = expr {
+        if let Expr::While { condition, body } = expr {
             if contains_exit(&frame, *body) {
                 return Some("a `return` inside a `while` loop".to_string());
+            }
+            if touches_heap(&frame, *condition) || touches_heap(&frame, *body) {
+                return Some("a `while` loop that reads or writes the heap".to_string());
             }
         }
     }
@@ -362,7 +457,7 @@ pub mod purity {
             return Ok(());
         }
         let name = func.full_name(db);
-        if let Some(why) = fragment_violation(db, func) {
+        if let Some(why) = fragment_violation_in(db, func, false) {
             return Err(format!("`{name}` contains {why}"));
         }
         let frame = Frame::new(db, func);
@@ -409,18 +504,66 @@ pub mod purity {
 struct St<'ctx> {
     pc: BoolExpr<'ctx>,
     vars: FxHashMap<PatId, Sym<'ctx>>,
+    heap: HeapState<'ctx>,
 }
 
-fn merge<'ctx>(a: St<'ctx>, b: St<'ctx>, sel: BoolExpr<'ctx>) -> St<'ctx> {
-    let mut vars = FxHashMap::default();
-    for (pat, va) in &a.vars {
-        if let Some(vb) = b.vars.get(pat) {
-            vars.insert(*pat, exec::merge_sym(sel, *va, *vb));
+impl<'ctx> St<'ctx> {
+    fn entry(ctx: &'ctx Context) -> St<'ctx> {
+        St {
+            pc: ctx.bool_true(),
+            vars: FxHashMap::default(),
+            heap: HeapState::entry(),
         }
     }
-    St {
-        pc: a.pc.or(b.pc),
-        vars,
+}
+
+/// `sel ? a : b` for two values of one type; references included, which
+/// `exec::merge_sym` leaves opaque.
+fn merge_value<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
+    match (a, b) {
+        (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty => {
+            if x.is_identical(y) {
+                Sym::Ref(x, tx)
+            } else {
+                Sym::Ref(sel.ite_bv(x, y), tx)
+            }
+        }
+        _ => exec::merge_sym(sel, a, b),
+    }
+}
+
+/// A heap component as the product names it: the same name in both
+/// versions exactly when the component means the same thing in both. A
+/// field is named by its class's path, its own name and its type, so a
+/// field that is renamed, retyped, added or dropped by the update is a
+/// different component on each side: neither version learns anything about
+/// the other's (which is sound, if incomplete, for any migration).
+#[derive(Clone)]
+struct Comp {
+    loc: Loc,
+    name: String,
+    sort: Sort,
+}
+
+/// A type's name for component naming: classes by their full path.
+fn ty_key(db: &dyn HirDatabase, ty: &crate::Ty) -> String {
+    match ty.interned() {
+        TyKind::Struct(s, subst) if subst.is_empty() => s.full_name(db),
+        TyKind::Array(elem) => format!("[{}]", ty_key(db, elem)),
+        _ => ty.display(db).to_string(),
+    }
+}
+
+/// A place a heap assignment writes.
+enum Place<'ctx> {
+    Field(Comp, BvExpr<'ctx>),
+    Elem(Comp, BvExpr<'ctx>, BvExpr<'ctx>),
+}
+
+fn select_arr<'ctx>(arr: ArrExpr<'ctx>, index: BvExpr<'ctx>) -> ArrExpr<'ctx> {
+    match arr.select(Term::Bv(index)) {
+        Term::Array(a) => a,
+        _ => unreachable!("an element array"),
     }
 }
 
@@ -451,6 +594,7 @@ fn sym_like<'ctx>(term: Term<'ctx>, like: Sym<'ctx>) -> Sym<'ctx> {
 fn sym_eq<'ctx>(a: Sym<'ctx>, b: Sym<'ctx>) -> Option<BoolExpr<'ctx>> {
     match (a, b) {
         (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => Some(x.eq(y)),
+        (Sym::Ref(x, _), Sym::Ref(y, _)) => Some(x.eq(y)),
         (Sym::Bool(x), Sym::Bool(y)) => Some(x.iff(y)),
         _ => None,
     }
@@ -482,13 +626,19 @@ struct Side<'a, 'ctx> {
     goals: Vec<BoolExpr<'ctx>>,
     /// Facts the product may assume (already guarded by the path).
     assumptions: Vec<BoolExpr<'ctx>>,
-    returns: Vec<(BoolExpr<'ctx>, Sym<'ctx>)>,
+    returns: Vec<(BoolExpr<'ctx>, Sym<'ctx>, HeapState<'ctx>)>,
     loops: Vec<LoopSite>,
     loop_prefix: String,
     loop_count: u32,
     abstracted: bool,
     level: u8,
     assumes: BTreeSet<String>,
+    /// The heap, whose entry is shared with the other side's.
+    heap: HeapModel<'ctx>,
+    /// The reference types of this side, by `Sym::Ref` index.
+    tys: Vec<crate::Ty>,
+    /// Every heap component this side reads or writes.
+    comps: FxHashMap<Loc, Comp>,
 }
 
 type Ev<'ctx> = Result<Option<Sym<'ctx>>, String>;
@@ -518,7 +668,319 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             abstracted: false,
             level: 1,
             assumes: BTreeSet::new(),
+            heap: HeapModel::with_shared_entry(ctx),
+            tys: Vec::new(),
+            comps: FxHashMap::default(),
         }
+    }
+
+    // ---- the heap level -----------------------------------------------------
+
+    fn intern(&mut self, ty: &crate::Ty) -> u32 {
+        if let Some(idx) = self.tys.iter().position(|t| t == ty) {
+            return idx as u32;
+        }
+        self.tys.push(ty.clone());
+        (self.tys.len() - 1) as u32
+    }
+
+    /// The sort of a heap leaf of type `ty`.
+    fn leaf_sort(&self, ty: &crate::Ty) -> Result<Sort, String> {
+        match kind_of(self.db, ty) {
+            Kind::Int(int) => Ok(Sort::Bv(exec::int_width(int))),
+            Kind::Bool => Ok(Sort::Bool),
+            Kind::Class | Kind::Array if heap_ref(self.db, ty) => Ok(Sort::Bv(REF_WIDTH)),
+            _ => Err(format!("a heap value of type `{}`", ty.display(self.db))),
+        }
+    }
+
+    /// A value of type `ty` read from the heap.
+    fn sym_of(&mut self, term: Term<'ctx>, ty: &crate::Ty) -> Result<Sym<'ctx>, String> {
+        match (term, kind_of(self.db, ty)) {
+            (Term::Bv(bv), Kind::Int(int)) => Ok(Sym::Int(bv, int)),
+            (Term::Bool(b), Kind::Bool) => Ok(Sym::Bool(b)),
+            (Term::Bv(bv), Kind::Class | Kind::Array) => Ok(Sym::Ref(bv, self.intern(ty))),
+            _ => Err(format!("a heap value of type `{}`", ty.display(self.db))),
+        }
+    }
+
+    fn heap_term(value: Sym<'ctx>) -> Result<Term<'ctx>, String> {
+        match value {
+            Sym::Int(bv, _) | Sym::Ref(bv, _) => Ok(Term::Bv(bv)),
+            Sym::Bool(b) => Ok(Term::Bool(b)),
+            _ => Err("a heap write of a value the verifier does not model".to_string()),
+        }
+    }
+
+    fn register(&mut self, comp: &Comp) -> Comp {
+        self.comps
+            .entry(comp.loc.clone())
+            .or_insert_with(|| comp.clone())
+            .clone()
+    }
+
+    fn field_comp(
+        &mut self,
+        class: crate::code_model::Struct,
+        name: &crate::Name,
+    ) -> Result<(Comp, crate::Ty), String> {
+        let field = class
+            .field(self.db, name)
+            .ok_or("a field its class does not declare")?;
+        let ty = field.ty(self.db);
+        let leaf = self.leaf_sort(&ty)?;
+        let comp = Comp {
+            loc: Loc::Field {
+                class,
+                path: vec![field.index(self.db)].into(),
+            },
+            name: format!(
+                "{}.{}:{}",
+                class.full_name(self.db),
+                field.name(self.db),
+                ty_key(self.db, &ty)
+            ),
+            sort: Sort::Array(Box::new(Sort::Bv(REF_WIDTH)), Box::new(leaf)),
+        };
+        Ok((self.register(&comp), ty))
+    }
+
+    fn elems_comp(&mut self, elem: &crate::Ty) -> Result<Comp, String> {
+        let leaf = self.leaf_sort(elem)?;
+        let comp = Comp {
+            loc: Loc::Elems(elem.clone()),
+            name: format!("elems[{}]", ty_key(self.db, elem)),
+            sort: Sort::Array(
+                Box::new(Sort::Bv(REF_WIDTH)),
+                Box::new(Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf))),
+            ),
+        };
+        Ok(self.register(&comp))
+    }
+
+    fn len_comp(&mut self, elem: &crate::Ty) -> Comp {
+        let comp = Comp {
+            loc: Loc::Len(elem.clone()),
+            name: format!("len[{}]", ty_key(self.db, elem)),
+            sort: Sort::Array(Box::new(Sort::Bv(REF_WIDTH)), Box::new(Sort::Bv(64))),
+        };
+        self.register(&comp)
+    }
+
+    fn read_comp(&self, heap: &HeapState<'ctx>, comp: &Comp) -> ArrExpr<'ctx> {
+        self.heap.read(heap, &comp.loc, &comp.name, &comp.sort)
+    }
+
+    /// The class instance a reference value is.
+    fn object(
+        &self,
+        value: Sym<'ctx>,
+    ) -> Result<(BvExpr<'ctx>, crate::code_model::Struct), String> {
+        match value {
+            Sym::Ref(obj, idx) => match self.tys[idx as usize].interned() {
+                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => {
+                    Ok((obj, *s))
+                }
+                _ => Err("a field of a value that is not a class instance".to_string()),
+            },
+            _ => Err("a field of a value that is not a class instance".to_string()),
+        }
+    }
+
+    /// The array a reference value is, and its element type.
+    fn array(&self, value: Sym<'ctx>) -> Result<(BvExpr<'ctx>, crate::Ty), String> {
+        match value {
+            Sym::Ref(arr, idx) => elem_of(&self.tys[idx as usize])
+                .map(|elem| (arr, elem))
+                .ok_or_else(|| "indexing a value that is not an array".to_string()),
+            _ => Err("indexing a value that is not an array".to_string()),
+        }
+    }
+
+    /// The length of `arr`, as a 64-bit value.
+    fn length(&mut self, st: &St<'ctx>, arr: BvExpr<'ctx>, elem: &crate::Ty) -> BvExpr<'ctx> {
+        // Lengths are any 64-bit values here, larger than any real array:
+        // a model is then no longer an input a real heap can have.
+        self.abstracted = true;
+        let comp = self.len_comp(elem);
+        match self.read_comp(&st.heap, &comp).select(Term::Bv(arr)) {
+            Term::Bv(bv) => bv,
+            _ => unreachable!("lengths are bit-vectors"),
+        }
+    }
+
+    /// `arr[index]` as an element position: the goal that the index is in
+    /// bounds (an index that is not panics, and neither version may), and
+    /// the path continues under it.
+    fn position(
+        &mut self,
+        st: &mut St<'ctx>,
+        arr: BvExpr<'ctx>,
+        elem: &crate::Ty,
+        index: Sym<'ctx>,
+    ) -> Result<BvExpr<'ctx>, String> {
+        let Sym::Int(index, ty) = index else {
+            return Err("an index that is not an integer".to_string());
+        };
+        let len = self.length(st, arr, elem);
+        let signed = ty.signedness.is_signed();
+        let width = index.width().max(64);
+        let wide = index.resize(width, signed);
+        let mut ok = wide.ult(len.resize(width, false));
+        if signed {
+            ok = ok.and(wide.sge(self.ctx.bv_lit(0, width)));
+        }
+        self.goals.push(st.pc.implies(ok));
+        st.pc = st.pc.and(ok);
+        Ok(index.resize(64, signed))
+    }
+
+    /// The place `lhs` of a heap assignment denotes.
+    fn place(
+        &mut self,
+        st: &mut St<'ctx>,
+        lhs: ExprId,
+    ) -> Result<Option<(Place<'ctx>, crate::Ty)>, String> {
+        let body = Arc::clone(&self.frame.body);
+        match &body[lhs] {
+            Expr::Field { expr: base, name } => {
+                let Some(value) = self.eval(st, *base)? else {
+                    return Ok(None);
+                };
+                let (obj, class) = self.object(value)?;
+                let (comp, ty) = self.field_comp(class, name)?;
+                Ok(Some((Place::Field(comp, obj), ty)))
+            }
+            Expr::Index { base, index } => {
+                let Some(value) = self.eval(st, *base)? else {
+                    return Ok(None);
+                };
+                let Some(index) = self.eval(st, *index)? else {
+                    return Ok(None);
+                };
+                let (arr, elem) = self.array(value)?;
+                let comp = self.elems_comp(&elem)?;
+                let pos = self.position(st, arr, &elem, index)?;
+                Ok(Some((Place::Elem(comp, arr, pos), elem)))
+            }
+            _ => Err("an assignment to something other than a local".to_string()),
+        }
+    }
+
+    fn read_place(
+        &mut self,
+        st: &St<'ctx>,
+        place: &Place<'ctx>,
+        ty: &crate::Ty,
+    ) -> Result<Sym<'ctx>, String> {
+        let term = match place {
+            Place::Field(comp, obj) => self.read_comp(&st.heap, comp).select(Term::Bv(*obj)),
+            Place::Elem(comp, arr, pos) => {
+                select_arr(self.read_comp(&st.heap, comp), *arr).select(Term::Bv(*pos))
+            }
+        };
+        self.sym_of(term, ty)
+    }
+
+    fn write_place(
+        &mut self,
+        st: &mut St<'ctx>,
+        place: Place<'ctx>,
+        value: Sym<'ctx>,
+    ) -> Result<(), String> {
+        let value = Self::heap_term(value)?;
+        match place {
+            Place::Field(comp, obj) => {
+                let arr = self.read_comp(&st.heap, &comp).store(Term::Bv(obj), value);
+                self.heap.write(&mut st.heap, comp.loc, arr);
+            }
+            Place::Elem(comp, arr, pos) => {
+                let all = self.read_comp(&st.heap, &comp);
+                let inner = select_arr(all, arr).store(Term::Bv(pos), value);
+                let all = all.store(Term::Bv(arr), Term::Array(inner));
+                self.heap.write(&mut st.heap, comp.loc, all);
+            }
+        }
+        Ok(())
+    }
+
+    /// `lhs = rhs` (or `lhs op= rhs`) for a field or an element. The order
+    /// is the verifier's (and code generation's): a scalar place is
+    /// evaluated before the value, a reference place after it.
+    fn assign_heap(
+        &mut self,
+        st: &mut St<'ctx>,
+        lhs: ExprId,
+        rhs: ExprId,
+        compound: Option<ArithOp>,
+    ) -> Ev<'ctx> {
+        let ty = self.frame.infer[lhs].clone();
+        let (place, value) = if scalar(self.db, &ty) {
+            let Some((place, ty)) = self.place(st, lhs)? else {
+                return Ok(None);
+            };
+            let current = match compound {
+                Some(_) => Some(self.read_place(st, &place, &ty)?),
+                None => None,
+            };
+            let Some(value) = self.eval(st, rhs)? else {
+                return Ok(None);
+            };
+            let value = match (compound, current) {
+                (Some(op), Some(current)) => self.arith(st, op, current, value)?,
+                _ => value,
+            };
+            (place, value)
+        } else {
+            if compound.is_some() {
+                return Err("a compound assignment to a reference".to_string());
+            }
+            let Some(value) = self.eval(st, rhs)? else {
+                return Ok(None);
+            };
+            let Some((place, _)) = self.place(st, lhs)? else {
+                return Ok(None);
+            };
+            (place, value)
+        };
+        self.write_place(st, place, value)?;
+        Ok(Some(Sym::Unit))
+    }
+
+    /// Two states reached on disjoint paths, `sel` holding on `a`'s.
+    fn join(&self, a: St<'ctx>, b: St<'ctx>, sel: BoolExpr<'ctx>) -> St<'ctx> {
+        let mut vars = FxHashMap::default();
+        for (pat, va) in &a.vars {
+            if let Some(vb) = b.vars.get(pat) {
+                vars.insert(*pat, merge_value(sel, *va, *vb));
+            }
+        }
+        let describe = |loc: &Loc| {
+            let comp = &self.comps[loc];
+            (comp.name.clone(), comp.sort.clone())
+        };
+        St {
+            pc: a.pc.or(b.pc),
+            vars,
+            heap: self.heap.merge(sel, a.heap, b.heap, &describe),
+        }
+    }
+
+    /// What the function returns, and the heap it leaves: its return points
+    /// folded into one `ite`.
+    fn outcome(&self) -> Option<(Sym<'ctx>, HeapState<'ctx>)> {
+        let ((_, last, last_heap), init) = self.returns.split_last()?;
+        let mut value = *last;
+        let mut heap = last_heap.clone();
+        let describe = |loc: &Loc| {
+            let comp = &self.comps[loc];
+            (comp.name.clone(), comp.sort.clone())
+        };
+        for (pc, v, h) in init.iter().rev() {
+            value = merge_value(*pc, *v, value);
+            heap = self.heap.merge(*pc, h.clone(), heap, &describe);
+        }
+        Some((value, heap))
     }
 
     fn fresh_name(&mut self, hint: &str) -> String {
@@ -646,7 +1108,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                     },
                     None => Sym::Unit,
                 };
-                self.returns.push((st.pc, v));
+                self.returns.push((st.pc, v, st.heap.clone()));
                 Ok(None)
             }
             Expr::While { condition, body } => self.eval_while(st, *condition, *body),
@@ -667,6 +1129,41 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 }
                 self.call(st, callee, &values).map(Some)
             }
+            Expr::Field { expr: base, name } => {
+                let Some(value) = self.eval(st, *base)? else {
+                    return Ok(None);
+                };
+                let (obj, class) = self.object(value)?;
+                let (comp, ty) = self.field_comp(class, name)?;
+                let term = self.read_comp(&st.heap, &comp).select(Term::Bv(obj));
+                self.sym_of(term, &ty).map(Some)
+            }
+            Expr::Index { base, index } => {
+                let Some(value) = self.eval(st, *base)? else {
+                    return Ok(None);
+                };
+                let Some(index) = self.eval(st, *index)? else {
+                    return Ok(None);
+                };
+                let (arr, elem) = self.array(value)?;
+                let comp = self.elems_comp(&elem)?;
+                let pos = self.position(st, arr, &elem, index)?;
+                let term = select_arr(self.read_comp(&st.heap, &comp), arr).select(Term::Bv(pos));
+                self.sym_of(term, &elem).map(Some)
+            }
+            Expr::MethodCall { receiver, .. }
+                if self.frame.infer.builtin_call(expr) == Some(crate::BuiltinFn::ArrayLen) =>
+            {
+                let Some(value) = self.eval(st, *receiver)? else {
+                    return Ok(None);
+                };
+                let (arr, elem) = self.array(value)?;
+                let Kind::Int(int) = kind_of(self.db, &self.frame.infer[expr]) else {
+                    return Err("a length that is not an integer".to_string());
+                };
+                let len = self.length(st, arr, &elem);
+                Ok(Some(Sym::Int(len.resize(exec::int_width(int), false), int)))
+            }
             Expr::Missing => Err("a missing expression".to_string()),
             _ => Err("an expression outside the integer fragment".to_string()),
         }
@@ -680,6 +1177,14 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         op: BinaryOp,
     ) -> Ev<'ctx> {
         match op {
+            BinaryOp::Assignment { op: compound }
+                if matches!(
+                    self.frame.body[lhs],
+                    Expr::Field { .. } | Expr::Index { .. }
+                ) =>
+            {
+                self.assign_heap(st, lhs, rhs, compound)
+            }
             BinaryOp::Assignment { op: compound } => {
                 let Some(value) = self.eval(st, rhs)? else {
                     return Ok(None);
@@ -727,7 +1232,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                         })))
                     }
                     Some(Sym::Bool(rb)) => {
-                        *st = merge(rhs_st, skip_st, runs);
+                        *st = self.join(rhs_st, skip_st, runs);
                         Ok(Some(Sym::Bool(match logic {
                             LogicOp::And => lb.and(rb),
                             LogicOp::Or => lb.or(rb),
@@ -813,8 +1318,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 Some(v)
             }
             (Some(a), Some(b)) => {
-                *st = merge(then_st, else_st, cb);
-                Some(Self::known(exec::merge_sym(cb, a, b), "a branch value")?)
+                *st = self.join(then_st, else_st, cb);
+                Some(Self::known(merge_value(cb, a, b), "a branch value")?)
             }
         })
     }
@@ -1150,7 +1655,12 @@ fn shared_input<'ctx>(
             int,
         )),
         Kind::Bool => Ok(Sym::Bool(ctx.bool_var(&format!("in!{idx}")))),
-        _ => Err("a parameter that is not an integer or `bool`".to_string()),
+        // The same object in both versions: an identity survives the swap.
+        // The type index is the side's own, set by `run_body`.
+        Kind::Class | Kind::Array if heap_ref(db, ty) => {
+            Ok(Sym::Ref(ctx.bv_var(&format!("in!{idx}"), REF_WIDTH), 0))
+        }
+        _ => Err("a parameter that is not an integer, `bool` or a modelled reference".to_string()),
     }
 }
 
@@ -1159,7 +1669,9 @@ fn same_scalar(a: Sym<'_>, b: Sym<'_>) -> bool {
         (Sym::Int(x, tx), Sym::Int(y, ty)) => {
             x.width() == y.width() && tx.signedness == ty.signedness
         }
-        (Sym::Bool(_), Sym::Bool(_)) | (Sym::Unit, Sym::Unit) => true,
+        (Sym::Bool(_), Sym::Bool(_)) | (Sym::Unit, Sym::Unit) | (Sym::Ref(..), Sym::Ref(..)) => {
+            true
+        }
         _ => false,
     }
 }
@@ -1190,29 +1702,64 @@ fn requires_over<'ctx>(
     premise
 }
 
-/// The value a side returns: its return points folded into one `ite`.
-fn result_of<'ctx>(returns: &[(BoolExpr<'ctx>, Sym<'ctx>)]) -> Option<Sym<'ctx>> {
-    let (last, init) = returns.split_last()?;
-    let mut value = last.1;
-    for (pc, v) in init.iter().rev() {
-        value = exec::merge_sym(*pc, *v, value);
-    }
-    Some(value)
-}
-
 fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(), String> {
     let body = Arc::clone(&side.frame.body);
-    let mut st = St {
-        pc: side.ctx.bool_true(),
-        vars: FxHashMap::default(),
-    };
+    let mut st = St::entry(side.ctx);
     for ((pat, _), value) in body.params().iter().zip(inputs) {
-        st.vars.insert(*pat, *value);
+        let value = match value {
+            Sym::Ref(r, _) => {
+                let ty = side.frame.infer[*pat].clone();
+                Sym::Ref(*r, side.intern(&ty))
+            }
+            v => *v,
+        };
+        st.vars.insert(*pat, value);
     }
     if let Some(v) = side.eval(&mut st, body.body_expr())? {
-        side.returns.push((st.pc, v));
+        side.returns.push((st.pc, v, st.heap));
     }
     Ok(())
+}
+
+/// The goal that both versions leave the same heap: every component either
+/// side touched holds the same array in both final states. A component a
+/// side never touched is its entry array there.
+fn same_heap<'ctx>(
+    ctx: &'ctx Context,
+    old: &Side<'_, 'ctx>,
+    old_heap: &HeapState<'ctx>,
+    new: &Side<'_, 'ctx>,
+    new_heap: &HeapState<'ctx>,
+) -> Result<Vec<(String, BoolExpr<'ctx>)>, String> {
+    let mut by_name: BTreeMap<String, (Option<&Comp>, Option<&Comp>)> = BTreeMap::new();
+    for comp in old.comps.values() {
+        by_name.entry(comp.name.clone()).or_default().0 = Some(comp);
+    }
+    for comp in new.comps.values() {
+        by_name.entry(comp.name.clone()).or_default().1 = Some(comp);
+    }
+    let entry = |comp: &Comp| match ctx.var(&format!("{}@entry", comp.name), &comp.sort) {
+        Term::Array(a) => a,
+        _ => unreachable!("a component's sort is an array sort"),
+    };
+    let mut out = Vec::new();
+    for (name, (o, n)) in by_name {
+        let (a, b) = match (o, n) {
+            (Some(o), Some(n)) => {
+                if o.sort != n.sort {
+                    return Err(format!(
+                        "the heap component `{name}` with two different sorts"
+                    ));
+                }
+                (old.read_comp(old_heap, o), new.read_comp(new_heap, n))
+            }
+            (Some(o), None) => (old.read_comp(old_heap, o), entry(o)),
+            (None, Some(n)) => (entry(n), new.read_comp(new_heap, n)),
+            (None, None) => continue,
+        };
+        out.push((name, a.eq(b)));
+    }
+    Ok(out)
 }
 
 struct Decided {
@@ -1249,8 +1796,8 @@ fn decide<'ctx>(
             } else {
                 Ok(Decided {
                     outcome: Err(format!(
-                        "not proven: under the abstraction of calls and loops the versions may \
-                         differ ({described}); the model may be spurious"
+                        "not proven: under the abstraction of calls, loops and array lengths the \
+                         versions may differ ({described}); the model may be spurious"
                     )),
                     smtlib2,
                 })
@@ -1282,7 +1829,10 @@ fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
             .eval_bool(b)
             .map_or_else(|| "?".to_string(), |b| b.to_string()),
         Sym::Unit => "()".to_string(),
-        Sym::Opaque | Sym::Ref(..) | Sym::Struct(_) => "?".to_string(),
+        Sym::Ref(r, _) => model
+            .eval_bv_bits(r)
+            .map_or_else(|| "?".to_string(), |bits| format!("object #{bits}")),
+        Sym::Opaque | Sym::Struct(_) => "?".to_string(),
     }
 }
 
@@ -1330,7 +1880,11 @@ pub fn prove_equivalence(
             (Ok(o), Ok(n)) => (o, n),
             (Err(why), _) | (_, Err(why)) => return Equivalence::Unsupported { construct: why },
         };
-        if !same_scalar(o, n) {
+        if !same_scalar(o, n)
+            || (matches!(o, Sym::Ref(..))
+                && ty_key(old_db, &old_frame.infer[*old_pat])
+                    != ty_key(new_db, &new_frame.infer[*new_pat]))
+        {
             return Equivalence::Unsupported {
                 construct: format!("parameter {idx} changed its type"),
             };
@@ -1360,18 +1914,32 @@ pub fn prove_equivalence(
             return Equivalence::Unsupported { construct };
         }
     }
-    let (old_result, new_result) = (result_of(&old.returns), result_of(&new.returns));
+    let (old_out, new_out) = (old.outcome(), new.outcome());
+    let old_result = old_out.as_ref().map(|o| o.0);
+    let new_result = new_out.as_ref().map(|o| o.0);
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
-    match (old_result, new_result) {
-        (Some(a), Some(b)) => {
-            if !same_scalar(a, b) {
+    let mut heap_goals = Vec::new();
+    match (&old_out, &new_out) {
+        (Some((a, old_heap)), Some((b, new_heap))) => {
+            if !same_scalar(*a, *b)
+                || (matches!(a, Sym::Ref(..))
+                    && ty_key(old_db, &old_fn.ret_type(old_db))
+                        != ty_key(new_db, &new_fn.ret_type(new_db)))
+            {
                 return Equivalence::Unsupported {
                     construct: "a changed result type".to_string(),
                 };
             }
-            if let Some(eq) = sym_eq(a, b) {
+            if let Some(eq) = sym_eq(*a, *b) {
                 goal = goal.and(eq);
+            }
+            match same_heap(&ctx, &old, old_heap, &new, new_heap) {
+                Ok(eqs) => heap_goals = eqs,
+                Err(construct) => return Equivalence::Unsupported { construct },
+            }
+            for (_, eq) in &heap_goals {
+                goal = goal.and(*eq);
             }
         }
         // A side that never returns is trivially partially equivalent;
@@ -1389,16 +1957,30 @@ pub fn prove_equivalence(
             .map(|n| format!("{n}: {}", show(model, names[n])))
             .collect();
         let call = format!("{func_name}({})", args.join(", "));
+        let differs: Vec<&str> = heap_goals
+            .iter()
+            .filter(|(_, eq)| model.eval_bool(*eq) == Some(false))
+            .map(|(name, _)| name.as_str())
+            .collect();
         match (old_result, new_result) {
             (Some(a), Some(b)) => {
                 let (va, vb) = (show(model, a), show(model, b));
-                if va == vb {
-                    format!("{call}: both return {va}, but a division in one version traps or a `when` of a callee fails")
-                } else {
+                if va != vb {
                     format!("{call}: the old version returns {va}, the new one {vb}")
+                } else if !differs.is_empty() {
+                    format!(
+                        "{call}: both return {va}, but they leave different values in {}",
+                        differs
+                            .iter()
+                            .map(|d| format!("`{d}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    format!("{call}: both return {va}, but a division or an index in one version traps or a `when` of a callee fails")
                 }
             }
-            _ => format!("{call}: a division traps or a `when` of a callee fails"),
+            _ => format!("{call}: a division or an index traps or a `when` of a callee fails"),
         }
     };
     let decided = match decide(&ctx, premise, goal, rlimit, exact, explain) {
@@ -1484,10 +2066,7 @@ fn iterate<'ctx>(
     site: &LoopSite,
     inputs: &[Sym<'ctx>],
 ) -> Result<Vec<Sym<'ctx>>, String> {
-    let mut st = St {
-        pc: side.ctx.bool_true(),
-        vars: FxHashMap::default(),
-    };
+    let mut st = St::entry(side.ctx);
     for ((_, pat), value) in site.reads.iter().zip(inputs) {
         st.vars.insert(*pat, *value);
     }
