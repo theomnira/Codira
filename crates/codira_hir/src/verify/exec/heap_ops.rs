@@ -574,14 +574,22 @@ impl<'ctx> Exec<'_, 'ctx> {
         match &shape {
             Shape::Int(_) | Shape::Bool | Shape::Ref(_) => {
                 let loc = Self::slot_loc(elem, Some(&path));
-                let term = Self::select(self.slot_array(heap, arr, &loc), idx);
+                let array = self.slot_array(heap, arr, &loc);
+                let term = Self::select(array, idx);
                 // A read whose index is exactly a bound constant of the
                 // innermost quantifier being encoded can trigger it.
                 if let Some(frame) = self.quants.borrow_mut().last_mut() {
+                    let mut mentions = false;
                     for (pos, bound) in frame.bound.iter().enumerate() {
                         if idx.is_identical(*bound) {
                             frame.candidates[pos].push(term);
+                            mentions = true;
+                        } else if Term::Bv(idx).mentions(Term::Bv(*bound)) {
+                            mentions = true;
                         }
+                    }
+                    if mentions {
+                        frame.reads.push((array, term));
                     }
                 }
                 let value = Self::sym_of_term(term, &shape);
@@ -1307,10 +1315,12 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.quants.borrow_mut().push(QuantFrame {
             bound: bound.clone(),
             candidates: vec![Vec::new(); bound.len()],
+            reads: Vec::new(),
         });
         let encoded = encode();
         let frame = self.quants.borrow_mut().pop().expect("pushed above");
         let (guard, body) = encoded?;
+        let reads = frame.reads;
         let mut candidates = frame.candidates;
         for (pos, list) in candidates.iter_mut().enumerate() {
             // One candidate per distinct term.
@@ -1341,20 +1351,43 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             *list = unique;
         }
-        // Multi-patterns: one term per bound constant, a few combinations.
+        // Matching loops: a trigger `a[i]` with `a[i + 1]` in the body would
+        // instantiate again at every instance it makes. Such a trigger is
+        // extended to the multi-pattern of every read of that array in the
+        // body, which only fires when all of them already exist, so an
+        // instance creates no new term that matches it.
+        let piece = |t: Term<'ctx>| -> Vec<Term<'ctx>> {
+            let Some((array, _)) = reads.iter().find(|(_, r)| r.is_identical(t)) else {
+                return vec![t];
+            };
+            let mut piece = vec![t];
+            for (other_array, other) in &reads {
+                let same = Term::Array(*other_array).is_identical(Term::Array(*array));
+                if same && !piece.iter().any(|p| p.is_identical(*other)) {
+                    piece.push(*other);
+                }
+            }
+            piece
+        };
+        // Multi-patterns: one piece per bound constant, a few combinations.
         let mut patterns: Vec<Vec<Term<'ctx>>> = vec![Vec::new()];
         for list in &candidates {
             let mut next = Vec::new();
             for prefix in &patterns {
                 for t in list.iter().take(2) {
                     let mut p = prefix.clone();
-                    p.push(*t);
+                    for term in piece(*t) {
+                        if !p.iter().any(|q| q.is_identical(term)) {
+                            p.push(term);
+                        }
+                    }
                     next.push(p);
                 }
             }
             next.truncate(4);
             patterns = next;
         }
+        self.quantified.set(true);
         let bound_terms: Vec<Term<'ctx>> = bound.iter().map(|b| Term::Bv(*b)).collect();
         let quantified = if universal {
             self.ctx
