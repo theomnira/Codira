@@ -11,8 +11,8 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 | status | modules | meaning |
 |---|---:|---|
 | importable | 45 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 5 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 51 | The module's own file has diagnostics. |
+| checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 50 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
@@ -125,6 +125,7 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
+| `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
 | `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
 | `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
 | `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
@@ -181,7 +182,6 @@ path is given.
 | `std.os.process` | fails | — | undefined type `Never` (not imported); `_platform_*` services do not exist | — | — |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
-| `std.sys.assert_compare` | fails | — | `==` on a type parameter; *needs: operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)* | — | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
 | `std.testing.suite` | fails | — | undefined type `String` | — | — |
@@ -196,7 +196,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 
 | module | status | layer and purpose | blocked by (language, then runtime) | safety target | platforms |
 |---|---|---|---|---|---|
-| `std.panic` | planned | core: panic, assert, assert_eq, unreachable, todo (replaces `std.sys.terminate`, `std.sys.assert_compare`) | operators through traits (for `assert_eq`) | `@noalloc`; panics by definition | — |
+| `std.panic` | planned | core: panic, assert, assert_eq, unreachable, todo (replaces `std.sys.terminate`, `std.sys.assert_compare`) | comparisons now go through `Eq`/`Ord`; formatting a `T` in the message | `@noalloc`; panics by definition | — |
 | `std.option` | planned | core: helpers for `T?` (replaces `std.collections.optional`) | generic enums | `@noalloc @nopanic` except `unwrap`/`expect` | — |
 | `std.result` | planned | core: `Result[T, E]` combinators (a first version exists as `std.result.result`) | moving it to `std.result` | `@noalloc @nopanic` except `unwrap`/`expect` | — |
 | `std.str` | planned | core: operations on `str` (UTF-8 validation, find, split views, trim), byte-indexed | slices of `str` | `@noalloc`; byte indices; `T?` on bad boundaries | — |

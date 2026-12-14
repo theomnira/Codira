@@ -200,7 +200,12 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 None if infer.is_indirect_call(expr_id) => (),
                 None => panic!("expected a callable expression"),
             }
-        } else if let codira_hir::Expr::MethodCall { .. } = expr {
+        } else if matches!(
+            expr,
+            codira_hir::Expr::MethodCall { .. } | codira_hir::Expr::Propagate { .. }
+        ) || (matches!(expr, codira_hir::Expr::BinaryOp { .. })
+            && infer.operator_call(expr_id).is_some())
+        {
             if let Some(hir_fn) = infer.method_resolution(expr_id) {
                 self.maybe_collect_fn_signature(hir_fn.into());
             }
