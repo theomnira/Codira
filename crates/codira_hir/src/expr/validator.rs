@@ -27,6 +27,7 @@ pub(crate) mod codegen_support;
 mod effect_obligation;
 mod effects;
 mod inline_asm;
+mod inout;
 mod literal_out_of_range;
 mod move_check;
 mod tasks;
@@ -70,6 +71,7 @@ impl<'a> ExprValidator<'a> {
         self.validate_healing_contract(sink);
         self.validate_move_checking(sink);
         self.validate_transfers(sink);
+        self.validate_inout(sink);
         self.validate_codegen_support(sink);
         self.validate_test_function(sink);
         crate::verify::contract_diagnostics(self.db, self.func, sink);

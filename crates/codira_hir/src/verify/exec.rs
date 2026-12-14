@@ -932,6 +932,35 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 
     /// A fresh, unconstrained value of type `ty` (see `fresh_value`).
+    /// After a call of `callee`, the variables it was passed in place
+    /// (`inout`) hold values the verifier knows nothing about: each such
+    /// argument's root variable gets a fresh value. The aliasing rule
+    /// (`ty::infer::inout`) makes these the only variables the call can
+    /// change.
+    fn havoc_inout_args(&mut self, state: &mut State<'ctx>, callee: Function, args: &[ExprId]) {
+        let data = callee.data(self.db);
+        if !data.has_inout_params() {
+            return;
+        }
+        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+            if !inout {
+                continue;
+            }
+            let mut place = arg;
+            while let Expr::Field { expr: receiver, .. } = &self.frame.body[place] {
+                place = *receiver;
+            }
+            let Expr::Path(path) = &self.frame.body[place] else {
+                continue;
+            };
+            if let Some(pat) = self.frame.resolve_local(self.db, place, path) {
+                let ty = self.frame.infer[pat].clone();
+                let value = self.fresh_for_ty(&ty, "inout");
+                state.vars.insert(pat, value);
+            }
+        }
+    }
+
     fn fresh_for_ty(&self, ty: &Ty, hint: &str) -> Sym<'ctx> {
         self.fresh_value(ty, hint)
     }
@@ -1609,7 +1638,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                 }
                 Some(match self.frame.callee(*callee) {
-                    Some(f) => self.apply_callee(state, expr, f, None, &values),
+                    Some(f) => {
+                        let result = self.apply_callee(state, expr, f, None, &values);
+                        self.havoc_inout_args(state, f, args);
+                        result
+                    }
                     None => {
                         // A call the verifier cannot follow (through a
                         // function value) may write anything; an enum
@@ -1640,13 +1673,12 @@ impl<'ctx> Exec<'_, 'ctx> {
                     ));
                 }
                 Some(match method_target(self.db, &self.frame, expr) {
-                    Some(f) if !self.frame.infer.is_indirect_call(expr) => self.apply_callee(
-                        state,
-                        expr,
-                        f,
-                        Some(receiver_value),
-                        &values,
-                    ),
+                    Some(f) if !self.frame.infer.is_indirect_call(expr) => {
+                        let result =
+                            self.apply_callee(state, expr, f, Some(receiver_value), &values);
+                        self.havoc_inout_args(state, f, args);
+                        result
+                    }
                     _ => {
                         self.unknown_code(state, expr, "a method the verifier cannot resolve");
                         let value = self.fresh_for_ty(&self.frame.infer[expr].clone(), "call");

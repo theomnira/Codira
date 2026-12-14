@@ -118,13 +118,59 @@ public func distance_squared(a: Point, b: Point) -> f64 {
 Implicit return — the last expression is the return value; `return x` also works.
 
 Every argument is passed by copy (a class instance is a reference, so the
-callee and the caller share its fields). There are no in-place
-parameters yet: `inout`, `mut` and `out` before a parameter, and the
-mutable reference types `mut T` and `&mut T` anywhere, are rejected ("...
-are not supported yet"). Return the new value instead
-(`func bump(s: S) -> S`), or pass a class instance. `consuming`,
-`borrowing` and `read` are accepted and mean nothing beyond a copy (no
-move checking), and `&T` is accepted as `T`.
+callee and the caller share its fields), except one passed **in place**.
+`consuming`, `borrowing` and `read` are accepted and mean nothing beyond a
+copy (no move checking), and `&T` is accepted as `T`.
+
+#### In-place parameters: `inout x: T` (or `mut x: T`)
+
+An in-place parameter is the caller's variable: the callee reads and
+assigns it, and the caller sees the final value when the call returns.
+
+```codira
+struct Point { x: i64, y: i64 }
+struct Line { from: Point, to: Point }
+func bump(inout n: i64) { n += 1 }
+func shift(mut p: Point, by: i64) { p.x += by }
+func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+
+var n: i64 = 1
+bump(n)                 // n == 2: no `&` at the call
+var line = Line { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 } }
+shift(line.to, 5)       // a field of a value struct held in a `var`
+```
+
+The **aliasing rule** makes this sound: while the call runs, nothing but
+the callee can reach the variable. An argument passed in place must be
+
+1. a place of the caller's own storage: a local, or a field of a value
+   struct or tuple held in one -- not a value, a class field or an array
+   element (those are storage of a shared object another reference could
+   reach);
+2. mutable: a `var` (or a parameter), with no `let` field on the way;
+3. not a closure's captured copy;
+4. of exactly the parameter's type (no `str`-to-`String`, `T`-to-`T?` or
+   trait-object conversion: a converted copy is not the variable);
+5. exclusive within the call: no other argument and not the receiver
+   mentions its variable (`swap(a, a)` is rejected).
+
+There are no module-level variables and closures capture by value, so
+these make an in-place call exactly equivalent to copying the value in
+and the final value back out, and that is how every analysis treats it:
+the verifier assumes nothing about a variable passed in place after the
+call (and keeps everything it knew about the others); a `secret` in-place
+parameter carries its taint back to the caller's variable, and a
+non-`secret` one may not be left holding anything that depends on a
+secret, directly or through a branch; the escape analysis counts what is
+written into one as escaping. Code generation passes the address of the
+caller's storage.
+
+A function with an in-place parameter is, for now, called directly and
+only from its own module: it cannot be `public`, a trait method,
+`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
+--jit` falls back to LLVM for it ("an in-place parameter"). `out`
+parameters and the mutable reference types `mut T` and `&mut T` are
+rejected: return the new value or use `inout`.
 
 A function that never returns declares the result `never` (`Never` in
 `std.builtin.type_aliases`): its body must diverge (`loop {}` without a
@@ -4588,8 +4634,9 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   parameter); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
-  passed as a `mut` parameter, and in-place parameters are rejected; the
-  orderings of `std.atomic.atomic` are module-level `let`s).
+  passed as a `mut` parameter from public functions, and a function with
+  an in-place parameter cannot be `public` yet; the orderings of
+  `std.atomic.atomic` are module-level `let`s).
 - **Linking**: each imported standard-library module is compiled with the
   program into a library of its own in the program's `target/` directory
   (`target/hash$crypto$std.codiralib`), exactly like the program's own
@@ -6630,8 +6677,9 @@ types").
 
 Not available yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
-design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
-`mut T`/`&mut T`, rejected with "... are not supported yet"), and the
+design, see "Bindings"), in-place parameters across modules or on
+public functions and trait methods (`inout`/`mut` work within a module, see
+"In-place parameters"), `out` parameters and `mut T`/`&mut T`, and the
 standard-library modules that are not
 importable (most of `std/`: see "Importing the standard library").
 
