@@ -220,6 +220,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         } else {
             codira_runtime::UpdatePolicy::Unchecked
         },
+        update_rollback: false,
     };
 
     let runtime = match codira_runtime::Runtime::new(runtime_options) {

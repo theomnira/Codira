@@ -1051,6 +1051,52 @@ impl HeapInner {
         true
     }
 
+    /// Puts back the payload a [`PayloadMigration`] replaced, instead of
+    /// finishing it: the new payload is freed and the header points to the
+    /// old one again (an update rolled back, see
+    /// `MarkSweep::rollback_update`). The caller restores the header's type.
+    ///
+    /// # Safety
+    ///
+    /// `header` must be the object `migration` was begun on, with its new
+    /// payload in place, and the world stopped.
+    pub(crate) unsafe fn undo_payload_migration(
+        &mut self,
+        header: NonNull<ObjectHeader>,
+        migration: PayloadMigration,
+    ) {
+        let hdr = header.as_ptr();
+        let key = hdr as usize;
+        if let Some((buffer, layout)) = self.out_of_line.remove(&key) {
+            std::alloc::dealloc(buffer.as_ptr(), layout);
+            self.committed -= layout.size();
+        }
+        match migration.release {
+            // The old payload had its own buffer: it is still allocated and
+            // still counted, so it simply becomes the payload again.
+            Some((buffer, layout, true)) => {
+                self.out_of_line.insert(key, (buffer, layout));
+                (*hdr).flags |= FLAG_OUT_OF_LINE;
+                (*hdr).data = buffer.as_ptr();
+            }
+            // The old payload was inline and was copied out: copy it back.
+            Some((temp, layout, false)) => {
+                let inline = (*hdr).inline_payload();
+                let size = layout.size().min(self.inline_capacity(&*hdr));
+                std::ptr::copy_nonoverlapping(temp.as_ptr(), inline.as_ptr(), size);
+                std::alloc::dealloc(temp.as_ptr(), layout);
+                (*hdr).flags &= !FLAG_OUT_OF_LINE;
+                (*hdr).data = inline.as_ptr();
+            }
+            // The old payload was inline and the new one went out of line:
+            // the inline area was never written.
+            None => {
+                (*hdr).flags &= !FLAG_OUT_OF_LINE;
+                (*hdr).data = (*hdr).inline_payload().as_ptr();
+            }
+        }
+    }
+
     /// Releases the buffers a [`PayloadMigration`] kept alive for reading.
     pub(crate) fn finish_payload_migration(&mut self, migration: PayloadMigration) {
         if let Some((buffer, layout, committed)) = migration.release {
