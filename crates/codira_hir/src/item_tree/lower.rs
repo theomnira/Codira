@@ -626,6 +626,12 @@ impl Context {
         let name = trait_def.name()?.as_name();
         let visibility = lower_visibility(trait_def);
         let ast_id = self.source_ast_id_map.ast_id(trait_def);
+        let generic_params = trait_def
+            .generic_param_list()
+            .into_iter()
+            .flat_map(|list| list.generic_params())
+            .filter_map(|param| Some(param.name()?.as_name()))
+            .collect();
         let items = trait_def
             .extend_item_list()
             .into_iter()
@@ -638,6 +644,7 @@ impl Context {
                 .alloc(Trait {
                     name,
                     visibility,
+                    generic_params,
                     items,
                     ast_id,
                 })

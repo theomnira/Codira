@@ -86,7 +86,12 @@ def main():
                 results[lang][w].append(lines(run(cmd, env=env, capture_output=True).stdout))
 
     langs = list(programs)
-    first = results[langs[0]][workers[0]][0]
+    # Every workload any program printed, in the order first printed (the
+    # Rust program also prints a tokio variant of one).
+    first = {}
+    for lang in langs:
+        for name in results[lang][workers[0]][0]:
+            first.setdefault(name, None)
     print("| workload | workers | " + " | ".join(f"{l} (ms)" for l in langs) +
           " | " + " | ".join(f"Codira / {l}" for l in langs[1:]) + " | check |")
     print("|---|---:|" + "---:|" * (2 * len(langs) - 1) + "---|")
@@ -97,23 +102,27 @@ def main():
             row = []
             checks = set()
             for lang in langs:
-                runs = results[lang][w]
+                runs = [r for r in results[lang][w] if name in r]
+                if not runs:
+                    row.append(None)
+                    continue
                 med = statistics.median(r[name][0] for r in runs) / 1e6
                 medians[(lang, name, w)] = med
                 row.append(med)
                 checks |= {r[name][1] for r in runs}
             same = "same" if len(checks) == 1 else "DIFFERENT: " + ", ".join(sorted(checks))
             failed |= len(checks) != 1
-            ratios = [f"{row[0] / r:.2f}x" for r in row[1:]]
-            print(f"| {name} | {w} | " + " | ".join(f"{m:.1f}" for m in row) + " | " +
-                  " | ".join(ratios) + f" | {same} |")
+            ratios = [f"{row[0] / r:.2f}x" if row[0] and r else "--" for r in row[1:]]
+            print(f"| {name} | {w} | " + " | ".join("--" if m is None else f"{m:.1f}" for m in row) +
+                  " | " + " | ".join(ratios) + f" | {same} |")
     if len(workers) >= 2:
         lo, hi = workers[0], workers[-1]
         print()
         print(f"| speedup {lo} -> {hi} workers | " + " | ".join(langs) + " |")
         print("|---|" + "---:|" * len(langs))
         for name in first:
-            cells = [f"{medians[(l, name, lo)] / medians[(l, name, hi)]:.2f}x" for l in langs]
+            cells = [f"{medians[(l, name, lo)] / medians[(l, name, hi)]:.2f}x"
+                     if (l, name, lo) in medians else "--" for l in langs]
             print(f"| {name} | " + " | ".join(cells) + " |")
     return 1 if failed else 0
 

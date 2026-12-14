@@ -33,6 +33,7 @@ use crate::{
     DefDatabase, HirDatabase, Name, Path,
 };
 
+mod deadlock;
 pub(crate) mod effects;
 mod interpolation;
 pub(crate) mod scope;

@@ -43,8 +43,7 @@ use crate::{
     ty::lower::{lower_types, LowerTyMap},
     type_ref::{LocalTypeRefId, TypeRefMap, TypeRefMapBuilder, TypeRefSourceMap},
     visibility::RawVisibility,
-    DefDatabase, DiagnosticSink, HasVisibility, HirDatabase, HirDisplay, Name, Ty, TyKind,
-    Visibility,
+    DefDatabase, DiagnosticSink, HasVisibility, HirDatabase, HirDisplay, Name, Ty, Visibility,
 };
 
 /// A `session` declaration.
@@ -277,8 +276,19 @@ impl Session {
         db.session_protocol(self)
     }
 
+    /// Every payload type the protocol names, in declaration order.
+    pub fn payload_types(self, db: &dyn HirDatabase) -> Vec<Ty> {
+        let data = self.data(db);
+        let lower = self.lower(db);
+        data.type_ref_map()
+            .iter()
+            .map(|(type_ref, _)| lower[type_ref].clone())
+            .collect()
+    }
+
     /// Reports unresolved payload types, and payloads a session cannot carry:
-    /// like a channel, it carries integers, floats and `bool` only.
+    /// like a channel, it carries values that may cross between tasks
+    /// (`crate::send`).
     pub fn diagnostics(self, db: &dyn HirDatabase, sink: &mut DiagnosticSink<'_>) {
         let data = self.data(db);
         let lower = self.lower(db);
@@ -286,13 +296,9 @@ impl Session {
         lower.add_diagnostics(db, file, data.type_ref_source_map(), sink);
         for (type_ref, _) in data.type_ref_map().iter() {
             let ty = &lower[type_ref];
-            let scalar = matches!(
-                ty.interned(),
-                TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Unknown
-            );
-            if scalar {
+            let Err(why) = crate::send::crossing(db, ty) else {
                 continue;
-            }
+            };
             let Some(ptr) = data.type_ref_source_map().type_ref_syntax(type_ref) else {
                 continue;
             };
@@ -300,8 +306,7 @@ impl Session {
                 file,
                 node: ptr_node(ptr),
                 message: format!(
-                    "a session carries integers, floats or `bool`, not `{}`: tasks share \
-                     nothing else",
+                    "a session cannot carry `{}`, because its payloads cross between tasks: {why}",
                     ty.display(db)
                 ),
             });

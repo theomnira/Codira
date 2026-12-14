@@ -3,14 +3,16 @@
 //!
 //! Functionality:
 //! - The code model of a trait declaration (`trait Name { .. }`): its
-//!   methods, its supertraits, and its one type parameter `Self`.
+//!   methods, its supertraits, its type parameter `Self` and its own
+//!   parameters (`T` of `trait Conv[T]`).
 //!
 //! A trait is a set of method signatures, some with a default body. It has
 //! no runtime representation: every call of a trait method is resolved to
 //! one implementation at compile time, per instantiation of the generic code
 //! that makes it (see `crate::traits` and `crate::mono`). Its methods are
 //! ordinary [`Function`]s whose container is the trait; inside them `Self`
-//! is the type parameter `TypeParamId { owner: TraitId, index: 0 }`.
+//! is the type parameter `TypeParamId { owner: TraitId, index: 0 }`, and a
+//! generic trait's own parameters are indices 1, 2, ...
 use std::sync::Arc;
 
 use codira_hir_input::FileId;
@@ -49,6 +51,9 @@ impl From<TraitId> for Trait {
 pub struct TraitData {
     pub name: Name,
     pub visibility: RawVisibility,
+    /// The trait's own type parameters (`T` of `trait From[T]`), which
+    /// follow `Self` in its generic environment.
+    pub generic_params: Vec<Name>,
     /// Every method, in declaration order.
     pub items: Vec<crate::ids::FunctionId>,
 }
@@ -73,6 +78,7 @@ impl TraitData {
         Arc::new(TraitData {
             name: trait_def.name.clone(),
             visibility: item_tree[trait_def.visibility].clone(),
+            generic_params: trait_def.generic_params.to_vec(),
             items,
         })
     }
@@ -109,6 +115,40 @@ impl Trait {
         TyKind::TypeParam(self.self_param(), name![Self]).intern()
     }
 
+    /// The trait's own type parameters (`T` of `trait From[T]`), `Self`
+    /// excluded.
+    pub fn own_params(self, db: &dyn DefDatabase) -> Vec<TypeParamId> {
+        (0..self.data(db).generic_params.len())
+            .map(|index| TypeParamId {
+                owner: GenericDefId::TraitId(self.id),
+                index: index as u32 + 1,
+            })
+            .collect()
+    }
+
+    /// The trait's own type parameters as types.
+    pub fn own_param_tys(self, db: &dyn DefDatabase) -> Vec<Ty> {
+        let names = self.data(db).generic_params.clone();
+        self.own_params(db)
+            .into_iter()
+            .zip(names)
+            .map(|(param, name)| TyKind::TypeParam(param, name).intern())
+            .collect()
+    }
+
+    /// The trait's generic environment: `Self`, then its own parameters.
+    /// Its methods are written in terms of these.
+    pub fn environment(self, db: &dyn DefDatabase) -> Vec<TypeParamId> {
+        std::iter::once(self.self_param())
+            .chain(self.own_params(db))
+            .collect()
+    }
+
+    /// Whether the trait takes type parameters (`trait From[T]`).
+    pub fn is_generic(self, db: &dyn DefDatabase) -> bool {
+        !self.data(db).generic_params.is_empty()
+    }
+
     /// Every method the trait declares, in declaration order.
     pub fn methods(self, db: &dyn HirDatabase) -> Vec<Function> {
         self.data(db).items.iter().map(|&f| f.into()).collect()
@@ -123,9 +163,18 @@ impl Trait {
     /// in order. An entry that does not resolve is reported by
     /// [`Trait::diagnostics`].
     pub fn direct_supertraits(self, db: &dyn HirDatabase) -> Vec<Trait> {
+        self.direct_supertrait_refs(db)
+            .into_iter()
+            .map(|r| r.trait_)
+            .collect()
+    }
+
+    /// The supertraits with their arguments, in terms of this trait's
+    /// environment (`Eq[T]` of `trait Ord[T]: Eq[T]`).
+    pub fn direct_supertrait_refs(self, db: &dyn HirDatabase) -> Vec<crate::traits::TraitRef> {
         self.supertrait_refs(db)
             .into_iter()
-            .filter_map(|(_, resolved)| resolved)
+            .filter_map(|(_, resolved)| resolved.and_then(|r| r.ok()))
             .collect()
     }
 
@@ -147,7 +196,14 @@ impl Trait {
     }
 
     /// Each entry of the supertrait list with what it resolves to.
-    fn supertrait_refs(self, db: &dyn HirDatabase) -> Vec<(ast::TypeRef, Option<Trait>)> {
+    #[allow(clippy::type_complexity)]
+    fn supertrait_refs(
+        self,
+        db: &dyn HirDatabase,
+    ) -> Vec<(
+        ast::TypeRef,
+        Option<Result<crate::traits::TraitRef, String>>,
+    )> {
         let source = self.source(db).value;
         let resolver = self.id.resolver(db);
         source
@@ -155,9 +211,7 @@ impl Trait {
             .into_iter()
             .flat_map(|list| list.bounds())
             .map(|type_ref| {
-                let resolved = crate::traits::trait_path(&type_ref)
-                    .and_then(|path| resolver.resolve_path_as_trait(db, &path))
-                    .map(|(id, _)| Trait::from(id));
+                let resolved = crate::traits::resolve_trait_ref(db, &resolver, &type_ref);
                 (type_ref, resolved)
             })
             .collect()
@@ -179,17 +233,19 @@ impl Trait {
         };
         let whole = SyntaxNodePtr::new(source.syntax());
 
-        if source.generic_param_list().is_some() {
-            error(
-                sink,
-                source
-                    .generic_param_list()
-                    .map_or(whole.clone(), |l| SyntaxNodePtr::new(l.syntax())),
-                format!(
-                    "generic traits are not supported yet: `{name}` cannot take type \
-                     parameters; only methods on `Self` can be declared"
-                ),
-            );
+        if let Some(list) = source.generic_param_list() {
+            for param in list.generic_params() {
+                if param.bound().is_some() {
+                    error(
+                        sink,
+                        SyntaxNodePtr::new(param.syntax()),
+                        format!(
+                            "bounds on the parameters of a trait are not supported yet (on \
+                             `{name}`): bound the parameter where the trait is used"
+                        ),
+                    );
+                }
+            }
         }
         if let Some(clause) = source.where_clause() {
             error(
@@ -200,15 +256,19 @@ impl Trait {
         }
 
         for (type_ref, resolved) in self.supertrait_refs(db) {
-            if resolved.is_none() {
-                error(
+            match resolved {
+                None => error(
                     sink,
                     AstPtr::new(&type_ref).syntax_node_ptr(),
                     format!(
                         "`{}` is not a trait, so `{name}` cannot require it",
                         type_ref.syntax().text()
                     ),
-                );
+                ),
+                Some(Err(message)) => {
+                    error(sink, AstPtr::new(&type_ref).syntax_node_ptr(), message)
+                }
+                Some(Ok(_)) => {}
             }
         }
         let supertraits = self.with_supertraits(db);

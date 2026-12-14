@@ -40,6 +40,7 @@ use crate::{
 
 mod arrays;
 mod closures;
+mod crossing;
 mod effects;
 mod fabric;
 mod format;

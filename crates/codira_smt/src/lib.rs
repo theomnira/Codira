@@ -28,7 +28,10 @@ pub mod independent;
 pub mod portfolio;
 mod cores;
 mod ffi;
+mod horn;
 pub mod stability;
+
+pub use horn::{Definition, Horn, HornVerdict, View};
 
 use std::ffi::{c_int, CStr, CString};
 

@@ -31,5 +31,6 @@ pub mod quantum;
 pub mod query;
 pub mod run;
 pub mod start;
+pub mod infer;
 pub mod synth;
 pub mod test;

@@ -66,6 +66,11 @@ impl Field {
         self.parent.data(db).fields[self.id].renamed_from.clone()
     }
 
+    /// Whether the field is declared `let` (see [`FieldData::is_let`]).
+    pub fn is_let(self, db: &dyn HirDatabase) -> bool {
+        self.parent.data(db).fields[self.id].is_let
+    }
+
     /// Returns the index of this field in the parent
     pub fn index(self, _db: &dyn HirDatabase) -> u32 {
         self.id.into_raw().into()
@@ -223,6 +228,11 @@ pub struct FieldData {
     /// reload carries the old field's value over to this one instead of
     /// treating the change as a deletion and an insertion.
     pub renamed_from: Option<String>,
+    /// Whether the field is declared `let`: set when the value is built
+    /// (`Point { x: 1 }`) and never assigned afterwards. A class whose
+    /// fields are all `let` (and of shareable types) may be shared between
+    /// tasks (see `crate::send`).
+    pub is_let: bool,
 }
 
 /// A struct's fields' data (record, tuple, or unit struct)
@@ -267,6 +277,15 @@ pub struct StructData {
 }
 
 /// Reads `@renamed(from: "old")` (or `@renamed("old")`) from a record field.
+/// Whether a record field is written `let name: T`.
+fn declared_let(field: &ast::RecordFieldDef) -> bool {
+    use ast::AstNode;
+    field
+        .syntax()
+        .children_with_tokens()
+        .any(|child| child.kind() == codira_syntax::SyntaxKind::LET_KW)
+}
+
 fn renamed_from(field: &ast::RecordFieldDef) -> Option<String> {
     use ast::{AstNode, AttributeOwner};
     field.attribute_list()?.attributes().find_map(|attr| {
@@ -302,6 +321,7 @@ impl StructData {
                         type_ref: type_ref_builder.alloc_from_node_opt(fd.ascribed_type().as_ref()),
                         visibility: RawVisibility::from_ast(fd.visibility()),
                         renamed_from: renamed_from(&fd),
+                        is_let: declared_let(&fd),
                     })
                     .collect();
                 (fields, StructKind::Record)
@@ -315,6 +335,7 @@ impl StructData {
                         type_ref: type_ref_builder.alloc_from_node_opt(fd.type_ref().as_ref()),
                         visibility: RawVisibility::from_ast(fd.visibility()),
                         renamed_from: None,
+                        is_let: false,
                     })
                     .collect();
                 (fields, StructKind::Tuple)

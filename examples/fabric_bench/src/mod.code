@@ -112,3 +112,114 @@ public func compute(tasks: i64, iterations: i64) -> i64 {
     for x in xs { check += x }
     check
 }
+
+// -- values that cross between tasks (Fabric v2) ---------------------------
+
+// Producer/consumer with strings: `n` strings `item-<i>` from a producer task
+// to a consumer over a channel of capacity 64. The check is the sum of their
+// lengths.
+
+func produce_strings(dest: Channel[String], n: i64) {
+    var i = 0
+    while i < n {
+        dest <- f"item-{i}"
+        i += 1
+    }
+}
+
+public func strings_pipeline(n: i64) -> i64 {
+    scope {
+        let ch = channel(64)
+        spawn produce_strings(ch, n)
+        var total = 0
+        var i = 0
+        while i < n {
+            let s = <-ch
+            total += s.len() as i64
+            i += 1
+        }
+        total
+    }
+}
+
+// Fan-out/fan-in returning arrays: `tasks` tasks each return an array of
+// `per_task` values; the joining task folds them in order.
+
+func fill(t: i64, per_task: i64) -> [i64] {
+    var out: [i64] = []
+    out.reserve(per_task as usize)
+    var k = 0
+    while k < per_task {
+        out.push(mix(t * per_task + k))
+        k += 1
+    }
+    out
+}
+
+public func fan_in_arrays(tasks: i64, per_task: i64) -> i64 {
+    let parts = group {
+        var t = 0
+        while t < tasks {
+            spawn fill(t, per_task)
+            t += 1
+        }
+    }
+    var check = 0
+    var index = 0
+    for part in parts {
+        for x in part {
+            check = check ^ (x + index)
+            index += 1
+        }
+    }
+    check
+}
+
+// Parallel map over objects: `n` frozen objects, built here, mapped in
+// `chunks` tasks (each given a slice of the array: the objects are shared,
+// not copied), the results folded in order.
+
+class Particle {
+    let id: i64
+    let a: i64
+    let b: i64
+}
+
+func score(p: Particle) -> i64 {
+    mix(p.a ^ (p.b * 31)) + p.id
+}
+
+func map_particles(ps: [Particle]) -> [i64] {
+    var out: [i64] = []
+    out.reserve(ps.len())
+    for p in ps { out.push(score(p)) }
+    out
+}
+
+public func par_map_objects(n: i64, chunks: i64) -> i64 {
+    var ps: [Particle] = []
+    ps.reserve(n as usize)
+    var i = 0
+    while i < n {
+        ps.push(Particle { id: i, a: i * 7 + 3, b: i % 1000 })
+        i += 1
+    }
+    let parts = group {
+        var c = 0
+        while c < chunks {
+            let lo = (n * c / chunks) as usize
+            let hi = (n * (c + 1) / chunks) as usize
+            spawn map_particles(ps[lo..hi])
+            c += 1
+        }
+    }
+    var check = 0
+    var index = 0
+    for part in parts {
+        for x in part {
+            check = check ^ (x + index)
+            index += 1
+        }
+    }
+    check
+}

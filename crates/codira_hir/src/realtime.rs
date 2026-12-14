@@ -674,7 +674,21 @@ impl Collector<'_> {
             // `@error_conversion` calls the conversion on the way out.
             Expr::Propagate { .. } => {
                 if let Some(conversion) = self.frame.infer.method_resolution(expr) {
-                    self.call(expr, Function::from(conversion));
+                    // A `From[E]` conversion is the trait's declaration until
+                    // the implementation is chosen.
+                    match crate::traits::concrete_target(
+                        self.db,
+                        Function::from(conversion),
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(target) => self.call(expr, target),
+                        None => self.source(
+                            expr,
+                            EffectSet::ALL,
+                            "a `From` conversion of a generic error type, whose implementation \
+                             is chosen per instantiation",
+                        ),
+                    }
                 }
             }
             Expr::Path(_) if self.frame.infer.function_value(expr).is_some() => self.source(
@@ -777,6 +791,27 @@ impl Collector<'_> {
                                 "a trait method called on a generic type, whose implementation \
                                  is chosen per instantiation and is not known here",
                             );
+                        }
+                        // A trait method on a concrete type (`c.conv()` with
+                        // `Celsius: Conv[i64]`): the implementation for that
+                        // type at the trait's arguments is the code that runs.
+                        Some(f) if Function::from(f).trait_container(self.db).is_some() => {
+                            let resolved = self
+                                .frame
+                                .infer
+                                .instantiation(expr)
+                                .and_then(|args| {
+                                    crate::traits::resolve_method(self.db, Function::from(f), args)
+                                });
+                            match resolved {
+                                Some((target, _)) => self.call(expr, target),
+                                None => self.source(
+                                    expr,
+                                    EffectSet::ALL,
+                                    "a trait method whose implementation the analysis cannot \
+                                     find",
+                                ),
+                            }
                         }
                         Some(f) => self.call(expr, Function::from(f)),
                         None => self.source(

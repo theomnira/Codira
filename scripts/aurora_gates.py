@@ -89,9 +89,10 @@ def gates(budget, seed):
     soak = {"CODIRA_SOAK_SECS": str(budget["soak"])}
     asan = sanitizer_env("address")
     tsan = sanitizer_env("thread")
-    gc_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "strings_host_gc", "--test", "growable_arrays"]
+    gc_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "strings_host_gc", "--test", "growable_arrays",
+                "--test", "fabric_crossing"]
     mode_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "fault_injection",
-                  "--test", "service_soak", "--test", "string_fabric_threads"]
+                  "--test", "service_soak", "--test", "string_fabric_threads", "--test", "fabric_crossing"]
     return [
         ("gc-stress",
          "seeded random graphs vs a shadow model; collections from Codira code, host threads and the heap limit",
