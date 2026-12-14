@@ -210,6 +210,10 @@ Grammar(
         "table",
         "key",
         "index",
+        // `user_id: i64 references Users.id` in a table: a foreign key, which
+        // gives the table a join. Promoted only after a column type, before
+        // a table name.
+        "references",
         // Tensor shapes (see `codira_hir`'s `verify::shapes`): `T shape(N, K)`
         // after a type. Promoted only when `(` follows.
         "shape",
@@ -360,6 +364,7 @@ Grammar(
         "TABLE_ITEM_LIST",
         "TABLE_COLUMN",
         "TABLE_INDEX",
+        "TABLE_REFERENCE",
         "SESSION_DEF",
         "SESSION_PROTOCOL",
         "SESSION_STEP",
@@ -884,8 +889,11 @@ Grammar(
         ),
         "TableItemList": (collections: [("items", "TableItem")]),
         "TableItem": (enum: ["TableColumn", "TableIndex"]),
-        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"]),
-        "TableIndex": (traits: ["NameOwner"], options: [["column", "NameRef"]]),
+        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"], options: ["TableReference"]),
+        // `references Users.id`: the table and its key column.
+        "TableReference": (collections: [("parts", "NameRef")]),
+        // `index by_city_age(city, age)`: one or more columns.
+        "TableIndex": (traits: ["NameOwner"], collections: [("columns", "NameRef")]),
         "SupervisorDef": (
             traits: ["NameOwner", "VisibilityOwner", "DocCommentsOwner", "AttributeOwner"],
             options: ["SupervisorItemList"],
