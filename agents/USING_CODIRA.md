@@ -3050,7 +3050,7 @@ checker (`codira_hir::send`) decides, per type, how:
 | `[T]`, `T` crossing | **copied** by the sender | one allocation and copy per array, nested arrays too |
 | records, tuples, `T?`, enums (`Result` included) of crossing types | copied as values | the bytes, plus their arrays' copies |
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
-| a class with a `var` (or unmarked) field | **moved** to a spawned task when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
+| a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
 | function values, `Iter`, generic `T` | rejected | -- |
 
@@ -3093,17 +3093,20 @@ may not hold an array (it would share a mutable array), so a class with
   must all hold shareable values (no array, no object of a class with
   `var` fields): what a moved object refers to stays shared. Anything else
   -- a parameter, an object stored somewhere, a use after the `spawn` --
-  is rejected, with a note saying a move would work where it would. Moves
-  are checked for `spawn` arguments; a channel's element type is still
-  judged without them (a channel cannot carry such objects). A moved
-  *array* is not copied at all, on a `spawn` or a channel.
+  is rejected, with a note saying a move would work where it would. A
+  channel may carry such objects (`Channel[Job]`) when every value sent on
+  it -- in any function, a `select` arm included -- is moved; each send is
+  checked. The receiver owns what it receives, but cannot pass it on
+  again: a received object is not a fresh binding. A moved *array* is not
+  copied at all, on a `spawn` or a channel.
   Under Cascade (`--cascade`) a moved object is never released by the
   sender: the uniqueness analysis behind Cascade's releases already
   disqualifies a binding mentioned in a `spawn` or a send, and
   `crates/codira_runtime/tests/fabric_cascade.rs` checks it -- per loop
   iteration one local object released, and an object and an array moved
-  to a task that writes them; the results match a build without Cascade
-  and Cascade releases exactly the local objects (2,000 of 2,000).
+  to a task that writes them, and the same with objects moved along a
+  channel; the results match a build without Cascade and Cascade releases
+  exactly the local objects (2,000 of 2,000 in each).
   ```codira
   class Counter { var n: i64, var label: String }
   func bump(c: Counter) -> i64 { c.n += 1; c.n }
@@ -3210,9 +3213,10 @@ let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
 - The copy at a crossing is generated per instance, from the concrete
   type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
 
-Not done: moving a mutable object along a channel or session (the
-channel's element type is judged where it is made, before any send); a
-move through a binding that was passed on (a parameter, a field); moving
+Not done: moving a mutable object along a session (its payload types are
+judged where the session is declared); passing a received object on, or
+a move through any binding that was passed on (a parameter, a field);
+moving
 an object whose fields hold arrays or other mutable objects (it would take
 proof that those are unique too). Maps and other `std` collections are
 classes with `var` fields, so they cross only by a move of a fresh one,

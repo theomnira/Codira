@@ -184,6 +184,18 @@ const SOURCE: &str = r#"
         report <- (bad, sum);
     }
 
+    // Objects with `var` fields moved along a channel, one per value.
+    func tally_source(dest: Channel[Tally], count: i64) {
+        var i = 0;
+        while i < count {
+            let t = Tally { hits: i, name: label(i) };
+            t.hits += 1;
+            dest <- t;
+            let garbage = [label(i + 11)];
+            i += 1;
+        }
+    }
+
     // Arguments that hold references, to scope and group tasks.
     func digest(xss: [[i64]], node: Node, s: String, i: i64, t: Tally) -> i64 {
         var bad = bad_chain(node, i);
@@ -218,6 +230,17 @@ const SOURCE: &str = r#"
                 bad += b;
                 sum += s;
                 p += 1;
+            };
+        };
+        scope {
+            let tallies = channel(4);
+            spawn tally_source(tallies, count);
+            var k = 0;
+            while k < count {
+                let t = <-tallies;
+                if t.hits != k + 1 || t.name != label(k) { bad += 1 };
+                t.name += "-seen";
+                k += 1;
             };
         };
         let xss = [[0, 1], [1, 2]];
