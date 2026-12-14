@@ -719,8 +719,13 @@ previous main.
 
 The server now gains: each request's two `split` results are released, a
 third of the collections go, and the peak resident set falls 12-13%.
-`graph.cyclic_graph` still peaks higher (+9.8 MiB RSS); see the pacing
-note below.
+`graph.cyclic_graph` still peaks higher (+9.8 MiB RSS). Releases lower
+the payload bytes pacing counts, so a first guess was that collections run
+later while garbage cycles pile up. Counting the released bytes toward
+pacing as if still allocated was measured (7 rounds) and is not the
+explanation: the peak stayed higher (31.7 -> 38.6 MiB RSS) with *more*
+collections than without Cascade (23 against 20), and server.requests
+lost half its speedup (0.968 against 0.919). The cause is not found.
 
 **Reading these honestly:**
 

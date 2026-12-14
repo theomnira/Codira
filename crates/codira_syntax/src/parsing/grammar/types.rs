@@ -6,7 +6,7 @@
 //! - Part of the Codira compiler and runtime toolchain.
 use super::{
     expressions, generics, name_ref, paths, CompletedMarker, Parser, TokenSet, ARRAY_TYPE,
-    DUAL_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE, REFERENCE_TYPE,
+    DUAL_TYPE, DYN_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE, REFERENCE_TYPE,
     REFINEMENT_TYPE, RET_TYPE, SECRET_TYPE, TUPLE_TYPE, UNIT_TYPE, VARIADIC_TYPE,
 };
 
@@ -100,6 +100,14 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
             p.bump_remap(T![dual]);
             type_inner(p, allow_refinement);
             m.complete(p, DUAL_TYPE)
+        }
+        // `dyn Trait` -- a trait object. Contextual, like `secret`: only a
+        // `dyn` directly followed by a path is the qualifier.
+        _ if p.at_contextual_kw("dyn") && paths::PATH_FIRST.contains(p.nth(1)) => {
+            let m = p.start();
+            p.bump_remap(T![dyn]);
+            path_type(p);
+            m.complete(p, DYN_TYPE)
         }
         _ if paths::is_path_start(p) => path_type(p),
         _ => {

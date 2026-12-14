@@ -221,6 +221,10 @@ Grammar(
         "offer",
         "or",
         "dual",
+        // `dyn Trait`: a trait object, a value of any type implementing the
+        // trait, called through its vtable. Promoted only where a type
+        // follows, like `secret` and `dual`.
+        "dyn",
         // Synthesis: `choose x where pred` (see `codira_hir`'s
         // `verify::synth`). `??`, the other synthesis hole, is two `?`
         // tokens and needs no keyword.
@@ -360,6 +364,7 @@ Grammar(
         "SESSION_PROTOCOL",
         "SESSION_STEP",
         "DUAL_TYPE",
+        "DYN_TYPE",
         "OFFER_EXPR",
         "HANDLE_EXPR",
         "HANDLER_ARM_LIST",
@@ -834,6 +839,8 @@ Grammar(
         "SecretType": (options: ["TypeRef"]),
         // `dual S`: the other endpoint's view of session `S`.
         "DualType": (options: ["TypeRef"]),
+        // `dyn Trait` / `dyn Trait[A]`: a trait object.
+        "DynType": (options: ["TypeRef"]),
         // `T unit(<dimension>)` -- a unit of measure on a numeric type.
         // Erases to `T` everywhere except the dimension checker.
         "UnitType": (options: [["base", "TypeRef"], ["dimension", "Expr"]]),
@@ -863,6 +870,7 @@ Grammar(
                 "RefinementType",
                 "SecretType",
                 "DualType",
+                "DynType",
                 "UnitType",
                 "ShapeType",
                 "DomainType",

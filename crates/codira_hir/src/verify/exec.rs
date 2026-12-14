@@ -324,6 +324,11 @@ struct QuantFrame<'ctx> {
     bound: Vec<BvExpr<'ctx>>,
     /// Per bound constant, the reads whose index is exactly it.
     candidates: Vec<Vec<codira_smt::Term<'ctx>>>,
+    /// Every element read in the body whose index mentions a bound
+    /// constant: the element array and the read. A read at a compound
+    /// index (`a[i + 1]`) of the array a trigger reads (`a[i]`) would
+    /// instantiate the quantifier again at every instance: a matching loop.
+    reads: Vec<(codira_smt::ArrExpr<'ctx>, codira_smt::Term<'ctx>)>,
 }
 
 /// The `modifies` clauses of the function being verified, evaluated on
@@ -333,9 +338,9 @@ enum FrameItem<'ctx> {
     /// An array's elements and length.
     Array(BvExpr<'ctx>, Ty),
     /// One top-level field of one object.
-    Field(BvExpr<'ctx>, Struct, u32),
+    Field(BvExpr<'ctx>, heap::ClassTy, u32),
     /// Every field of one object.
-    Object(BvExpr<'ctx>, Struct),
+    Object(BvExpr<'ctx>, heap::ClassTy),
 }
 
 /// The ways out of one enclosing loop, collected while its body is
@@ -419,6 +424,10 @@ struct Exec<'a, 'ctx> {
     frame_items: Option<Vec<FrameItem<'ctx>>>,
     /// Which functions reach which, for recursion.
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
+    /// Whether a quantifier was encoded (see `solve`).
+    quantified: Cell<bool>,
+    /// A method's receiver on entry, for counterexamples.
+    receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
@@ -450,14 +459,14 @@ enum ColumnSource {
     /// heap.
     Field {
         pat: PatId,
-        class: Struct,
+        class: heap::ClassTy,
         field: u32,
     },
     /// A scalar field of a parameter's object as it was on entry
     /// (`old(c.f)`).
     OldField {
         pat: PatId,
-        class: Struct,
+        class: heap::ClassTy,
         field: u32,
     },
 }
@@ -888,6 +897,8 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             write_sets: RefCell::default(),
             frame_items: None,
             reach_memo: RefCell::default(),
+            quantified: Cell::new(false),
+            receiver: None,
             infer: None,
             regions: Vec::new(),
             region_escapes,
@@ -1004,6 +1015,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let Some((self_pat, _)) = body.self_param() {
             let value = self.fresh_value(&self.frame.infer[*self_pat].clone(), "self");
             self.refs_in(value, &mut refs);
+            self.receiver = Some(value);
             vars.insert(*self_pat, value);
         }
         let refinements = refinement::param_refinements(self.db, self.frame.func);
@@ -1343,9 +1355,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Sym::Ref(obj, ty) => {
                 let class = self.class_of(ty)?;
-                let field = class.field(self.db, name)?;
+                let field = class.strukt.field(self.db, name)?;
                 let heap = heap?;
-                Some(self.read_field(heap, obj, class, vec![field.index(self.db)]))
+                Some(self.read_field(heap, obj, &class, vec![field.index(self.db)]))
                     .filter(|v| !matches!(v, Sym::Opaque))
             }
             _ => None,
@@ -2460,13 +2472,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let Sym::Ref(obj, _) = *state.vars.get(pat)? else {
                     return None;
                 };
-                self.read_field(&state.heap, obj, *class, vec![*field])
+                self.read_field(&state.heap, obj, class, vec![*field])
             }
             ColumnSource::OldField { pat, class, field } => {
                 let Sym::Ref(obj, _) = *self.entry_vars.get(pat)? else {
                     return None;
                 };
-                self.read_field(&self.entry_heap, obj, *class, vec![*field])
+                self.read_field(&self.entry_heap, obj, class, vec![*field])
             }
         };
         matches!(sym, Sym::Int(..) | Sym::Bool(_)).then_some(sym)
@@ -2582,13 +2594,13 @@ impl<'ctx> Exec<'_, 'ctx> {
                         ));
                     }
                 } else if let Some(class) = self.class_of(ty_idx) {
-                    for field in class.fields(self.db) {
+                    for field in class.strukt.fields(self.db) {
                         let index = field.index(self.db);
                         let text = format!("{name}.{}", field.name(self.db));
                         derived.push((
                             ColumnSource::Field {
                                 pat,
-                                class,
+                                class: class.clone(),
                                 field: index,
                             },
                             text.clone(),
@@ -2597,7 +2609,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                             derived.push((
                                 ColumnSource::OldField {
                                     pat,
-                                    class,
+                                    class: class.clone(),
                                     field: index,
                                 },
                                 format!("old({text})"),
@@ -3113,6 +3125,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
+        self.region_call_result(state, receiver, args, result);
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is
@@ -3217,7 +3230,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
     fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
-        let solver = self.ctx.solver();
+        let shared = self.ctx.solver();
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -3276,7 +3289,15 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if replayed {
                         Verdict::Proven
                     } else {
-                        solver.push();
+                        // A function whose clauses hold quantifiers gets a
+                        // fresh solver per query: Z3's incremental core (what
+                        // push/pop selects) handles quantifiers far worse
+                        // than its non-incremental one.
+                        let fresh = self.quantified.get().then(|| self.ctx.solver());
+                        let solver = fresh.as_ref().unwrap_or(&shared);
+                        if fresh.is_none() {
+                            solver.push();
+                        }
                         solver.assert(pending.premise);
                         solver.assert(neg_goal);
                         // A checked index that is not proven keeps its run-time
@@ -3317,6 +3338,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                         inputs: read(&self.inputs),
                                         at_site: read(&pending.at_site),
                                         heap: self.heap_of_model(&model),
+                                        receiver: self
+                                            .receiver
+                                            .and_then(|r| self.value_in(&model, r)),
                                     })
                                 }
                                 None => Verdict::Unknown(UnknownCause::Solver(
@@ -3345,7 +3369,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        solver.pop(1);
+                        if fresh.is_none() {
+                            solver.pop(1);
+                        }
                         verdict
                     }
                 }

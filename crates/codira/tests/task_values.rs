@@ -333,3 +333,43 @@ public func main() {
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "17 10\n");
 }
+
+#[test]
+fn objects_with_var_fields_are_moved_along_a_channel() {
+    let (code, stdout, stderr) = run(r#"
+class Job { var id: i64, var done: i64, var note: String }
+
+func worker(inbox: Channel[Job], outbox: Channel[i64], n: i64) {
+    var i = 0
+    while i < n {
+        let j = <-inbox
+        j.done = j.id * 2
+        j.note += "!"
+        outbox <- j.done + j.note.len() as i64
+        i += 1
+    }
+}
+
+public func main() {
+    scope {
+        let inbox = channel(4)
+        let outbox = channel(4)
+        spawn worker(inbox, outbox, 3)
+        var k = 0
+        while k < 3 {
+            let j = Job { id: k, done: 0, note: "job".to_string() }
+            j.done = -1
+            inbox <- j
+            k += 1
+        }
+        var total = 0
+        k = 0
+        while k < 3 { total += <-outbox; k += 1 }
+        println(total)
+    }
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    // (0 + 2 + 4) + 3 * len("job!")
+    assert_eq!(stdout, "18\n");
+}
