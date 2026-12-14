@@ -42,6 +42,11 @@ fn kind_text(kind: &ObligationKind) -> String {
         ObligationKind::UncheckableClause => "contract clause".to_string(),
         ObligationKind::ChoosePredicate => "`choose` predicate".to_string(),
         ObligationKind::UnverifiedClosure => "closure body (not verified)".to_string(),
+        ObligationKind::IndexInBounds => "index in bounds".to_string(),
+        ObligationKind::Modifies => "write within `modifies`".to_string(),
+        ObligationKind::Termination { callee } => {
+            format!("termination measure decreases at the call to `{callee}`")
+        }
     }
 }
 

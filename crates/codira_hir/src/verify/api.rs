@@ -526,7 +526,7 @@ fn decide<'ctx>(
                                 width: bv.width(),
                             },
                             Sym::Bool(b) => Value::Bool(model.eval_bool(b)?),
-                            Sym::Unit | Sym::Opaque => return None,
+                            Sym::Unit | Sym::Opaque | Sym::Ref(..) | Sym::Struct(_) => return None,
                         };
                         Some(format!("{name} = {value}"))
                     })

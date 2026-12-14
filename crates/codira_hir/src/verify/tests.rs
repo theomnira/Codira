@@ -466,10 +466,11 @@ fn propagation_is_a_return_point() {
 
 #[test]
 fn uncheckable_clauses_are_errors_not_silent_passes() {
+    // A float is not modelled: a clause comparing one is an error.
     let diags = diagnostics(
         r#"
-    struct P { x: i64 }
-    func get(p: P) -> i64
+    struct P { x: f64 }
+    func get(p: P) -> f64
         ensures result == p.x
     {
         p.x
@@ -480,7 +481,38 @@ fn uncheckable_clauses_are_errors_not_silent_passes() {
         diags.contains("postcondition might not hold: `result == p.x`"),
         "{diags}"
     );
-    assert!(diags.contains("contract clauses do not support"), "{diags}");
+    assert!(diags.contains("does not model"), "{diags}");
+}
+
+#[test]
+fn a_value_struct_field_is_modelled() {
+    let r = report(
+        r#"
+    struct P { x: i64, y: i64 }
+    func get(p: P) -> i64
+        ensures result == p.x
+    {
+        p.x
+    }
+    "#,
+        "get",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(
+        r#"
+    struct P { x: i64, y: i64 }
+    func get(p: P) -> i64
+        ensures result == p.x
+    {
+        p.y
+    }
+    "#,
+        "get",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
