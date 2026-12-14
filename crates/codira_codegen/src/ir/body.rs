@@ -4207,6 +4207,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .builder
                     .build_load(element_basic_ty, element_ptr, "element")
                     .expect("failed to load a for loop element");
+                array_tbaa::tag_value(element, ArrayAccess::Element);
                 match pair_ty {
                     None => element,
                     Some(pair_ty) => {
@@ -4276,7 +4277,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .build_load(field_ty, field_ptr, field_ir_name)
                 .expect("failed to build load for struct field");
             if let Some((class, index)) = self.class_field_of(expr) {
-                if let Some(instruction) = load.as_instruction_value() {
+                if let Some(instruction) = inkwell::values::BasicValue::as_instruction_value(&load) {
                     array_tbaa::tag_field(instruction, &class, index);
                 }
             }
@@ -4758,6 +4759,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 let reference =
                     unsafe { RuntimeReferenceValue::from_ptr_unchecked(*handle, *struct_ty) };
                 let data = reference.get_data_ptr(&self.builder);
+                array_tbaa::tag_value(data, ArrayAccess::Handle);
                 self.builder
                     .build_struct_gep(*struct_ty, data, *index, "field")
                     .expect("could not get the address of a field")
@@ -4811,6 +4813,12 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .expect("failed to build a load");
                 if matches!(saved, SavedPlace::Element { .. }) {
                     array_tbaa::tag_value(old, ArrayAccess::Element);
+                } else if let (SavedPlace::ObjectField { .. }, Some((class, index)), Some(load)) = (
+                    &saved,
+                    self.class_field_of(lhs_expr),
+                    inkwell::values::BasicValue::as_instruction_value(&old),
+                ) {
+                    array_tbaa::tag_field(load, &class, index);
                 }
                 Some(old)
             }
