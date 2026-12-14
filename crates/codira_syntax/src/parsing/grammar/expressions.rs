@@ -221,7 +221,8 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
 
         p.bump(op);
 
-        expr_bp(p, r, op_bp + 1);
+        // `==>` is the one right-associative operator.
+        expr_bp(p, r, if op == T![==>] { op_bp } else { op_bp + 1 });
         let kind = if op == T![<-] {
             CHANNEL_SEND_EXPR
         } else if op == T![..] || op == T![..=] {
@@ -245,16 +246,23 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
 /// |   1 | `=` and compound assignments  |
 /// |   2 | `<-` (channel send)           |
 /// |   3 | `..` `..=` (ranges)           |
-/// |   4 | `\|\|`                        |
-/// |   5 | `&&`                          |
-/// |   6 | `==` `!=` `<` `>` `<=` `>=`   |
-/// |   7 | `\|`                          |
-/// |   8 | `^`                           |
-/// |   9 | `&`                           |
-/// |  10 | `<<` `>>`                     |
-/// |  11 | `+` `-`                       |
-/// |  12 | `*` `/` `%`                   |
-/// |  13 | `as`                          |
+/// |   4 | `<==>` (left associative)     |
+/// |   5 | `==>` (right associative)     |
+/// |   6 | `\|\|`                        |
+/// |   7 | `&&`                          |
+/// |   8 | `==` `!=` `<` `>` `<=` `>=`   |
+/// |   9 | `\|`                          |
+/// |  10 | `^`                           |
+/// |  11 | `&`                           |
+/// |  12 | `<<` `>>`                     |
+/// |  13 | `+` `-`                       |
+/// |  14 | `*` `/` `%`                   |
+/// |  15 | `as`                          |
+///
+/// `==>` and `<==>` are for contracts, where they read as logical implication
+/// and equivalence. They bind looser than every other logical operator, so
+/// `a && b ==> c || d` is `(a && b) ==> (c || d)`, and `==>` groups to the
+/// right: `a ==> b ==> c` is `a ==> (b ==> c)`.
 fn current_op(p: &Parser<'_>) -> (u8, SyntaxKind) {
     match p.current() {
         // `expr as Type` (see `expr_bp`). `as` sits at 12, one above `*`/`/`/`%`
@@ -268,48 +276,50 @@ fn current_op(p: &Parser<'_>) -> (u8, SyntaxKind) {
         // unary and postfix operators: `-x as i32` is `(-x) as i32`, and
         // `f() as u8` casts the call's result rather than the callee. That is
         // the layering Rust uses, and the one the stdlib's `as` uses assume.
-        T![as] => (13, T![as]),
+        T![as] => (15, T![as]),
         // `a..b` and `a..=b`: looser than every arithmetic, comparison and
         // logical operator, so `0..n + 1` is `0..(n + 1)`. `...` is not a
         // range (it is the variadic-type token) and is left alone.
         T![.] if p.at(T![..=]) => (3, T![..=]),
         T![.] if p.at(T![..]) && !p.at(T![...]) => (3, T![..]),
         T![+] if p.at(T![+=]) => (1, T![+=]),
-        T![+] => (11, T![+]),
+        T![+] => (13, T![+]),
         T![-] if p.at(T![-=]) => (1, T![-=]),
         // `->` is never an operator: it ends a `select` arm's operation
         // (`ch <- x -> body`), so `x` must not become `x - (> ..)`.
         T![-] if p.at(T![->]) => (0, T![_]),
-        T![-] => (11, T![-]),
+        T![-] => (13, T![-]),
         T![*] if p.at(T![*=]) => (1, T![*=]),
-        T![*] => (12, T![*]),
+        T![*] => (14, T![*]),
         T![/] if p.at(T![/=]) => (1, T![/=]),
-        T![/] => (12, T![/]),
+        T![/] => (14, T![/]),
         T![%] if p.at(T![%=]) => (1, T![%=]),
-        T![%] => (12, T![%]),
+        T![%] => (14, T![%]),
         T![&] if p.at(T![&=]) => (1, T![&=]),
-        T![&] if p.at(T![&&]) => (5, T![&&]),
-        T![&] => (9, T![&]),
-        T![|] if p.at(T![||]) => (4, T![||]),
+        T![&] if p.at(T![&&]) => (7, T![&&]),
+        T![&] => (11, T![&]),
+        T![|] if p.at(T![||]) => (6, T![||]),
         T![|] if p.at(T![|=]) => (1, T![|=]),
-        T![|] => (7, T![|]),
+        T![|] => (9, T![|]),
         T![^] if p.at(T![^=]) => (1, T![^=]),
-        T![^] => (8, T![^]),
-        T![=] if p.at(T![==]) => (6, T![==]),
+        T![^] => (10, T![^]),
+        T![=] if p.at(T![==>]) => (5, T![==>]),
+        T![=] if p.at(T![==]) => (8, T![==]),
         T![=] => (1, T![=]),
-        T![!] if p.at(T![!=]) => (6, T![!=]),
+        T![!] if p.at(T![!=]) => (8, T![!=]),
         T![>] if p.at(T![>>=]) => (1, T![>>=]),
-        T![>] if p.at(T![>>]) => (10, T![>>]),
-        T![>] if p.at(T![>=]) => (6, T![>=]),
-        T![>] => (6, T![>]),
-        T![<] if p.at(T![<=]) => (6, T![<=]),
+        T![>] if p.at(T![>>]) => (12, T![>>]),
+        T![>] if p.at(T![>=]) => (8, T![>=]),
+        T![>] => (8, T![>]),
+        T![<] if p.at(T![<==>]) => (4, T![<==>]),
+        T![<] if p.at(T![<=]) => (8, T![<=]),
         // `<-` channel send: binds looser than the arithmetic/logical
         // operators (so `ch <- x + 1` sends the whole sum) but tighter than
         // assignment, letting `ch <- x` appear as a standalone statement.
         T![<] if p.at(T![<-]) => (2, T![<-]),
         T![<] if p.at(T![<<=]) => (1, T![<<=]),
-        T![<] if p.at(T![<<]) => (10, T![<<]),
-        T![<] => (6, T![<]),
+        T![<] if p.at(T![<<]) => (12, T![<<]),
+        T![<] => (8, T![<]),
         _ => (0, T![_]),
     }
 }

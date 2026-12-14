@@ -55,6 +55,10 @@ pub enum BinOp {
     BooleanAnd,
     /// The `||` operator for boolean OR
     BooleanOr,
+    /// The `==>` operator for logical implication (`!a || b`)
+    Implies,
+    /// The `<==>` operator for logical equivalence
+    Iff,
     /// The `<<` operator for left shift
     LeftShift,
     /// The `>>` operator for right shift
@@ -137,6 +141,8 @@ impl BinExpr {
                     T![>=] => BinOp::GreatEqual,
                     T![&&] => BinOp::BooleanAnd,
                     T![||] => BinOp::BooleanOr,
+                    T![==>] => BinOp::Implies,
+                    T![<==>] => BinOp::Iff,
                     _ => return None,
                 };
                 Some((c, bin_op))

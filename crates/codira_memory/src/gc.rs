@@ -7,7 +7,7 @@
 mod array;
 pub mod cascade;
 pub mod frames;
-mod preempt;
+pub mod preempt;
 mod heap;
 mod mark_sweep;
 mod policy;
