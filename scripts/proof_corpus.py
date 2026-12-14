@@ -33,7 +33,7 @@ TOOK = re.compile(r"deciding (\d+) obligation\(s\) took ([0-9.]+)s")
 CACHE = re.compile(r"(\d+) replayed, (\d+) not cached, (\d+) brittle, (\d+) stored")
 
 
-STR = re.compile(r'"((?:[^"\\\\]|\\\\.)*)"', re.DOTALL)
+STR = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 COUNTER = "\n    class Counter { n: i64 }\n    class Other { m: i64 }\n"
 
 
