@@ -147,7 +147,7 @@ where
     T: Into<OsString> + Clone,
 {
     let args = Args::parse_from(args);
-    match args.command {
+    let result = match args.command {
         Command::Build(args) => build::build(args),
         Command::ApiDiff(args) => api_diff::api_diff(args),
         Command::Certify(args) => certify::certify(args),
@@ -173,5 +173,9 @@ where
         Command::Synth(args) => synth::synth(args),
         Command::Infer(args) => infer::infer(args),
         Command::ImportC(args) => import_c::import_c(args),
-    }
+    };
+    // Proofs the verifier queued for the proof cache are written by worker
+    // threads; the process must not end before they are.
+    codira_smt::cache::flush();
+    result
 }

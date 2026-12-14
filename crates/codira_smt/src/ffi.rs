@@ -34,8 +34,9 @@ opaque_handle!(Z3_model);
 opaque_handle!(Z3_params);
 opaque_handle!(Z3_ast_vector);
 opaque_handle!(Z3_func_decl);
-opaque_handle!(Z3_fixedpoint);
 opaque_handle!(Z3_app);
+opaque_handle!(Z3_stats);
+opaque_handle!(Z3_fixedpoint);
 
 pub type Z3_string = *const c_char;
 
@@ -54,8 +55,39 @@ pub const Z3_OK: Z3_error_code = 0;
 /// makes Z3 record the error for `Z3_get_error_code` and return instead.
 pub type Z3_error_handler = Option<unsafe extern "C" fn(c: Z3_context, e: Z3_error_code)>;
 
+/// `Z3_OP_AND` from `Z3_decl_kind` (`z3_api.h`).
+pub const Z3_OP_AND: std::ffi::c_uint = 0x105;
+
 extern "C" {
     pub fn Z3_mk_config() -> Z3_config;
+    pub fn Z3_set_param_value(c: Z3_config, param_id: Z3_string, param_value: Z3_string);
+    pub fn Z3_global_param_set(param_id: Z3_string, param_value: Z3_string);
+
+    // ---- unsat cores, term inspection, statistics ---------------------------
+    pub fn Z3_solver_check_assumptions(
+        c: Z3_context,
+        s: Z3_solver,
+        num_assumptions: std::ffi::c_uint,
+        assumptions: *const Z3_ast,
+    ) -> Z3_lbool;
+    pub fn Z3_solver_get_unsat_core(c: Z3_context, s: Z3_solver) -> Z3_ast_vector;
+    pub fn Z3_is_app(c: Z3_context, a: Z3_ast) -> bool;
+    pub fn Z3_to_app(c: Z3_context, a: Z3_ast) -> Z3_app;
+    pub fn Z3_get_app_decl(c: Z3_context, a: Z3_app) -> Z3_func_decl;
+    pub fn Z3_get_decl_kind(c: Z3_context, d: Z3_func_decl) -> std::ffi::c_uint;
+    pub fn Z3_get_app_num_args(c: Z3_context, a: Z3_app) -> std::ffi::c_uint;
+    pub fn Z3_get_app_arg(c: Z3_context, a: Z3_app, i: std::ffi::c_uint) -> Z3_ast;
+    pub fn Z3_solver_get_statistics(c: Z3_context, s: Z3_solver) -> Z3_stats;
+    pub fn Z3_stats_inc_ref(c: Z3_context, s: Z3_stats);
+    pub fn Z3_stats_dec_ref(c: Z3_context, s: Z3_stats);
+    pub fn Z3_stats_size(c: Z3_context, s: Z3_stats) -> std::ffi::c_uint;
+    pub fn Z3_stats_get_key(c: Z3_context, s: Z3_stats, idx: std::ffi::c_uint) -> Z3_string;
+    pub fn Z3_stats_is_uint(c: Z3_context, s: Z3_stats, idx: std::ffi::c_uint) -> bool;
+    pub fn Z3_stats_get_uint_value(
+        c: Z3_context,
+        s: Z3_stats,
+        idx: std::ffi::c_uint,
+    ) -> std::ffi::c_uint;
     pub fn Z3_del_config(c: Z3_config);
     pub fn Z3_mk_context(c: Z3_config) -> Z3_context;
     pub fn Z3_del_context(c: Z3_context);
@@ -294,10 +326,6 @@ extern "C" {
 
     // ---- reading an expression back --------------------------------------
     pub fn Z3_get_ast_kind(c: Z3_context, a: Z3_ast) -> c_int;
-    pub fn Z3_to_app(c: Z3_context, a: Z3_ast) -> Z3_app;
-    pub fn Z3_get_app_decl(c: Z3_context, a: Z3_app) -> Z3_func_decl;
-    pub fn Z3_get_app_num_args(c: Z3_context, a: Z3_app) -> std::ffi::c_uint;
-    pub fn Z3_get_app_arg(c: Z3_context, a: Z3_app, i: std::ffi::c_uint) -> Z3_ast;
     pub fn Z3_get_decl_name(c: Z3_context, d: Z3_func_decl) -> Z3_symbol;
     pub fn Z3_get_symbol_string(c: Z3_context, s: Z3_symbol) -> Z3_string;
     pub fn Z3_get_index_value(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;

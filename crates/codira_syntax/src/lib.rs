@@ -229,6 +229,7 @@ fn api_walkthrough() {
             | ast::ModuleItemKind::ExternBlock(_)
             | ast::ModuleItemKind::SupervisorDef(_)
             | ast::ModuleItemKind::SessionDef(_)
+            | ast::ModuleItemKind::TableDef(_)
             | ast::ModuleItemKind::ConstDef(_)
             | ast::ModuleItemKind::Extend(_) => (),
         }

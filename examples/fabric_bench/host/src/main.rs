@@ -43,4 +43,15 @@ fn main() {
     time("compute_64x4m", &|| {
         runtime.invoke("compute", (64i64, 4_000_000i64)).unwrap()
     });
+    time("strings_pipeline_1m", &|| {
+        runtime.invoke("strings_pipeline", (1_000_000i64,)).unwrap()
+    });
+    time("fan_in_arrays_64x16k", &|| {
+        runtime.invoke("fan_in_arrays", (64i64, 16_384i64)).unwrap()
+    });
+    time("par_map_objects_1m", &|| {
+        runtime
+            .invoke("par_map_objects", (1_000_000i64, 64i64))
+            .unwrap()
+    });
 }

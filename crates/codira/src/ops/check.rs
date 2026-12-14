@@ -48,6 +48,9 @@ pub struct Args {
     #[clap(long)]
     no_counterexample_tests: bool,
 
+    #[clap(flatten)]
+    proof: super::proof::ProofArgs,
+
     /// Fill in missing loop invariants for the functions whose contracts
     /// the checker cannot prove, by inference (see `codira infer`), and
     /// check the result. The inferred clauses are proven by the same
@@ -79,6 +82,8 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         emit_ir: false,
     };
 
+    args.proof.install()?;
+    let started = std::time::Instant::now();
     let mut package_root = None;
     let mut manifest = None;
     let (mut driver, what) = if let Some(path) = args.path {
@@ -263,7 +268,19 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
         }
     }
 
-    Ok(ExitStatus::from(syntax == 0 && semantic == 0))
+    if args.proof.wants_report() {
+        super::proof::print_cache_report(started.elapsed());
+    }
+    if args.proof.portfolio_bench {
+        super::proof::portfolio_bench(driver.db(), &args.proof);
+    }
+    let stable = if args.proof.stability.is_some() {
+        super::proof::stability_report(driver.db(), &args.proof)
+    } else {
+        true
+    };
+
+    Ok(ExitStatus::from(syntax == 0 && semantic == 0 && stable))
 }
 
 /// Replaces the variable parts of a diagnostic message with `_`, so that

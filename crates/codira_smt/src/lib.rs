@@ -23,8 +23,13 @@
 //! discoverable at build time. See `build.rs` for how the real Z3 install
 //! is located and linked.
 
+pub mod cache;
+pub mod independent;
+pub mod portfolio;
+mod cores;
 mod ffi;
 mod horn;
+pub mod stability;
 
 pub use horn::{Definition, Horn, HornVerdict, View};
 

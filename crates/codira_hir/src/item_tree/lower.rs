@@ -153,7 +153,12 @@ impl Context {
             ast::ModuleItemKind::TraitDef(ast) => self.lower_trait(&ast).map(Into::into),
             // `macro` and `supervisor` blocks are fully parsed (see
             // `codira_syntax`) but not lowered into name-resolvable HIR items.
-            ast::ModuleItemKind::MacroDef(_) | ast::ModuleItemKind::SupervisorDef(_) => None,
+            // A `table` is expanded to a struct and its methods before the
+            // text is parsed (see `crate::table_derive`); the declaration
+            // itself names nothing.
+            ast::ModuleItemKind::MacroDef(_)
+            | ast::ModuleItemKind::SupervisorDef(_)
+            | ast::ModuleItemKind::TableDef(_) => None,
             ast::ModuleItemKind::ExternBlock(ast) => Some(self.lower_extern_block(&ast)),
         }
     }
@@ -621,6 +626,12 @@ impl Context {
         let name = trait_def.name()?.as_name();
         let visibility = lower_visibility(trait_def);
         let ast_id = self.source_ast_id_map.ast_id(trait_def);
+        let generic_params = trait_def
+            .generic_param_list()
+            .into_iter()
+            .flat_map(|list| list.generic_params())
+            .filter_map(|param| Some(param.name()?.as_name()))
+            .collect();
         let items = trait_def
             .extend_item_list()
             .into_iter()
@@ -633,6 +644,7 @@ impl Context {
                 .alloc(Trait {
                     name,
                     visibility,
+                    generic_params,
                     items,
                     ast_id,
                 })

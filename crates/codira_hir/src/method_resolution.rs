@@ -74,6 +74,20 @@ impl ImplTarget {
     }
 }
 
+/// The generic trait whose method `item` implements, if it is one.
+fn generic_trait_of(db: &dyn HirDatabase, item: AssocItemId) -> Option<crate::Trait> {
+    let AssocItemId::FunctionId(f) = item;
+    let crate::ids::ItemContainerId::ImplId(impl_id) = f.lookup(db).container else {
+        return None;
+    };
+    let name = db.fn_data(f).name().clone();
+    crate::traits::impl_traits(db, impl_id)
+        .into_iter()
+        .filter_map(|(_, t)| t.ok())
+        .map(|t| t.trait_)
+        .find(|t| t.is_generic(db) && t.method(db, &name).is_some())
+}
+
 /// Holds inherit impls defined in some package.
 ///
 /// Inherent impls are impls that are defined for a type in the same package as
@@ -177,6 +191,14 @@ impl InherentImpls {
                         Entry::Vacant(entry) => {
                             entry.insert(*item);
                         }
+                        // Two implementations of one generic trait at
+                        // different arguments (`Conv[i64]`, `Conv[f64]`)
+                        // each have the trait's methods; a call goes
+                        // through the trait and its arguments decide.
+                        Entry::Occupied(entry)
+                            if generic_trait_of(db, *entry.get()).is_some()
+                                && generic_trait_of(db, *entry.get())
+                                    == generic_trait_of(db, *item) => {}
                         Entry::Occupied(entry) => {
                             self.diagnostics
                                 .push(InherentImplsDiagnostics::DuplicateDefinitions(

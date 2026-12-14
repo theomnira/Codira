@@ -389,3 +389,193 @@ fn all_column_types_round_trip() {
     };
     assert!(f.is_sign_negative());
 }
+
+// ---- secondary indexes ----------------------------------------------------
+
+fn indexed_schema() -> Schema {
+    Schema::new(
+        "people",
+        vec![
+            Column::new("id", ColumnType::I64),
+            Column::new("name", ColumnType::Text),
+            Column::new("age", ColumnType::I64),
+            Column::new("score", ColumnType::F64),
+        ],
+        "id",
+    )
+    .unwrap()
+    .with_indexes(&[("by_age", "age"), ("by_name", "name"), ("by_score", "score")])
+    .unwrap()
+}
+
+fn person(id: i64, name: &str, age: i64, score: f64) -> Vec<Value> {
+    vec![
+        Value::I64(id),
+        Value::Text(name.into()),
+        Value::I64(age),
+        Value::F64(score),
+    ]
+}
+
+fn ids(rows: &[Vec<Value>]) -> Vec<i64> {
+    rows.iter()
+        .map(|r| match r[0] {
+            Value::I64(id) => id,
+            _ => panic!("not an id"),
+        })
+        .collect()
+}
+
+fn with_people(db: &Db) -> Table {
+    let mut t = db.begin();
+    let people = Table::create(&mut t, indexed_schema()).unwrap();
+    for (id, name, age, score) in [
+        (1, "ann", 30, 1.5),
+        (2, "bob", -4, -2.5),
+        (3, "cy", 30, 0.0),
+        (4, "a\0b", 41, -0.0),
+        (5, "ann", 25, 9.0),
+    ] {
+        people.insert(&mut t, &person(id, name, age, score)).unwrap();
+    }
+    t.commit().unwrap();
+    people
+}
+
+#[test]
+fn index_schema_validation() {
+    let base = || {
+        Schema::new(
+            "t",
+            vec![
+                Column::new("id", ColumnType::I64),
+                Column::new("v", ColumnType::I64),
+            ],
+            "id",
+        )
+        .unwrap()
+    };
+    assert!(base().with_indexes(&[("by_v", "v")]).is_ok());
+    for (indexes, needle) in [
+        (vec![("by_x", "x")], "unknown column"),
+        (vec![("by_id", "id")], "primary key"),
+        (vec![("a", "v"), ("a", "v")], "duplicate index"),
+        (vec![("", "v")], "index name"),
+    ] {
+        match base().with_indexes(&indexes) {
+            Err(Error::Schema(msg)) => assert!(msg.contains(needle), "{msg}"),
+            other => panic!("{indexes:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn index_lookup_and_range_scans_in_value_order() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let people = with_people(&db);
+    let t = db.begin();
+    let by = |index: &str, lo: Bound<&Value>, hi: Bound<&Value>| {
+        ids(&people.index_scan(&t, index, lo, hi).unwrap())
+    };
+    let age = |n: i64| Value::I64(n);
+    // Equal values come back in primary-key order.
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &age(30)).unwrap()), vec![1, 3]);
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &age(99)).unwrap()), Vec::<i64>::new());
+    // The whole index, ordered by age (negative first), then key.
+    assert_eq!(by("by_age", Bound::Unbounded, Bound::Unbounded), vec![2, 5, 1, 3, 4]);
+    // Every combination of bounds.
+    assert_eq!(by("by_age", Bound::Included(&age(25)), Bound::Included(&age(30))), vec![5, 1, 3]);
+    assert_eq!(by("by_age", Bound::Excluded(&age(25)), Bound::Included(&age(30))), vec![1, 3]);
+    assert_eq!(by("by_age", Bound::Included(&age(25)), Bound::Excluded(&age(30))), vec![5]);
+    assert_eq!(by("by_age", Bound::Excluded(&age(25)), Bound::Excluded(&age(41))), vec![1, 3]);
+    assert_eq!(by("by_age", Bound::Included(&age(31)), Bound::Unbounded), vec![4]);
+    // Text values, including one with a NUL byte, in byte order.
+    let name = |s: &str| Value::Text(s.into());
+    assert_eq!(by("by_name", Bound::Unbounded, Bound::Unbounded), vec![4, 1, 5, 2, 3]);
+    assert_eq!(ids(&people.index_lookup(&t, "by_name", &name("ann")).unwrap()), vec![1, 5]);
+    assert_eq!(ids(&people.index_lookup(&t, "by_name", &name("a")).unwrap()), Vec::<i64>::new());
+    // Floats in total order: -2.5 < -0.0 < 0.0 < 1.5 < 9.0.
+    assert_eq!(by("by_score", Bound::Unbounded, Bound::Unbounded), vec![2, 4, 3, 1, 5]);
+}
+
+#[test]
+fn index_entries_follow_upserts_and_deletes() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let people = with_people(&db);
+    let mut t = db.begin();
+    // Moving a row changes what each index finds; nothing is left behind.
+    people.upsert(&mut t, &person(1, "zed", 77, 1.5)).unwrap();
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), vec![3]);
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(77)).unwrap()), vec![1]);
+    assert_eq!(ids(&people.index_lookup(&t, "by_name", &Value::Text("ann".into())).unwrap()), vec![5]);
+    assert!(people.delete(&mut t, &Value::I64(3)).unwrap());
+    assert!(!people.delete(&mut t, &Value::I64(3)).unwrap());
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), Vec::<i64>::new());
+    // A duplicate insert changes nothing.
+    assert!(people.insert(&mut t, &person(2, "dup", 1, 1.0)).is_err());
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(1)).unwrap()), Vec::<i64>::new());
+    t.commit().unwrap();
+    // Every index entry that remains points at a row, and the row says so.
+    let t = db.begin();
+    for index in ["by_age", "by_name", "by_score"] {
+        let rows = people.index_scan(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(rows.len(), 4, "{index}");
+    }
+}
+
+#[test]
+fn index_misuse_is_an_error() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let people = with_people(&db);
+    let t = db.begin();
+    assert!(matches!(
+        people.index_lookup(&t, "by_nothing", &Value::I64(1)),
+        Err(Error::Schema(m)) if m.contains("no index")
+    ));
+    assert!(matches!(
+        people.index_lookup(&t, "by_age", &Value::Text("x".into())),
+        Err(Error::Schema(m)) if m.contains("column, got")
+    ));
+}
+
+#[test]
+fn indexes_survive_reopen_and_a_catalog_without_them_still_opens() {
+    let storage = Arc::new(FaultStorage::new());
+    {
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_people(&db);
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    let db = Db::open(storage, opts()).unwrap();
+    let t = db.begin();
+    let people = Table::open(&t, "people").unwrap();
+    assert_eq!(people.schema().indexes().len(), 3);
+    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), vec![1, 3]);
+    // A table made without indexes has the catalog entry it always had.
+    let mut t = db.begin();
+    let plain = Table::create(&mut t, users_schema()).unwrap();
+    assert!(plain.schema().indexes().is_empty());
+}
+
+#[test]
+fn indexes_stay_after_a_migration_and_cover_old_rows() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_people(&db);
+    let mut t = db.begin();
+    let migrated = Table::open_migrated(
+        &mut t,
+        "people",
+        &[Migration::AddColumn(Column::with_default("nick", ColumnType::Text, Value::Text("-".into())))],
+    )
+    .unwrap();
+    assert_eq!(migrated.schema().indexes().len(), 3);
+    migrated.upsert(&mut t, &[
+        Value::I64(1), Value::Text("ann".into()), Value::I64(31), Value::F64(1.5), Value::Text("a".into()),
+    ]).unwrap();
+    // The row written before the migration is found, and read with the default.
+    let rows = migrated.index_lookup(&t, "by_age", &Value::I64(30)).unwrap();
+    assert_eq!(ids(&rows), vec![3]);
+    assert_eq!(rows[0][4], Value::Text("-".into()));
+    assert_eq!(ids(&migrated.index_lookup(&t, "by_age", &Value::I64(31)).unwrap()), vec![1]);
+}

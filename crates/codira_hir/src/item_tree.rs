@@ -438,6 +438,10 @@ pub struct Impl {
 pub struct Trait {
     pub name: Name,
     pub visibility: RawVisibilityId,
+    /// The names of the trait's own type parameters, `T` of `trait
+    /// From[T]`. `Self` is not among them: it is always parameter 0, and
+    /// these follow it (see `GenericDefId::TraitId`).
+    pub generic_params: Box<[Name]>,
     pub items: Box<[AssociatedItem]>,
     pub ast_id: FileAstId<ast::TraitDef>,
 }
