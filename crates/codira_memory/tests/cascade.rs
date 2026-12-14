@@ -1191,3 +1191,73 @@ fn sustained_allocation_with_cycle_passes_too_small_relies_on_tracing() {
     assert!(stats.abandoned_passes > 0, "{stats:?}");
     assert!(stats.resyncs > 0, "{stats:?}");
 }
+
+// ---- the compiled-code entry points (`gc::cascade::compiled`) ----
+
+#[test]
+fn compiled_release_reclaims_an_adopted_object() {
+    let (gc, log) = runtime(CascadeConfig::default());
+    let t = types();
+    let cascade = gc.cascade().unwrap().clone();
+    let a = gc.alloc(&t.node);
+    unsafe { cascade.adopt_compiled(a) };
+    assert_eq!(state(&gc, a), OwnershipState::Unique);
+    let bytes = gc.stats().allocated_memory;
+    assert!(unsafe { cascade.release_compiled(a) });
+    assert!(gc.stats().allocated_memory < bytes);
+    let stats = cascade.stats();
+    assert_eq!((stats.unique_reclaimed, stats.unique_fallbacks), (1, 0));
+    // Reclaimed by Cascade, not by tracing.
+    gc.collect_blocking().unwrap();
+    assert!(!log.log.lock().contains(&a));
+}
+
+#[test]
+fn compiled_release_refuses_untracked_rooted_and_counted_objects() {
+    let (gc, _) = runtime(CascadeConfig::default());
+    let t = types();
+    let cascade = gc.cascade().unwrap().clone();
+
+    // Never adopted: untracked, left to tracing.
+    let untracked = gc.alloc(&t.node);
+    assert!(!unsafe { cascade.release_compiled(untracked) });
+
+    // Rooted by the host: refused while the root lasts.
+    let rooted = gc.alloc(&t.node);
+    unsafe { cascade.adopt_compiled(rooted) };
+    gc.root(rooted);
+    assert!(!unsafe { cascade.release_compiled(rooted) });
+    gc.unroot(rooted);
+    assert!(unsafe { cascade.release_compiled(rooted) });
+
+    // Counted: a heap reference made it shared, whatever the compiler
+    // believed.
+    let mut m = gc.cascade_mutator().unwrap();
+    let parent = m.alloc(&t.node).unwrap();
+    let child = m.alloc(&t.node).unwrap();
+    m.store(parent, t.offsets[0], Some(child));
+    assert!(!unsafe { cascade.release_compiled(child) });
+    assert_eq!(state(&gc, child), OwnershipState::Shared);
+
+    let stats = cascade.stats();
+    assert_eq!(stats.unique_fallbacks, 3, "{stats:?}");
+    assert_eq!(stats.unique_reclaimed, 1, "{stats:?}");
+}
+
+#[test]
+fn an_adopted_object_stays_releasable_across_a_tracing_collection() {
+    let (gc, _) = runtime(CascadeConfig::default());
+    let t = types();
+    let cascade = gc.cascade().unwrap().clone();
+    let a = gc.alloc(&t.node);
+    unsafe { cascade.adopt_compiled(a) };
+    unsafe { write_canary(a, 77) };
+    // Kept alive across the collection (as a stack slot would keep it), and
+    // its count resynchronised.
+    gc.root(a);
+    gc.collect_blocking().unwrap();
+    gc.unroot(a);
+    assert_eq!(unsafe { read_canary(a) }, 77);
+    assert_eq!(state(&gc, a), OwnershipState::Unique);
+    assert!(unsafe { cascade.release_compiled(a) });
+}

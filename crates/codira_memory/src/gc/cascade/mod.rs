@@ -17,6 +17,7 @@
 //! object keeps an untracked ownership word and is reclaimed by tracing
 //! alone.
 
+mod compiled;
 mod cycles;
 mod epoch;
 #[cfg(all(test, loom))]

@@ -357,6 +357,50 @@ pub const NEW_ARRAY: RuntimeFunction = RuntimeFunction::pure(
 )
 .allocating_gc();
 
+/// `codira.cascade.new`.
+pub const CASCADE_NEW: RuntimeFunction = RuntimeFunction::pure(
+    "codira.cascade.new",
+    Group::Gc,
+    &[("type_handle", Handle), ("alloc_handle", MutHandle)],
+    Object,
+    "`new` for an allocation site whose object the compiler may release at its last use \
+     (`codira build --cascade`): the object's Cascade ownership word starts as `UNIQUE`.",
+)
+.allocating_gc();
+
+/// `codira.cascade.new_array`.
+pub const CASCADE_NEW_ARRAY: RuntimeFunction = RuntimeFunction::pure(
+    "codira.cascade.new_array",
+    Group::Gc,
+    &[
+        ("type_handle", Handle),
+        ("length", Usize),
+        ("alloc_handle", MutHandle),
+    ],
+    Object,
+    "`new_array` for an allocation site whose array the compiler may release at its last \
+     use (`codira build --cascade`): the array's ownership word starts as `UNIQUE`.",
+)
+.allocating_gc();
+
+/// `codira.cascade.release_unique`.
+pub const CASCADE_RELEASE_UNIQUE: RuntimeFunction = RuntimeFunction {
+    // Takes the heap's lock to return the cell; never parks.
+    blocks: true,
+    shared: &[Shared::GcHeap],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.cascade.release_unique",
+        Group::Gc,
+        &[("object", Object), ("alloc_handle", MutHandle)],
+        Unit,
+        "Releases an object `codira.cascade.new` or `codira.cascade.new_array` allocated, at \
+         the last use the compiler's uniqueness analysis proved: reclaims it now if its \
+         ownership word is still that of a fresh unique object and the host does not root \
+         it, and otherwise leaves it to the tracing collector.",
+    )
+};
+
 /// `codira.array_grow`.
 pub const ARRAY_GROW: RuntimeFunction = RuntimeFunction::pure(
     "codira.array_grow",
@@ -1381,6 +1425,9 @@ pub const TASK_CANCELLED: RuntimeFunction = RuntimeFunction {
 pub const CATALOGUE: &[RuntimeFunction] = &[
     NEW,
     NEW_ARRAY,
+    CASCADE_NEW,
+    CASCADE_NEW_ARRAY,
+    CASCADE_RELEASE_UNIQUE,
     ARRAY_GROW,
     PANIC,
     PANIC_INDEX_OUT_OF_BOUNDS,

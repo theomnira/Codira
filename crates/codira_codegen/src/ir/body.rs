@@ -39,6 +39,8 @@ use crate::{
 };
 
 mod arrays;
+mod cascade;
+pub(crate) use cascade::cascade_releases;
 mod closures;
 mod crossing;
 mod effects;
@@ -78,6 +80,9 @@ pub(crate) struct ExternalGlobals<'ink> {
     pub safety_refusals: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// Whether non-escaping objects go to the stack frame (see `frame`).
     pub frame_allocation: bool,
+    /// Whether unique objects are released at their last use (see
+    /// `cascade`).
+    pub cascade: bool,
 }
 
 pub(crate) struct BodyIrGenerator<'db, 'ink, 't> {
@@ -131,6 +136,9 @@ pub(crate) struct BodyIrGenerator<'db, 'ink, 't> {
     /// holds its open region once the body opens it. See `frame`.
     region_function: bool,
     region_slot: Option<PointerValue<'ink>>,
+    /// The uniqueness analysis of `hir_function` when it is built with
+    /// `--cascade` and may release objects. See `cascade`.
+    uniqueness: Option<Arc<codira_hir::uniqueness::FunctionUniqueness>>,
 }
 
 impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
@@ -163,7 +171,14 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let region_function = codira_hir::escape::is_region_function(db, hir_function);
         let escapes = (frame_enabled || region_function).then(|| db.escape_analysis(hir_function));
 
+        let uniqueness = cascade::cascade_releases(
+            db,
+            external_globals.cascade,
+            hir_function,
+            instance.is_generic(),
+        );
         BodyIrGenerator {
+            uniqueness,
             escapes,
             frame_enabled,
             region_function,
@@ -442,7 +457,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         } else if let Some(value) = ret_value {
             let ret_value = if let Some(hir_struct) = fn_ret_type.as_struct() {
                 if hir_struct.data(self.db).memory_kind == codira_hir::StructMemoryKind::Value {
-                    self.gen_struct_alloc_on_heap(&fn_ret_type, value.into_struct_value())
+                    self.gen_struct_alloc_on_heap(&fn_ret_type, value.into_struct_value(), false)
                 } else {
                     value
                 }
@@ -1493,7 +1508,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             codira_hir::StructMemoryKind::Gc if self.is_region_allocation(expr) => {
                 self.gen_struct_alloc_in_region(hir_ty, struct_lit)
             }
-            codira_hir::StructMemoryKind::Gc => self.gen_struct_alloc_on_heap(hir_ty, struct_lit),
+            codira_hir::StructMemoryKind::Gc => {
+                let cascade = self.is_cascade_allocation(expr);
+                self.gen_struct_alloc_on_heap(hir_ty, struct_lit, cascade)
+            }
         }
     }
 
@@ -1501,13 +1519,24 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         &mut self,
         hir_ty: &Ty,
         struct_lit: StructValue<'_>,
+        cascade: bool,
     ) -> BasicValueEnum<'ink> {
         let struct_ir_ty = self.hir_types.get_struct_type(hir_ty);
-        let (new_fn_ty, new_fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
-            self.external_globals.dispatch_table,
-            &self.builder,
-            &intrinsics::new,
-        );
+        // A unique object the function releases starts as a Cascade object
+        // (see `cascade`); the two functions have the same signature.
+        let (new_fn_ty, new_fn_ptr) = if cascade {
+            self.dispatch_table.gen_intrinsic_lookup(
+                self.external_globals.dispatch_table,
+                &self.builder,
+                &intrinsics::cascade_new,
+            )
+        } else {
+            self.dispatch_table.gen_intrinsic_lookup(
+                self.external_globals.dispatch_table,
+                &self.builder,
+                &intrinsics::new,
+            )
+        };
 
         // Under opaque pointers every pointer is the same untyped `ptr`, so
         // the bitcast this used to do (retype for the `new` intrinsic's
@@ -1721,11 +1750,12 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     /// Generates IR for the specified block expression.
     fn gen_block(
         &mut self,
-        _tgt_expr: ExprId,
+        tgt_expr: ExprId,
         statements: &[Statement],
         tail: Option<ExprId>,
     ) -> Option<BasicValueEnum<'ink>> {
-        for statement in statements.iter() {
+        use codira_hir::uniqueness::ReleasePoint;
+        for (index, statement) in statements.iter().enumerate() {
             match statement {
                 Statement::Let {
                     pat, initializer, ..
@@ -1740,13 +1770,18 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     self.gen_expr(*expr)?;
                 }
             };
+            self.gen_cascade_releases(tgt_expr, ReleasePoint::AfterStatement(index));
         }
 
-        if let Some(tail) = tail {
+        let value = if let Some(tail) = tail {
             self.gen_expr(tail)
         } else {
             Some(self.gen_empty())
+        };
+        if value.is_some() {
+            self.gen_cascade_releases(tgt_expr, ReleasePoint::AfterTail);
         }
+        value
     }
 
     /// Constructs a builder that should be used to emit an `alloca`
@@ -2947,7 +2982,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                             == codira_hir::StructMemoryKind::Value
                         {
                             return self
-                                .gen_struct_alloc_on_heap(param_ty, arg.into_struct_value())
+                                .gen_struct_alloc_on_heap(param_ty, arg.into_struct_value(), false)
                                 .into();
                         }
                     }
@@ -4412,7 +4447,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             return self.alloc_array_in_region(expr, length_value);
         }
         let array_ty = self.infer[expr].clone();
-        self.alloc_array_of(&array_ty, length_value)
+        let cascade = self.is_cascade_allocation(expr);
+        self.alloc_array_with(&array_ty, length_value, cascade)
     }
 
     /// Allocates an array of type `array_ty` with room for `length_value`
@@ -4422,15 +4458,34 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         array_ty: &Ty,
         length_value: inkwell::values::IntValue<'ink>,
     ) -> RuntimeArrayValue<'ink> {
+        self.alloc_array_with(array_ty, length_value, false)
+    }
+
+    /// [`Self::alloc_array_of`], through `codira.cascade.new_array` when
+    /// `cascade` (see `cascade`).
+    fn alloc_array_with(
+        &mut self,
+        array_ty: &Ty,
+        length_value: inkwell::values::IntValue<'ink>,
+        cascade: bool,
+    ) -> RuntimeArrayValue<'ink> {
         let element_ty = array_ty
             .as_array()
             .expect("the type of an array literal expression must be an Array");
 
-        let (new_array_fn_ty, new_array_fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
-            self.external_globals.dispatch_table,
-            &self.builder,
-            &intrinsics::new_array,
-        );
+        let (new_array_fn_ty, new_array_fn_ptr) = if cascade {
+            self.dispatch_table.gen_intrinsic_lookup(
+                self.external_globals.dispatch_table,
+                &self.builder,
+                &intrinsics::cascade_new_array,
+            )
+        } else {
+            self.dispatch_table.gen_intrinsic_lookup(
+                self.external_globals.dispatch_table,
+                &self.builder,
+                &intrinsics::new_array,
+            )
+        };
 
         // No bitcast needed under opaque pointers -- see gen_struct_alloc_on_heap's
         // note.
