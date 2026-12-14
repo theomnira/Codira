@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! certificate := header, intent text, functions, facts, migrations,
-//!                obligations, rejections, body hash
+//!                layouts, obligations, rejections, body hash
 //! header      := old artifact (file, size, SHA-256), new artifact, intent
 //!                SHA-256, solver id, rlimit, compiler id
 //! obligation  := id, kind (equivalence | contract | effect | migration),
@@ -42,7 +42,10 @@ use std::fmt;
 use codira_certificate::{ArtifactRecord, CodeRecord, Query};
 use serde_derive::{Deserialize, Serialize};
 
-use crate::{affected::AffectedSet, facts::Facts, intent::Relation, migration::MigrationRecord};
+use crate::{
+    affected::AffectedSet, facts::Facts, intent::Relation, layout::LayoutChange,
+    migration::MigrationRecord,
+};
 
 /// The `format` of the certificates this crate writes and reads.
 pub const FORMAT: &str = "codira-update-certificate/1";
@@ -104,6 +107,12 @@ pub struct Obligation {
     /// checker lists it as attested, never as re-proven.
     #[serde(default)]
     pub attested: bool,
+    /// An equivalence proven by identity: the function's fingerprint is the
+    /// same in both versions, it calls only functions whose own equivalence
+    /// it `assumes`, makes no indirect call and touches no layout-affected
+    /// type. The checker verifies each of those itself; there is no query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identical: bool,
 }
 
 /// Why an obligation is not proven.
@@ -163,6 +172,12 @@ pub struct VersionRecord {
     pub code: Option<CodeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// SHA-256 of the function's semantic fingerprint (its source text, the
+    /// types the compiler inferred in it and the paths of its callees; see
+    /// `codira_hir::update::fingerprint`). Equal in both versions, it lets an
+    /// equivalence obligation rest on identity instead of a query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_sha256: Option<String>,
 }
 
 /// One function of either version.
@@ -223,6 +238,10 @@ pub struct UpdateCertificate {
     pub changed_types: Vec<String>,
     pub affected: AffectedSet,
     pub migrations: Vec<MigrationRecord>,
+    /// The old and new field lists of every changed type, from which the
+    /// checker re-derives the migration and its obligation itself.
+    #[serde(default)]
+    pub layouts: Vec<LayoutChange>,
     pub obligations: Vec<Obligation>,
     /// Empty for a certificate a process can admit.
     pub rejections: Vec<Rejection>,
