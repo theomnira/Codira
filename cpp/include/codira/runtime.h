@@ -151,6 +151,26 @@ public:
         return updated;
     }
 
+    /** How many updates were decided (admitted or refused) while update certificates are required.
+     */
+    uint64_t update_decisions() const noexcept {
+        uint64_t decisions = 0;
+        CODIRA_ASSERT(codira_runtime_update_decisions(m_handle, &decisions));
+        return decisions;
+    }
+
+    /** Why the last update was refused, one reason per line, or nothing when it was admitted. */
+    std::optional<std::string> last_update_refusal() const noexcept {
+        const char* reasons = nullptr;
+        CODIRA_ASSERT(codira_runtime_last_update_refusal(m_handle, &reasons));
+        if (reasons == nullptr) {
+            return std::nullopt;
+        }
+        std::string owned(reasons);
+        codira_string_destroy(reasons);
+        return owned;
+    }
+
 private:
     CodiraRuntime m_handle;
 };
@@ -167,6 +187,13 @@ struct RuntimeOptions {
      * functions.
      */
     std::vector<RuntimeFunction> functions;
+
+    /**
+     * Swap in a rebuilt library only when a valid update certificate (`<library>.update.json`,
+     * written by `codira update prove`) is beside it. A refused update leaves the old version
+     * running; see `Runtime::last_update_refusal`.
+     */
+    bool require_update_certificate = false;
 };
 
 /** Construct a new runtime that loads the library at `library_path` and its dependencies.
@@ -200,6 +227,7 @@ inline std::optional<Runtime> make_runtime(std::string_view library_path,
     runtime_options.functions =
         function_definitions.empty() ? nullptr : function_definitions.data();
     runtime_options.num_functions = static_cast<uint32_t>(function_definitions.size());
+    runtime_options.require_update_certificate = options.require_update_certificate;
 
     CodiraRuntime handle;
     if (auto error = Error(codira_runtime_create(library_path.data(), runtime_options, &handle));
