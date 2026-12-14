@@ -707,6 +707,21 @@ previous main.
 | `alloc` + `release_unique` | 72.77 (60.61) |
 | `MarkSweep` alloc, tracing every 64K objects | 30.55 (28.08) |
 
+**After the lock-free release and runtime-built arrays** (`split`,
+`lines`, `chars`, `bytes` adopted and released; same method, 11 rounds):
+
+| kernel | on/off time [95% CI] | peak RSS off/on (MiB) | peak GC heap off/on (MiB) | collections off/on | released |
+|---|---|---|---|---|---|
+| server.requests | 0.934 [0.889, 0.958] | 47.8 / 42.1 | 30.3 / 30.6 | 16 / 11 | 400,003 objects, 44.4 MiB |
+| server.long_run_heap_128 | 0.891 [0.855, 0.919] | 170.8 / 148.6 | 113.2 / 113.5 | 22 / 15 | 2,000,003 objects, 221.6 MiB |
+| graph.cyclic_graph | 0.942 [0.927, 0.989] | 31.6 / 41.4 | 18.4 / 22.2 | 20 / 18 | 81 objects, 12.5 MiB |
+| regions.scratch_arrays_heap | 0.489 [0.472, 0.512] | 8.3 / 4.3 | 4.0 / 0.0 | 196 / 0 | 100,000 objects, 783 MiB |
+
+The server now gains: each request's two `split` results are released, a
+third of the collections go, and the peak resident set falls 12-13%.
+`graph.cyclic_graph` still peaks higher (+9.8 MiB RSS); see the pacing
+note below.
+
 **Reading these honestly:**
 
 - **Unpublished counting wins** against single-thread atomic RC: 10.6 ns
