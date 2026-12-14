@@ -23,6 +23,7 @@ pub enum Kind {
     Method,
     Macro,
     Supervisor,
+    Table,
 }
 
 impl Kind {
@@ -40,6 +41,7 @@ impl Kind {
             Kind::Method => "method",
             Kind::Macro => "macro",
             Kind::Supervisor => "supervisor",
+            Kind::Table => "table",
         }
     }
 
@@ -57,6 +59,7 @@ impl Kind {
             Kind::Method => "Methods",
             Kind::Macro => "Macros",
             Kind::Supervisor => "Supervisors",
+            Kind::Table => "Tables",
         }
     }
 
@@ -203,6 +206,7 @@ fn item_of(node: &SyntaxNode, lines: &LineIndex, in_extern: bool) -> Option<Item
         SyntaxKind::SESSION_DEF => Kind::Session,
         SyntaxKind::MACRO_DEF => Kind::Macro,
         SyntaxKind::SUPERVISOR_DEF => Kind::Supervisor,
+        SyntaxKind::TABLE_DEF => Kind::Table,
         _ => return None,
     };
     let name = node

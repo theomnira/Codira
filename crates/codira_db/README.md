@@ -5,11 +5,17 @@ Pure Rust, one dependency (`crc32fast`). Codira programs reach its key-value
 transactions through the runtime services `codira_db_*` (wrapped in
 `std/db/db.code`; conventions documented in
 `crates/codira_runtime/src/native_db.rs`).
-Scans and typed tables are reachable from Rust only.
+Typed tables (with secondary indexes) are reachable from Codira through
+the `table` declaration, which calls the runtime services `codira_dbt_*`
+(`crates/codira_runtime/src/native_db/table.rs`); scans of the key-value
+layer are reachable from Rust only.
 
 What it is: an in-memory, ordered, multi-version key-value index made durable
 by a checksummed write-ahead log and periodic snapshot checkpoints, with
-snapshot-isolation transactions and a thin typed-table layer on top. The whole
+snapshot-isolation transactions and a thin typed-table layer on top (a
+single-column primary key, columns of five scalar types, and secondary
+indexes fixed when the table is created: `Schema::with_indexes`,
+`Table::index_lookup`, `Table::index_scan`). The whole
 data set lives in memory; the disk holds a log and one snapshot.
 
 ## API

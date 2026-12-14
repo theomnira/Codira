@@ -84,6 +84,7 @@ mod refinement_check;
 mod resolve;
 mod source_id;
 mod supervisor_validator;
+mod table_derive;
 pub mod traits;
 mod ty;
 mod type_ref;
