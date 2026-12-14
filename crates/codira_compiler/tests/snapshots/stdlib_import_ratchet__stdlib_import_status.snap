@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-52 of 108 std modules are importable from a program
+52 of 106 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -161,14 +161,10 @@ std.memory.pointer
     needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)
 std.memory.unsafe_pointer
     check (39 diagnostics): std/memory/unsafe_pointer.code:89: undefined type `Pointer[T]`
-std.os.env
-    check (7 diagnostics): std/os/env.code:19: the name `getenv` is defined multiple times `// Overload that returns an empty string when the variable i...`
 std.os.os
     check (9 diagnostics): std/os/os.code:35: undefined value `default`
 std.os.path
     check (18 diagnostics): std/os/path.code:82: mismatched type `path.rfind("/")`
-std.os.process
-    check (7 diagnostics): std/os/process.code:11: undefined type `Never`
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
