@@ -1105,6 +1105,120 @@ impl Cascade {
         }
     }
 
+    /// Adds to `out` the objects that must not move while this engine is
+    /// attached: those API mutators hold locally. They stand in for stack
+    /// slots, and the Rust code holding them keeps their addresses, so like
+    /// stack-referenced objects they are pinned (`CASCADE.md`, section 8).
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped.
+    pub(crate) unsafe fn pinned(&self, out: &mut Vec<usize>) {
+        for thread in self.threads.lock().iter() {
+            out.extend(thread.local().holds.keys().copied());
+        }
+    }
+
+    /// Rewrites every object address the engine keeps through `forwarded`
+    /// (old header address to new) after a relocation moved objects: the
+    /// packets in the inbox, the collector's queues, snapshots and pending
+    /// cycle set, and every thread's logs and queues. Addresses of objects
+    /// that did not move stay as they are (`CASCADE.md`, section 8).
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped, the heap's write lock held, and
+    /// `forwarded` must be the relocation that just ran.
+    pub(crate) unsafe fn forward(&self, forwarded: &FxHashMap<usize, usize>) {
+        if forwarded.is_empty() {
+            return;
+        }
+        let to = |object: &mut usize| {
+            if let Some(&new) = forwarded.get(object) {
+                *object = new;
+            }
+        };
+        let vec = |list: &mut Vec<usize>| list.iter_mut().for_each(to);
+        let set = |set: &mut FxHashSet<usize>| {
+            if set.iter().any(|o| forwarded.contains_key(o)) {
+                *set = set
+                    .iter()
+                    .map(|o| forwarded.get(o).copied().unwrap_or(*o))
+                    .collect();
+            }
+        };
+        let shared = |list: &mut Arc<Vec<usize>>| {
+            if list.iter().any(|o| forwarded.contains_key(o)) {
+                *list = Arc::new(
+                    list.iter()
+                        .map(|o| forwarded.get(o).copied().unwrap_or(*o))
+                        .collect(),
+                );
+            }
+        };
+        let lists = |lists: &mut Lists| {
+            for list in &mut lists.0 {
+                match list {
+                    List::Owned(list) => vec(list),
+                    List::Shared(list, _) => shared(list),
+                }
+            }
+        };
+        let packet = |packet: &mut Packet| {
+            vec(&mut packet.incs);
+            vec(&mut packet.decs);
+            vec(&mut packet.checks);
+            if let Some(roots) = &mut packet.roots {
+                vec(roots);
+            }
+        };
+
+        let mut packets = self.epochs.drain();
+        packets.iter_mut().for_each(packet);
+        for p in packets {
+            self.epochs.push(p);
+        }
+
+        let mut collector = self.collector.lock();
+        let c = &mut *collector;
+        if let Phase::Boundary {
+            incs,
+            decs,
+            checks,
+            ..
+        } = &mut c.phase
+        {
+            lists(incs);
+            lists(decs);
+            vec(checks);
+        }
+        c.held.iter_mut().for_each(packet);
+        lists(&mut c.delayed_decs);
+        lists(&mut c.root_decs);
+        vec(&mut c.resync_root_decs);
+        c.standing.values_mut().for_each(shared);
+        vec(&mut c.pending_checks);
+        vec(&mut c.retire);
+        set(&mut c.candidates);
+        if let Some(pending) = &mut c.pending_cycle {
+            vec(&mut pending.members);
+        }
+        drop(collector);
+
+        for thread in self.threads.lock().iter() {
+            let local = thread.local();
+            debug_assert!(
+                !local.holds.keys().any(|o| forwarded.contains_key(o)),
+                "Cascade: an object a mutator holds was moved"
+            );
+            vec(&mut local.incs);
+            vec(&mut local.decs);
+            vec(&mut local.checks);
+            vec(&mut local.zct);
+            set(&mut local.candidates);
+        }
+    }
+
     /// Resynchronises every count with the heap after a tracing collection
     /// or a migration (`CASCADE.md` section 8).
     ///
