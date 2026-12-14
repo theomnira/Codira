@@ -63,6 +63,8 @@ pub trait InternDatabase: SourceDatabase {
     fn intern_enum(&self, loc: ids::EnumLoc) -> ids::EnumId;
     #[salsa::interned]
     fn intern_trait(&self, loc: ids::TraitLoc) -> ids::TraitId;
+    #[salsa::interned]
+    fn intern_const(&self, loc: ids::ConstLoc) -> ids::ConstId;
 }
 
 #[salsa::query_group(DefDatabaseStorage)]
@@ -232,6 +234,11 @@ pub trait HirDatabase: DefDatabase {
     /// object, and where each object dies. See `crate::uniqueness`.
     #[salsa::invoke(crate::uniqueness::unique_releases_query)]
     fn unique_releases(&self, func: Function) -> Arc<crate::uniqueness::FunctionUniqueness>;
+
+    /// The crossings (`spawn` arguments, channel and session sends) that
+    /// move a fresh object as its binding's last use (`crate::moves`).
+    #[salsa::invoke(crate::moves::crossing_moves_query)]
+    fn crossing_moves(&self, func: Function) -> Arc<crate::moves::FunctionMoves>;
 
     /// Where the `String` values of `func`'s body go: which may be kept
     /// past the call. See `crate::string_escape`.

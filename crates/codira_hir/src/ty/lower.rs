@@ -146,6 +146,54 @@ impl Ty {
                     }
                 }
             }
+            // `dyn Trait[A..]`: the trait, its arguments, and whether it can
+            // be made into an object at all.
+            TypeRef::Dyn(path, args) => {
+                let Some((id, _)) = resolver.resolve_path_as_trait(db, path) else {
+                    diagnostics.push(LowerDiagnostic::DynError {
+                        id: type_ref,
+                        message: format!("`dyn` names a trait, and `{path}` is not one"),
+                    });
+                    return TyKind::Unknown.intern();
+                };
+                let trait_ = crate::Trait::from(id);
+                let args: crate::Substitution = args
+                    .iter()
+                    .map(|arg| {
+                        Self::from_hir_with_diagnostics(
+                            db,
+                            resolver,
+                            type_ref_map,
+                            diagnostics,
+                            *arg,
+                        )
+                    })
+                    .collect();
+                let arity = trait_.data(db).generic_params.len();
+                if args.len() != arity {
+                    diagnostics.push(LowerDiagnostic::DynError {
+                        id: type_ref,
+                        message: format!(
+                            "the trait `{}` takes {arity} type argument(s), and this `dyn` gives {}",
+                            trait_.name(db),
+                            args.len()
+                        ),
+                    });
+                    return TyKind::Unknown.intern();
+                }
+                let trait_ref = crate::traits::TraitRef { trait_, args };
+                if let Err(why) = crate::traits::dyn_methods(db, &trait_ref) {
+                    diagnostics.push(LowerDiagnostic::DynError {
+                        id: type_ref,
+                        message: format!(
+                            "`{}` cannot be made into a trait object: {why}",
+                            trait_ref.display(db)
+                        ),
+                    });
+                    return TyKind::Unknown.intern();
+                }
+                Some(TyKind::Dyn(trait_ref.trait_, trait_ref.args).intern())
+            }
             TypeRef::Error => Some(TyKind::Unknown.intern()),
             TypeRef::Tuple(inner) => {
                 let inner_tys = inner.iter().map(|tr| {
@@ -379,7 +427,8 @@ impl From<ModuleDef> for Option<TypableDef> {
             ModuleDef::Module(_)
             | ModuleDef::Effect(_)
             | ModuleDef::Session(_)
-            | ModuleDef::Trait(_) => None,
+            | ModuleDef::Trait(_)
+            | ModuleDef::Const(_) => None,
         }
     }
 }
@@ -560,6 +609,11 @@ pub mod diagnostics {
         HirDatabase,
     };
 
+    /// What a trait named in type position is told.
+    pub(crate) const TRAIT_AS_TYPE: &str = "a trait is not a type: write `dyn Trait` for a \
+        value of any type implementing it (a trait object, called through a vtable), or take a \
+        generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation)";
+
     #[derive(Debug, PartialEq, Eq, Clone)]
     pub enum LowerDiagnostic {
         UnresolvedType {
@@ -575,6 +629,12 @@ pub mod diagnostics {
         /// A trait named where a type is expected.
         TraitAsType {
             id: LocalTypeRefId,
+        },
+        /// A `dyn` type that is not a trait object: not a trait, the wrong
+        /// number of arguments, or a trait that is not object-safe.
+        DynError {
+            id: LocalTypeRefId,
+            message: String,
         },
     }
 
@@ -598,12 +658,15 @@ pub mod diagnostics {
                 LowerDiagnostic::TraitAsType { id } => sink.push(crate::diagnostics::TraitError {
                     file: file_id,
                     node: source_map.type_ref_syntax(*id).unwrap().syntax_node_ptr(),
-                    message:
-                        "a trait is not a type: values of a trait type (dynamic dispatch) are not \
-                  supported; take a generic parameter bounded by the trait instead \
-                  (`[T: Trait]`)"
-                            .to_string(),
+                    message: TRAIT_AS_TYPE.to_string(),
                 }),
+                LowerDiagnostic::DynError { id, message } => {
+                    sink.push(crate::diagnostics::TraitError {
+                        file: file_id,
+                        node: source_map.type_ref_syntax(*id).unwrap().syntax_node_ptr(),
+                        message: message.clone(),
+                    })
+                }
                 LowerDiagnostic::DualOfNonSession { id } => sink.push(SessionError {
                     file: file_id,
                     node: source_map.type_ref_syntax(*id).unwrap().syntax_node_ptr(),

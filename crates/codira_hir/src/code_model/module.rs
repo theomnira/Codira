@@ -131,6 +131,7 @@ impl Module {
                 ModuleDef::Session(s) => s.diagnostics(db, sink),
                 ModuleDef::Enum(e) => e.diagnostics(db, sink),
                 ModuleDef::Trait(t) => t.diagnostics(db, sink),
+                ModuleDef::Const(c) => c.diagnostics(db, sink),
                 _ => (),
             }
         }
@@ -233,6 +234,14 @@ pub enum ModuleDef {
     Session(Session),
     Enum(Enum),
     Trait(Trait),
+    /// A module-level `let`.
+    Const(super::Const),
+}
+
+impl From<super::Const> for ModuleDef {
+    fn from(c: super::Const) -> Self {
+        ModuleDef::Const(c)
+    }
 }
 
 impl From<Trait> for ModuleDef {
@@ -299,6 +308,7 @@ impl From<ItemDefinitionId> for ModuleDef {
             ItemDefinitionId::PrimitiveType(ty) => PrimitiveType { inner: ty }.into(),
             ItemDefinitionId::EffectId(id) => Effect { id }.into(),
             ItemDefinitionId::SessionId(id) => Session { id }.into(),
+            ItemDefinitionId::ConstId(id) => super::Const { id }.into(),
             ItemDefinitionId::EnumId(id) => Enum { id }.into(),
             ItemDefinitionId::TraitId(id) => Trait { id }.into(),
         }

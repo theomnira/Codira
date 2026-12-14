@@ -28,7 +28,19 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
     /// How values of `ty` cross between tasks (the validator has already
     /// rejected those that cannot).
     pub(super) fn crossing(&self, ty: &Ty) -> send::Crossing {
-        send::crossing(self.db, ty).unwrap_or_default()
+        // A type the judgement does not admit reaches here only as a moved
+        // object (`codira_hir::moves`): it holds references and is passed as
+        // it is. Rooting more than needed is never wrong.
+        send::crossing(self.db, ty).unwrap_or(send::Crossing {
+            references: true,
+            copies: false,
+        })
+    }
+
+    /// Whether the crossing expression `expr` moves its object
+    /// (`codira_hir::moves`): nothing else refers to it, so it is not copied.
+    pub(super) fn is_moved(&self, expr: ExprId) -> bool {
+        self.db.crossing_moves(self.hir_function).is_moved(expr)
     }
 
     /// Whether `expr` makes a new array no other value refers to: a literal,
@@ -63,7 +75,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         value: BasicValueEnum<'ink>,
     ) -> BasicValueEnum<'ink> {
         match ty.interned() {
-            TyKind::Array(element) if self.is_fresh_array(expr) => {
+            TyKind::Array(element) if self.is_fresh_array(expr) || self.is_moved(expr) => {
                 if self.crossing(element).copies {
                     let ir_array_ty = self.hir_types.get_array_type(element);
                     // SAFETY: the value is of an array type.

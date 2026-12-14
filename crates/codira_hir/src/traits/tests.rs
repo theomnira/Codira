@@ -475,3 +475,41 @@ fn generic_trait_errors() {
     "#
     ));
 }
+
+/// Trait objects: a value of each implementing type (and a bounded type
+/// parameter) used where a `dyn` is expected, calls of own and supertrait
+/// methods, `downcast`; and every object-safety error.
+#[test]
+fn trait_objects_check_and_object_safety() {
+    insta::assert_snapshot!(diagnostics(
+        r#"
+    trait Base { func id(self) -> i64; }
+    trait Shape: Base {
+        func area(self) -> i64;
+        func twice(self) -> i64 { self.area() * 2 }
+    }
+    struct Rect { w: i64 }
+    extend Rect: Base { func id(self) -> i64 { 1 } }
+    extend Rect: Shape { func area(self) -> i64 { self.w } }
+    func use_it[T: Shape](x: T) -> dyn Shape { x }
+    func ok() -> i64 {
+        let d: dyn Shape = Rect { w: 2 };
+        let e = use_it(Rect { w: 3 });
+        let r: Rect? = d.downcast();
+        d.area() + d.twice() + d.id() + e.area()
+    }
+
+    trait SelfArg { func same(self, other: Self) -> bool; }
+    trait NoSelf { func make() -> i64; }
+    trait Generic { func map[U](self, u: U) -> U; }
+    trait A1 { func dup(self) -> i64; }
+    trait A2: A1 { func dup(self) -> i64; }
+    func bad1(x: dyn SelfArg) {}
+    func bad2(x: dyn NoSelf) {}
+    func bad3(x: dyn A2) {}
+    func bad4(x: dyn Rect) {}
+    func bad5(d: dyn Shape) -> i64 { d.missing() }
+    func bad6(d: dyn Shape) -> i64 { let x: i64 = 5; let e: dyn Base = x; 0 }
+    "#
+    ));
+}

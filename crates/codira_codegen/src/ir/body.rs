@@ -43,10 +43,12 @@ mod cascade;
 pub(crate) use cascade::cascade_releases;
 mod closures;
 mod crossing;
+mod dyn_objects;
 mod effects;
 mod fabric;
 mod format;
 mod frame;
+mod budget;
 mod merge;
 mod pipelines;
 mod propagate;
@@ -72,6 +74,9 @@ pub(crate) struct ExternalGlobals<'ink> {
     /// The `fuelCounter` global (a pointer to the runtime's `i64` counter),
     /// present when the module is fuel-instrumented.
     pub fuel_counter: Option<GlobalValue<'ink>>,
+    /// Whether `@budget(.., check: runtime)` limits are enforced
+    /// (`--enforce-budgets`).
+    pub enforce_budgets: bool,
     pub dispatch_table: Option<GlobalValue<'ink>>,
     pub type_table: Option<Global<'ink, [*const std::ffi::c_void]>>,
     /// The experimental hardware-safety mode (see `safety`).
@@ -136,6 +141,14 @@ pub(crate) struct BodyIrGenerator<'db, 'ink, 't> {
     /// holds its open region once the body opens it. See `frame`.
     region_function: bool,
     region_slot: Option<PointerValue<'ink>>,
+    /// The run-time budget of `hir_function` (`--enforce-budgets`): its
+    /// limits, and the entry-block slots holding the fuel counter's value
+    /// before and after the cap was applied. See `budget`.
+    budget: Option<codira_hir::realtime::budget::RuntimeLimits>,
+    budget_slots: Option<(PointerValue<'ink>, PointerValue<'ink>)>,
+    /// The expressions that charge an allocating operation to the open
+    /// budgets (`--enforce-budgets` builds only).
+    alloc_charges: Arc<rustc_hash::FxHashSet<ExprId>>,
     /// The uniqueness analysis of `hir_function` when it is built with
     /// `--cascade` and may release objects. See `cascade`.
     uniqueness: Option<Arc<codira_hir::uniqueness::FunctionUniqueness>>,
@@ -183,6 +196,19 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             frame_enabled,
             region_function,
             region_slot: None,
+            budget: external_globals
+                .enforce_budgets
+                .then(|| codira_hir::realtime::budget::runtime_limits(db, hir_function))
+                .flatten(),
+            budget_slots: None,
+            alloc_charges: if external_globals.enforce_budgets {
+                Arc::new(codira_hir::realtime::budget::allocation_charge_sites(
+                    db,
+                    hir_function,
+                ))
+            } else {
+                Arc::default()
+            },
             context,
             module,
             db,
@@ -317,6 +343,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             self.gen_precondition_checks();
         }
 
+        // A function with a run-time `@budget` opens it first, so its own
+        // entry is charged to it (see `budget`).
+        self.gen_budget_enter();
+
         // Every call costs one unit of fuel (when instrumented)
         self.gen_fuel_check();
 
@@ -349,6 +379,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         self.unify_aggregate_returns();
         // Close the region before every return.
         self.finish_region();
+        // Close the run-time budget before every return.
+        self.finish_budget();
         // A `main` returning a `Result` ends the program on an `Err`.
         self.gen_main_result_check();
     }
@@ -485,12 +517,21 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     /// `-> i32?` function) is wrapped here, after it is computed, so no
     /// individual construct has to know about the conversion.
     fn gen_expr(&mut self, expr: ExprId) -> Option<inkwell::values::BasicValueEnum<'ink>> {
+        // An allocating construct charges the open run-time budgets first.
+        if self.alloc_charges.contains(&expr) {
+            self.gen_budget_alloc();
+        }
         let value = self.gen_expr_inner(expr)?;
         // A `str` used where a `String` is expected: see `strings`.
         let value = if self.infer.is_string_conversion(expr) {
             self.gen_string_conversion(expr, value)
         } else {
             value
+        };
+        // A value used where a trait object is expected: see `dyn_objects`.
+        let value = match self.infer.dyn_coercion(expr).cloned() {
+            Some((value_ty, object_ty)) => self.gen_dyn_object(&value_ty, &object_ty, value),
+            None => value,
         };
         match self.infer.optional_wrap(expr).cloned() {
             Some(optional_ty) => Some(self.wrap_optional(&optional_ty, value)),
@@ -534,6 +575,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 }
                 if self.is_endpoint(*receiver) {
                     return self.gen_session_choose(*receiver, args);
+                }
+                // `d.downcast()` on a trait object.
+                if let Some(value_ty) = self.infer.dyn_downcast(expr).cloned() {
+                    return self.gen_dyn_downcast(expr, *receiver, &value_ty);
+                }
+                // A method of a trait object: through its vtable.
+                if self.infer.builtin_call(expr).is_none() {
+                    if let Some(slot) = self.infer.dyn_call(expr) {
+                        return self.gen_dyn_call(expr, *receiver, slot, args);
+                    }
                 }
                 self.gen_method_call(expr, *receiver, args)
             }
@@ -656,6 +707,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             // stops before code generation is entered.
             Expr::Missing => unreachable!(
                 "`Expr::Missing` reached code generation; `validate_codegen_support` should have reported it"
+            ),
+            // Contract-only: `validate_codegen_support` reports one in
+            // executable code, and contract clauses never reach here.
+            Expr::Old { .. } | Expr::Quantifier { .. } => unreachable!(
+                "a contract-only expression reached code generation; `validate_codegen_support` should have reported it"
             ),
         }
     }
@@ -1937,6 +1993,15 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 }
             }
             ValueNs::StructId(_) => self.gen_unit_struct_lit(expr),
+            // A module-level `let` is its compile-time value, emitted as the
+            // literal it evaluates to (type checking rejected one that does
+            // not evaluate).
+            ValueNs::ConstId(c) => {
+                let literal = codira_hir::Const::from(c)
+                    .value(self.db)
+                    .expect("a constant that reached code generation evaluates");
+                self.gen_literal(&literal, expr)
+            }
             ValueNs::FunctionId(_) => panic!("unable to generate path expression from a function"),
         }
     }
@@ -2009,7 +2074,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .pat_to_local
                 .get(&pat)
                 .expect("unresolved local binding"),
-            ValueNs::FunctionId(_) | ValueNs::StructId(_) => {
+            ValueNs::FunctionId(_) | ValueNs::StructId(_) | ValueNs::ConstId(_) => {
                 panic!("no support for module definitions")
             }
         }
@@ -2026,6 +2091,31 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         if let BinaryOp::LogicOp(op) = op {
             return self.gen_short_circuit(lhs, rhs, op);
         }
+        // A comparison written on a type parameter (`a < b` for `T: Ord`)
+        // calls its bound's method, resolved for this instance.
+        if let (Some(call), Some(method)) = (
+            self.infer.operator_call(tgt_expr),
+            self.infer.method_resolution(tgt_expr),
+        ) {
+            let a = self.gen_expr(lhs)?;
+            let b = self.gen_expr(rhs)?;
+            let (receiver, other) = if call.swapped { (b, a) } else { (a, b) };
+            let result = self
+                .gen_call(
+                    Some(tgt_expr),
+                    codira_hir::Function::from(method),
+                    &[receiver.into(), other.into()],
+                )?
+                .into_int_value();
+            return Some(if call.negated {
+                self.builder
+                    .build_not(result, "not")
+                    .expect("failed to negate a comparison")
+                    .into()
+            } else {
+                result.into()
+            });
+        }
         let lhs_type = self.infer[lhs].clone();
         match (lhs_type.interned(), op) {
             // An array is a GC reference: assigning one (`a = b`,
@@ -2037,6 +2127,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 | TyKind::Tuple(..)
                 | TyKind::Enum(..)
                 | TyKind::Function(_)
+                | TyKind::Dyn(..)
                 | TyKind::Array(_)
                 | TyKind::String,
                 BinaryOp::Assignment { op: None },
@@ -2065,7 +2156,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             }
             // A function value is a GC reference like a class instance;
             // inference admits only plain assignment for it.
-            TyKind::Function(_) => self.gen_binary_op_heap_struct(lhs, rhs, op),
+            TyKind::Function(_) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
             _ => {
                 let rhs_type = self.infer[rhs].clone();
                 unimplemented!(
@@ -2939,6 +3030,18 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let instance = call
             .and_then(|call| Instance::callee(self.db, &self.infer, call, function))
             .unwrap_or_else(|| Instance::of(function));
+        self.gen_call_instance(&instance, args)
+    }
+
+    /// Calls `instance` (of a function or a generic one) with `args`, the
+    /// receiver first for a method.
+    pub(super) fn gen_call_instance(
+        &mut self,
+        instance: &Instance,
+        args: &[BasicMetadataValueEnum<'ink>],
+    ) -> Option<BasicValueEnum<'ink>> {
+        let function = instance.function();
+        let instance = instance.clone();
         let sig = instance.sig(self.db);
         // A function this module has code for -- its own, an instance of a
         // generic one, or a copy of another module's private helper -- is
@@ -3381,7 +3484,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     }
 
     /// Wraps `value`, a `T`, into the present `T?` of type `optional_ty`.
-    fn wrap_optional(
+    pub(super) fn wrap_optional(
         &mut self,
         optional_ty: &Ty,
         value: BasicValueEnum<'ink>,
@@ -3669,7 +3772,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         match &body[pat] {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
-            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value)),
+            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value, &ty)),
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -3752,6 +3855,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         &mut self,
         literal: &Literal,
         value: BasicValueEnum<'ink>,
+        ty: &Ty,
     ) -> IntValue<'ink> {
         match literal {
             Literal::Bool(b) => {
@@ -3782,23 +3886,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .build_float_compare(FloatPredicate::OEQ, float_value, constant, "is_lit")
                     .expect("failed to compare with a literal")
             }
+            // A `str` or, matched against a `String`, its bytes: the same
+            // comparison either way.
             Literal::String(text) => {
-                let literal = self.gen_string_literal(text).into_struct_value();
-                let value = value.into_struct_value();
+                let literal = self.gen_string_literal(text);
+                let str_ty = TyKind::Str.intern();
                 let mut args: Vec<BasicMetadataValueEnum<'ink>> = Vec::with_capacity(4);
-                for string in [value, literal] {
-                    args.push(
-                        self.builder
-                            .build_extract_value(string, 0, "str.data")
-                            .expect("a str has a data pointer")
-                            .into(),
-                    );
-                    args.push(
-                        self.builder
-                            .build_extract_value(string, 1, "str.len")
-                            .expect("a str has a length")
-                            .into(),
-                    );
+                for (string, string_ty) in [(value, ty), (literal, &str_ty)] {
+                    let (data, len) = self.string_text_of(string_ty, string);
+                    args.push(data.into());
+                    args.push(len.into());
                 }
                 let (fn_ty, fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
                     self.external_globals.dispatch_table,
@@ -4074,6 +4171,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         // body: bind the element, run the body.
         self.builder.position_at_end(body_block);
+        // With budgets enforced a `for` iteration costs one unit of fuel, as
+        // `@budget` counts it (`--fuel` alone does not meter `for` loops).
+        if self.external_globals.enforce_budgets {
+            self.gen_fuel_check();
+        }
         let value = element(self, index);
         self.bind_pattern_to_value(pat, value);
         let (exit_block, _, value) = self.gen_loop_block_expr(body_expr, exit_block, step_block);

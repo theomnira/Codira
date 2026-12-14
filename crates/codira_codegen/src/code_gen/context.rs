@@ -43,6 +43,9 @@ pub struct CodeGenContext<'db, 'ink> {
     pub native: std::sync::Arc<crate::NativeInputs>,
     /// Whether generated code is fuel-instrumented (`--fuel`).
     pub fuel: bool,
+    /// Whether `@budget(.., check: runtime)` limits are enforced
+    /// (`--enforce-budgets`; implies fuel instrumentation).
+    pub enforce_budgets: bool,
     /// Whether every function keeps its symbol (`--certify`).
     pub keep_function_symbols: bool,
     /// The experimental hardware-safety mode (see `crate::hardware_safety`).
@@ -81,6 +84,7 @@ impl<'db, 'ink> CodeGenContext<'db, 'ink> {
             codegen_db: db,
             native: db.native_inputs(),
             fuel: db.fuel_instrumentation(),
+            enforce_budgets: db.budget_enforcement(),
             keep_function_symbols: db.keep_function_symbols(),
             // ARM MTE tags `stack_alloc` slots and checks every access; a
             // frame object is untagged stack memory, so the two modes are

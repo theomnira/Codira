@@ -200,7 +200,15 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 None if infer.is_indirect_call(expr_id) => (),
                 None => panic!("expected a callable expression"),
             }
-        } else if let codira_hir::Expr::MethodCall { .. } = expr {
+        } else if infer.dyn_call(expr_id).is_some() {
+            // A call through a trait object's vtable: the thunks' signatures
+            // are collected with the objects.
+        } else if matches!(
+            expr,
+            codira_hir::Expr::MethodCall { .. } | codira_hir::Expr::Propagate { .. }
+        ) || (matches!(expr, codira_hir::Expr::BinaryOp { .. })
+            && infer.operator_call(expr_id).is_some())
+        {
             if let Some(hir_fn) = infer.method_resolution(expr_id) {
                 self.maybe_collect_fn_signature(hir_fn.into());
             }
@@ -225,8 +233,12 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
             if let codira_hir::Expr::Call { callee, .. } = &body[*call] {
                 if let Some(codira_hir::CallableDef::Function(f)) = infer[*callee].as_callable_def()
                 {
-                    if let Some(sig) = f.ty(self.db).callable_sig(self.db) {
-                        for param in sig.params() {
+                    // At the instance the call reaches (a generic task
+                    // function's parameters are concrete only there).
+                    if let Some(instance) =
+                        codira_hir::mono::Instance::callee(self.db, infer, *call, f)
+                    {
+                        for param in instance.sig(self.db).params() {
                             self.collect_crossing_arrays(param);
                         }
                     }
@@ -338,9 +350,25 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 self.db,
                 self.hir_types,
             ));
-            if let crate::ir::closures::TargetKind::Item(item) = target.kind {
-                self.collect_fn_signature(item);
+            match &target.kind {
+                crate::ir::closures::TargetKind::Item(item) => self.collect_fn_signature(*item),
+                // An instance of a generic function (a default method, an
+                // implementation for a generic type) is always this group's
+                // own code; only a plain function may be called through the
+                // dispatch table.
+                crate::ir::closures::TargetKind::DynMethod { callee, .. }
+                    if callee.args().is_empty() =>
+                {
+                    self.collect_fn_signature(callee.function());
+                }
+                crate::ir::closures::TargetKind::DynMethod { .. } => {}
+                crate::ir::closures::TargetKind::Closure { .. } => {}
             }
+        }
+        // The objects trait objects are made of, and the values they hold.
+        for dyn_impl in fn_values.dyn_impls() {
+            self.collect_type(dyn_impl.object_type_id(self.db));
+            self.collect_type(self.hir_types.type_id(&dyn_impl.value_ty));
         }
     }
 

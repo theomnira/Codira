@@ -33,6 +33,29 @@ TOOK = re.compile(r"deciding (\d+) obligation\(s\) took ([0-9.]+)s")
 CACHE = re.compile(r"(\d+) replayed, (\d+) not cached, (\d+) brittle, (\d+) stored")
 
 
+STR = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+COUNTER = "\n    class Counter { n: i64 }\n    class Other { m: i64 }\n"
+
+
+def heap_units(tmp: Path):
+    """The sources of the heap-model tests: ordinary string literals that
+    declare functions with contracts."""
+    path = ROOT / "crates/codira_hir/src/verify/heap_tests.rs"
+    if not path.exists():
+        return []
+    found = []
+    for i, m in enumerate(STR.finditer(path.read_text())):
+        body = bytes(m.group(1), "utf-8").decode("unicode_escape", errors="ignore")
+        if "func " in body and CONTRACT.search(body) or "modifies" in body:
+            if "Counter" in body and "class Counter" not in body:
+                body = COUNTER + body
+            d = tmp / f"heap_{i}" / "src"
+            d.mkdir(parents=True)
+            (d / "mod.code").write_text(body)
+            found.append((f"heap#{i}", d))
+    return found
+
+
 def units(tmp: Path):
     found = [("std", ROOT / "std")]
     for example in sorted((ROOT / "examples").glob("*/")):
@@ -40,6 +63,7 @@ def units(tmp: Path):
             found.append((f"examples/{example.name}", src))
     for src in sorted((ROOT / "eval/workloads").glob("*/v*/src")):
         found.append((f"eval/{src.parent.parent.name}/{src.parent.name}", src))
+    found += heap_units(tmp)
     count = 0
     for path in sorted(ROOT.glob("crates/*/tests/*.rs")):
         for i, m in enumerate(RAW.finditer(path.read_text())):

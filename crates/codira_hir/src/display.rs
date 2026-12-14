@@ -147,6 +147,20 @@ fn write_type_ref(
             write!(f, "dual ")?;
             write_type_ref(*inner, container, f)
         }
+        TypeRef::Dyn(path, args) => {
+            write!(f, "dyn {path}")?;
+            if args.is_empty() {
+                return Ok(());
+            }
+            write!(f, "[")?;
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write_type_ref(*arg, container, f)?;
+            }
+            write!(f, "]")
+        }
         TypeRef::Tuple(elems) => {
             write!(f, "(")?;
             for (idx, elem) in elems.iter().enumerate() {

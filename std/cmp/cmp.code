@@ -3,10 +3,11 @@
 // `Ord` (`a.lt(b)`), implemented here for every integer and float type,
 // `bool` and `str`.
 //
-// Operators are not resolved through traits (`a == b` on a type parameter
-// is a type error), so generic code calls these methods instead: a function
-// `func find[T: Eq](xs: [T], x: T)` calls `x.eq(xs[i])`. Every call is
-// resolved per instantiation, so `i64.eq` compiles to one compare.
+// Comparisons on a type parameter go through these traits: in
+// `func find[T: Eq](xs: [T], x: T)`, `x == xs[i]` calls `x.eq(xs[i])`, and
+// with `T: Ord`, `a < b` calls `a.lt(b)` (`>`, `<=`, `>=` swap the operands
+// and negate the result). Every call is resolved per instantiation, so
+// `i64.eq` compiles to one compare.
 //
 // Floats follow IEEE 754: `nan.eq(nan)` is false and `nan.lt(x)` is false
 // for every `x`, so a float key that is NaN is never found again in a

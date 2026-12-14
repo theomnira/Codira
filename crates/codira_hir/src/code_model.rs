@@ -4,6 +4,7 @@
 //!
 //! Functionality:
 //! - Part of the Codira compiler and runtime toolchain.
+pub(crate) mod r#const;
 mod effect;
 mod r#enum;
 mod function;
@@ -25,6 +26,7 @@ pub(crate) use self::{
     session::{lower_session_query, session_protocol_query},
 };
 pub use self::{
+    r#const::Const,
     effect::{Effect, EffectData, EffectOpSig},
     function::{Function, FunctionData},
     module::{Module, ModuleDef},

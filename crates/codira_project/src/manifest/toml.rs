@@ -7,7 +7,7 @@
 use serde_derive::{Deserialize, Serialize};
 
 use super::{
-    EidosSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
+    CapabilitySettings, EidosSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
     RuntimeSettings,
 };
 
@@ -25,6 +25,30 @@ pub struct TomlManifest {
     /// How the runtime runs the package; see [`RuntimeSettings`].
     #[serde(default)]
     runtime: Option<TomlRuntime>,
+    /// How the package treats the runtime's outside-world services; see
+    /// [`CapabilitySettings`].
+    #[serde(default)]
+    capabilities: Option<TomlCapabilities>,
+}
+
+/// The `[capabilities]` table. Unknown keys and values are an error: a
+/// misspelt `enforce` would otherwise leave the package ungated.
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TomlCapabilities {
+    mode: Option<String>,
+}
+
+impl TomlCapabilities {
+    fn into_settings(self) -> Result<CapabilitySettings, anyhow::Error> {
+        match self.mode.as_deref() {
+            None | Some("off") => Ok(CapabilitySettings { enforce: false }),
+            Some("enforce") => Ok(CapabilitySettings { enforce: true }),
+            Some(other) => anyhow::bail!(
+                "[capabilities] mode must be \"enforce\" or \"off\", not \"{other}\""
+            ),
+        }
+    }
 }
 
 /// The `[runtime]` table. Unknown keys are an error: a misspelt
@@ -220,6 +244,7 @@ impl TomlManifest {
                 })
                 .unwrap_or_default(),
             envelope: self.envelope.map(envelope_table).transpose()?,
+            capabilities: self.capabilities.unwrap_or_default().into_settings()?,
             runtime: self
                 .runtime
                 .map(TomlRuntime::into_settings)

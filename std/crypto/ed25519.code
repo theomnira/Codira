@@ -1,0 +1,64 @@
+// =============================================================================
+// std/crypto/ed25519.code — Ed25519 signatures
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - Ed25519 (RFC 8032) public keys, signing and strict verification over the
+//   runtime's services (codira_runtime::native_sign).
+//
+// Nothing here, and nothing in the runtime, implements the curve. The runtime
+// calls the `ed25519-dalek` crate of the dalek-cryptography project, over
+// `curve25519-dalek`: a widely deployed implementation maintained and
+// reviewed by its own project. RFC 8032 section 7.1 test vectors run in the
+// runtime's unit tests and in a Codira program end to end
+// (crates/codira/tests/crypto_services.rs).
+//
+// A private key is a 32-byte *seed*; a public key is 32 bytes; a signature is
+// 64 bytes. Everything is raw memory (addresses as usize). Keys are NOT made
+// here: draw a seed from the operating system with
+// `std.random.rng.os_random_bytes`. Signing is deterministic (no per-message
+// randomness to get wrong).
+//
+// `ed25519_verify` is strict: it refuses small-order public keys and
+// non-canonical signatures, so a signature has one accepted encoding. It
+// returns 0 for a valid signature, SIGN_ERR_BAD_SIGNATURE (-7) for any other
+// well-formed input, and SIGN_ERR_INVALID_ARGUMENT (-1) for a null pointer or
+// a public key that is not a valid point. Both outcomes are public, so
+// results are plain integers.
+//
+// Secrets: the seed is raw memory, not `secret`-typed, and the runtime does
+// not wipe its copies; clearing the caller's buffer is the caller's job.
+// =============================================================================
+
+
+extern "C" {
+    func codira_ed25519_public_key(seed_addr: usize, pk_addr: usize) -> i32;
+    func codira_ed25519_sign(seed_addr: usize, msg_addr: usize, msg_len: usize, sig_addr: usize) -> i32;
+    func codira_ed25519_verify(pk_addr: usize, msg_addr: usize, msg_len: usize, sig_addr: usize) -> i32;
+}
+
+public func ED25519_SEED_LEN() -> usize { return 32; }
+public func ED25519_PUBLIC_LEN() -> usize { return 32; }
+public func ED25519_SIGNATURE_LEN() -> usize { return 64; }
+
+public func SIGN_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+public func SIGN_ERR_BAD_SIGNATURE() -> i32 { return -7; }
+
+// Writes the 32-byte public key of the 32-byte seed at `seed` to `pk`.
+public func ed25519_public_key(seed: usize, pk: usize) -> i32 {
+    return codira_ed25519_public_key(seed, pk);
+}
+
+// Signs [msg, msg + msg_len) and writes the 64-byte signature to `sig`.
+public func ed25519_sign(seed: usize, msg: usize, msg_len: usize, sig: usize) -> i32 {
+    return codira_ed25519_sign(seed, msg, msg_len, sig);
+}
+
+// Checks the 64-byte signature at `sig` of [msg, msg + msg_len) under `pk`.
+public func ed25519_verify(pk: usize, msg: usize, msg_len: usize, sig: usize) -> i32 {
+    return codira_ed25519_verify(pk, msg, msg_len, sig);
+}

@@ -27,6 +27,9 @@ use codira_test::CompileAndRunTestDriver;
 const SOURCE: &str = r#"
     class Node { let id: i64, let label: String, let next: Node? }
 
+    // Moved to a task, which then writes it (`codira_hir::moves`).
+    class Tally { var hits: i64, var name: String }
+
     enum Packet {
         Text(i64, String),
         Nums(i64, [i64]),
@@ -181,9 +184,25 @@ const SOURCE: &str = r#"
         report <- (bad, sum);
     }
 
+    // Objects with `var` fields moved along a channel, one per value.
+    func tally_source(dest: Channel[Tally], count: i64) {
+        var i = 0;
+        while i < count {
+            let t = Tally { hits: i, name: label(i) };
+            t.hits += 1;
+            dest <- t;
+            let garbage = [label(i + 11)];
+            i += 1;
+        }
+    }
+
     // Arguments that hold references, to scope and group tasks.
-    func digest(xss: [[i64]], node: Node, s: String, i: i64) -> i64 {
+    func digest(xss: [[i64]], node: Node, s: String, i: i64, t: Tally) -> i64 {
         var bad = bad_chain(node, i);
+        t.hits += 1;
+        t.name += "+";
+        let garbage = [label(i + 3)];
+        if t.hits != i + 1 || t.name != label(i) + "+" { bad += 1 };
         if s != label(i) { bad += 1 };
         if xss.len() != 2 || xss[0][0] != i || xss[1][0] != i + 1 { bad += 1 };
         xss[0][0] = -1;
@@ -213,13 +232,25 @@ const SOURCE: &str = r#"
                 p += 1;
             };
         };
+        scope {
+            let tallies = channel(4);
+            spawn tally_source(tallies, count);
+            var k = 0;
+            while k < count {
+                let t = <-tallies;
+                if t.hits != k + 1 || t.name != label(k) { bad += 1 };
+                t.name += "-seen";
+                k += 1;
+            };
+        };
         let xss = [[0, 1], [1, 2]];
         let results = group {
             var i = 0;
             while i < count {
                 xss[0][0] = i;
                 xss[1][0] = i + 1;
-                spawn digest(xss, chain(i), label(i), i);
+                let t = Tally { hits: i, name: label(i) };
+                spawn digest(xss, chain(i), label(i), i, t);
                 i += 1;
             }
         };

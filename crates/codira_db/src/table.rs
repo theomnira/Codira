@@ -77,9 +77,13 @@ impl ColumnType {
     }
 }
 
-/// A column value. There is no NULL: every column of every row has a value.
+/// A column value. `Null` is a value only in a nullable column
+/// ([`Column::nullable`]); every other column of every row has a value of its
+/// type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
+    /// No value, in a nullable column.
+    Null,
     /// An `I64` value.
     I64(i64),
     /// An `F64` value.
@@ -93,20 +97,32 @@ pub enum Value {
 }
 
 impl Value {
-    /// The type of this value.
-    pub fn ty(&self) -> ColumnType {
-        match self {
+    /// The type of this value, or `None` for `Null`.
+    pub fn ty(&self) -> Option<ColumnType> {
+        Some(match self {
+            Value::Null => return None,
             Value::I64(_) => ColumnType::I64,
             Value::F64(_) => ColumnType::F64,
             Value::Bool(_) => ColumnType::Bool,
             Value::Text(_) => ColumnType::Text,
             Value::Bytes(_) => ColumnType::Bytes,
-        }
+        })
+    }
+
+    /// Whether this is `Null`.
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// A short name of the value's type, for messages.
+    fn describe(&self) -> String {
+        self.ty().map_or_else(|| "NULL".to_string(), |t| format!("{t:?}"))
     }
 
     fn encode(&self, w: &mut Writer) {
-        w.u8(self.ty().tag());
+        w.u8(self.ty().map_or(0, ColumnType::tag));
         match self {
+            Value::Null => {}
             Value::I64(v) => w.u64(*v as u64),
             Value::F64(v) => w.u64(v.to_bits()),
             Value::Bool(v) => w.u8(u8::from(*v)),
@@ -116,7 +132,11 @@ impl Value {
     }
 
     fn decode(r: &mut Reader<'_>) -> Option<Value> {
-        Some(match ColumnType::from_tag(r.u8()?)? {
+        let tag = r.u8()?;
+        if tag == 0 {
+            return Some(Value::Null);
+        }
+        Some(match ColumnType::from_tag(tag)? {
             ColumnType::I64 => Value::I64(r.u64()? as i64),
             ColumnType::F64 => Value::F64(f64::from_bits(r.u64()?)),
             ColumnType::Bool => match r.u8()? {
@@ -135,6 +155,9 @@ impl Value {
     /// key can follow it. A float is ordered as `f64::total_cmp` orders it.
     fn index_bytes(&self) -> Vec<u8> {
         match self {
+            // Only a nullable column holds one, and its entries carry a
+            // presence byte first (see `Table::indexed`).
+            Value::Null => Vec::new(),
             Value::I64(v) => ((*v as u64) ^ (1 << 63)).to_be_bytes().to_vec(),
             Value::F64(v) => {
                 let bits = v.to_bits();
@@ -155,6 +178,7 @@ impl Value {
             Value::Text(v) => v.as_bytes().to_vec(),
             Value::Bytes(v) => v.clone(),
             Value::F64(_) => return Err(Error::Schema("F64 cannot be a primary key".into())),
+            Value::Null => return Err(Error::Schema("a primary key cannot be NULL".into())),
         })
     }
 }
@@ -178,6 +202,9 @@ pub struct Column {
     pub name: String,
     /// The column type.
     pub ty: ColumnType,
+    /// Whether the column may hold `Value::Null`. A primary-key column may
+    /// not.
+    pub nullable: bool,
     /// The value rows written before this column existed read as. Required
     /// for a column added by a migration.
     pub default: Option<Value>,
@@ -190,8 +217,32 @@ impl Column {
         Column {
             name: name.into(),
             ty,
+            nullable: false,
             default: None,
             added_in: 1,
+        }
+    }
+
+    /// A column that may hold `Value::Null`.
+    pub fn nullable(name: impl Into<String>, ty: ColumnType) -> Column {
+        Column {
+            nullable: true,
+            ..Column::new(name, ty)
+        }
+    }
+
+    /// The same column with the value rows written before it existed read
+    /// as (`Value::Null` for a nullable column).
+    pub fn defaulting_to(mut self, default: Value) -> Column {
+        self.default = Some(default);
+        self
+    }
+
+    /// Whether `v` may be stored in this column.
+    pub fn fits(&self, v: &Value) -> bool {
+        match v.ty() {
+            None => self.nullable,
+            Some(ty) => ty == self.ty,
         }
     }
 
@@ -215,7 +266,8 @@ pub struct Schema {
     name: String,
     version: u32,
     columns: Vec<Column>,
-    primary_key: usize,
+    /// The key columns, in key order: one, or several for a composite key.
+    primary_key: Vec<usize>,
     indexes: Vec<Index>,
 }
 
@@ -237,14 +289,28 @@ fn check_name(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_key_column(c: &Column) -> Result<()> {
+    if c.ty == ColumnType::F64 {
+        return Err(Error::Schema("F64 cannot be a primary key".into()));
+    }
+    if c.nullable {
+        return Err(Error::Schema(format!(
+            "key column `{}` cannot be nullable",
+            c.name
+        )));
+    }
+    Ok(())
+}
+
 fn check_default(c: &Column) -> Result<()> {
     if let Some(d) = &c.default {
-        if d.ty() != c.ty {
+        if !c.fits(d) {
             return Err(Error::Schema(format!(
-                "default of column `{}` is {:?}, column is {:?}",
+                "default of column `{}` is {}, column is {:?}{}",
                 c.name,
-                d.ty(),
-                c.ty
+                d.describe(),
+                c.ty,
+                if c.nullable { " (nullable)" } else { "" }
             )));
         }
     }
@@ -274,16 +340,43 @@ impl Schema {
             .iter()
             .position(|c| c.name == primary_key)
             .ok_or_else(|| Error::Schema(format!("no primary-key column `{primary_key}`")))?;
-        if columns[pk].ty == ColumnType::F64 {
-            return Err(Error::Schema("F64 cannot be a primary key".into()));
-        }
+        check_key_column(&columns[pk])?;
         Ok(Schema {
             name,
             version: 1,
             columns,
-            primary_key: pk,
+            primary_key: vec![pk],
             indexes: Vec::new(),
         })
+    }
+
+    /// The same schema with a composite primary key: these columns, in this
+    /// order, replace the key `new` was given. Rows are ordered by the first
+    /// column, then the second, and so on. A key column cannot be an `F64`
+    /// or nullable, and a column appears once.
+    pub fn with_key(mut self, key: &[&str]) -> Result<Schema> {
+        if key.is_empty() || key.len() > 16 {
+            return Err(Error::Schema("a key has 1 to 16 columns".into()));
+        }
+        let mut columns = Vec::new();
+        for name in key {
+            let column = self
+                .column_index(name)
+                .ok_or_else(|| Error::Schema(format!("no primary-key column `{name}`")))?;
+            if columns.contains(&column) {
+                return Err(Error::Schema(format!("key column `{name}` is given twice")));
+            }
+            check_key_column(&self.columns[column])?;
+            columns.push(column);
+        }
+        if let Some(index) = self.indexes.iter().find(|i| columns.contains(&i.column)) {
+            return Err(Error::Schema(format!(
+                "index `{}` is on a key column",
+                index.name
+            )));
+        }
+        self.primary_key = columns;
+        Ok(self)
     }
 
     /// The same schema with secondary indexes: each `(index name, column
@@ -300,7 +393,7 @@ impl Schema {
             let column = self.column_index(column).ok_or_else(|| {
                 Error::Schema(format!("index `{name}` is on the unknown column `{column}`"))
             })?;
-            if column == self.primary_key {
+            if self.primary_key.contains(&column) {
                 return Err(Error::Schema(format!(
                     "index `{name}` is on the primary key, which is already ordered"
                 )));
@@ -335,9 +428,13 @@ impl Schema {
     pub fn columns(&self) -> &[Column] {
         &self.columns
     }
-    /// The index of the primary-key column.
+    /// The index of the (first) primary-key column.
     pub fn primary_key(&self) -> usize {
-        self.primary_key
+        self.primary_key[0]
+    }
+    /// The indexes of every primary-key column, in key order.
+    pub fn primary_keys(&self) -> &[usize] {
+        &self.primary_key
     }
     /// The index of the column called `name`.
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -348,11 +445,13 @@ impl Schema {
         let mut w = Writer::default();
         w.u32(self.version);
         w.bytes(self.name.as_bytes());
-        w.u16(self.primary_key as u16);
+        w.u16(self.primary_key[0] as u16);
         w.u16(self.columns.len() as u16);
         for c in &self.columns {
             w.bytes(c.name.as_bytes());
-            w.u8(c.ty.tag());
+            // The high bit says the column is nullable; older catalogs never
+            // set it.
+            w.u8(c.ty.tag() | if c.nullable { 0x80 } else { 0 });
             w.u32(c.added_in);
             match &c.default {
                 Some(d) => {
@@ -364,11 +463,19 @@ impl Schema {
         }
         // A schema without indexes encodes exactly as it did before they
         // existed, so catalogs written by older versions still decode.
-        if !self.indexes.is_empty() {
+        let composite = self.primary_key.len() > 1;
+        if !self.indexes.is_empty() || composite {
             w.u16(self.indexes.len() as u16);
             for i in &self.indexes {
                 w.bytes(i.name.as_bytes());
                 w.u16(i.column as u16);
+            }
+        }
+        // The key columns after the first, for a composite key.
+        if composite {
+            w.u8((self.primary_key.len() - 1) as u8);
+            for &column in &self.primary_key[1..] {
+                w.u16(column as u16);
             }
         }
         w.buf
@@ -385,7 +492,9 @@ impl Schema {
         let mut columns = Vec::new();
         for _ in 0..n {
             let cname = text(r.bytes().ok_or_else(bad)?).ok_or_else(bad)?;
-            let ty = ColumnType::from_tag(r.u8().ok_or_else(bad)?).ok_or_else(bad)?;
+            let tag = r.u8().ok_or_else(bad)?;
+            let nullable = tag & 0x80 != 0;
+            let ty = ColumnType::from_tag(tag & 0x7F).ok_or_else(bad)?;
             let added_in = r.u32().ok_or_else(bad)?;
             let default = match r.u8().ok_or_else(bad)? {
                 0 => None,
@@ -395,6 +504,7 @@ impl Schema {
             columns.push(Column {
                 name: cname,
                 ty,
+                nullable,
                 default,
                 added_in,
             });
@@ -410,14 +520,20 @@ impl Schema {
                 indexes.push(Index { name, column });
             }
         }
-        if !r.is_empty() || primary_key >= columns.len() {
+        let mut keys = vec![primary_key];
+        if !r.is_empty() {
+            for _ in 0..r.u8().ok_or_else(bad)? {
+                keys.push(r.u16().ok_or_else(bad)? as usize);
+            }
+        }
+        if !r.is_empty() || keys.iter().any(|&k| k >= columns.len()) {
             return Err(bad());
         }
         Ok(Schema {
             name,
             version,
             columns,
-            primary_key,
+            primary_key: keys,
             indexes,
         })
     }
@@ -560,18 +676,49 @@ impl Table {
         Ok(())
     }
 
-    fn row_key(&self, pk: &Value) -> Result<Vec<u8>> {
-        let ty = self.schema.columns[self.schema.primary_key].ty;
-        if pk.ty() != ty {
+    /// The row key of a full key: one value per key column, in key order.
+    /// A single-column key is the column's key encoding; a composite key is
+    /// the self-delimiting encodings one after another, so rows order by the
+    /// first column, then the second, and a prefix of the columns is a prefix
+    /// of the key.
+    fn key_for(&self, key: &[Value]) -> Result<Vec<u8>> {
+        let columns = &self.schema.primary_key;
+        if key.len() != columns.len() {
             return Err(Error::Schema(format!(
-                "primary key of `{}` is {ty:?}, got {:?}",
+                "the key of `{}` has {} column(s), got {} value(s)",
                 self.schema.name,
-                pk.ty()
+                columns.len(),
+                key.len()
             )));
         }
         let mut k = self.prefix.clone();
-        k.extend(pk.key_bytes()?);
+        for (&column, value) in columns.iter().zip(key) {
+            self.check_key_value(column, value)?;
+            if columns.len() == 1 {
+                k.extend(value.key_bytes()?);
+            } else {
+                k.extend(value.index_bytes());
+            }
+        }
         Ok(k)
+    }
+
+    fn check_key_value(&self, column: usize, value: &Value) -> Result<()> {
+        let c = &self.schema.columns[column];
+        if value.ty() != Some(c.ty) {
+            return Err(Error::Schema(format!(
+                "key column `{}` of `{}` is {:?}, got {}",
+                c.name,
+                self.schema.name,
+                c.ty,
+                value.describe()
+            )));
+        }
+        Ok(())
+    }
+
+    fn row_key(&self, pk: &Value) -> Result<Vec<u8>> {
+        self.key_for(std::slice::from_ref(pk))
     }
 
     fn encode_row(&self, row: &[Value]) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -587,18 +734,25 @@ impl Table {
         w.u32(self.schema.version);
         w.u16(row.len() as u16);
         for (c, v) in self.schema.columns.iter().zip(row) {
-            if v.ty() != c.ty {
+            if !c.fits(v) {
                 return Err(Error::Schema(format!(
-                    "column `{}` is {:?}, got {:?}",
+                    "column `{}` is {:?}{}, got {}",
                     c.name,
                     c.ty,
-                    v.ty()
+                    if c.nullable { " (nullable)" } else { "" },
+                    v.describe()
                 )));
             }
             v.encode(&mut w);
         }
         crate::codec::check_len("row", w.buf.len())?;
-        Ok((self.row_key(&row[self.schema.primary_key])?, w.buf))
+        let key: Vec<Value> = self
+            .schema
+            .primary_key
+            .iter()
+            .map(|&column| row[column].clone())
+            .collect();
+        Ok((self.key_for(&key)?, w.buf))
     }
 
     fn decode_row(&self, data: &[u8]) -> Result<Vec<Value>> {
@@ -623,7 +777,7 @@ impl Table {
         let mut row = Vec::with_capacity(self.schema.columns.len());
         for c in &self.schema.columns[..stored] {
             let v = Value::decode(&mut r).ok_or_else(bad)?;
-            if v.ty() != c.ty {
+            if !c.fits(&v) {
                 return Err(bad());
             }
             row.push(v);
@@ -644,11 +798,23 @@ impl Table {
             .iter()
             .map(|index| {
                 let mut k = index_prefix(&self.schema.name, &index.name);
-                k.extend(row[index.column].index_bytes());
+                k.extend(self.indexed(index.column, &row[index.column]));
                 k.extend_from_slice(row_key);
                 k
             })
             .collect()
+    }
+
+    /// The index encoding of `value` in column `column`. A nullable column's
+    /// entries start with a presence byte (`0` for NULL, so NULLs sort
+    /// first, `1` before a value); other columns' do not.
+    fn indexed(&self, column: usize, value: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.schema.columns[column].nullable {
+            out.push(u8::from(!value.is_null()));
+        }
+        out.extend(value.index_bytes());
+        out
     }
 
     /// Writes the row stored at `key`, replacing the old one (if any) and
@@ -692,10 +858,15 @@ impl Table {
         self.write_row(txn, &key, &value, row)
     }
 
-    /// The row with primary key `pk`.
+    /// The row with primary key `pk` (a table with a single-column key).
     pub fn get(&self, txn: &Txn<'_>, pk: &Value) -> Result<Option<Vec<Value>>> {
+        self.get_key(txn, std::slice::from_ref(pk))
+    }
+
+    /// The row whose key is `key`: one value per key column, in key order.
+    pub fn get_key(&self, txn: &Txn<'_>, key: &[Value]) -> Result<Option<Vec<Value>>> {
         self.check_current(txn)?;
-        match txn.get(&self.row_key(pk)?) {
+        match txn.get(&self.key_for(key)?) {
             Some(data) => Ok(Some(self.decode_row(&data)?)),
             None => Ok(None),
         }
@@ -703,8 +874,13 @@ impl Table {
 
     /// Deletes the row with primary key `pk`; returns whether it existed.
     pub fn delete(&self, txn: &mut Txn<'_>, pk: &Value) -> Result<bool> {
+        self.delete_key(txn, std::slice::from_ref(pk))
+    }
+
+    /// Deletes the row whose key is `key`; returns whether it existed.
+    pub fn delete_key(&self, txn: &mut Txn<'_>, key: &[Value]) -> Result<bool> {
         self.check_current(txn)?;
-        let key = self.row_key(pk)?;
+        let key = self.key_for(key)?;
         let Some(old) = txn.get(&key) else {
             return Ok(false);
         };
@@ -733,17 +909,19 @@ impl Table {
             .schema
             .index(index)
             .ok_or_else(|| Error::Schema(format!("no index `{index}` on `{}`", self.schema.name)))?;
-        let ty = self.schema.columns[def.column].ty;
+        let column = &self.schema.columns[def.column];
         let base = index_prefix(&self.schema.name, index);
         let at = |v: &Value| -> Result<Vec<u8>> {
-            if v.ty() != ty {
+            if !column.fits(v) {
                 return Err(Error::Schema(format!(
-                    "index `{index}` is on a {ty:?} column, got {:?}",
-                    v.ty()
+                    "index `{index}` is on a {:?}{} column, got {}",
+                    column.ty,
+                    if column.nullable { " (nullable)" } else { "" },
+                    v.describe()
                 )));
             }
             let mut k = base.clone();
-            k.extend(v.index_bytes());
+            k.extend(self.indexed(def.column, v));
             Ok(k)
         };
         let table_end = prefix_end(&base);
@@ -783,6 +961,38 @@ impl Table {
     /// primary-key order.
     pub fn index_lookup(&self, txn: &Txn<'_>, index: &str, value: &Value) -> Result<Vec<Vec<Value>>> {
         self.index_scan(txn, index, Bound::Included(value), Bound::Included(value))
+    }
+
+    /// The rows of a composite key whose first `prefix.len()` key columns are
+    /// `prefix`, in key order (all of them when `prefix` is empty).
+    pub fn scan_prefix(&self, txn: &Txn<'_>, prefix: &[Value]) -> Result<Vec<Vec<Value>>> {
+        self.check_current(txn)?;
+        let columns = &self.schema.primary_key;
+        if prefix.len() > columns.len() {
+            return Err(Error::Schema(format!(
+                "the key of `{}` has {} column(s), got {} value(s)",
+                self.schema.name,
+                columns.len(),
+                prefix.len()
+            )));
+        }
+        let mut start = self.prefix.clone();
+        for (&column, value) in columns.iter().zip(prefix) {
+            self.check_key_value(column, value)?;
+            start.extend(if columns.len() == 1 {
+                value.key_bytes()?
+            } else {
+                value.index_bytes()
+            });
+        }
+        let end = prefix_end(&start);
+        txn.scan(
+            Bound::Included(start.as_slice()),
+            end.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+        )
+        .into_iter()
+        .map(|(_, v)| self.decode_row(&v))
+        .collect()
     }
 
     /// The rows whose primary key is within the bounds, in key order.

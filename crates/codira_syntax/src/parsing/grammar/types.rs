@@ -6,7 +6,7 @@
 //! - Part of the Codira compiler and runtime toolchain.
 use super::{
     expressions, generics, name_ref, paths, CompletedMarker, Parser, TokenSet, ARRAY_TYPE,
-    DUAL_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE, REFERENCE_TYPE,
+    DUAL_TYPE, DYN_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE, REFERENCE_TYPE,
     REFINEMENT_TYPE, RET_TYPE, SECRET_TYPE, TUPLE_TYPE, UNIT_TYPE, VARIADIC_TYPE,
 };
 
@@ -101,6 +101,14 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
             type_inner(p, allow_refinement);
             m.complete(p, DUAL_TYPE)
         }
+        // `dyn Trait` -- a trait object. Contextual, like `secret`: only a
+        // `dyn` directly followed by a path is the qualifier.
+        _ if p.at_contextual_kw("dyn") && paths::PATH_FIRST.contains(p.nth(1)) => {
+            let m = p.start();
+            p.bump_remap(T![dyn]);
+            path_type(p);
+            m.complete(p, DYN_TYPE)
+        }
         _ if paths::is_path_start(p) => path_type(p),
         _ => {
             p.error_recover("expected type", TYPE_RECOVERY_SET);
@@ -121,6 +129,48 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
         expressions::expr(p);
         p.expect(T![')']);
         inner = m.complete(p, UNIT_TYPE);
+    }
+    // `T shape(N, K)` -- the shape of a tensor-like value. `shape` is
+    // contextual: only a `shape` directly followed by `(` after a type is
+    // the qualifier. Dimensions are expressions; `..S` stands for any
+    // number of leading dimensions.
+    if p.at_contextual_kw("shape") && p.nth_at(1, T!['(']) {
+        let m = inner.precede(p);
+        p.bump_remap(T![shape]);
+        p.bump(T!['(']);
+        if p.at(T![..]) {
+            let rest = p.start();
+            p.bump(T![..]);
+            if p.at(crate::SyntaxKind::IDENT) {
+                let name = p.start();
+                p.bump(crate::SyntaxKind::IDENT);
+                name.complete(p, crate::SyntaxKind::NAME_REF);
+            } else {
+                p.error("expected the name of the leading dimensions after `..`");
+            }
+            rest.complete(p, crate::SyntaxKind::SHAPE_REST);
+            if !p.at(T![')']) {
+                p.expect(T![,]);
+            }
+        }
+        while !p.at(T![')']) && !p.at(crate::SyntaxKind::EOF) {
+            expressions::expr(p);
+            if !p.at(T![')']) && !p.eat(T![,]) {
+                break;
+            }
+        }
+        p.expect(T![')']);
+        inner = m.complete(p, crate::SyntaxKind::SHAPE_TYPE);
+    }
+    // `T domain(host)` -- the memory domain of a pointer or buffer.
+    // Contextual, like `shape`.
+    if p.at_contextual_kw("domain") && p.nth_at(1, T!['(']) {
+        let m = inner.precede(p);
+        p.bump_remap(T![domain]);
+        p.bump(T!['(']);
+        expressions::expr(p);
+        p.expect(T![')']);
+        inner = m.complete(p, crate::SyntaxKind::DOMAIN_TYPE);
     }
     // Refinement type: `Type { binder | predicate }`, e.g.
     // `i32 { x | x > 0 && x < MAX_ID }` (see

@@ -313,6 +313,85 @@ impl Context {
         }
     }
 
+    /// `forall bound: body`, instantiated only on the given `patterns`
+    /// (each a multi-pattern: a list of terms that together mention every
+    /// bound constant). The bound constants are ordinary constants made
+    /// with [`Context::var`] or [`Context::bv_var`]; inside the result they
+    /// are bound, outside it they are untouched.
+    ///
+    /// Callers always pass patterns: Z3 is never left to pick its own
+    /// triggers. A pattern that is not [`Term::is_pattern_safe`] or does not
+    /// mention every bound constant is dropped (Z3 would reject it, and an
+    /// API error ends the process); `None` when no pattern is left.
+    pub fn forall<'a>(
+        &'a self,
+        bound: &[Term<'a>],
+        patterns: &[Vec<Term<'a>>],
+        body: BoolExpr<'a>,
+    ) -> Option<BoolExpr<'a>> {
+        self.quantifier(true, bound, patterns, body)
+    }
+
+    /// `exists bound: body`; see [`Context::forall`] for the patterns.
+    pub fn exists<'a>(
+        &'a self,
+        bound: &[Term<'a>],
+        patterns: &[Vec<Term<'a>>],
+        body: BoolExpr<'a>,
+    ) -> Option<BoolExpr<'a>> {
+        self.quantifier(false, bound, patterns, body)
+    }
+
+    fn quantifier<'a>(
+        &'a self,
+        universal: bool,
+        bound: &[Term<'a>],
+        patterns: &[Vec<Term<'a>>],
+        body: BoolExpr<'a>,
+    ) -> Option<BoolExpr<'a>> {
+        let patterns: Vec<&Vec<Term<'a>>> = patterns
+            .iter()
+            .filter(|terms| {
+                !terms.is_empty()
+                    && terms.iter().all(|t| t.is_pattern_safe())
+                    && bound.iter().all(|b| terms.iter().any(|t| t.mentions(*b)))
+            })
+            .collect();
+        if patterns.is_empty() {
+            return None;
+        }
+        let apps: Vec<ffi::Z3_app> = bound
+            .iter()
+            .map(|t| unsafe { ffi::Z3_to_app(self.raw, t.raw()) })
+            .collect();
+        let pats: Vec<ffi::Z3_pattern> = patterns
+            .iter()
+            .map(|terms| {
+                let raws: Vec<ffi::Z3_ast> = terms.iter().map(|t| t.raw()).collect();
+                unsafe {
+                    ffi::Z3_mk_pattern(self.raw, raws.len() as std::ffi::c_uint, raws.as_ptr())
+                }
+            })
+            .collect();
+        let make = if universal {
+            ffi::Z3_mk_forall_const
+        } else {
+            ffi::Z3_mk_exists_const
+        };
+        let raw = unsafe {
+            make(
+                self.raw,
+                0,
+                apps.len() as std::ffi::c_uint,
+                apps.as_ptr(),
+                pats.len() as std::ffi::c_uint,
+                pats.as_ptr(),
+                body.raw,
+            )
+        };
+        Some(BoolExpr { ctx: self, raw })
+    }
+
     /// Declares the uninterpreted function `name : domain -> range`.
     /// Declaring the same name and sorts again gives the same function.
     pub fn func(&self, name: &str, domain: &[Sort], range: &Sort) -> FuncDecl<'_> {
@@ -958,6 +1037,77 @@ impl<'ctx> Term<'ctx> {
         self.raw() == other.raw()
     }
 
+    /// Calls `visit` on every subterm of `self` (itself included), once
+    /// each, stopping early when it returns `false`.
+    fn walk(self, visit: &mut dyn FnMut(ffi::Z3_ast, std::ffi::c_uint) -> bool) {
+        let c = self.ctx().raw;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![self.raw()];
+        while let Some(ast) = stack.pop() {
+            if !seen.insert(unsafe { ffi::Z3_get_ast_id(c, ast) }) {
+                continue;
+            }
+            let kind = unsafe { ffi::Z3_get_ast_kind(c, ast) };
+            let decl = if kind == ffi::Z3_APP_AST {
+                let app = unsafe { ffi::Z3_to_app(c, ast) };
+                let n = unsafe { ffi::Z3_get_app_num_args(c, app) };
+                for i in 0..n {
+                    stack.push(unsafe { ffi::Z3_get_app_arg(c, app, i) });
+                }
+                unsafe { ffi::Z3_get_decl_kind(c, ffi::Z3_get_app_decl(c, app)) }
+            } else {
+                u32::MAX
+            };
+            if !visit(ast, decl) {
+                return;
+            }
+        }
+    }
+
+    /// Whether `self` is an uninterpreted constant (not an application of
+    /// any operator, not a numeral).
+    pub fn is_const(self) -> bool {
+        let c = self.ctx().raw;
+        unsafe {
+            if ffi::Z3_get_ast_kind(c, self.raw()) != ffi::Z3_APP_AST {
+                return false;
+            }
+            let app = ffi::Z3_to_app(c, self.raw());
+            let decl = ffi::Z3_get_decl_kind(c, ffi::Z3_get_app_decl(c, app));
+            ffi::Z3_get_app_num_args(c, app) == 0
+                && !(ffi::Z3_OP_TRUE..=ffi::Z3_OP_OEQ).contains(&decl)
+        }
+    }
+
+    /// Whether `needle` occurs in `self` as a subterm.
+    pub fn mentions(self, needle: Term<'ctx>) -> bool {
+        let target = needle.raw();
+        let mut found = false;
+        self.walk(&mut |ast, _| {
+            found |= ast == target;
+            !found
+        });
+        found
+    }
+
+    /// Whether Z3 accepts `self` inside an instantiation pattern: it holds
+    /// no boolean structure (`ite`, `=`, connectives) and no quantifier.
+    pub fn is_pattern_safe(self) -> bool {
+        let c = self.ctx().raw;
+        let mut safe = true;
+        self.walk(&mut |ast, decl| {
+            let kind = unsafe { ffi::Z3_get_ast_kind(c, ast) };
+            if kind != ffi::Z3_APP_AST && kind != 0 {
+                safe = false;
+            }
+            if (ffi::Z3_OP_TRUE..=ffi::Z3_OP_OEQ).contains(&decl) {
+                safe = false;
+            }
+            safe
+        });
+        safe
+    }
+
     /// `if cond then then else otherwise`. Both branches must have the same
     /// sort.
     pub fn ite(cond: BoolExpr<'ctx>, then: Term<'ctx>, otherwise: Term<'ctx>) -> Term<'ctx> {
@@ -987,6 +1137,33 @@ impl<'ctx> ArrExpr<'ctx> {
         ArrExpr {
             ctx: self.ctx,
             raw: unsafe { ffi::Z3_mk_store(self.ctx.raw, self.raw, index.raw(), value.raw()) },
+        }
+    }
+
+    /// The union of two sets (arrays to `bool`): an index is in the result
+    /// when it is in either. Quantifier-free (Z3's array `map`).
+    pub fn set_union(self, other: ArrExpr<'ctx>) -> ArrExpr<'ctx> {
+        let args = [self.raw, other.raw];
+        ArrExpr {
+            ctx: self.ctx,
+            raw: unsafe { ffi::Z3_mk_set_union(self.ctx.raw, 2, args.as_ptr()) },
+        }
+    }
+
+    /// The intersection of two sets (arrays to `bool`). Quantifier-free.
+    pub fn set_intersect(self, other: ArrExpr<'ctx>) -> ArrExpr<'ctx> {
+        let args = [self.raw, other.raw];
+        ArrExpr {
+            ctx: self.ctx,
+            raw: unsafe { ffi::Z3_mk_set_intersect(self.ctx.raw, 2, args.as_ptr()) },
+        }
+    }
+
+    /// The complement of a set (an array to `bool`). Quantifier-free.
+    pub fn set_complement(self) -> ArrExpr<'ctx> {
+        ArrExpr {
+            ctx: self.ctx,
+            raw: unsafe { ffi::Z3_mk_set_complement(self.ctx.raw, self.raw) },
         }
     }
 
@@ -1780,5 +1957,120 @@ mod tests {
             solver.assert(assertion);
         }
         assert_eq!(solver.check(), SatResult::Unsat);
+    }
+
+    /// `forall i: 0 <= i < n ==> a[i] >= 0`, triggered on `a[i]`, is
+    /// instantiated at the index a goal mentions, and survives a round trip
+    /// through SMT-LIB2 with its pattern.
+    #[test]
+    fn a_patterned_forall_is_instantiated_at_the_mentioned_index() {
+        let ctx = Context::new();
+        let a = ctx.array_var("a", &Sort::Bv(64), &Sort::Bv(64));
+        let n = ctx.bv_var("n", 64);
+        let k = ctx.bv_var("k", 64);
+        let i = ctx.bv_var("i", 64);
+        let zero = ctx.bv_lit(0, 64);
+        let Term::Bv(ai) = a.select(i.into()) else {
+            panic!("a bit-vector element")
+        };
+        let all = ctx
+            .forall(
+                &[i.into()],
+                &[vec![ai.into()]],
+                zero.sle(i).and(i.slt(n)).implies(ai.sge(zero)),
+            )
+            .expect("a valid pattern");
+        let Term::Bv(ak) = a.select(k.into()) else {
+            panic!("a bit-vector element")
+        };
+        let premise = all.and(zero.sle(k)).and(k.slt(n));
+        let solver = ctx.solver();
+        solver.assert(premise);
+        solver.assert(ak.sge(zero).not());
+        assert_eq!(solver.check(), SatResult::Unsat);
+
+        let text = ctx.to_smtlib2(&[premise], ak.sge(zero).not());
+        assert!(text.contains(":pattern"), "{text}");
+        let fresh = Context::new();
+        let solver = fresh.solver();
+        for assertion in fresh.parse_smtlib2(&text).unwrap() {
+            solver.assert(assertion);
+        }
+        assert_eq!(solver.check(), SatResult::Unsat);
+
+        // Outside the range nothing follows: model-based instantiation
+        // finds the counterexample.
+        let solver = ctx.solver();
+        solver.assert(all.and(k.eq(n)));
+        solver.assert(ak.sge(zero).not());
+        assert_eq!(solver.check(), SatResult::Sat);
+    }
+
+    #[test]
+    fn an_exists_and_a_set_union() {
+        let ctx = Context::new();
+        let a = ctx.array_var("a", &Sort::Bv(8), &Sort::Bv(8));
+        let i = ctx.bv_var("i", 8);
+        let Term::Bv(ai) = a.select(i.into()) else {
+            panic!("a bit-vector element")
+        };
+        let some = ctx
+            .exists(&[i.into()], &[vec![ai.into()]], ai.eq(ctx.bv_lit(7, 8)))
+            .expect("a valid pattern");
+        let b = a.store(ctx.bv_lit(3, 8).into(), ctx.bv_lit(7, 8).into());
+        let Term::Bv(bi) = b.select(i.into()) else {
+            panic!("a bit-vector element")
+        };
+        let some_b = ctx
+            .exists(&[i.into()], &[vec![bi.into()]], bi.eq(ctx.bv_lit(7, 8)))
+            .expect("`store` is allowed in a pattern");
+        assert_eq!(is_satisfiable(&ctx, some_b.not()), SatResult::Unsat);
+        assert_eq!(is_satisfiable(&ctx, some), SatResult::Sat);
+
+        let s1 = ctx.array_var("s1", &Sort::Bv(8), &Sort::Bool);
+        let s2 = ctx.array_var("s2", &Sort::Bv(8), &Sort::Bool);
+        let x = ctx.bv_var("x", 8);
+        let Term::Bool(in_s1) = s1.select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        let Term::Bool(in_union) = s1.set_union(s2).select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        assert_eq!(
+            is_satisfiable(&ctx, in_s1.and(in_union.not())),
+            SatResult::Unsat
+        );
+        // `s1 \ s2` holds nothing `s2` holds.
+        let Term::Bool(in_diff) = s1.set_intersect(s2.set_complement()).select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        let Term::Bool(in_s2) = s2.select(x.into()) else {
+            panic!("a set holds booleans")
+        };
+        assert_eq!(is_satisfiable(&ctx, in_diff.and(in_s2)), SatResult::Unsat);
+    }
+
+    /// A pattern holding an `ite` is refused here rather than handed to Z3,
+    /// which would reject it by ending the process.
+    #[test]
+    fn an_ite_in_a_pattern_is_refused_not_passed_to_z3() {
+        let ctx = Context::new();
+        let a = ctx.array_var("a", &Sort::Bv(64), &Sort::Bv(64));
+        let b = ctx.array_var("b", &Sort::Bv(64), &Sort::Bv(64));
+        let c = ctx.bool_var("c");
+        let i = ctx.bv_var("i", 64);
+        let Term::Array(m) = Term::ite(c, a.into(), b.into()) else {
+            panic!("an array")
+        };
+        let mi = m.select(i.into());
+        assert!(!mi.is_pattern_safe());
+        assert!(mi.mentions(i.into()));
+        assert!(!a.select(ctx.bv_lit(0, 64).into()).mentions(i.into()));
+        let Term::Bv(v) = mi else {
+            panic!("a bit-vector")
+        };
+        assert!(ctx
+            .forall(&[i.into()], &[vec![mi]], v.eq(ctx.bv_lit(0, 64)))
+            .is_none());
     }
 }

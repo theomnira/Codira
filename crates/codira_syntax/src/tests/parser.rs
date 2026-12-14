@@ -1739,6 +1739,27 @@ fn secret_and_oblivious_are_contextual() {
     assert_eq!(secret_types, 3);
 }
 
+/// `dyn Trait` (with arguments, in an array, optional) is a trait object
+/// type only where a path follows; `dyn` stays an ordinary name elsewhere.
+#[test]
+fn dyn_is_a_contextual_type_qualifier() {
+    let parse = SourceFile::parse(
+        r#"
+    func f(s: dyn Show, xs: [dyn Conv[i64]], o: dyn Show?) -> dyn Show { s }
+    func g(dyn: i64) -> i64 { dyn + 1 }
+    "#,
+    );
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let dyn_types: Vec<String> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::DYN_TYPE)
+        .map(|n| n.text().to_string())
+        .collect();
+    assert_eq!(dyn_types, ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]);
+}
+
 /// `for x in a..b { .. }`, `a..=b`, `for (i, v) in xs`, and `continue`.
 #[test]
 fn for_loops_ranges_and_continue() {
@@ -2022,4 +2043,45 @@ fn a_malformed_table_is_an_error_not_a_panic() {
         // The tree covers every byte of the text, errors or not.
         assert_eq!(parse.tree().syntax().text().to_string(), source);
     }
+}
+
+#[test]
+fn shape_qualifiers() {
+    // `shape` is contextual: a qualifier only directly before `(` after a
+    // type, an ordinary name everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        func mm(a: i64 shape(N, K), b: [f32] shape(..B, K, 2 * M)) -> i64 shape(N, M) { a }
+        func shape(shape: i64) -> i64 { shape }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
+fn a_malformed_shape_is_an_error_not_a_panic() {
+    for source in [
+        "func f(a: i64 shape(",
+        "func f(a: i64 shape(..)) {}",
+        "func f(a: i64 shape(.. 3)) {}",
+        "func f(a: i64 shape(1,,2)) {}",
+        "func f(a: i64 shape(1 2)) {}",
+    ] {
+        let parse = SourceFile::parse(source);
+        assert!(!parse.errors().is_empty(), "{source}");
+        assert_eq!(parse.tree().syntax().text().to_string(), source);
+    }
+}
+
+#[test]
+fn domain_qualifiers() {
+    // `domain` is contextual: a qualifier only directly before `(` after a
+    // type, an ordinary name everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        func up(h: usize domain(host), n: usize) -> usize domain(device) { h }
+        func domain(domain: i64) -> i64 { domain }
+        "#,
+    )
+    .debug_dump());
 }

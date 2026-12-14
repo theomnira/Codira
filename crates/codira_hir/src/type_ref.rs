@@ -39,6 +39,8 @@ pub enum TypeRef {
     Refinement(LocalTypeRefId),
     /// `dual S`: the other endpoint's view of session `S`.
     Dual(LocalTypeRefId),
+    /// `dyn Trait[A..]`: a trait object, by the trait's path and arguments.
+    Dyn(Path, Vec<LocalTypeRefId>),
     Never,
     Tuple(Vec<LocalTypeRefId>),
     /// `func(A, B) -> R` -- the type of a function value. A missing `-> R`
@@ -131,8 +133,9 @@ impl TypeRefMapBuilder {
     /// `TypeRef`.
     pub fn alloc_from_node(&mut self, node: &ast::TypeRef) -> LocalTypeRefId {
         use codira_syntax::ast::TypeRefKind::{
-            ArrayType, DualType, FunctionType, NeverType, OptionalType, ParenType, PathType,
-            ReferenceType, RefinementType, SecretType, TupleType, UnitType, VariadicType,
+            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType, ParenType,
+            PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType, UnitType,
+            VariadicType,
         };
 
         let ptr = AstPtr::new(node);
@@ -208,9 +211,31 @@ impl TypeRefMapBuilder {
                 return self.alloc_from_node_opt(inner.type_ref().as_ref());
             }
             DualType(inner) => TypeRef::Dual(self.alloc_from_node_opt(inner.type_ref().as_ref())),
+            DynType(inner) => match inner.type_ref().map(|t| t.kind()) {
+                Some(PathType(path)) => {
+                    let args: Vec<LocalTypeRefId> = path
+                        .generic_arg_list()
+                        .map(|list| list.args().map(|arg| self.alloc_from_node(&arg)).collect())
+                        .unwrap_or_default();
+                    path.path()
+                        .and_then(Path::from_ast)
+                        .map_or(TypeRef::Error, |p| TypeRef::Dyn(p, args))
+                }
+                _ => TypeRef::Error,
+            },
             // `T unit(..)` is `T`; the dimension is read back from the
             // syntax tree by `crate::verify::units`.
             UnitType(inner) => {
+                return self.alloc_from_node_opt(inner.base().as_ref());
+            }
+            // `T shape(..)` is `T`; the shape is read back from the syntax
+            // tree by `crate::verify::shapes`.
+            ShapeType(inner) => {
+                return self.alloc_from_node_opt(inner.base().as_ref());
+            }
+            // `T domain(..)` is `T`; the domain is read back from the syntax
+            // tree by `crate::verify::domains`.
+            DomainType(inner) => {
                 return self.alloc_from_node_opt(inner.base().as_ref());
             }
         };
