@@ -697,3 +697,34 @@ public func main() {
         assert_eq!(stdout, "4\n3\n3 4\n7 2.5 true\n", "{args:?}");
     }
 }
+
+// ---- postfix `^` (transfer) ------------------------------------------------
+
+/// `x^` is the value of `x`, which is dead afterwards: a transfer per loop
+/// iteration of a binding made in the loop runs, and a use after the
+/// transfer is rejected.
+#[test]
+fn transfer_runs_and_kills_the_binding() {
+    let source = r#"
+func total(xs: [i64]) -> i64 { xs.sum() }
+public func main() {
+    var sum: i64 = 0
+    for i in 0..3 {
+        let row: [i64] = [i, i * 10]
+        sum += total(row^)
+    }
+    let last: [i64] = [100]
+    println(sum + total(last^))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", source)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "133\n");
+
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        "func total(xs: [i64]) -> i64 { xs.sum() }\npublic func main() {\n let a: [i64] = [1]\n println(total(a^) + total(a))\n}\n",
+    )]);
+    assert!(!ok);
+    assert!(stderr.contains("`a` is used after `a^` transferred it"), "{stderr}");
+}
