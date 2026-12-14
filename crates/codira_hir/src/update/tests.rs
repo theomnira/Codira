@@ -338,6 +338,28 @@ fn contract_refinement_checks_both_directions() {
 }
 
 #[test]
+fn a_heap_writer_is_not_admitted_by_its_contract() {
+    // Callers rely on a callee's frame as much as on its `ensures`, and
+    // frames are not compared across versions.
+    let source = "class Counter { n: i64 }
+        pub func set(c: Counter, v: i64) -> i64
+            modifies c
+            ensures result == v
+        { c.n = v; v }";
+    let (old_db, _) = MockDatabase::with_single_file(source);
+    let (new_db, _) = MockDatabase::with_single_file(source);
+    let (pre, post) = contract_refinement(
+        &old_db,
+        function(&old_db, "set"),
+        &new_db,
+        function(&new_db, "set"),
+        RLIMIT,
+    );
+    assert!(matches!(pre, ContractQuery::Undecided(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Undecided(_)), "{post:?}");
+}
+
+#[test]
 fn the_fingerprint_sees_types_and_callees_not_just_text() {
     let a = "func g(x: i64) -> i64 { x }\npub func f(x: i64) -> i64 { g(x) }";
     let b = "func g(x: i32) -> i32 { x }\npub func f(x: i64) -> i64 { g(x as i32) as i64 }";
