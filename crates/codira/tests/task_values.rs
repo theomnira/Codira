@@ -210,3 +210,53 @@ public func main() {
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "99 99 1 5\n");
 }
+
+#[test]
+fn select_receives_and_sends_strings() {
+    let (code, stdout, stderr) = run(r#"
+func words(dest: Channel[String], prefix: str, n: i64) {
+    var i = 0
+    while i < n {
+        dest <- f"{prefix}{i}"
+        i += 1
+    }
+}
+
+func sink(source: Channel[String], n: i64, report: Channel[i64]) {
+    var total = 0
+    var i = 0
+    while i < n { let s = <-source; total += s.len() as i64; i += 1 }
+    report <- total
+}
+
+public func main() {
+    scope {
+        let a = channel(2)
+        let b = channel(2)
+        let out = channel(2)
+        let report = channel(1)
+        spawn words(a, "a", 50)
+        spawn words(b, "bb", 50)
+        spawn sink(out, 10, report)
+        var total = 0
+        var sent = 0
+        var got = 0
+        while got < 100 || sent < 10 {
+            if sent < 10 && got >= 100 {
+                let t = "xyz".to_string()
+                select { out <- t -> sent += 1 }
+            } else if got < 100 {
+                select {
+                    s = <-a -> { total += s.len() as i64; got += 1 },
+                    s = <-b -> { total += s.len() as i64; got += 1 },
+                }
+            }
+        }
+        println(total, " ", <-report)
+    }
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    // a0..a49: 50 + 90 = 140 bytes; bb0..bb49: 100 + 90 = 190; ten `xyz`.
+    assert_eq!(stdout, "330 30\n");
+}
