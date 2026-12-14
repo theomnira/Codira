@@ -1499,6 +1499,24 @@ impl InferenceResultBuilder<'_> {
                         self.call_trait_args.insert(tgt_expr, trait_ref.args);
                         method.id
                     }
+                    // `it.iter()` on an iterator through its bound (`I:
+                    // Iterator[T]`): the source of a pipeline.
+                    crate::traits::BoundMethod::NotFound(_)
+                        if method_name.as_str() == Some("iter") && args.is_empty() =>
+                    {
+                        if let Some(ty) = self.infer_iter_source(tgt_expr, &receiver_ty, args) {
+                            return ty;
+                        }
+                        self.report_bound_method_error(
+                            tgt_expr,
+                            &receiver_ty,
+                            method_name,
+                            &crate::traits::BoundMethod::NotFound(
+                                self.bounds.written_bounds_of(*param),
+                            ),
+                        );
+                        return error_type();
+                    }
                     // Every type has a debug form, generated per
                     // instantiation.
                     crate::traits::BoundMethod::NotFound(_)
@@ -2068,7 +2086,16 @@ impl InferenceResultBuilder<'_> {
         }
 
         // Verify the argument types
+        let improve = matches!(callable, CallableDef::Function(f)
+            if self.db.function_bounds(f.id).bounds.iter().any(|b| !b.args.is_empty()));
         for (&arg, param_ty) in args.iter().zip(param_tys.iter()) {
+            // A bound at arguments (`I: Iterator[T]`) can decide a
+            // parameter from an earlier argument's implementation before a
+            // later argument -- a closure, whose parameters need their types
+            // -- is checked.
+            if improve {
+                self.improve_call_from_impls(tgt_expr);
+            }
             self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
         }
 
@@ -2133,7 +2160,13 @@ impl InferenceResultBuilder<'_> {
                     args.len(),
                     param_tys.len(),
                 );
+                let improve = matches!(def, CallableDef::Function(f)
+                    if self.db.function_bounds(f.id).bounds.iter().any(|b| !b.args.is_empty()));
                 for (&arg, param_ty) in args.iter().zip(param_tys.iter()) {
+                    // See `infer_call_arguments_and_return`.
+                    if improve {
+                        self.improve_call_from_impls(tgt_expr);
+                    }
                     self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
                 }
 
@@ -2750,36 +2783,44 @@ impl InferenceResultBuilder<'_> {
     /// literal would default to. Runs before defaults are applied, and only
     /// where exactly one implementation matches the bounded type.
     fn improve_from_impls(&mut self) {
-        let calls: Vec<(Function, Substitution)> = self.instantiations.values().cloned().collect();
-        for (callee, args) in calls {
-            let bounds = self.db.function_bounds(callee.id);
-            if bounds.bounds.iter().all(|b| b.args.is_empty()) {
+        let calls: Vec<ExprId> = self.instantiations.keys().copied().collect();
+        for call in calls {
+            self.improve_call_from_impls(call);
+        }
+    }
+
+    /// [`Self::improve_from_impls`] for the one call `call`.
+    fn improve_call_from_impls(&mut self, call: ExprId) {
+        let Some((callee, args)) = self.instantiations.get(&call).cloned() else {
+            return;
+        };
+        let bounds = self.db.function_bounds(callee.id);
+        if bounds.bounds.iter().all(|b| b.args.is_empty()) {
+            return;
+        }
+        let environment = callee.generic_environment(self.db);
+        for bound in bounds.bounds.iter().filter(|b| !b.args.is_empty()) {
+            let Some(index) = environment.iter().position(|p| *p == bound.param) else {
+                continue;
+            };
+            let self_arg = self
+                .type_variables
+                .resolve_ty_as_far_as_possible(args[index].clone());
+            if matches!(self_arg.interned(), TyKind::InferenceVar(_))
+                || crate::mono::contains_type_param(&self_arg)
+            {
                 continue;
             }
-            let environment = callee.generic_environment(self.db);
-            for bound in bounds.bounds.iter().filter(|b| !b.args.is_empty()) {
-                let Some(index) = environment.iter().position(|p| *p == bound.param) else {
-                    continue;
-                };
-                let self_arg = self
-                    .type_variables
-                    .resolve_ty_as_far_as_possible(args[index].clone());
-                if matches!(self_arg.interned(), TyKind::InferenceVar(_))
-                    || crate::mono::contains_type_param(&self_arg)
-                {
-                    continue;
-                }
-                let candidates = crate::traits::impls_for(self.db, bound.trait_, &self_arg);
-                let [(_, impl_args)] = candidates.as_slice() else {
-                    continue;
-                };
-                if crate::mono::contains_type_param_any(impl_args) {
-                    continue;
-                }
-                let wanted = bound.trait_ref().substitute(&environment, &args);
-                for (want, have) in wanted.args.iter().zip(impl_args.iter()) {
-                    self.unify(want, have);
-                }
+            let candidates = crate::traits::impls_for(self.db, bound.trait_, &self_arg);
+            let [(_, impl_args)] = candidates.as_slice() else {
+                continue;
+            };
+            if crate::mono::contains_type_param_any(impl_args) {
+                continue;
+            }
+            let wanted = bound.trait_ref().substitute(&environment, &args);
+            for (want, have) in wanted.args.iter().zip(impl_args.iter()) {
+                self.unify(want, have);
             }
         }
     }
