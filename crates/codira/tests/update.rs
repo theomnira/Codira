@@ -193,6 +193,32 @@ fn a_patch_claimed_equal_that_is_not_is_refused_with_its_counterexample() {
 }
 
 #[test]
+fn a_heap_refactor_is_certified_and_a_changed_write_refused() {
+    // `deposit` writes a field of its argument; the equivalence compares
+    // the balance it leaves as well as its result.
+    let (dir, status, certificate) = prove("ledger/v1", "ledger/v4_refactor");
+    assert_eq!(status, ExitStatus::Success, "{:?}", certificate.rejections);
+    assert!(certificate.obligation("equivalence:deposit").is_some());
+    let (old, new) = libraries(dir.path(), &certificate);
+    assert!(failures(&certificate, &old, &new).is_empty());
+
+    let (_dir, status, certificate) = prove("ledger/v1", "ledger/v5_bonus");
+    assert_eq!(status, ExitStatus::Error);
+    let rejection = certificate
+        .rejections
+        .iter()
+        .find(|r| r.subject == "deposit")
+        .expect("deposit is refused");
+    let RejectionReason::Refuted { counterexample } = &rejection.reason else {
+        panic!("{rejection}")
+    };
+    assert!(
+        counterexample.contains("different values in `Account.balance:i32`"),
+        "{counterexample}"
+    );
+}
+
+#[test]
 fn an_undeclared_behaviour_change_is_refused() {
     // v1 -> v2 without its intent file: `refill` changed but is not named.
     let out = tempfile::tempdir().unwrap();
