@@ -38,9 +38,9 @@ HOST = "x86_64-unknown-linux-gnu"
 # differential gate and the scale of the JSON fuzzing. For `long` the
 # first four are shares of the --hours budget.
 PROFILES = {
-    "quick": {"stability": 4, "stress": 20, "soak": 30, "fuzz": 30, "strings": 20, "diff": 150, "json": 2},
-    "ci": {"stability": 8, "stress": 120, "soak": 300, "fuzz": 300, "strings": 120, "diff": 1000, "json": 10},
-    "long": {"stability": 32, "stress": 0.30, "soak": 0.30, "fuzz": 0.25, "strings": 0.15, "diff": 20000, "json": 50},
+    "quick": {"stability": 4, "stress": 20, "soak": 30, "fuzz": 30, "strings": 20, "diff": 150, "json": 2, "cascade_programs": 60},
+    "ci": {"stability": 8, "stress": 120, "soak": 300, "fuzz": 300, "strings": 120, "diff": 1000, "json": 10, "cascade_programs": 300},
+    "long": {"stability": 32, "stress": 0.30, "soak": 0.30, "fuzz": 0.25, "strings": 0.15, "diff": 20000, "json": 50, "cascade_programs": 3000},
 }
 
 
@@ -109,6 +109,16 @@ def gates(budget, seed):
                       "--skip", "host_threads_allocate_while_codira_code_collects",
                       "--skip", "a_service_with_a_heap_limit",
                       "--skip", "a_paced_service"])]),
+        ("cascade",
+         "Cascade: its own oracles, then the GC gates with every program built with --cascade, alone and with relocation on",
+         [cargo_test(["-p", "codira_memory", "--test", "cascade"], {}),
+          cargo_test(["-p", "codira_runtime", "--test", "cascade_compiled",
+                      "--test", "frame_alloc_differential"],
+                     {"CODIRA_FRAME_DIFF_SEED": str(seed), "CODIRA_FRAME_DIFF_PROGRAMS": str(budget["cascade_programs"])},
+                     ["cascade"]),
+          cargo_test(["-p", "codira_runtime", *gc_tests, "--test", "heap_limit", "--test", "memory", *mode_tests[4:]],
+                     {**stress, "CODIRA_CASCADE": "1"}),
+          cargo_test(["-p", "codira_runtime", *mode_tests], {**stress, "CODIRA_CASCADE": "1", "CODIRA_GC_COMPACT": "1"})]),
         ("faults",
          "the Nth allocation fails, for every N: host API consistency and the out-of-memory exit of generated code",
          [cargo_test(["-p", "codira_memory", "--test", "tests"], {}, ["gc::faults"]),
