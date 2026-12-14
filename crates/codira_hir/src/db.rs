@@ -228,6 +228,11 @@ pub trait HirDatabase: DefDatabase {
     #[salsa::invoke(crate::escape::escape_analysis_query)]
     fn escape_analysis(&self, func: Function) -> Arc<crate::escape::FunctionEscapes>;
 
+    /// The bindings of `func` that hold the only reference to a fresh heap
+    /// object, and where each object dies. See `crate::uniqueness`.
+    #[salsa::invoke(crate::uniqueness::unique_releases_query)]
+    fn unique_releases(&self, func: Function) -> Arc<crate::uniqueness::FunctionUniqueness>;
+
     /// Where the `String` values of `func`'s body go: which may be kept
     /// past the call. See `crate::string_escape`.
     #[salsa::invoke(crate::string_escape::string_flows_query)]
