@@ -33,6 +33,7 @@
 //! | `concurrency: none`     | [`Effect::Spawn`]: `scope` and `spawn`        |
 //! | `effects: none`         | [`Effect::Perform`]: `perform`                |
 //! | `secrecy: none`         | [`Effect::Secret`]: any `secret` data         |
+//! | `capability: none`      | [`Effect::Capability`]: any `@capability` value or `@gated` call |
 //!
 //! The guarantee is the effect analysis's, with its documented limits
 //! (stack overflow is not ruled out; `extern` declarations are trusted; a
@@ -41,7 +42,7 @@
 //! linker produce, and nothing is enforced at run time.
 //!
 //! Keys from the CSE design that the compiler cannot check yet (`reads`,
-//! `writes`, `persistence`, `capability`, `memory`, `fuel`, `latency`,
+//! `writes`, `persistence`, `memory`, `fuel`, `latency`,
 //! `energy`, `network`, `targets`) are *rejected* with an error, never
 //! accepted and ignored: an unchecked promise in a checked position is worse
 //! than none.
@@ -113,10 +114,16 @@ const KEYS: &[Key] = &[
         forbid: "none",
         allow: "any",
     },
+    Key {
+        name: "capability",
+        effect: Effect::Capability,
+        forbid: "none",
+        allow: "any",
+    },
 ];
 
 /// The names of the checked keys, in the order reports list them.
-pub const KEY_NAMES: [&str; 8] = [
+pub const KEY_NAMES: [&str; 9] = [
     "allocation",
     "blocking",
     "panic",
@@ -125,6 +132,7 @@ pub const KEY_NAMES: [&str; 8] = [
     "concurrency",
     "effects",
     "secrecy",
+    "capability",
 ];
 
 /// Keys of the CSE design that have no checker yet, and what each would
@@ -133,7 +141,6 @@ const UNCHECKED_KEYS: &[(&str, &str)] = &[
     ("reads", "a model of which state a function reads (no heap-region analysis exists)"),
     ("writes", "a model of which state a function writes (no heap-region analysis exists)"),
     ("persistence", "a persistence layer (there is no `std.db` yet)"),
-    ("capability", "a capability model (the CHERI-style mode is experimental and unchecked)"),
     ("memory", "a stack and heap bound (the analysis does not bound stack use)"),
     ("fuel", "a static cost analysis (`--fuel` meters at run time only)"),
     ("latency", "a cycle model of the target CPU (see why `@deadline` is rejected)"),
