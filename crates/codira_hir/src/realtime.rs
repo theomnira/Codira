@@ -777,6 +777,27 @@ impl Collector<'_> {
                                  is chosen per instantiation and is not known here",
                             );
                         }
+                        // A trait method on a concrete type (`c.conv()` with
+                        // `Celsius: Conv[i64]`): the implementation for that
+                        // type at the trait's arguments is the code that runs.
+                        Some(f) if Function::from(f).trait_container(self.db).is_some() => {
+                            let resolved = self
+                                .frame
+                                .infer
+                                .instantiation(expr)
+                                .and_then(|args| {
+                                    crate::traits::resolve_method(self.db, Function::from(f), args)
+                                });
+                            match resolved {
+                                Some((target, _)) => self.call(expr, target),
+                                None => self.source(
+                                    expr,
+                                    EffectSet::ALL,
+                                    "a trait method whose implementation the analysis cannot \
+                                     find",
+                                ),
+                            }
+                        }
                         Some(f) => self.call(expr, Function::from(f)),
                         None => self.source(
                             expr,

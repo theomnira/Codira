@@ -562,7 +562,7 @@ fn pat_name(body: &Body, pat: PatId, idx: usize) -> String {
 fn subtree_calls_contracted(db: &dyn HirDatabase, frame: &Frame, expr: ExprId) -> bool {
     let callee = match &frame.body[expr] {
         Expr::Call { callee, .. } => frame.callee(*callee),
-        Expr::MethodCall { .. } => frame.infer.method_resolution(expr).map(Function::from),
+        Expr::MethodCall { .. } => method_target(db, frame, expr),
         _ => None,
     };
     if callee.is_some_and(|f| has_call_contract(db, f)) {
@@ -577,11 +577,20 @@ fn calls_contracted_function(db: &dyn HirDatabase, frame: &Frame) -> bool {
     frame.body.exprs().any(|(id, expr)| {
         let callee = match expr {
             Expr::Call { callee, .. } => frame.callee(*callee),
-            Expr::MethodCall { .. } => frame.infer.method_resolution(id).map(Function::from),
+            Expr::MethodCall { .. } => method_target(db, frame, id),
             _ => None,
         };
         callee.is_some_and(|f| has_call_contract(db, f))
     })
+}
+
+/// The function a method call runs: the recorded resolution, or for a trait
+/// method on a concrete type, the implementation that type selects. `None`
+/// for a trait method on a generic type, whose implementation is chosen per
+/// instantiation and is unknown here.
+fn method_target(db: &dyn HirDatabase, frame: &Frame, call: ExprId) -> Option<Function> {
+    let f = Function::from(frame.infer.method_resolution(call)?);
+    crate::traits::concrete_target(db, f, frame.infer.instantiation(call))
 }
 
 /// Merges two values under a selector: `sel ? a : b`.
@@ -1023,14 +1032,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 for arg in args {
                     values.push(self.eval(state, *arg)?);
                 }
-                Some(match self.frame.infer.method_resolution(expr) {
-                    Some(f) => self.apply_callee(
-                        state,
-                        expr,
-                        Function::from(f),
-                        Some(receiver_value),
-                        &values,
-                    ),
+                Some(match method_target(self.db, &self.frame, expr) {
+                    Some(f) => self.apply_callee(state, expr, f, Some(receiver_value), &values),
                     None => self.fresh_for_ty(&self.frame.infer[expr].clone(), "call"),
                 })
             }

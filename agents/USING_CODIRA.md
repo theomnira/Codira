@@ -2279,9 +2279,9 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   promise-keeping function must call the implementation directly
   (`r.area()`), not through a bound. The verifier likewise knows nothing
   about the result of a call through a bound.
-- Not supported, each a clear error: generic traits (`trait Iterable[E]`)
-  and so a bound with arguments (`T: Iterable[i64]`); generic methods in a
-  trait; `requires`/`ensures` on a trait method (put them on the
+- Not supported, each a clear error: generic methods in a trait; bounds
+  on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
+  trait is used); `requires`/`ensures` on a trait method (put them on the
   implementations); a `where` clause on a trait; bounds on a struct's own
   parameters (`struct Box[T: Shape]`: bound the `extend` instead); a trait
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
@@ -2294,6 +2294,90 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
 - `codira run --jit` (Cranelift) compiles calls of methods and associated
   functions of classes; it does not compile generic functions or trait
   methods: it says so, and the program runs on LLVM.
+
+#### Generic traits
+
+A trait can take type parameters, written after its name like a struct's.
+A type implements it at given arguments, and may implement it at several:
+
+```codira
+trait Conv[T] {
+    func conv(self) -> T;
+    func conv_twice(self) -> [T] { [self.conv(), self.conv()] }  // default
+}
+trait From[T] {
+    func from(value: T) -> Self;
+}
+trait Eq[T] { func eq(self, other: T) -> bool; }
+trait Ord[T]: Eq[T] {                                // a generic supertrait
+    func lt(self, other: T) -> bool;
+    func le(self, other: T) -> bool { self.lt(other) || self.eq(other) }
+}
+
+struct Celsius { deg: i64 }
+struct Wrap[T] { v: T }
+extend Celsius: Conv[i64] { func conv(self) -> i64 { self.deg } }
+extend Celsius: Conv[f64] { func conv(self) -> f64 { self.deg as f64 } }
+extend Wrap[T]: From[T] { func from(value: T) -> Wrap[T] { Wrap { v: value } } }
+
+func as_i64[T: Conv[i64]](x: T) -> i64 { x.conv() }        // bound at arguments
+func convert[S: Conv[U], U](x: S) -> U { x.conv() }        // ... at a parameter
+func make[T: From[U], U](u: U) -> T { T.from(u) }
+func least[T: Ord[T]](a: T, b: T) -> T { if a.le(b) { a } else { b } }
+
+let c = Celsius { deg: 20 }
+let f: f64 = c.conv()            // Conv[f64]'s, chosen by the expected type
+let n = as_i64(c)                // Conv[i64]'s, chosen by the bound
+let w: Wrap[i64] = make(5)       // U = i64: Wrap[T]: From[T] is the one choice
+```
+
+- **Parameters.** Inside the trait, `Self` is parameter 0 and the trait's
+  own parameters follow it; method signatures and default bodies use both.
+  A trait is generic only in its type parameters: its methods cannot take
+  their own (`func map[U]` in a trait is still an error).
+- **Implementations.** `extend Type: Trait[Args]` implements the trait at
+  `Args`, which may use the block's parameters (`extend Wrap[T]:
+  From[T]`). One type can implement one generic trait at any number of
+  different arguments; two implementations whose types and arguments can
+  coincide are an error. Each method is checked against the trait's
+  declaration read at `Self` = the type and the parameters = the
+  arguments (`expected func(self) -> f64, found func(self) -> i64`).
+- **Bounds** take arguments: `[T: Conv[i64]]`, `where T: Ord[T]`, and in
+  an `extend` block's type (`extend Box[T: Conv[i64]]`). The arguments may
+  be the function's own parameters, which a call then infers as usual. A
+  bound gives `T` the trait's methods with the parameters read at the
+  bound's arguments, and its supertraits' methods at theirs.
+- **Which implementation.** A call of a generic trait's method resolves
+  per instance, like any trait method, now by `Self` *and* the trait's
+  arguments: those are what a bound gives, what the call's types and
+  expected type say, or -- when `Self` has exactly one implementation of
+  the trait -- that implementation's. The last also decides a parameter
+  of a generic function the call leaves open: `make(5)` above is
+  `make[Wrap[i64], i64]`, not the `i32` the literal would default to. A
+  call no implementation answers is an error naming the trait with its
+  arguments (``the type `A` does not implement `Conv[str]`, which this
+  call of `conv` needs``).
+- **Methods on a concrete type.** `c.conv()` and `Celsius.from(..)` go
+  through the trait's declaration, so the two `conv`s of `Conv[i64]` and
+  `Conv[f64]` do not collide (methods of one generic trait's
+  implementations share a name by design; any other two methods of a type
+  still cannot).
+- **Effects and verification** follow the implementation a concrete call
+  selects: `@noalloc` code may call `c.conv()` when that implementation
+  is allocation-free, and is rejected when it allocates. Through a bound
+  (`x.conv()` for `x: T`) the call is unknown -- every effect -- as for
+  any trait. The contract verifier uses an implementation's
+  `requires`/`ensures` for a concrete call and knows nothing about a call
+  through a bound; the information-flow checker keeps treating a call
+  through a bound as a call it cannot see into.
+- **Modules.** A generic trait and functions bounded by it cross modules
+  like other traits (`import conv.{Conv, convert}`).
+- **Back ends.** LLVM. `codira run --jit` refuses trait methods by name
+  ("a trait method") and the program runs on LLVM.
+- **Not yet:** associated types (`type Item` in a trait; write the trait
+  generic instead, `Iterator[T]`), and choosing between several
+  implementations by anything but the types inference finds (a call that
+  leaves the arguments open with two implementations is "cannot infer").
 
 ### Optional types
 
@@ -4979,8 +5063,11 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   default methods and supertraits, `extend Type: Trait` for structs,
   classes, enums, generic structs and primitive types, bounds
   (`[T: A + B]`, `where`, `extend Box[T: A]`), trait-method calls resolved
-  per instantiation (see "Traits and bounds" for the limits: no generic
-  traits, associated types, trait objects or operators on a `T`)
+  per instantiation (see "Traits and bounds" for the limits: no
+  associated types, trait objects or operators on a `T`); generic traits
+  (`trait Conv[T]`), implemented by one type at several arguments, with
+  bounds at arguments (`T: Conv[i64]`) and generic supertraits (see
+  "Generic traits")
 - imports and visibility (`public`/`internal`/`private`)
 - importing standard-library modules, explicitly, with no prelude:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
@@ -5272,7 +5359,7 @@ types").
 
 Parsed but **not yet lowered** -- the compiler stops with "... is not
 supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: generic traits, trait objects (dynamic dispatch),
+all yet: trait objects (dynamic dispatch),
 `match` on a `String`, module-level `let` and `var` (rejected with "module-level `let`
 is not supported yet"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the

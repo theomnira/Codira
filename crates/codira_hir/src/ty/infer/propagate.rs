@@ -380,12 +380,13 @@ impl InferenceResultBuilder<'_> {
                 continue;
             };
             let arg = self.normalize(arg);
+            let wanted = bound.trait_ref();
             if matches!(arg.interned(), TyKind::InferenceVar(_))
-                || crate::traits::implements(self.db, &arg, bound.trait_, &self.bounds)
+                || crate::traits::implements(self.db, &arg, &wanted, &self.bounds)
             {
                 continue;
             }
-            let trait_name = bound.trait_.name(self.db);
+            let trait_name = wanted.display(self.db);
             self.propagate_error(
                 id,
                 format!(

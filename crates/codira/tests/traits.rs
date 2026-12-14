@@ -407,3 +407,149 @@ public func main() {
     let (stdout, _) = run_ok(&[("mod.code", source)], &[]);
     assert_eq!(stdout, "104\n200\ntrue\n4\n");
 }
+
+const GENERIC_TRAITS: &str = r#"
+trait Conv[T] {
+    func conv(self) -> T;
+    func conv_twice(self) -> [T] { [self.conv(), self.conv()] }
+}
+trait From[T] {
+    func from(value: T) -> Self;
+}
+trait Eq[T] {
+    func eq(self, other: T) -> bool;
+}
+trait Ord[T]: Eq[T] {
+    func lt(self, other: T) -> bool;
+    func le(self, other: T) -> bool { self.lt(other) || self.eq(other) }
+}
+struct Celsius { deg: i64 }
+struct Fahrenheit { deg: i64 }
+struct Wrap[T] { v: T }
+extend Celsius: Conv[i64] {
+    func conv(self) -> i64 { self.deg }
+}
+extend Celsius: Conv[f64] {
+    func conv(self) -> f64 { self.deg as f64 + 0.5 }
+}
+extend Celsius: From[Fahrenheit] {
+    func from(value: Fahrenheit) -> Celsius { Celsius { deg: (value.deg - 32) * 5 / 9 } }
+}
+extend Celsius: Eq[Celsius] {
+    func eq(self, other: Celsius) -> bool { self.deg == other.deg }
+}
+extend Celsius: Ord[Celsius] {
+    func lt(self, other: Celsius) -> bool { self.deg < other.deg }
+}
+extend Wrap[T]: From[T] {
+    func from(value: T) -> Wrap[T] { Wrap { v: value } }
+}
+func as_i64[T: Conv[i64]](x: T) -> i64 { x.conv() }
+func convert[S: Conv[U], U](x: S) -> U { x.conv() }
+func make[T: From[U], U](u: U) -> T { T.from(u) }
+func least[T: Ord[T]](a: T, b: T) -> T { if a.le(b) { a } else { b } }
+public func main() {
+    let c = Celsius { deg: 20 }
+    let f: f64 = c.conv()
+    let g: f64 = convert(c)
+    let w: Wrap[i64] = make(5)
+    let h: Celsius = make(Fahrenheit { deg: 212 })
+    let k = Celsius.from(Fahrenheit { deg: 50 })
+    let m = least(h, c)
+    let twice: [i64] = c.conv_twice()
+    println(f)
+    println(g)
+    println(w.v)
+    println(h.deg)
+    println(k.deg)
+    println(m.deg)
+    println(twice[1])
+    println(as_i64(c))
+}
+"#;
+
+/// A generic trait implemented by one type at several arguments: each call
+/// reaches the implementation at the arguments inference finds -- from the
+/// expected type (`let f: f64 = c.conv()`), from a bound (`T: Conv[i64]`),
+/// from the one implementation a type has (`Wrap[T]: From[T]` decides the
+/// `U` of `make` over the literal's default), through an associated
+/// function named on the type (`Celsius.from`), a default method using the
+/// parameter, and a generic supertrait (`Ord[T]: Eq[T]`).
+#[test]
+fn generic_traits_dispatch_by_their_arguments() {
+    let (stdout, _) = run_ok(&[("mod.code", GENERIC_TRAITS)], &[]);
+    assert_eq!(stdout, "20.5\n20.5\n5\n100\n10\n20\n20\n20\n");
+    // Cranelift refuses by name, and the program runs on LLVM.
+    let (jit_stdout, jit_stderr) = run_ok(&[("mod.code", GENERIC_TRAITS)], &["--jit"]);
+    assert_eq!(jit_stdout, stdout);
+    assert!(
+        jit_stderr.contains("running on the LLVM backend"),
+        "{jit_stderr}"
+    );
+}
+
+/// A generic trait and a function bounded by it cross modules; the
+/// importing program implements it twice and the effect analysis follows a
+/// concrete call to the implementation it selects, so a `@noalloc` caller
+/// of an allocating implementation is rejected.
+#[test]
+fn generic_traits_cross_modules_and_keep_effects() {
+    let conv = r#"
+public trait Conv[T] {
+    func conv(self) -> T;
+}
+public func convert[S: Conv[U], U](x: S) -> U { x.conv() }
+"#;
+    let main = r#"
+import conv.{Conv, convert}
+struct C { d: i64 }
+extend C: Conv[i64] { func conv(self) -> i64 { self.d * 2 } }
+extend C: Conv[bool] { func conv(self) -> bool { self.d > 0 } }
+@noalloc
+func direct(c: C) -> i64 { c.conv() }
+public func main() {
+    let c = C { d: 4 }
+    let b: bool = convert(c)
+    let n: i64 = convert(c)
+    println(b)
+    println(n)
+    println(direct(c))
+}
+"#;
+    let (stdout, _) = run_ok(&[("conv.code", conv), ("mod.code", main)], &[]);
+    assert_eq!(stdout, "true\n8\n8\n");
+
+    let allocating = main.replace(
+        "func conv(self) -> i64 { self.d * 2 }",
+        "func conv(self) -> i64 { let xs = [self.d]; xs[0] * 2 }",
+    );
+    let stderr = run_err(&[("conv.code", conv), ("mod.code", &allocating)]);
+    assert!(
+        stderr.contains("`direct` is `@noalloc` but calls `conv`"),
+        "{stderr}"
+    );
+}
+
+/// A call whose type does not implement the generic trait at the arguments
+/// a bound needs is rejected, naming the trait with its arguments.
+#[test]
+fn a_generic_trait_bound_at_other_arguments_is_rejected() {
+    let stderr = run_err(&[(
+        "mod.code",
+        r#"
+trait Conv[T] {
+    func conv(self) -> T;
+}
+struct A { x: i64 }
+extend A: Conv[i64] { func conv(self) -> i64 { self.x } }
+func as_f64[T: Conv[f64]](x: T) -> f64 { x.conv() }
+public func main() {
+    println(as_f64(A { x: 1 }))
+}
+"#,
+    )]);
+    assert!(
+        stderr.contains("the type `A` does not implement the trait `Conv[f64]`"),
+        "{stderr}"
+    );
+}

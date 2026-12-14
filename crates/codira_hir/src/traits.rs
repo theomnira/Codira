@@ -34,13 +34,26 @@
 //! generic environment is `[Self]`, so it has no code of its own and is
 //! instantiated per type like any generic function.
 //!
+//! # Generic traits
+//!
+//! A trait can take parameters, `trait Conv[T]`. Its generic environment
+//! is `[Self, T, ..]`: `Self` stays parameter 0 and the trait's own follow
+//! it. A reference to a trait carries its arguments ([`TraitRef`]): a bound
+//! `S: Conv[U]`, an implementation `extend Celsius: Conv[i64]`, a
+//! supertrait `trait Ord[T]: Eq[T]`. One type may implement one generic
+//! trait at several arguments; an implementation is found by matching both
+//! the type and the arguments (`find_impl`). A call of a generic trait's
+//! method -- through a bound, or on a concrete type, where it is routed
+//! through the trait's declaration -- is instantiated at `[Self, args..]`,
+//! and monomorphisation picks the implementation by all of them.
+//!
 //! # Limits of this version
 //!
-//! Each reported where it is written: generic traits (`trait
-//! Iterable[E]`), generic trait methods, contracts on trait methods, bounds
-//! on a struct's own parameters, and a `where` clause on a trait. There are
-//! no associated types and no trait objects; operators (`a + b`, `a < b`)
-//! on a type parameter are not resolved through traits.
+//! Each reported where it is written: generic trait methods, contracts on
+//! trait methods, bounds on a struct's or a trait's own parameters, and a
+//! `where` clause on a trait. There are no associated types and no trait
+//! objects; operators (`a + b`, `a < b`) on a type parameter are not
+//! resolved through traits.
 use std::sync::Arc;
 
 use codira_hir_input::{FileId, PackageId};
@@ -55,9 +68,10 @@ use crate::{
     diagnostics::TraitError,
     ids::{FunctionId, GenericDefId, ImplId, ItemContainerId, Lookup, TypeParamId},
     method_resolution::AssociationMode,
-    mono,
+    mono, name,
     name::AsName,
     resolve::{HasResolver, Resolver},
+    type_ref::TypeRefMap,
     DiagnosticSink, Function, HasSource, HirDatabase, HirDisplay, Name, Package, Path,
     Substitution, Trait, Ty, TyKind,
 };
@@ -75,18 +89,114 @@ pub(crate) fn trait_path(type_ref: &ast::TypeRef) -> Option<Path> {
     }
 }
 
-/// Whether the type reference carries generic arguments, `Iterable[E]`.
-fn has_generic_args(type_ref: &ast::TypeRef) -> bool {
-    match type_ref.kind() {
-        ast::TypeRefKind::PathType(path) => path.generic_arg_list().is_some(),
-        _ => false,
+/// The generic arguments a trait reference is written with, `[i64]` of
+/// `From[i64]`, lowered in `resolver`'s scope; `None` when it has none.
+fn trait_ref_args(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    type_ref: &ast::TypeRef,
+) -> Option<Substitution> {
+    let ast::TypeRefKind::PathType(path) = type_ref.kind() else {
+        return None;
+    };
+    let list = path.generic_arg_list()?;
+    let mut builder = TypeRefMap::builder();
+    let ids: Vec<_> = list
+        .generic_args()
+        .map(|arg| builder.alloc_from_node(&arg))
+        .collect();
+    let (map, _) = builder.finish();
+    Some(
+        ids.into_iter()
+            .map(|id| Ty::from_hir(db, resolver, &map, id).0)
+            .collect(),
+    )
+}
+
+/// A trait at given arguments: `From[i64]`, or `Show` (no arguments). The
+/// arguments are the trait's own parameters, `Self` excluded; they may
+/// mention the type parameters of the declaration the reference is written
+/// in.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TraitRef {
+    pub trait_: Trait,
+    pub args: Substitution,
+}
+
+impl TraitRef {
+    /// A reference to a trait without parameters.
+    pub fn plain(trait_: Trait) -> TraitRef {
+        TraitRef {
+            trait_,
+            args: Substitution::empty(),
+        }
+    }
+
+    /// The trait's arguments for its environment `[Self, P1, ..]`, with
+    /// `Self` = `self_ty`.
+    pub fn environment_args(&self, self_ty: &Ty) -> Substitution {
+        std::iter::once(self_ty.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+
+    /// `From[i64]`, for messages.
+    pub fn display(&self, db: &dyn HirDatabase) -> String {
+        let mut text = self.trait_.name(db).to_string();
+        if !self.args.is_empty() {
+            let args: Vec<String> = self
+                .args
+                .iter()
+                .map(|ty| ty.display(db).to_string())
+                .collect();
+            text.push('[');
+            text.push_str(&args.join(", "));
+            text.push(']');
+        }
+        text
+    }
+
+    /// Replaces each parameter of `environment` in the arguments with the
+    /// type at the same position of `args`.
+    pub fn substitute(&self, environment: &[TypeParamId], args: &Substitution) -> TraitRef {
+        TraitRef {
+            trait_: self.trait_,
+            args: self
+                .args
+                .iter()
+                .map(|ty| mono::substitute(ty, environment, args))
+                .collect(),
+        }
+    }
+
+    /// This trait reference and every supertrait it requires, directly or
+    /// through other supertraits, each once, this one first; the
+    /// supertraits' arguments read through this one's (`trait Ord[T]:
+    /// Eq[T]` at `Ord[i64]` requires `Eq[i64]`). `self_ty` is what `Self`
+    /// stands for.
+    pub fn with_supertraits(&self, db: &dyn HirDatabase, self_ty: &Ty) -> Vec<TraitRef> {
+        let mut all = vec![self.clone()];
+        let mut next = 0;
+        while next < all.len() {
+            let current = all[next].clone();
+            let environment = current.trait_.environment(db);
+            let args = current.environment_args(self_ty);
+            for sup in current.trait_.direct_supertrait_refs(db) {
+                let sup = sup.substitute(&environment, &args);
+                if !all.contains(&sup) && all.len() < MAX_IMPLEMENTS_DEPTH * 4 {
+                    all.push(sup);
+                }
+            }
+            next += 1;
+        }
+        all
     }
 }
 
 /// What a bound written as `type_ref` names.
 enum BoundRef {
-    /// A trait.
-    Trait(Trait),
+    /// A trait, at its arguments.
+    Trait(TraitRef),
     /// A type: the `usize` of a const parameter `N: usize`, which is not a
     /// bound and is left to compile-time evaluation.
     Type,
@@ -94,18 +204,41 @@ enum BoundRef {
     Error(String),
 }
 
+pub(crate) fn resolve_trait_ref(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    type_ref: &ast::TypeRef,
+) -> Option<Result<TraitRef, String>> {
+    let text = type_ref.syntax().text().to_string();
+    let path = trait_path(type_ref)?;
+    let (id, _) = resolver.resolve_path_as_trait(db, &path)?;
+    let trait_ = Trait::from(id);
+    let args = trait_ref_args(db, resolver, type_ref).unwrap_or_else(Substitution::empty);
+    let arity = trait_.data(db).generic_params.len();
+    if args.len() != arity {
+        let name = trait_.name(db);
+        return Some(Err(if arity == 0 {
+            format!("the trait `{name}` takes no type arguments, and `{text}` gives some")
+        } else {
+            format!(
+                "the trait `{name}` takes {arity} type argument{}, and `{text}` gives {}",
+                if arity == 1 { "" } else { "s" },
+                args.len()
+            )
+        }));
+    }
+    Some(Ok(TraitRef { trait_, args }))
+}
+
 fn resolve_bound(db: &dyn HirDatabase, resolver: &Resolver, type_ref: &ast::TypeRef) -> BoundRef {
     let text = type_ref.syntax().text().to_string();
     let Some(path) = trait_path(type_ref) else {
         return BoundRef::Error(format!("`{text}` is not a trait: a bound names a trait"));
     };
-    if let Some((id, _)) = resolver.resolve_path_as_trait(db, &path) {
-        if has_generic_args(type_ref) {
-            return BoundRef::Error(format!(
-                "generic traits are not supported yet: `{text}` takes no arguments"
-            ));
-        }
-        return BoundRef::Trait(id.into());
+    match resolve_trait_ref(db, resolver, type_ref) {
+        Some(Ok(trait_ref)) => return BoundRef::Trait(trait_ref),
+        Some(Err(message)) => return BoundRef::Error(message),
+        None => {}
     }
     if resolver.resolve_path_as_type_fully(db, &path).is_some() {
         return BoundRef::Type;
@@ -113,11 +246,31 @@ fn resolve_bound(db: &dyn HirDatabase, resolver: &Resolver, type_ref: &ast::Type
     BoundRef::Error(format!("undefined trait `{text}`"))
 }
 
-/// One bound: `param` must implement `trait_`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One bound: `param` must implement `trait_` at `args`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bound {
     pub param: TypeParamId,
     pub trait_: Trait,
+    /// The trait's arguments (`[i64]` of `T: From[i64]`); empty for a
+    /// trait without parameters.
+    pub args: Substitution,
+}
+
+impl Bound {
+    pub fn trait_ref(&self) -> TraitRef {
+        TraitRef {
+            trait_: self.trait_,
+            args: self.args.clone(),
+        }
+    }
+
+    fn param_ty(&self, db: &dyn HirDatabase) -> Ty {
+        TyKind::TypeParam(
+            self.param,
+            self.param.name(db).unwrap_or_else(|| name![Self]),
+        )
+        .intern()
+    }
 }
 
 /// The bounds that hold in a declaration: of a function, everything its
@@ -132,14 +285,26 @@ pub struct GenericBounds {
 
 impl GenericBounds {
     /// Every trait `param` implements by its bounds, each bound's
-    /// supertraits included.
-    pub fn traits_of(&self, db: &dyn HirDatabase, param: TypeParamId) -> Vec<Trait> {
-        let mut traits = Vec::new();
+    /// supertraits included, with their arguments.
+    pub fn trait_refs_of(&self, db: &dyn HirDatabase, param: TypeParamId) -> Vec<TraitRef> {
+        let mut traits: Vec<TraitRef> = Vec::new();
         for bound in self.bounds.iter().filter(|b| b.param == param) {
-            for t in bound.trait_.with_supertraits(db) {
+            for t in bound.trait_ref().with_supertraits(db, &bound.param_ty(db)) {
                 if !traits.contains(&t) {
                     traits.push(t);
                 }
+            }
+        }
+        traits
+    }
+
+    /// Every trait `param` implements by its bounds, each bound's
+    /// supertraits included.
+    pub fn traits_of(&self, db: &dyn HirDatabase, param: TypeParamId) -> Vec<Trait> {
+        let mut traits = Vec::new();
+        for t in self.trait_refs_of(db, param) {
+            if !traits.contains(&t.trait_) {
+                traits.push(t.trait_);
             }
         }
         traits
@@ -174,7 +339,11 @@ impl GenericBounds {
     ) {
         for type_ref in bounds {
             match resolve_bound(db, resolver, &type_ref) {
-                BoundRef::Trait(trait_) => self.bounds.push(Bound { param, trait_ }),
+                BoundRef::Trait(TraitRef { trait_, args }) => self.bounds.push(Bound {
+                    param,
+                    trait_,
+                    args,
+                }),
                 BoundRef::Type => {}
                 BoundRef::Error(message) => {
                     self.diagnostics.push((
@@ -198,13 +367,14 @@ pub(crate) fn function_bounds_query(db: &dyn HirDatabase, id: FunctionId) -> Arc
         ItemContainerId::ImplId(impl_id) => {
             result
                 .bounds
-                .extend(db.impl_bounds(impl_id).bounds.iter().copied());
+                .extend(db.impl_bounds(impl_id).bounds.iter().cloned());
         }
         ItemContainerId::TraitId(trait_id) => {
             let trait_ = Trait::from(trait_id);
             result.bounds.push(Bound {
                 param: trait_.self_param(),
                 trait_,
+                args: trait_.own_param_tys(db).into_iter().collect(),
             });
         }
         ItemContainerId::ModuleId(_) => {}
@@ -306,6 +476,9 @@ pub(crate) fn impl_bounds_query(db: &dyn HirDatabase, id: ImplId) -> Arc<Generic
 pub struct TraitImpl {
     pub impl_id: ImplId,
     pub trait_: Trait,
+    /// The trait's arguments, in terms of the block's parameters (`[T]` of
+    /// `extend Box[T]: From[T]`); empty for a trait without parameters.
+    pub trait_args: Substitution,
     /// The extended type, in terms of the block's parameters (`Box[T]`).
     pub self_ty: Ty,
 }
@@ -324,7 +497,7 @@ pub(crate) fn trait_impls_in_package_query(
     let package_defs = db.package_defs(package);
     for (_, scope) in package_defs.modules.iter() {
         for impl_id in scope.impls() {
-            let traits: Vec<Trait> = impl_traits(db, impl_id)
+            let traits: Vec<TraitRef> = impl_traits(db, impl_id)
                 .into_iter()
                 .filter_map(|(_, t)| t.ok())
                 .collect();
@@ -335,10 +508,11 @@ pub(crate) fn trait_impls_in_package_query(
             if self_ty.is_unknown() {
                 continue;
             }
-            for trait_ in traits {
+            for TraitRef { trait_, args } in traits {
                 impls.push(TraitImpl {
                     impl_id,
                     trait_,
+                    trait_args: args,
                     self_ty: self_ty.clone(),
                 });
             }
@@ -352,7 +526,7 @@ pub(crate) fn trait_impls_in_package_query(
 pub(crate) fn impl_traits(
     db: &dyn HirDatabase,
     id: ImplId,
-) -> Vec<(ast::TypeRef, Result<Trait, String>)> {
+) -> Vec<(ast::TypeRef, Result<TraitRef, String>)> {
     let source = id.lookup(db).source(db).value;
     let Some(list) = source.inheritance_list() else {
         return Vec::new();
@@ -417,32 +591,50 @@ fn match_all(xs: &Substitution, ys: &Substitution, map: &mut FxHashMap<TypeParam
     xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| match_ty(x, y, map))
 }
 
-/// Whether two implementations' types can describe the same type: each
-/// block's parameters match anything.
-fn overlaps(a: &Ty, b: &Ty) -> bool {
-    let mut map = FxHashMap::default();
-    if match_ty(a, b, &mut map) {
-        return true;
-    }
-    let mut map = FxHashMap::default();
-    match_ty(b, a, &mut map)
+/// Whether two implementations of one trait can describe the same type at
+/// the same arguments: each block's parameters match anything.
+fn impls_overlap(a: &TraitImpl, b: &TraitImpl) -> bool {
+    let one_way = |x: &TraitImpl, y: &TraitImpl| {
+        let mut map = FxHashMap::default();
+        match_ty(&x.self_ty, &y.self_ty, &mut map)
+            && match_all(&x.trait_args, &y.trait_args, &mut map)
+    };
+    one_way(a, b) || one_way(b, a)
 }
 
-/// The implementation of `trait_` for `ty`, with what its block's
+/// The implementation of `trait_ref` for `ty`, with what its block's
 /// parameters stand for, if there is one whose bounds `ty` meets. `env`
 /// says what the type parameters in `ty` (if any) implement.
 pub fn find_impl(
     db: &dyn HirDatabase,
-    trait_: Trait,
+    trait_ref: &TraitRef,
     ty: &Ty,
     env: &GenericBounds,
 ) -> Option<(ImplId, FxHashMap<TypeParamId, Ty>)> {
-    find_impl_at(db, trait_, ty, env, 0)
+    find_impl_at(db, trait_ref, ty, env, 0)
+}
+
+/// Matches the trait arguments of an implementation against those asked
+/// for. An argument still unknown (an inference variable) matches anything.
+fn match_trait_args(
+    pattern: &Substitution,
+    args: &Substitution,
+    map: &mut FxHashMap<TypeParamId, Ty>,
+) -> bool {
+    pattern.len() == args.len()
+        && pattern
+            .iter()
+            .zip(args.iter())
+            .all(|(p, a)| is_unknown(a) || match_ty(p, a, map))
+}
+
+fn is_unknown(ty: &Ty) -> bool {
+    matches!(ty.interned(), TyKind::Unknown | TyKind::InferenceVar(_))
 }
 
 fn find_impl_at(
     db: &dyn HirDatabase,
-    trait_: Trait,
+    trait_ref: &TraitRef,
     ty: &Ty,
     env: &GenericBounds,
     depth: usize,
@@ -451,15 +643,21 @@ fn find_impl_at(
         return None;
     }
     for impls in all_trait_impls(db) {
-        for candidate in impls.impls.iter().filter(|i| i.trait_ == trait_) {
+        for candidate in impls.impls.iter().filter(|i| i.trait_ == trait_ref.trait_) {
             let mut map = FxHashMap::default();
-            if !match_ty(&candidate.self_ty, ty, &mut map) {
+            if !match_ty(&candidate.self_ty, ty, &mut map)
+                || !match_trait_args(&candidate.trait_args, &trait_ref.args, &mut map)
+            {
                 continue;
             }
             let bounds = db.impl_bounds(candidate.impl_id);
             let meets = bounds.bounds.iter().all(|bound| {
-                map.get(&bound.param)
-                    .is_none_or(|arg| implements_at(db, arg, bound.trait_, env, depth + 1))
+                map.get(&bound.param).is_none_or(|arg| {
+                    let environment: Vec<TypeParamId> = map.keys().copied().collect();
+                    let args: Substitution = environment.iter().map(|p| map[p].clone()).collect();
+                    let wanted = bound.trait_ref().substitute(&environment, &args);
+                    implements_at(db, arg, &wanted, env, depth + 1)
+                })
             });
             if meets {
                 return Some((candidate.impl_id, map));
@@ -469,48 +667,91 @@ fn find_impl_at(
     None
 }
 
+/// The implementations of `trait_` (at any arguments) whose type matches
+/// the concrete type `ty`, each with its trait arguments read at `ty`.
+pub fn impls_for(db: &dyn HirDatabase, trait_: Trait, ty: &Ty) -> Vec<(ImplId, Substitution)> {
+    let mut found = Vec::new();
+    for impls in all_trait_impls(db) {
+        for candidate in impls.impls.iter().filter(|i| i.trait_ == trait_) {
+            let mut map = FxHashMap::default();
+            if !match_ty(&candidate.self_ty, ty, &mut map) {
+                continue;
+            }
+            let args = candidate
+                .trait_args
+                .iter()
+                .map(|arg| {
+                    let environment: Vec<TypeParamId> = map.keys().copied().collect();
+                    let values: Substitution = environment.iter().map(|p| map[p].clone()).collect();
+                    mono::substitute(arg, &environment, &values)
+                })
+                .collect();
+            found.push((candidate.impl_id, args));
+        }
+    }
+    found
+}
+
 /// Whether `ty` implements `trait_`: a type parameter by the bounds in
 /// `env` (supertraits included), any other type by an implementation.
 ///
 /// A type inference could not determine is taken to implement everything:
 /// that failure is reported on its own, and a second error about traits
 /// would only repeat it.
-pub fn implements(db: &dyn HirDatabase, ty: &Ty, trait_: Trait, env: &GenericBounds) -> bool {
-    implements_at(db, ty, trait_, env, 0)
+pub fn implements(
+    db: &dyn HirDatabase,
+    ty: &Ty,
+    trait_ref: &TraitRef,
+    env: &GenericBounds,
+) -> bool {
+    implements_at(db, ty, trait_ref, env, 0)
 }
 
 fn implements_at(
     db: &dyn HirDatabase,
     ty: &Ty,
-    trait_: Trait,
+    trait_ref: &TraitRef,
     env: &GenericBounds,
     depth: usize,
 ) -> bool {
     match ty.interned() {
         TyKind::Unknown | TyKind::InferenceVar(_) | TyKind::Never => true,
-        TyKind::TypeParam(param, _) => env.traits_of(db, *param).contains(&trait_),
-        _ => find_impl_at(db, trait_, ty, env, depth).is_some(),
+        TyKind::TypeParam(param, _) => env.trait_refs_of(db, *param).iter().any(|have| {
+            have.trait_ == trait_ref.trait_
+                && have.args.len() == trait_ref.args.len()
+                && have
+                    .args
+                    .iter()
+                    .zip(trait_ref.args.iter())
+                    .all(|(a, b)| a == b || is_unknown(b))
+        }),
+        _ => find_impl_at(db, trait_ref, ty, env, depth).is_some(),
     }
 }
 
-/// The function a call of the trait method `method` reaches when `Self` is
-/// `self_ty`, with the arguments of that function's generic environment:
-/// the implementation's method (`Box[i32]`'s, at `[i32]`), or the trait's
-/// default body at `[self_ty]`. `None` when `method` is not a trait
-/// method, `self_ty` still contains a type parameter, or nothing
-/// implements it -- which type checking rules out for a program that
-/// passed it.
+/// The function a call of the trait method `method` reaches when its
+/// trait's environment `[Self, P1, ..]` is `args`, with the arguments of
+/// that function's generic environment: the implementation's method
+/// (`Box[i32]`'s, at `[i32]`), or the trait's default body at `args`.
+/// `None` when `method` is not a trait method, the arguments still contain
+/// a type parameter, or nothing implements it -- which type checking rules
+/// out for a program that passed it.
 pub fn resolve_method(
     db: &dyn HirDatabase,
     method: Function,
-    self_ty: &Ty,
+    args: &Substitution,
 ) -> Option<(Function, Substitution)> {
     let trait_ = method.trait_container(db)?;
-    if mono::contains_type_param(self_ty) {
+    let self_ty = args.first()?;
+    if args.iter().any(mono::contains_type_param) {
         return None;
     }
     let name = method.name(db);
-    if let Some((impl_id, map)) = find_impl(db, trait_, self_ty, &GenericBounds::default()) {
+    let trait_ref = TraitRef {
+        trait_,
+        args: args.iter().skip(1).cloned().collect(),
+    };
+    if let Some((impl_id, map)) = find_impl(db, &trait_ref, self_ty, &GenericBounds::default()) {
         let implementation = Impl::from(impl_id).items(db).into_iter().find_map(|item| {
             let AssocItem::Function(f) = item;
             (f.name(db) == name).then_some(f)
@@ -528,10 +769,23 @@ pub fn resolve_method(
             return Some((f, args));
         }
     }
-    method
-        .data(db)
-        .has_body()
-        .then(|| (method, Substitution::single(self_ty.clone())))
+    method.data(db).has_body().then(|| (method, args.clone()))
+}
+
+/// The function a call of `f` with the instantiation `args` runs, for an
+/// analysis that reads one body per function: `f` itself, unless `f` is a
+/// trait method -- then the implementation (or default body) its concrete
+/// arguments select, or `None` when they are still generic (the call runs a
+/// different implementation per instantiation) or nothing implements it.
+pub fn concrete_target(
+    db: &dyn HirDatabase,
+    f: Function,
+    args: Option<&Substitution>,
+) -> Option<Function> {
+    if f.trait_container(db).is_none() {
+        return Some(f);
+    }
+    resolve_method(db, f, args?).map(|(target, _)| target)
 }
 
 /// The default methods named `name` that traits implemented by the
@@ -569,8 +823,9 @@ pub(crate) fn default_methods(
 /// What a method call on a value (or a type) whose type is the parameter
 /// `param` resolves to through the bounds in `env`.
 pub(crate) enum BoundMethod {
-    /// Exactly one bound trait declares it.
-    Found(Function),
+    /// Exactly one bound trait declares it: the method, and the trait at
+    /// the arguments the bound gives it.
+    Found(Function, TraitRef),
     /// None does; the bounds of `param` as written, for the message.
     NotFound(Vec<Trait>),
     /// Several do.
@@ -584,18 +839,18 @@ pub(crate) fn bound_method(
     name: &Name,
     mode: AssociationMode,
 ) -> BoundMethod {
-    let mut found: Vec<(Trait, Function)> = Vec::new();
-    for trait_ in env.traits_of(db, param) {
-        if let Some(method) = trait_.method(db, name) {
+    let mut found: Vec<(TraitRef, Function)> = Vec::new();
+    for trait_ref in env.trait_refs_of(db, param) {
+        if let Some(method) = trait_ref.trait_.method(db, name) {
             if method.data(db).has_self_param() == (mode == AssociationMode::WithSelf) {
-                found.push((trait_, method));
+                found.push((trait_ref, method));
             }
         }
     }
     match found.as_slice() {
         [] => BoundMethod::NotFound(env.written_bounds_of(param)),
-        [(_, method)] => BoundMethod::Found(*method),
-        _ => BoundMethod::Ambiguous(found.iter().map(|(t, _)| *t).collect()),
+        [(trait_ref, method)] => BoundMethod::Found(*method, trait_ref.clone()),
+        _ => BoundMethod::Ambiguous(found.iter().map(|(t, _)| t.trait_).collect()),
     }
 }
 
@@ -641,17 +896,19 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
             f
         })
         .collect();
-    let resolved: Vec<Trait> = traits.iter().filter_map(|(_, t)| t.clone().ok()).collect();
+    let resolved_refs: Vec<TraitRef> = traits.iter().filter_map(|(_, t)| t.clone().ok()).collect();
+    let resolved: Vec<Trait> = resolved_refs.iter().map(|t| t.trait_).collect();
 
-    for (type_ref, trait_) in &traits {
+    for (type_ref, trait_ref) in &traits {
         let node = AstPtr::new(type_ref).syntax_node_ptr();
-        let trait_ = match trait_ {
-            Ok(t) => *t,
+        let trait_ref = match trait_ref {
+            Ok(t) => t.clone(),
             Err(message) => {
                 error(sink, node, message.clone());
                 continue;
             }
         };
+        let trait_ = trait_ref.trait_;
         let trait_name = trait_.name(db);
 
         // A trait can be implemented for a primitive type only by the
@@ -684,32 +941,52 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
             }
         }
 
-        for sup in trait_.direct_supertraits(db) {
-            if !implements(db, &self_ty, sup, &env) {
+        let environment = trait_.environment(db);
+        let environment_args = trait_ref.environment_args(&self_ty);
+        for sup in trait_.direct_supertrait_refs(db) {
+            let sup = sup.substitute(&environment, &environment_args);
+            if !implements(db, &self_ty, &sup, &env) {
                 error(
                     sink,
                     node.clone(),
                     format!(
-                        "`{trait_name}` requires `{}`, which `{self_name}` does not implement",
-                        sup.name(db)
+                        "`{}` requires `{}`, which `{self_name}` does not implement",
+                        trait_ref.display(db),
+                        sup.display(db)
                     ),
                 );
             }
         }
 
+        let this = TraitImpl {
+            impl_id: id,
+            trait_,
+            trait_args: trait_ref.args.clone(),
+            self_ty: self_ty.clone(),
+        };
         for other in all_trait_impls(db)
             .iter()
             .flat_map(|impls| impls.impls.clone())
             .filter(|other| other.trait_ == trait_ && other.impl_id < id)
         {
-            if overlaps(&other.self_ty, &self_ty) {
+            if impls_overlap(&other, &this) {
+                let shown = TraitRef {
+                    trait_,
+                    args: other.trait_args.clone(),
+                };
                 error(
                     sink,
                     node.clone(),
                     format!(
-                        "`{trait_name}` is already implemented for `{}`; a type can implement a \
-                         trait only once",
-                        other.self_ty.display(db)
+                        "`{}` is already implemented for `{}`; a type can implement a \
+                         trait only once{}",
+                        shown.display(db),
+                        other.self_ty.display(db),
+                        if trait_.is_generic(db) {
+                            " at the same arguments"
+                        } else {
+                            ""
+                        }
                     ),
                 );
                 break;
@@ -720,11 +997,11 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
     for f in &methods {
         let name = f.name(db);
         let node = SyntaxNodePtr::new(f.source(db).value.syntax());
-        let declared: Vec<(Trait, Function)> = resolved
+        let declared: Vec<(TraitRef, Function)> = resolved_refs
             .iter()
-            .filter_map(|t| t.method(db, &name).map(|m| (*t, m)))
+            .filter_map(|t| t.trait_.method(db, &name).map(|m| (t.clone(), m)))
             .collect();
-        let Some(&(trait_, declaration)) = declared.first() else {
+        let Some((trait_ref, declaration)) = declared.first().cloned() else {
             if !resolved.is_empty() {
                 error(
                     sink,
@@ -740,7 +1017,7 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
         };
         if f.data(db).generic_params().is_empty() {
             if let Some(message) =
-                signature_mismatch(db, trait_, declaration, *f, &self_ty, &self_name)
+                signature_mismatch(db, &trait_ref, declaration, *f, &self_ty, &self_name)
             {
                 error(sink, node, message);
             }
@@ -752,14 +1029,15 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
 /// `Self` read as `self_ty`, if it does not.
 fn signature_mismatch(
     db: &dyn HirDatabase,
-    trait_: Trait,
+    trait_ref: &TraitRef,
     declaration: Function,
     implementation: Function,
     self_ty: &Ty,
     self_name: &str,
 ) -> Option<String> {
     let name = implementation.name(db);
-    let trait_name = trait_.name(db);
+    let trait_ = trait_ref.trait_;
+    let trait_name = trait_ref.display(db);
     let expected_self = declaration.data(db).has_self_param();
     let found_self = implementation.data(db).has_self_param();
     if expected_self != found_self {
@@ -769,8 +1047,8 @@ fn signature_mismatch(
             format!("`{name}` of trait `{trait_name}` does not take `self`, and this one does")
         });
     }
-    let environment = [trait_.self_param()];
-    let args = Substitution::single(self_ty.clone());
+    let environment = trait_.environment(db);
+    let args = trait_ref.environment_args(self_ty);
     let expected = db.callable_sig(declaration.into());
     let expected_params: Vec<Ty> = expected
         .params()
@@ -826,8 +1104,8 @@ pub(crate) fn struct_bound_diagnostics(
         .into_iter()
         .flat_map(|list| list.bounds())
     {
-        if let BoundRef::Trait(trait_) = resolve_bound(db, &resolver, &entry) {
-            let name = trait_.name(db);
+        if let BoundRef::Trait(trait_ref) = resolve_bound(db, &resolver, &entry) {
+            let name = trait_ref.display(db);
             sink.push(TraitError {
                 file: source.file_id,
                 node: AstPtr::new(&entry).syntax_node_ptr(),
