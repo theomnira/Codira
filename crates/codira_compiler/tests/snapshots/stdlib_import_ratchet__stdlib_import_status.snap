@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-41 of 101 std modules are importable from a program
+42 of 102 std modules are importable from a program
 
 importable:
   std.ai.runtime
@@ -45,6 +45,7 @@ importable:
   std.result.result
   std.sys.arg
   std.sys.terminate
+  std.task.send
   std.text.ascii
   std.time.time
 

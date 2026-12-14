@@ -714,6 +714,13 @@ fn implements_at(
     env: &GenericBounds,
     depth: usize,
 ) -> bool {
+    if let Some(marker) = trait_ref.trait_.crossing_marker(db) {
+        // Decided by the type's structure, never by an implementation.
+        return match ty.interned() {
+            TyKind::Unknown | TyKind::InferenceVar(_) | TyKind::Never => true,
+            _ => crate::send::implements_marker(db, ty, marker, env),
+        };
+    }
     match ty.interned() {
         TyKind::Unknown | TyKind::InferenceVar(_) | TyKind::Never => true,
         TyKind::TypeParam(param, _) => env.trait_refs_of(db, *param).iter().any(|have| {
@@ -910,6 +917,21 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
         };
         let trait_ = trait_ref.trait_;
         let trait_name = trait_.name(db);
+
+        // `Send` and `Share` follow from a type's structure (`crate::send`);
+        // an implementation by hand could claim what is not true.
+        if trait_.crossing_marker(db).is_some() {
+            error(
+                sink,
+                node.clone(),
+                format!(
+                    "`{trait_name}` cannot be implemented by hand: a type implements it when \
+                     its values can cross between tasks, which the compiler decides from the \
+                     type itself"
+                ),
+            );
+            continue;
+        }
 
         // A trait can be implemented for a primitive type only by the
         // package that declares the trait: anything else would let two
