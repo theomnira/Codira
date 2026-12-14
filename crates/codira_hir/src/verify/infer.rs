@@ -65,6 +65,8 @@ pub struct InferOutcome {
     pub solved: usize,
     /// Why the engine failed where it did.
     pub notes: Vec<String>,
+    /// How many of the clauses an oracle proposed survived the filtering.
+    pub oracle_used: usize,
 }
 
 /// Invariant clauses for one loop.
@@ -133,7 +135,38 @@ pub(crate) struct Problem<'ctx> {
     pub rules: Vec<(BoolExpr<'ctx>, BoolExpr<'ctx>)>,
     /// `(premise, goal)` of each obligation that mentions a predicate.
     pub goals: Vec<(BoolExpr<'ctx>, BoolExpr<'ctx>)>,
+    /// The obligations' clauses, as written, in the order of `goals`.
+    pub goal_text: Vec<String>,
+    /// The source of each loop.
+    pub loop_text: Vec<String>,
+    /// The function's source.
+    pub function_text: String,
 }
+
+/// What an oracle is asked: the program, where the engine is stuck, and
+/// what it has already thrown away.
+#[derive(Debug, Clone)]
+pub struct OracleRequest {
+    pub function: String,
+    pub loops: Vec<OracleLoop>,
+    /// The obligations still unproved, as written.
+    pub unsolved: Vec<String>,
+    /// Candidates that were tried and found not to be invariants.
+    pub rejected: Vec<String>,
+    /// 1-based round.
+    pub round: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OracleLoop {
+    pub text: String,
+    /// The names an invariant may use, with their types.
+    pub variables: Vec<(String, String)>,
+}
+
+/// Something that proposes candidate clauses: one boolean expression per
+/// string, over the variable names of the request.
+pub type Oracle<'a> = &'a mut dyn FnMut(&OracleRequest) -> Vec<String>;
 
 /// What was inferred for one loop: `invariant` clauses, as source text.
 pub(crate) struct LoopAnswer {
@@ -146,6 +179,8 @@ pub(crate) struct Answer {
     pub loops: Vec<LoopAnswer>,
     pub solved: usize,
     pub notes: Vec<String>,
+    /// How many surviving clauses an oracle proposed.
+    pub oracle_used: usize,
 }
 
 /// Spacer's iteration bound: the deterministic limit on one query.
@@ -233,11 +268,12 @@ impl<'ctx> Problem<'ctx> {
     /// Solves for the loop predicates with every engine in turn and
     /// conjoins what they find (the models of a Horn system are closed
     /// under conjunction, so the result is still a model).
-    pub(crate) fn solve(&self, extra: &[Vec<BoolExpr<'ctx>>]) -> Answer {
+    pub(crate) fn solve(&self, oracle: Option<(Oracle<'_>, usize)>) -> Answer {
         let mut notes = Vec::new();
         let mut per_loop: Vec<Vec<BoolExpr<'ctx>>> = vec![Vec::new(); self.loops.len()];
 
-        let (kept, houdini_solved) = self.houdini(extra);
+        let no_extra: Vec<Vec<BoolExpr<'ctx>>> = Vec::new();
+        let (kept, houdini_solved) = self.houdini(&no_extra);
         for (k, found) in kept.into_iter().enumerate() {
             per_loop[k].extend(found);
         }
@@ -259,6 +295,89 @@ impl<'ctx> Problem<'ctx> {
             }
         }
 
+        let mut oracle_used = 0;
+        if let Some((ask, attempts)) = oracle {
+            if solved < self.goals.len() {
+                let mut extra: Vec<Vec<BoolExpr<'ctx>>> = vec![Vec::new(); self.loops.len()];
+                let mut rejected: Vec<String> = Vec::new();
+                for round in 1..=attempts {
+                    let request = OracleRequest {
+                        function: self.function_text.clone(),
+                        loops: self
+                            .loops
+                            .iter()
+                            .zip(&self.loop_text)
+                            .map(|(l, text)| OracleLoop {
+                                text: text.clone(),
+                                variables: l
+                                    .columns
+                                    .iter()
+                                    .filter_map(|c| {
+                                        Some((c.name.clone()?, format!("{:?}", c.ty)))
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                        unsolved: self.goal_text.clone(),
+                        rejected: rejected.clone(),
+                        round,
+                    };
+                    let proposals = ask(&request);
+                    if proposals.is_empty() {
+                        break;
+                    }
+                    let mut fresh = 0;
+                    for text in &proposals {
+                        let mut parsed_anywhere = false;
+                        for (k, l) in self.loops.iter().enumerate() {
+                            if let Some(formula) = parse_clause(self.ctx, text, &l.columns) {
+                                parsed_anywhere = true;
+                                if !extra[k].iter().any(|e| e.is_identical(formula)) {
+                                    extra[k].push(formula);
+                                    fresh += 1;
+                                }
+                            }
+                        }
+                        if !parsed_anywhere {
+                            rejected.push(format!("{text} (not a boolean expression over the listed variables)"));
+                        }
+                    }
+                    let (kept, now_solved) = self.houdini(&extra);
+                    // Which proposals were not invariants: the ones missing
+                    // from the survivors.
+                    for (k, formulas) in extra.iter().enumerate() {
+                        for f in formulas {
+                            let alive = kept[k].iter().any(|c| c.is_identical(*f));
+                            let implied = !alive && self.implied_by(&kept[k], *f);
+                            if !alive && !implied {
+                                let text = to_source(*f, &self.loops[k].columns)
+                                    .unwrap_or_else(|| "?".to_string());
+                                let note = format!("{text} (not inductive, or not true on entry)");
+                                if !rejected.contains(&note) {
+                                    rejected.push(note);
+                                }
+                            }
+                        }
+                    }
+                    if now_solved > solved || fresh > 0 {
+                        solved = solved.max(now_solved);
+                        for (k, found) in kept.into_iter().enumerate() {
+                            for f in &found {
+                                if extra[k].iter().any(|e| e.is_identical(*f)) {
+                                    oracle_used += 1;
+                                }
+                            }
+                            per_loop[k].extend(found);
+                        }
+                    }
+                    if solved >= self.goals.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        notes.push(format!("{oracle_used} clause(s) came from the oracle"));
+
         let loops = self
             .loops
             .iter()
@@ -279,7 +398,16 @@ impl<'ctx> Problem<'ctx> {
             loops,
             solved,
             notes,
+            oracle_used,
         }
+    }
+
+    /// Whether `formula` follows from the conjunction of `known`.
+    fn implied_by(&self, known: &[BoolExpr<'ctx>], formula: BoolExpr<'ctx>) -> bool {
+        let solver = self.ctx.solver();
+        solver.assert(BoolExpr::conjunction(self.ctx, known));
+        solver.assert(formula.not());
+        matches!(solver.check_detailed(), CheckOutcome::Unsat)
     }
 }
 
@@ -552,7 +680,20 @@ fn compare(op: &str, k: &[Tx]) -> Option<Tx> {
 /// Infers `invariant` clauses for the loops of `func` that have none. See
 /// the module docs: the result is a proposal, to be proven by the checker.
 pub fn infer_function(db: &dyn crate::HirDatabase, func: crate::Function) -> InferOutcome {
-    super::exec::infer_loops(db, func)
+    super::exec::infer_loops(db, func, None)
+}
+
+/// [`infer_function`], also asking `oracle` for candidate clauses (up to
+/// `attempts` rounds) where the engine alone does not discharge every
+/// obligation. The oracle's clauses are filtered exactly like the engine's:
+/// only those that are inductive survive, and the checker re-proves them.
+pub fn infer_function_with_oracle(
+    db: &dyn crate::HirDatabase,
+    func: crate::Function,
+    oracle: Oracle<'_>,
+    attempts: usize,
+) -> InferOutcome {
+    super::exec::infer_loops(db, func, Some((oracle, attempts)))
 }
 
 /// A text edit that adds inferred clauses to one loop.
@@ -1030,5 +1171,241 @@ impl<'ctx> Problem<'ctx> {
             }
         }
         (survivors, solved)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a candidate clause
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Val<'ctx> {
+    /// An integer literal, not yet given a type.
+    Lit(i128),
+    Int(BvExpr<'ctx>, bool),
+    Bool(BoolExpr<'ctx>),
+}
+
+struct Parser<'a, 'ctx> {
+    ctx: &'ctx Context,
+    columns: &'a [Column<'ctx>],
+    tokens: Vec<String>,
+    at: usize,
+}
+
+fn tokenize(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(chars[start..i].iter().collect());
+        } else {
+            let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
+            if ["&&", "||", "==", "!=", "<=", ">="].contains(&two.as_str()) {
+                out.push(two);
+                i += 2;
+            } else if "()!<>+-*".contains(c) {
+                out.push(c.to_string());
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A boolean expression over the named columns, as an oracle would write
+/// an `invariant`. `None` if it does not parse or does not type.
+pub(crate) fn parse_clause<'ctx>(
+    ctx: &'ctx Context,
+    text: &str,
+    columns: &[Column<'ctx>],
+) -> Option<BoolExpr<'ctx>> {
+    let mut p = Parser {
+        ctx,
+        columns,
+        tokens: tokenize(text.trim().trim_start_matches("invariant").trim())?,
+        at: 0,
+    };
+    let v = p.or()?;
+    if p.at != p.tokens.len() {
+        return None;
+    }
+    match v {
+        Val::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+impl<'a, 'ctx> Parser<'a, 'ctx> {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.at).map(String::as_str)
+    }
+
+    fn eat(&mut self, t: &str) -> bool {
+        if self.peek() == Some(t) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn or(&mut self) -> Option<Val<'ctx>> {
+        let mut left = self.and()?;
+        while self.eat("||") {
+            let right = self.and()?;
+            left = match (left, right) {
+                (Val::Bool(a), Val::Bool(b)) => Val::Bool(a.or(b)),
+                _ => return None,
+            };
+        }
+        Some(left)
+    }
+
+    fn and(&mut self) -> Option<Val<'ctx>> {
+        let mut left = self.cmp()?;
+        while self.eat("&&") {
+            let right = self.cmp()?;
+            left = match (left, right) {
+                (Val::Bool(a), Val::Bool(b)) => Val::Bool(a.and(b)),
+                _ => return None,
+            };
+        }
+        Some(left)
+    }
+
+    /// Two integers of one type, a literal taking the other's.
+    fn unify(&self, a: Val<'ctx>, b: Val<'ctx>) -> Option<(BvExpr<'ctx>, BvExpr<'ctx>, bool)> {
+        match (a, b) {
+            (Val::Int(x, s), Val::Int(y, t)) if s == t && x.width() == y.width() => Some((x, y, s)),
+            (Val::Int(x, s), Val::Lit(v)) => Some((x, self.lit(v, x.width()), s)),
+            (Val::Lit(v), Val::Int(y, s)) => Some((self.lit(v, y.width()), y, s)),
+            _ => None,
+        }
+    }
+
+    fn lit(&self, v: i128, width: u32) -> BvExpr<'ctx> {
+        let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+        self.ctx.bv_lit((v as u128) & mask, width)
+    }
+
+    fn cmp(&mut self) -> Option<Val<'ctx>> {
+        let left = self.sum()?;
+        let Some(op) = self.peek().map(str::to_string) else {
+            return Some(left);
+        };
+        if !["==", "!=", "<", "<=", ">", ">="].contains(&op.as_str()) {
+            return Some(left);
+        }
+        self.at += 1;
+        let right = self.sum()?;
+        if let (Val::Bool(a), Val::Bool(b)) = (left, right) {
+            return match op.as_str() {
+                "==" => Some(Val::Bool(a.iff(b))),
+                "!=" => Some(Val::Bool(a.iff(b).not())),
+                _ => None,
+            };
+        }
+        let (x, y, signed) = self.unify(left, right)?;
+        let b = match (op.as_str(), signed) {
+            ("==", _) => x.eq(y),
+            ("!=", _) => x.eq(y).not(),
+            ("<", true) => x.slt(y),
+            ("<=", true) => x.sle(y),
+            (">", true) => x.sgt(y),
+            (">=", true) => x.sge(y),
+            ("<", false) => x.ult(y),
+            ("<=", false) => x.ule(y),
+            (">", false) => x.ugt(y),
+            _ => x.uge(y),
+        };
+        Some(Val::Bool(b))
+    }
+
+    fn sum(&mut self) -> Option<Val<'ctx>> {
+        let mut left = self.product()?;
+        loop {
+            let add = self.eat("+");
+            if !add && !self.eat("-") {
+                return Some(left);
+            }
+            let right = self.product()?;
+            left = match (left, right) {
+                (Val::Lit(a), Val::Lit(b)) => Val::Lit(if add { a + b } else { a - b }),
+                (a, b) => {
+                    let (x, y, s) = self.unify(a, b)?;
+                    Val::Int(if add { x.add(y) } else { x.sub(y) }, s)
+                }
+            };
+        }
+    }
+
+    fn product(&mut self) -> Option<Val<'ctx>> {
+        let mut left = self.unary()?;
+        while self.eat("*") {
+            let right = self.unary()?;
+            left = match (left, right) {
+                (Val::Lit(a), Val::Lit(b)) => Val::Lit(a.checked_mul(b)?),
+                (a, b) => {
+                    let (x, y, s) = self.unify(a, b)?;
+                    Val::Int(x.mul(y), s)
+                }
+            };
+        }
+        Some(left)
+    }
+
+    fn unary(&mut self) -> Option<Val<'ctx>> {
+        if self.eat("!") {
+            return match self.unary()? {
+                Val::Bool(b) => Some(Val::Bool(b.not())),
+                _ => None,
+            };
+        }
+        if self.eat("-") {
+            return match self.unary()? {
+                Val::Lit(v) => Some(Val::Lit(-v)),
+                Val::Int(x, true) => Some(Val::Int(x.neg(), true)),
+                _ => None,
+            };
+        }
+        self.atom()
+    }
+
+    fn atom(&mut self) -> Option<Val<'ctx>> {
+        let token = self.peek()?.to_string();
+        self.at += 1;
+        if token == "(" {
+            let v = self.or()?;
+            return self.eat(")").then_some(v);
+        }
+        if token == "true" {
+            return Some(Val::Bool(self.ctx.bool_true()));
+        }
+        if token == "false" {
+            return Some(Val::Bool(self.ctx.bool_false()));
+        }
+        if token.chars().next()?.is_ascii_digit() {
+            return token.parse::<i128>().ok().map(Val::Lit);
+        }
+        let column = self
+            .columns
+            .iter()
+            .find(|c| c.name.as_deref() == Some(token.as_str()))?;
+        match (column.ty, column.arg) {
+            (ColumnTy::Int { signed, .. }, Term::Bv(x)) => Some(Val::Int(x, signed)),
+            (ColumnTy::Bool, Term::Bool(b)) => Some(Val::Bool(b)),
+            _ => None,
+        }
     }
 }

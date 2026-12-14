@@ -177,6 +177,13 @@ pub(crate) fn print_outcomes(outcomes: &[Outcome]) {
                      (inferred, then re-proved by the checker):",
                     p.name, p.file, p.before, p.after
                 );
+                if p.oracle_clauses > 0 {
+                    println!(
+                        "    ({} of these clause(s) were proposed by the oracle; the engine kept \
+                         them because they are inductive)",
+                        p.oracle_clauses
+                    );
+                }
                 for (line, clauses) in &p.loops {
                     for clause in clauses {
                         println!("    line {line}: invariant {clause}");
@@ -311,11 +318,31 @@ fn infer_function(
         let db = driver.db();
         let f = find(db, name, file)?;
         let errors_before = error_count(db, f);
-        let found = infer::infer_function(db, f);
+        let found = match options.oracle {
+            None => infer::infer_function(db, f),
+            Some(command) => {
+                let mut ask = |request: &infer::OracleRequest| -> Vec<String> {
+                    let prompt = oracle_prompt(request);
+                    match super::synth::run_oracle(command, &prompt) {
+                        Ok(answer) => answer
+                            .lines()
+                            .map(|l| l.trim().trim_start_matches("- ").trim().to_string())
+                            .filter(|l| !l.is_empty() && !l.starts_with("```"))
+                            .collect(),
+                        Err(error) => {
+                            eprintln!("oracle: {error}");
+                            Vec::new()
+                        }
+                    }
+                };
+                infer::infer_function_with_oracle(db, f, &mut ask, options.attempts)
+            }
+        };
         let file_id = f.file_id(db);
         (found, db.file_text(file_id).to_string(), file_id, errors_before)
     };
-    let _ = (options.oracle, options.attempts, file_id);
+    let _ = file_id;
+    let oracle_used = found.oracle_used;
     if found.loops.is_empty() {
         return None;
     }
@@ -370,7 +397,7 @@ fn infer_function(
             loops,
             before,
             after,
-            oracle_clauses: 0,
+            oracle_clauses: oracle_used,
         })),
         Err(reason) => {
             driver.set_file_text(file.as_str(), &original).ok()?;
@@ -392,3 +419,34 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 #[allow(dead_code)]
 fn _paths(_: &Path) {}
+
+/// What the oracle is told. It answers with one boolean expression per line,
+/// over the variables listed for the loops; the compiler checks every one.
+fn oracle_prompt(request: &infer::OracleRequest) -> String {
+    let mut out = String::from(
+        "Propose loop invariants for the Codira function below. Answer with candidate clauses, \
+         one boolean expression per line, using only the variables listed for each loop and the \
+         operators == != < <= > >= + - * && || ! and integer literals. Integers wrap at their \
+         width. Every candidate is checked; a wrong one costs nothing but a round.\n\n",
+    );
+    out.push_str(&request.function);
+    out.push_str("\n\n");
+    for (idx, l) in request.loops.iter().enumerate() {
+        out.push_str(&format!("Loop {}:\n{}\nvariables: ", idx + 1, l.text));
+        let vars: Vec<String> = l.variables.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        out.push_str(&vars.join(", "));
+        out.push_str("\n\n");
+    }
+    out.push_str("Obligations still unproved:\n");
+    for u in &request.unsolved {
+        out.push_str(&format!("- {u}\n"));
+    }
+    if !request.rejected.is_empty() {
+        out.push_str("\nCandidates already tried and rejected:\n");
+        for r in &request.rejected {
+            out.push_str(&format!("- {r}\n"));
+        }
+    }
+    out.push_str(&format!("\nRound {}.\n", request.round));
+    out
+}
