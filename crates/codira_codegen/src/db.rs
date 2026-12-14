@@ -47,6 +47,13 @@ pub trait CodeGenDatabase: codira_hir::HirDatabase {
     #[salsa::input]
     fn fuel_instrumentation(&self) -> bool;
 
+    /// Whether `@budget(.., check: runtime)` limits are enforced
+    /// (`codira build --enforce-budgets`): such a function opens a budget on
+    /// entry and closes it on every return, and every allocating construct
+    /// charges the open budgets. Needs [`Self::fuel_instrumentation`].
+    #[salsa::input]
+    fn budget_enforcement(&self) -> bool;
+
     /// Whether every function keeps a symbol in the assembly's symbol table
     /// (`codira build --certify`): functions get internal instead of private
     /// linkage, which changes nothing about the code LLVM generates, and the

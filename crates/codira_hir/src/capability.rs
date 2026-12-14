@@ -286,6 +286,99 @@ pub(crate) fn capability_diagnostics(
     }
 }
 
+// ---- the runtime's outside-world services ---------------------------------
+
+/// The capability a call of the `extern` function `symbol` needs in a
+/// package built with `[capabilities] mode = "enforce"`, and the service it
+/// is for. `None`: not an outside-world service (pure computation, memory,
+/// hashing, the tensor and database engines' in-memory work, `codira.*`
+/// runtime internals).
+pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> {
+    const SERVICES: &[(&str, &str, &str)] = &[
+        ("codira_fs_", "Fs", "the file system"),
+        ("codira_db_open", "Fs", "the file system (it opens a database directory)"),
+        ("codira_time_", "Clock", "the clock"),
+        ("codira_process_", "Process", "other processes"),
+        ("codira_exit", "Process", "the process (it ends it)"),
+        ("codira_abort", "Process", "the process (it ends it)"),
+        ("codira_env_", "Env", "the environment"),
+        ("codira_net_", "Net", "the network"),
+    ];
+    for (prefix, capability, what) in SERVICES {
+        if symbol.starts_with(prefix) {
+            return Some((capability, what));
+        }
+    }
+    // Any other C function is foreign code; the runtime's own services
+    // (`codira_*`) that touch nothing outside the process are not gated.
+    if symbol.starts_with("codira_") || symbol.starts_with("codira.") {
+        return None;
+    }
+    Some(("Ffi", "foreign code"))
+}
+
+/// What a package built with `[capabilities] mode = "enforce"` breaks: every
+/// function that calls an outside-world service (see [`service_capability`])
+/// without holding a `@capability` type of the service's name (`Fs`,
+/// `Clock`, `Process`, `Env`, `Net`, `Ffi`) as a parameter. One message per
+/// call. An `extern` declaration of a service is not a use; only a call is.
+pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
+    let mut out = Vec::new();
+    for package in crate::Package::all(db) {
+        for module in package.modules(db) {
+            for func in module.all_functions(db) {
+                if func.is_extern(db) {
+                    continue;
+                }
+                let frame = Frame::new(db, func);
+                let body = std::sync::Arc::clone(&frame.body);
+                let held: Vec<String> = body
+                    .params()
+                    .iter()
+                    .filter_map(|(pat, _)| frame.infer[*pat].as_struct())
+                    .filter(|s| is_capability(db, *s))
+                    .map(|s| s.name(db).to_string())
+                    .collect();
+                for (id, expr) in body.exprs() {
+                    let Expr::Call { callee, .. } = expr else {
+                        continue;
+                    };
+                    let TyKind::FnDef(CallableDef::Function(callee), _) =
+                        frame.infer[*callee].interned()
+                    else {
+                        continue;
+                    };
+                    if !callee.is_extern(db) || callee.is_intrinsic(db) {
+                        continue;
+                    }
+                    let symbol = callee.name(db).to_string();
+                    let Some((capability, what)) = service_capability(&symbol) else {
+                        continue;
+                    };
+                    if held.iter().any(|h| h == capability) {
+                        continue;
+                    }
+                    let at = frame.site(id).map_or_else(String::new, |site| {
+                        format!(
+                            " ({})",
+                            crate::realtime::location(db, frame.file_id, &site)
+                        )
+                    });
+                    out.push(format!(
+                        "`{}` calls `{symbol}`{at}, which uses {what}, but holds no `{capability}` \
+                         capability (`[capabilities] mode = \"enforce\"` in codira.toml): take a \
+                         `@capability` `{capability}` as a parameter and pass it down",
+                        func.name(db)
+                    ));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::utils::tests::diagnostics;
@@ -387,5 +480,50 @@ mod tests {
         assert!(d.contains("`transitive`"), "{d}");
         assert!(!d.contains("`pure`"), "{d}");
         assert!(!d.contains("`calls_plain`"), "{d}");
+    }
+
+    #[test]
+    fn enforce_mode_gates_the_runtime_services_by_name() {
+        use crate::{mock::MockDatabase, utils::tests::diagnostics};
+        use codira_hir_input::WithFixture;
+        let _ = diagnostics;
+        let (db, _) = MockDatabase::with_single_file(
+            r#"
+        @capability public struct Fs { t: i64 }
+        @capability public struct Clock { t: i64 }
+        extern "C" {
+            func codira_fs_open(path: str) -> i64;
+            func codira_time_monotonic_ns() -> u64;
+            func codira_exit(code: i32);
+            func codira_hash_blake3(a: usize, b: usize, c: usize) -> bool;
+            func sqrt(x: f64) -> f64;
+        }
+        func ok(fs: Fs, clock: Clock) -> u64 { codira_fs_open("a"); codira_time_monotonic_ns() }
+        func no_fs(clock: Clock) -> i64 { codira_fs_open("a") }
+        func no_clock(fs: Fs) -> u64 { codira_time_monotonic_ns() }
+        func ends() { codira_exit(1) }
+        func hashes(a: usize) -> bool { codira_hash_blake3(a, a, a) }
+        func foreign(x: f64) -> f64 { sqrt(x) }
+        "#,
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        assert!(v.contains("`no_fs` calls `codira_fs_open`") && v.contains("holds no `Fs` capability"), "{v}");
+        assert!(v.contains("`no_clock` calls `codira_time_monotonic_ns`") && v.contains("`Clock`"), "{v}");
+        assert!(v.contains("`ends` calls `codira_exit`") && v.contains("`Process`"), "{v}");
+        assert!(v.contains("`foreign` calls `sqrt`") && v.contains("`Ffi`"), "{v}");
+        assert!(!v.contains("`ok`") && !v.contains("`hashes`"), "{v}");
+    }
+
+    #[test]
+    fn service_names_map_to_capabilities() {
+        use super::service_capability;
+        assert_eq!(service_capability("codira_fs_read").map(|s| s.0), Some("Fs"));
+        assert_eq!(service_capability("codira_db_open").map(|s| s.0), Some("Fs"));
+        assert_eq!(service_capability("codira_db_get"), None);
+        assert_eq!(service_capability("codira_time_now").map(|s| s.0), Some("Clock"));
+        assert_eq!(service_capability("codira_env_count").map(|s| s.0), Some("Env"));
+        assert_eq!(service_capability("codira_abort").map(|s| s.0), Some("Process"));
+        assert_eq!(service_capability("codira_ai_matmul"), None);
+        assert_eq!(service_capability("puts").map(|s| s.0), Some("Ffi"));
     }
 }

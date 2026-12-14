@@ -151,6 +151,72 @@ public func table_isolation() -> i64 {
 }
 "#;
 
+/// A composite key (day, then who) and nullable columns.
+const EVENTS: &str = r#"
+table Events {
+    key day: i64,
+    key who: String,
+    note: String?,
+    weight: f64?,
+    index by_note(note),
+}
+
+func event(day: i64, who: String, note: String?, weight: f64?) -> Events {
+    Events { day: day, who: who, note: note, weight: weight }
+}
+
+// "day.who" of each row, joined: the key order of the result.
+func days(rows: [Events]) -> i64 {
+    var total: i64 = 0;
+    for r in rows { total = total * 10 + r.day; }
+    total
+}
+
+public func events_roundtrip() -> i64 {
+    let dir = "{dir}/events";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    if Events.create_table(txn) != 0 { return 2; }
+    let x: String = "x";
+    let y: String = "y";
+    let w: f64? = 2.5;
+    if event(2, "bob", x, w).insert(txn) != 0 { return 3; }
+    if event(1, "zed", nil, nil).insert(txn) != 0 { return 4; }
+    if event(1, "ann", y, nil).insert(txn) != 0 { return 5; }
+    if event(1, "ann2", nil, 1.5).insert(txn) != 0 { return 6; }
+    // The same day and name is a duplicate; the same name on another day is not.
+    if event(1, "ann", nil, nil).insert(txn) != -17 { return 7; }
+    if event(2, "ann", nil, nil).insert(txn) != 0 { return 8; }
+
+    // Rows come back by day, then by name.
+    if days(Events.all(txn)) != 11122 { return 9; }
+    if days(Events.with_day(txn, 1)) != 111 { return 10; }
+    if Events.with_day(txn, 3).len() != 0 { return 11; }
+    // The whole key, in order.
+    let bob = Events.get(txn, 2, "bob");
+    if bob == nil { return 12; }
+    if bob!.note == nil || bob!.note!.len() != 1 { return 13; }
+    if Events.get(txn, 2, "zed") != nil { return 14; }
+    if Events.get(txn, 1, "ann")!.weight != nil { return 15; }
+    if Events.get(txn, 1, "ann2")!.weight! != 1.5 { return 16; }
+    // NULL is a value you can look rows up by, and it sorts first.
+    if Events.by_note(txn, nil).len() != 3 { return 17; }
+    if Events.by_note(txn, x).len() != 1 { return 18; }
+    if Events.by_note_between(txn, y, y).len() != 1 { return 19; }
+    // Writing NULL over a value moves the row between index entries.
+    if event(2, "bob", nil, nil).upsert(txn) != 0 { return 20; }
+    if Events.by_note(txn, x).len() != 0 { return 21; }
+    if Events.by_note(txn, nil).len() != 4 { return 22; }
+    if Events.delete(txn, 1, "zed") != 1 { return 23; }
+    if Events.delete(txn, 1, "zed") != 0 { return 24; }
+    if Events.all(txn).len() != 4 { return 25; }
+    if codira_db_commit(txn) <= 0 { return 26; }
+    if codira_db_close(db) != 0 { return 27; }
+    0
+}
+"#;
+
 /// The same table as `USERS` with the score column an `i64`: not the stored
 /// one.
 const DIFFERENT_USERS: &str = r#"
@@ -252,6 +318,16 @@ fn a_codira_program_uses_a_table_across_transactions_and_reopens() {
         let step: i64 = runtime.invoke(name, ()).unwrap();
         assert_eq!(step, 0, "step {step} of `{name}` failed");
     }
+}
+
+#[test]
+fn composite_keys_and_nullable_columns_work_through_a_program() {
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let source = format!("{DECLARATIONS}{EVENTS}").replace("{dir}", &literal(data.path()));
+    let runtime = load(project.path(), &source);
+    let step: i64 = runtime.invoke("events_roundtrip", ()).unwrap();
+    assert_eq!(step, 0, "step {step} of `events_roundtrip` failed");
 }
 
 #[test]

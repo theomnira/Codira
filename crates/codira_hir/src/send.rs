@@ -150,6 +150,40 @@ pub fn crossing_in(db: &dyn HirDatabase, ty: &Ty, env: &GenericBounds) -> Result
     .crossing(ty)
 }
 
+/// How a *moved* value of type `ty` crosses (`crate::moves`): as
+/// [`crossing`] says, and besides, an object of a class with `var` fields
+/// whose every field holds a shareable value. Moved, it is reachable from
+/// the receiving task alone, and what it refers to is immutable, so the
+/// receiver may write its fields freely.
+pub fn crossing_moved(db: &dyn HirDatabase, ty: &Ty) -> Result<Crossing, String> {
+    let why = match crossing(db, ty) {
+        Ok(crossing) => return Ok(crossing),
+        Err(why) => why,
+    };
+    let TyKind::Struct(strukt, _) = ty.interned() else {
+        return Err(why);
+    };
+    if strukt.data(db).memory_kind != StructMemoryKind::Gc {
+        return Err(why);
+    }
+    let fields = crate::mono::struct_field_types(db, ty);
+    for (field, field_ty) in strukt.fields(db).into_iter().zip(&fields) {
+        if !is_shareable(db, field_ty) {
+            return Err(format!(
+                "moving an object of `{}` needs every field to hold a value that can be shared, \
+                 and the field `{}` holds a `{}`",
+                ty.display(db),
+                field.name(db),
+                field_ty.display(db)
+            ));
+        }
+    }
+    Ok(Crossing {
+        references: true,
+        copies: false,
+    })
+}
+
 /// Whether `ty` crosses without a copy, so that it may be shared: a field
 /// of a frozen class must be.
 pub fn is_shareable(db: &dyn HirDatabase, ty: &Ty) -> bool {
@@ -288,6 +322,10 @@ impl Judge<'_> {
             TyKind::Channel(_) | TyKind::Session(..) => Err(format!(
                 "`{}` is a channel or session endpoint, which belongs to its `scope`: pass it to \
                  a task as a parameter instead",
+                self.show(ty)
+            )),
+            TyKind::Dyn(..) => Err(format!(
+                "`{}` is a trait object, which may hold a reference to a mutable object",
                 self.show(ty)
             )),
             TyKind::Function(_) | TyKind::FnDef(..) => Err(format!(

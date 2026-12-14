@@ -165,13 +165,15 @@ fn a_session_carries_strings_and_arrays() {
 }
 
 #[test]
-fn a_mutable_class_cannot_cross() {
+fn a_mutable_object_still_used_after_spawn_cannot_cross() {
     let (code, _, stderr) = run(
-        "class Counter { var n: i64 }\nfunc bump(c: Counter) { c.n += 1 }\npublic func main() { let c = Counter { n: 0 }; scope { spawn bump(c) } }\n",
+        // Used again after the `spawn`, so not moved.
+        "class Counter { var n: i64 }\nfunc bump(c: Counter) { c.n += 1 }\npublic func main() { let c = Counter { n: 0 }; scope { spawn bump(c) }; println(c.n) }\n",
     );
     assert_ne!(code, Some(0));
     assert!(
-        stderr.contains("is a class with the field `n`, which is not declared `let`"),
+        stderr.contains("is a class with the field `n`, which is not declared `let`")
+            && stderr.contains("an object of it can still be moved to the task"),
         "{stderr}"
     );
 }
@@ -303,4 +305,71 @@ public func main() {
 "#);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "20 5\n3\n2\n3 4\n");
+}
+
+#[test]
+fn a_fresh_object_with_var_fields_is_moved_to_a_task() {
+    let (code, stdout, stderr) = run(r#"
+class Counter { var n: i64, var label: String }
+
+func bump(c: Counter, times: i64) -> i64 {
+    var i = 0
+    while i < times { c.n += 1; i += 1 }
+    c.label += "!"
+    c.n + c.label.len() as i64
+}
+
+func sum(xs: [i64]) -> i64 { var t = 0; for x in xs { t += x }; t }
+
+public func main() {
+    let c = Counter { n: 1, label: "c".to_string() }
+    c.n = 5
+    let xs = [1, 2, 3]
+    xs.push(4)
+    let r = group { spawn bump(c, 10); spawn sum(xs); }
+    println(r[0], " ", r[1])
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "17 10\n");
+}
+
+#[test]
+fn objects_with_var_fields_are_moved_along_a_channel() {
+    let (code, stdout, stderr) = run(r#"
+class Job { var id: i64, var done: i64, var note: String }
+
+func worker(inbox: Channel[Job], outbox: Channel[i64], n: i64) {
+    var i = 0
+    while i < n {
+        let j = <-inbox
+        j.done = j.id * 2
+        j.note += "!"
+        outbox <- j.done + j.note.len() as i64
+        i += 1
+    }
+}
+
+public func main() {
+    scope {
+        let inbox = channel(4)
+        let outbox = channel(4)
+        spawn worker(inbox, outbox, 3)
+        var k = 0
+        while k < 3 {
+            let j = Job { id: k, done: 0, note: "job".to_string() }
+            j.done = -1
+            inbox <- j
+            k += 1
+        }
+        var total = 0
+        k = 0
+        while k < 3 { total += <-outbox; k += 1 }
+        println(total)
+    }
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    // (0 + 2 + 4) + 3 * len("job!")
+    assert_eq!(stdout, "18\n");
 }

@@ -187,7 +187,8 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
     // file's, so they count as semantic errors without making a file
     // unclean.
     if let Some(manifest) = &manifest {
-        let errors = super::envelope::package_envelope_errors(manifest, driver.db());
+        let mut errors = super::envelope::package_envelope_errors(manifest, driver.db());
+        errors.extend(super::envelope::ambient_authority_errors(manifest, driver.db()));
         for error in &errors {
             eprintln!("error: {error}");
         }

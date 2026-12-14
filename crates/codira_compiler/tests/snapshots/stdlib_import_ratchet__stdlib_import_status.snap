@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-52 of 108 std modules are importable from a program
+51 of 107 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -50,7 +50,6 @@ importable:
   std.math.math
   std.memory.page
   std.memory.region
-  std.process.process
   std.random.rng
   std.result.result
   std.sys.arg
@@ -125,7 +124,7 @@ std.ffi.cstring
 std.ffi.unsafe_union
     check (38 diagnostics): std/ffi/unsafe_union.code:15: undefined type `Array[u8]`
 std.format.repr
-    check (9 diagnostics): std/format/repr.code:22: a trait is not a type: values of a trait type (dynamic dispatch) are not supported; take a generic parameter bounded by the trait instead (`[T: Trait]`) `Representable`
+    check (9 diagnostics): std/format/repr.code:22: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Representable`
     needs: trait objects: `repr` takes a `Representable` value, which needs dynamic dispatch
 std.gpu.globals
     check (140 diagnostics): std/gpu/globals.code:40: the module-level `let` `WARP_SIZE` is not a constant: it calls a function, which would run when the program starts; compute the value in a function and call that where it is needed `public let WARP_SIZE: usize = _resolve_warp_size();`
@@ -172,7 +171,7 @@ std.os.process
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (709 diagnostics): std/builtin/bool.code:148: a trait is not a type: values of a trait type (dynamic dispatch) are not supported; take a generic parameter bounded by the trait instead (`[T: Trait]`) `Hasher`
+    check (709 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
 std.random.random
     check (35 diagnostics): std/random/random.code:27: module-level `var` is not supported: `spawn`ed tasks run in parallel, so state every task could write (`_global_rng`) would be a data race; keep the state in a class instance passed to the code that needs it (and hand it to one task at a time, or through a channel), or make it a module-level `let` if it never changes `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)

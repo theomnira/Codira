@@ -324,6 +324,11 @@ struct QuantFrame<'ctx> {
     bound: Vec<BvExpr<'ctx>>,
     /// Per bound constant, the reads whose index is exactly it.
     candidates: Vec<Vec<codira_smt::Term<'ctx>>>,
+    /// Every element read in the body whose index mentions a bound
+    /// constant: the element array and the read. A read at a compound
+    /// index (`a[i + 1]`) of the array a trigger reads (`a[i]`) would
+    /// instantiate the quantifier again at every instance: a matching loop.
+    reads: Vec<(codira_smt::ArrExpr<'ctx>, codira_smt::Term<'ctx>)>,
 }
 
 /// The `modifies` clauses of the function being verified, evaluated on
@@ -333,9 +338,9 @@ enum FrameItem<'ctx> {
     /// An array's elements and length.
     Array(BvExpr<'ctx>, Ty),
     /// One top-level field of one object.
-    Field(BvExpr<'ctx>, Struct, u32),
+    Field(BvExpr<'ctx>, heap::ClassTy, u32),
     /// Every field of one object.
-    Object(BvExpr<'ctx>, Struct),
+    Object(BvExpr<'ctx>, heap::ClassTy),
 }
 
 /// The ways out of one enclosing loop, collected while its body is
@@ -419,6 +424,10 @@ struct Exec<'a, 'ctx> {
     frame_items: Option<Vec<FrameItem<'ctx>>>,
     /// Which functions reach which, for recursion.
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
+    /// Whether a quantifier was encoded (see `solve`).
+    quantified: Cell<bool>,
+    /// A method's receiver on entry, for counterexamples.
+    receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
@@ -432,12 +441,34 @@ struct Exec<'a, 'ctx> {
 }
 
 /// Where a column of a loop predicate gets its value from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ColumnSource {
     /// The local's current value.
     Var(PatId),
     /// The parameter's value on entry to the function.
     Entry(PatId),
+    /// The length of the array a local holds, in the state's heap.
+    Len {
+        pat: PatId,
+        elem: Ty,
+        int: IntTy,
+        /// Read as the signed integer of the same width (`a.len() as i64`).
+        signed: bool,
+    },
+    /// A scalar field of the class instance a local holds, in the state's
+    /// heap.
+    Field {
+        pat: PatId,
+        class: heap::ClassTy,
+        field: u32,
+    },
+    /// A scalar field of a parameter's object as it was on entry
+    /// (`old(c.f)`).
+    OldField {
+        pat: PatId,
+        class: heap::ClassTy,
+        field: u32,
+    },
 }
 
 #[derive(Default)]
@@ -866,6 +897,8 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             write_sets: RefCell::default(),
             frame_items: None,
             reach_memo: RefCell::default(),
+            quantified: Cell::new(false),
+            receiver: None,
             infer: None,
             regions: Vec::new(),
             region_escapes,
@@ -982,6 +1015,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let Some((self_pat, _)) = body.self_param() {
             let value = self.fresh_value(&self.frame.infer[*self_pat].clone(), "self");
             self.refs_in(value, &mut refs);
+            self.receiver = Some(value);
             vars.insert(*self_pat, value);
         }
         let refinements = refinement::param_refinements(self.db, self.frame.func);
@@ -1321,9 +1355,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Sym::Ref(obj, ty) => {
                 let class = self.class_of(ty)?;
-                let field = class.field(self.db, name)?;
+                let field = class.strukt.field(self.db, name)?;
                 let heap = heap?;
-                Some(self.read_field(heap, obj, class, vec![field.index(self.db)]))
+                Some(self.read_field(heap, obj, &class, vec![field.index(self.db)]))
                     .filter(|v| !matches!(v, Sym::Opaque))
             }
             _ => None,
@@ -2222,14 +2256,16 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let assigned_set = self.assigned_locals(loop_expr);
-        self.havoc_loop_heap(state, loop_expr, &assigned_set);
-        let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
+        let mut assigned: Vec<PatId> = assigned_set.iter().copied().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
+        // The entry clause describes the state the loop is entered in: before
+        // its heap is havocked.
         let inferred = if contract.invariants.is_empty() && !self.contains_break(loop_expr) {
             self.begin_inferred_loop(state, loop_expr, &assigned)
         } else {
             None
         };
+        self.havoc_loop_heap(state, loop_expr, &assigned_set);
         for pat in assigned {
             if let Some(old) = state.vars.get(&pat).copied() {
                 let name = pat_name(&self.frame.body, pat, 0);
@@ -2400,23 +2436,59 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 
     /// The value of a column of an inferred loop in `state`.
-    fn column_term(&self, source: ColumnSource, state: &State<'ctx>) -> Option<Term<'ctx>> {
-        let sym = match source {
-            ColumnSource::Var(pat) => *state.vars.get(&pat)?,
-            ColumnSource::Entry(pat) => *self.entry_vars.get(&pat)?,
-        };
-        match sym {
+    fn column_term(&self, source: &ColumnSource, state: &State<'ctx>) -> Option<Term<'ctx>> {
+        match self.column_sym(source, state)? {
             Sym::Int(bv, _) => Some(Term::Bv(bv)),
             Sym::Bool(b) => Some(Term::Bool(b)),
             _ => None,
         }
     }
 
+    fn column_sym(&self, source: &ColumnSource, state: &State<'ctx>) -> Option<Sym<'ctx>> {
+        let sym = match source {
+            ColumnSource::Var(pat) => *state.vars.get(pat)?,
+            ColumnSource::Entry(pat) => *self.entry_vars.get(pat)?,
+            ColumnSource::Len {
+                pat,
+                elem,
+                int,
+                signed,
+            } => {
+                let Sym::Ref(arr, _) = *state.vars.get(pat)? else {
+                    return None;
+                };
+                let len = self.read_len(&state.heap, arr, elem);
+                let int = if *signed {
+                    IntTy {
+                        signedness: crate::primitive_type::Signedness::Signed,
+                        ..*int
+                    }
+                } else {
+                    *int
+                };
+                Sym::Int(len.resize(int_width(int), false), int)
+            }
+            ColumnSource::Field { pat, class, field } => {
+                let Sym::Ref(obj, _) = *state.vars.get(pat)? else {
+                    return None;
+                };
+                self.read_field(&state.heap, obj, class, vec![*field])
+            }
+            ColumnSource::OldField { pat, class, field } => {
+                let Sym::Ref(obj, _) = *self.entry_vars.get(pat)? else {
+                    return None;
+                };
+                self.read_field(&self.entry_heap, obj, class, vec![*field])
+            }
+        };
+        matches!(sym, Sym::Int(..) | Sym::Bool(_)).then_some(sym)
+    }
+
     fn inferred_terms(&self, k: usize, state: &State<'ctx>) -> Option<Vec<Term<'ctx>>> {
         let infer = self.infer.as_ref()?;
         infer.sources[k]
             .iter()
-            .map(|source| self.column_term(*source, state))
+            .map(|source| self.column_term(source, state))
             .collect()
     }
 
@@ -2461,10 +2533,107 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
+        // What the heap says about the references in scope: array lengths and
+        // scalar fields, read in whichever state the clause is about.
+        let len_int = self.frame.body.exprs().find_map(|(id, e)| match e {
+            Expr::MethodCall { .. }
+                if self.frame.infer.builtin_call(id) == Some(crate::BuiltinFn::ArrayLen) =>
+            {
+                match kind_of(self.db, &self.frame.infer[id]) {
+                    Kind::Int(int) => Some(int),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        if self.heap_on {
+            let mut refs: Vec<(PatId, u32)> = state
+                .vars
+                .iter()
+                .filter_map(|(pat, sym)| match sym {
+                    Sym::Ref(_, ty) => Some((*pat, *ty)),
+                    _ => None,
+                })
+                .collect();
+            refs.sort_by_key(|(pat, _)| u32::from(pat.into_raw()));
+            for (pat, ty_idx) in refs {
+                let Some(name) = self.expressible_name(loop_expr, pat) else {
+                    continue;
+                };
+                let mut derived: Vec<(ColumnSource, String)> = Vec::new();
+                if let (Some(elem), Some(int)) = (self.array_elem(ty_idx), len_int) {
+                    derived.push((
+                        ColumnSource::Len {
+                            pat,
+                            elem: elem.clone(),
+                            int,
+                            signed: false,
+                        },
+                        format!("{name}.len()"),
+                    ));
+                    if !int.signedness.is_signed() {
+                        derived.push((
+                            ColumnSource::Len {
+                                pat,
+                                elem,
+                                int,
+                                signed: true,
+                            },
+                            format!("({name}.len() as i{})", int_width(int)),
+                        ));
+                    }
+                } else if let Some(class) = self.class_of(ty_idx) {
+                    for field in class.strukt.fields(self.db) {
+                        let index = field.index(self.db);
+                        let text = format!("{name}.{}", field.name(self.db));
+                        derived.push((
+                            ColumnSource::Field {
+                                pat,
+                                class: class.clone(),
+                                field: index,
+                            },
+                            text.clone(),
+                        ));
+                        if self.entry_vars.contains_key(&pat) {
+                            derived.push((
+                                ColumnSource::OldField {
+                                    pat,
+                                    class: class.clone(),
+                                    field: index,
+                                },
+                                format!("old({text})"),
+                            ));
+                        }
+                    }
+                }
+                for (source, text) in derived {
+                    let Some(term) = self.column_term(&source, state) else {
+                        continue;
+                    };
+                    let _ = term;
+                    let Some(ty) = self
+                        .column_sym(&source, state)
+                        .and_then(|sym| ColumnTy::of(&sym))
+                    else {
+                        continue;
+                    };
+                    let arg = self
+                        .ctx
+                        .var(&format!("col!{index}!{}", columns.len()), &ty.sort());
+                    sorts.push(ty.sort());
+                    columns.push(Column {
+                        name: Some(text),
+                        ty,
+                        arg,
+                    });
+                    sources.push(source);
+                }
+            }
+        }
         let rel = self.ctx.func(&format!("inv!{index}"), &sorts, &Sort::Bool);
         let terms: Vec<Term<'ctx>> = sources
             .iter()
-            .map(|source| self.column_term(*source, state))
+            .map(|source| self.column_term(source, state))
             .collect::<Option<_>>()?;
         let site = self.frame.site(loop_expr);
         let infer = self.infer.as_mut()?;
@@ -2768,6 +2937,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
+        self.region_call_result(state, receiver, args, result);
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is
@@ -2872,7 +3042,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
     fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
-        let solver = self.ctx.solver();
+        let shared = self.ctx.solver();
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -2931,7 +3101,15 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if replayed {
                         Verdict::Proven
                     } else {
-                        solver.push();
+                        // A function whose clauses hold quantifiers gets a
+                        // fresh solver per query: Z3's incremental core (what
+                        // push/pop selects) handles quantifiers far worse
+                        // than its non-incremental one.
+                        let fresh = self.quantified.get().then(|| self.ctx.solver());
+                        let solver = fresh.as_ref().unwrap_or(&shared);
+                        if fresh.is_none() {
+                            solver.push();
+                        }
                         solver.assert(pending.premise);
                         solver.assert(neg_goal);
                         // A checked index that is not proven keeps its run-time
@@ -2972,6 +3150,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                         inputs: read(&self.inputs),
                                         at_site: read(&pending.at_site),
                                         heap: self.heap_of_model(&model),
+                                        receiver: self
+                                            .receiver
+                                            .and_then(|r| self.value_in(&model, r)),
                                     })
                                 }
                                 None => Verdict::Unknown(UnknownCause::Solver(
@@ -3000,7 +3181,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        solver.pop(1);
+                        if fresh.is_none() {
+                            solver.pop(1);
+                        }
                         verdict
                     }
                 }

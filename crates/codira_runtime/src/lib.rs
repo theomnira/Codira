@@ -38,7 +38,6 @@ pub mod native_hash;
 pub mod native_json;
 pub mod native_memory;
 pub mod native_sign;
-pub mod native_spawn;
 mod native_process;
 pub mod native_random;
 pub mod native_time;
@@ -507,6 +506,19 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
         fuel::fuel_exhausted as extern "C" fn(),
         abi::FUEL_EXHAUSTED_FN_NAME,
     ));
+    // Run-time `@budget`s (`--enforce-budgets`).
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_enter as extern "C" fn(*const u8, usize, i64),
+        "codira.budget_enter",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_exit as extern "C" fn(),
+        "codira.budget_exit",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        fuel::budget_alloc as extern "C" fn(),
+        "codira.budget_alloc",
+    ));
     // `scope`, `spawn` and channels.
     functions.extend(tasks::functions());
     // `@region` arenas.
@@ -558,8 +570,6 @@ fn native_services() -> Vec<FunctionDefinition> {
     // Environment variables, current directory and process identity for
     // `std/env/env.code`
     functions.extend(native_env::functions());
-    // Child processes for `std/process/process.code`
-    functions.extend(native_spawn::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());
