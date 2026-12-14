@@ -5,7 +5,7 @@
 //! Functionality:
 //! - The Rust programs of the task benchmarks, printing the same `name
 //!   nanoseconds check` lines as the Codira host. The thread count comes from
-//!   `RAYON_NUM_THREADS`.
+//!   `RAYON_NUM_THREADS` (also the tokio runtime's worker count).
 
 use std::time::Instant;
 
@@ -66,6 +66,89 @@ fn compute(tasks: i64, iterations: i64) -> i64 {
         .reduce(|| 0, i64::wrapping_add)
 }
 
+/// Producer/consumer with strings: a thread sends `item-<i>` over a
+/// crossbeam bounded channel of capacity 64.
+fn strings_pipeline(n: i64) -> i64 {
+    let (tx, rx) = crossbeam_channel::bounded::<String>(64);
+    let producer = std::thread::spawn(move || {
+        for i in 0..n {
+            tx.send(format!("item-{i}")).unwrap();
+        }
+    });
+    let total = (0..n).map(|_| rx.recv().unwrap().len() as i64).sum();
+    producer.join().unwrap();
+    total
+}
+
+/// The same with tokio: a task sends over a bounded `mpsc` channel of
+/// capacity 64 on the multi-threaded runtime (`RAYON_NUM_THREADS` workers).
+fn strings_pipeline_tokio(runtime: &tokio::runtime::Runtime, n: i64) -> i64 {
+    runtime.block_on(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let producer = tokio::spawn(async move {
+            for i in 0..n {
+                tx.send(format!("item-{i}")).await.unwrap();
+            }
+        });
+        let mut total = 0i64;
+        for _ in 0..n {
+            total += rx.recv().await.unwrap().len() as i64;
+        }
+        producer.await.unwrap();
+        total
+    })
+}
+
+fn fold(parts: &[Vec<i64>]) -> i64 {
+    parts
+        .iter()
+        .flatten()
+        .enumerate()
+        .fold(0i64, |check, (i, x)| check ^ x.wrapping_add(i as i64))
+}
+
+/// Fan-out/fan-in returning arrays: `tasks` rayon tasks each return a
+/// `Vec` of `per_task` values.
+fn fan_in_arrays(tasks: i64, per_task: i64) -> i64 {
+    let parts: Vec<Vec<i64>> = (0..tasks)
+        .into_par_iter()
+        .map(|t| (0..per_task).map(|k| mix(t * per_task + k)).collect())
+        .collect();
+    fold(&parts)
+}
+
+/// An object: boxed, as a Codira class instance is on its heap.
+struct Particle {
+    id: i64,
+    a: i64,
+    b: i64,
+}
+
+fn score(p: &Particle) -> i64 {
+    mix(p.a ^ (p.b * 31)).wrapping_add(p.id)
+}
+
+/// Parallel map over `n` heap objects in `chunks` rayon tasks.
+fn par_map_objects(n: i64, chunks: i64) -> i64 {
+    let ps: Vec<Box<Particle>> = (0..n)
+        .map(|i| {
+            Box::new(Particle {
+                id: i,
+                a: i * 7 + 3,
+                b: i % 1000,
+            })
+        })
+        .collect();
+    let parts: Vec<Vec<i64>> = (0..chunks)
+        .into_par_iter()
+        .map(|c| {
+            let (lo, hi) = ((n * c / chunks) as usize, (n * (c + 1) / chunks) as usize);
+            ps[lo..hi].iter().map(|p| score(p)).collect()
+        })
+        .collect();
+    fold(&parts)
+}
+
 fn main() {
     let time = |name: &str, f: &dyn Fn() -> i64| {
         f();
@@ -77,4 +160,18 @@ fn main() {
     time("fan_out_map_1m", &|| fan_out_map(1_000_000));
     time("pipeline_1m", &|| pipeline(1_000_000));
     time("compute_64x4m", &|| compute(64, 4_000_000));
+    time("strings_pipeline_1m", &|| strings_pipeline(1_000_000));
+    time("fan_in_arrays_64x16k", &|| fan_in_arrays(64, 16_384));
+    time("par_map_objects_1m", &|| par_map_objects(1_000_000, 64));
+    let workers = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(4);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .build()
+        .unwrap();
+    time("strings_pipeline_1m_tokio", &|| {
+        strings_pipeline_tokio(&runtime, 1_000_000)
+    });
 }

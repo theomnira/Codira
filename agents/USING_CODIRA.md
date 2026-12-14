@@ -2973,8 +2973,11 @@ may not hold an array (it would share a mutable array), so a class with
   reference: the sender copies it before the value is published, so the
   receiver holds an array nobody else can reach. `spawn work(xs)` then
   `xs[0] = 1` changes only the spawner's array; a task's `xs.push(..)`
-  changes only its own. A group's *result* is not copied: the task has
-  finished, so it is moved.
+  changes only its own. An array made by the crossing expression itself
+  -- `spawn work(xs[lo..hi])`, `ch <- [a, b]`, `xs.map(f)`, `xs.copy()` --
+  is not copied again (nothing else refers to it); the arrays it holds
+  still are. A group's *result* is not copied: the task has finished, so
+  it is moved.
 - **Frozen objects are shared.** A field declared `let` is set when the
   value is built (`Tag { name: .., weight: 1 }`) and never assigned again
   -- the checker rejects `t.weight = 2`, and `t.pos.x = 2` when `pos` is a

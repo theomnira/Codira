@@ -15,8 +15,10 @@
 //! tuple or optional copies the fields that hold arrays; an enum switches on
 //! its tag and copies the payload slots of the variant it holds (another
 //! variant's slots in the same storage are not read). A type that holds no
-//! array generates nothing.
-use codira_hir::{send, Ty, TyKind};
+//! array generates nothing, and an array made by the crossing expression
+//! itself (`spawn work(xs[lo..hi])`, `ch <- [a, b]`) is not copied again:
+//! nothing else refers to it.
+use codira_hir::{send, Expr, ExprId, Ty, TyKind};
 use inkwell::{values::BasicValueEnum, IntPredicate};
 
 use super::BodyIrGenerator;
@@ -27,6 +29,57 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
     /// rejected those that cannot).
     pub(super) fn crossing(&self, ty: &Ty) -> send::Crossing {
         send::crossing(self.db, ty).unwrap_or_default()
+    }
+
+    /// Whether `expr` makes a new array no other value refers to: a literal,
+    /// a slice, `copy`, `map`, `filter`, `array_filled` or a collected
+    /// pipeline. Such an array crosses without being copied again (the
+    /// arrays it holds still are).
+    pub(super) fn is_fresh_array(&self, expr: ExprId) -> bool {
+        use codira_hir::{ArrayMethod, BuiltinFn, PipelineOp};
+        match &self.body[expr] {
+            Expr::Array(..) => true,
+            Expr::Index { index, .. } => matches!(self.body[*index], Expr::Range { .. }),
+            _ => matches!(
+                self.infer.builtin_call(expr),
+                Some(
+                    BuiltinFn::ArrayFilled
+                        | BuiltinFn::Array(
+                            ArrayMethod::Copy | ArrayMethod::Map | ArrayMethod::Filter
+                        )
+                        | BuiltinFn::Pipeline(PipelineOp::Collect)
+                )
+            ),
+        }
+    }
+
+    /// `value`, the value of `expr` of type `ty`, as it crosses to another
+    /// task: [`Self::gen_crossing_copy`], except that a fresh array (see
+    /// [`Self::is_fresh_array`]) is not copied itself.
+    pub(super) fn gen_crossing_value(
+        &mut self,
+        expr: ExprId,
+        ty: &Ty,
+        value: BasicValueEnum<'ink>,
+    ) -> BasicValueEnum<'ink> {
+        match ty.interned() {
+            TyKind::Array(element) if self.is_fresh_array(expr) => {
+                if self.crossing(element).copies {
+                    let ir_array_ty = self.hir_types.get_array_type(element);
+                    // SAFETY: the value is of an array type.
+                    let array = unsafe {
+                        RuntimeArrayValue::from_ptr_unchecked(
+                            value.into_pointer_value(),
+                            ir_array_ty,
+                        )
+                    };
+                    let len = self.array_len(array);
+                    self.gen_elements_crossing_copy(array, element, len);
+                }
+                value
+            }
+            _ => self.gen_crossing_copy(ty, value),
+        }
     }
 
     /// `value`, of type `ty`, as it crosses to another task: with every
