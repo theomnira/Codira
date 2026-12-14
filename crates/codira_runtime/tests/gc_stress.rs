@@ -930,7 +930,11 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
         let mut seed = first;
         while runs == 0
             || Instant::now() < deadline
-            || (gc.objects_moved() == moved_before && runs < 200)
+            // Evacuation needs sparse blocks no stack, root or region word
+            // pins at the moment a collection runs, which this workload
+            // produces only now and then: measured, the first move comes
+            // after 30 to 180 runs (and did at the branch base too).
+            || (gc.objects_moved() == moved_before && runs < 1000)
         {
             POINT_SEED.store(seed as u64, Ordering::Relaxed);
             let tasks = 3i64;
