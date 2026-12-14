@@ -22,8 +22,10 @@
 //! 1. **The object is fresh.** The binding is a `let` (or `var`) of a plain
 //!    name whose initializer is itself a heap allocation site of the body
 //!    (a class instance, an array literal, an array built by `array_filled`,
-//!    `copy`, `map`, `filter` or a slice). Every evaluation of the `let`
-//!    binds a new object that nothing else refers to yet.
+//!    `copy`, `map`, `filter` or a slice), or a call of a runtime function
+//!    that returns a new array every time (`split`, `lines`, `chars`,
+//!    `bytes`; [`UniqueRelease::runtime_built`]). Every evaluation of the
+//!    `let` binds a new object that nothing else refers to yet.
 //! 2. **It is an ordinary heap object of this function's own code.** Not a
 //!    frame or region object (code generation leaves those alone), not a
 //!    closure's function value object, and not allocated inside a closure
@@ -109,6 +111,30 @@ pub struct UniqueRelease {
     /// The block whose statement declares it.
     pub block: ExprId,
     pub point: ReleasePoint,
+    /// The initializer is a runtime function that returns a new array
+    /// (`split`, `lines`, `chars`, `bytes`) rather than an allocation site:
+    /// code generation adopts the array as a Cascade object right after
+    /// the call.
+    pub runtime_built: bool,
+}
+
+impl FunctionUniqueness {
+    /// The release of the object `binding` holds, if it is released.
+    pub fn release_of(&self, binding: PatId) -> Option<&UniqueRelease> {
+        self.releases.iter().find(|r| r.binding == binding)
+    }
+}
+
+/// Whether the call `expr` is a runtime function that returns an array no
+/// one else refers to: each of these allocates a new array on every call.
+fn builds_fresh_array(infer: &crate::InferenceResult, expr: ExprId) -> bool {
+    use crate::StringOp;
+    matches!(
+        infer.builtin_call(expr),
+        Some(BuiltinFn::String(
+            StringOp::Split | StringOp::Lines | StringOp::Chars | StringOp::Bytes
+        ))
+    )
 }
 
 /// Why a fresh `let` binding is not released.
@@ -163,6 +189,7 @@ struct Candidate {
     site: ExprId,
     block: ExprId,
     statement: usize,
+    runtime_built: bool,
 }
 
 struct Walk<'a> {
@@ -209,8 +236,12 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionUniqueness {
                 if !matches!(body[*pat], Pat::Bind { .. }) {
                     continue;
                 }
-                let Some(placement) = escapes.placement(*init) else {
-                    continue;
+                let runtime_built = builds_fresh_array(&infer, *init);
+                let placement = match escapes.placement(*init) {
+                    Some(placement) => placement.clone(),
+                    // Not an allocation site; the uses decide (rule 3).
+                    None if runtime_built => Placement::Heap(Reason::RuntimeLength),
+                    None => continue,
                 };
                 let releasable = match placement {
                     // Left on the heap without `--frame-alloc`; code
@@ -244,6 +275,7 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionUniqueness {
                                 site: *init,
                                 block: expr,
                                 statement: index,
+                                runtime_built,
                             },
                         );
                     }
@@ -332,6 +364,7 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionUniqueness {
             site: candidate.site,
             block: candidate.block,
             point,
+            runtime_built: candidate.runtime_built,
         });
     }
     result
