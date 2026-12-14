@@ -27,7 +27,18 @@
 //! 5. every migration verdict, re-derived from the two field types and the
 //!    intent here, matches the record, and its guard query is `unsat`;
 //! 6. the affected set recomputed from the recorded facts is the recorded one;
-//! 7. the certificate records no rejection.
+//! 7. the certificate records no rejection;
+//! 8. every equivalence resting on identity (`identical`) is one: the
+//!    function's fingerprint is the same in both versions, it makes no
+//!    indirect call, touches and holds no layout-affected type, and assumes
+//!    the equivalence of every function it calls or uses as a value;
+//! 9. every changed type has recorded layouts, and its `migration:<Type>`
+//!    obligation is, character for character, the query the checker builds
+//!    itself from those layouts and the intent ([`crate::layout`]), and Z3
+//!    decides it `unsat`; its premises become [`Report::heap_checks`];
+//! 10. a function declared `replaces` that the old program calls has a
+//!    `contract:<f>:callers` obligation (its callers' call-site obligations in
+//!    the new program).
 //!
 //! # What it does not establish
 //!
@@ -54,6 +65,7 @@ use crate::{
     affected::{self, AffectedSet},
     cert::{query_hash, Obligation, ObligationKind, UpdateCertificate, VersionRecord},
     intent::{Intent, Relation},
+    layout::{self, HeapCheck},
     migration::{self, FieldChange, MigrationOutcome, MigrationRecord},
 };
 
@@ -125,6 +137,11 @@ pub struct Report {
     /// How each changed field migrates; a `Guarded` entry is a check the
     /// runtime makes on the live heap before the swap.
     pub migrations: Vec<MigrationRecord>,
+    /// Conditions the runtime must check on every live value of a type
+    /// before the swap (old invariants, narrowing guards).
+    pub heap_checks: Vec<HeapCheck>,
+    /// Equivalences that rest on identical fingerprints.
+    pub identical: usize,
     /// Wall-clock time of the whole check.
     pub elapsed_ms: f64,
 }
@@ -153,10 +170,18 @@ impl std::fmt::Display for Report {
         for note in &self.notes {
             writeln!(f, "  note: {note}")?;
         }
+        for check in &self.heap_checks {
+            writeln!(
+                f,
+                "  heap check before the swap: every `{}` satisfies `{}` ({})",
+                check.type_name, check.condition, check.why
+            )?;
+        }
         writeln!(
             f,
             "  {} function(s); code of {} matched; {} obligation(s) re-proven with {} Z3 \
-             quer{}; relational level {}; {} function(s) in the affected set; {} migration(s)",
+             quer{} ({} by identical fingerprints); relational level {}; {} function(s) in the \
+             affected set; {} migration(s)",
             self.functions,
             self.code_checked,
             self.obligations_proven,
@@ -166,6 +191,7 @@ impl std::fmt::Display for Report {
             } else {
                 "ies"
             },
+            self.identical,
             self.level,
             self.affected.functions.len(),
             self.migrations.len(),
@@ -281,13 +307,29 @@ fn required_ids(certificate: &UpdateCertificate) -> Vec<(String, String)> {
                     ));
                 }
             }
-            Some(Relation::Replaces) => required.push((
-                format!("contract:{}:body", entry.name),
-                format!(
-                    "`{}` replaces its contract and needs the body proof",
-                    entry.name
-                ),
-            )),
+            Some(Relation::Replaces) => {
+                required.push((
+                    format!("contract:{}:body", entry.name),
+                    format!(
+                        "`{}` replaces its contract and needs the body proof",
+                        entry.name
+                    ),
+                ));
+                let called =
+                    certificate.facts.functions.iter().any(|n| {
+                        n.function != entry.name && n.calls.iter().any(|c| c == &entry.name)
+                    });
+                if called {
+                    required.push((
+                        format!("contract:{}:callers", entry.name),
+                        format!(
+                            "`{}` replaces its contract and the old program calls it: its callers \
+                             must meet the new `requires`",
+                            entry.name
+                        ),
+                    ));
+                }
+            }
             _ => {}
         }
         if !entry.effect_attrs.is_empty() && entry.new.is_some() {
@@ -543,7 +585,11 @@ fn check_into(
                 .failures
                 .push(format!("obligation id `{}` appears twice", obligation.id));
         }
-        let result = recheck_obligation(obligation, options.rlimit, report);
+        let result = if obligation.identical {
+            check_identical(certificate, obligation, report)
+        } else {
+            recheck_obligation(obligation, options.rlimit, report)
+        };
         if result.attested {
             passed_ids.insert(&obligation.id);
             report.attested.push(format!(
@@ -665,6 +711,50 @@ fn check_into(
         }
     }
 
+    // 7b. Whole-type migrations, rebuilt here.
+    for change in &certificate.layouts {
+        if !changed_types.contains(&change.type_name) {
+            report.failures.push(format!(
+                "layouts are recorded for `{}`, which is not among the changed types",
+                change.type_name
+            ));
+        }
+        let id = format!("migration:{}", change.type_name);
+        match layout::type_obligation(change, &intent) {
+            Err(error) => report.failures.push(format!(
+                "the migration of `{}` cannot be proven: {error}",
+                change.type_name
+            )),
+            Ok(derived) => {
+                match certificate.obligation(&id) {
+                    None => report.failures.push(format!(
+                        "missing obligation `{id}`: the migration of a changed type"
+                    )),
+                    Some(o)
+                        if o.queries.first().map(|q| &q.smtlib2)
+                            != Some(&derived.query.smtlib2) =>
+                    {
+                        report.failures.push(format!(
+                            "`{id}` is not the query the layouts and the intent give"
+                        ));
+                    }
+                    Some(_) if !passed_ids.contains(id.as_str()) => {
+                        report.failures.push(format!("`{id}` does not hold"))
+                    }
+                    Some(_) => {}
+                }
+                report.heap_checks.extend(derived.heap_checks);
+            }
+        }
+    }
+    for ty in &changed_types {
+        if !certificate.layouts.iter().any(|c| &c.type_name == ty) {
+            report.failures.push(format!(
+                "`{ty}` changed layout but the certificate records no layouts for it"
+            ));
+        }
+    }
+
     // 8. The affected set.
     let changed_functions: BTreeSet<String> = certificate
         .functions
@@ -682,6 +772,112 @@ fn check_into(
         );
     }
     report.affected = recomputed;
+}
+
+/// An equivalence resting on identical fingerprints; see item 8 of the
+/// module docs.
+fn check_identical(
+    certificate: &UpdateCertificate,
+    obligation: &Obligation,
+    report: &mut Report,
+) -> ObligationResult {
+    let mut result = ObligationResult {
+        id: obligation.id.clone(),
+        kind: obligation.kind,
+        subject: obligation.subject.clone(),
+        level: obligation.level,
+        proven: false,
+        attested: false,
+        vacuous: false,
+        queries: 0,
+        millis: 0.0,
+    };
+    let what = format!("equivalence of `{}` by identity", obligation.subject);
+    let mut fail = |why: String| report.failures.push(format!("{what}: {why}"));
+    if obligation.kind != ObligationKind::Equivalence || !obligation.queries.is_empty() {
+        fail("only an equivalence without queries can rest on identity".to_string());
+        return result;
+    }
+    let Some(entry) = certificate
+        .functions
+        .iter()
+        .find(|f| f.name == obligation.subject)
+    else {
+        fail("no such function".to_string());
+        return result;
+    };
+    if entry.relation.is_some() {
+        fail("the intent declares it changed".to_string());
+        return result;
+    }
+    let fingerprints = (
+        entry
+            .old
+            .as_ref()
+            .and_then(|v| v.fingerprint_sha256.as_ref()),
+        entry
+            .new
+            .as_ref()
+            .and_then(|v| v.fingerprint_sha256.as_ref()),
+    );
+    match fingerprints {
+        (Some(a), Some(b)) if a == b => {}
+        _ => {
+            fail("its fingerprints differ or are missing".to_string());
+            return result;
+        }
+    }
+    let affected_types = affected::affected_types(
+        &certificate.facts,
+        &certificate.changed_types.iter().cloned().collect(),
+    );
+    let nodes: Vec<_> = certificate
+        .facts
+        .functions
+        .iter()
+        .filter(|n| n.function == obligation.subject)
+        .collect();
+    if nodes.is_empty() {
+        fail("the recorded facts have no node for it".to_string());
+        return result;
+    }
+    for node in nodes {
+        if node.indirect_calls {
+            fail(format!("`{}` calls through a function value", node.id));
+            return result;
+        }
+        if let Some(ty) = node
+            .touches
+            .iter()
+            .chain(&node.mentions)
+            .find(|t| affected_types.contains(*t))
+        {
+            fail(format!("`{}` uses `{ty}`, whose layout changes", node.id));
+            return result;
+        }
+        for callee in node.calls.iter().chain(
+            node.value_targets
+                .iter()
+                .filter(|t| !t.contains("#closure")),
+        ) {
+            let needed = format!("equivalence:{callee}");
+            // An `extern` declaration in both versions is trusted to be the
+            // same function (see `FunctionEntry::external`).
+            let external = certificate
+                .functions
+                .iter()
+                .any(|f| &f.name == callee && f.external);
+            if callee != &obligation.subject && !external && !obligation.assumes.contains(&needed) {
+                fail(format!(
+                    "it calls `{callee}` but does not assume `{needed}`"
+                ));
+                return result;
+            }
+        }
+    }
+    result.proven = true;
+    report.identical += 1;
+    result
 }
 
 fn recheck_obligation(

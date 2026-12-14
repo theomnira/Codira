@@ -29,7 +29,24 @@
 //! name = "total"
 //! may_differ = true         # a changed function may leave a different value here
 //! migrate = "saturating"    # saturating | reject (default): a retyped field's old values
+//!
+//! [[type]]
+//! name = "Account"
+//! old_invariant = "old.balance >= 0"          # holds of every live old value
+//! new_invariant = "new.cents >= 0"            # must hold after the migration
+//! relation = "new.cents == old.balance"       # the abstraction relation
 //! ```
+//!
+//! A `[[type]]` entry states what the migration of a layout-changed type must
+//! preserve, in the style of Mediator (Wang et al., POPL 2018): the new
+//! invariant and the relation between each old value and the value the
+//! runtime migrates it to, assuming the old invariant. Expressions name the
+//! integer and `bool` fields of the two layouts as `old.<field>` and
+//! `new.<field>`. The runtime checks the old invariant on the live heap before
+//! the swap (it is a premise of the proof, not proven of the old program).
+//! Without a `[[type]]` entry the relation is that every carried-over field
+//! keeps its value exactly (`new.f == old.f`), except a field the intent lets
+//! saturate.
 //!
 //! Everything the file does not name is *unchanged*, and the update is
 //! admitted only if the certificate proves it unchanged.
@@ -128,6 +145,24 @@ pub struct FieldIntent {
     pub drop: bool,
 }
 
+/// What the migration of one layout-changed type must preserve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeIntent {
+    /// The type's path.
+    pub name: String,
+    /// Holds of every live value of the old layout (checked on the heap
+    /// before the swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_invariant: Option<String>,
+    /// Must hold of every migrated value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_invariant: Option<String>,
+    /// The abstraction relation between an old value and its migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawUpdate {
@@ -144,6 +179,8 @@ struct RawIntent {
     function: Vec<FunctionIntent>,
     #[serde(default)]
     field: Vec<FieldIntent>,
+    #[serde(default, rename = "type")]
+    types: Vec<TypeIntent>,
 }
 
 /// A parsed intent file.
@@ -152,6 +189,7 @@ pub struct Intent {
     pub name: Option<String>,
     pub functions: Vec<FunctionIntent>,
     pub fields: Vec<FieldIntent>,
+    pub types: Vec<TypeIntent>,
 }
 
 impl Intent {
@@ -180,10 +218,28 @@ impl Intent {
                     .map_err(|e| format!("intent file: `when` of `{}`: {e}", function.name))?;
             }
         }
+        let mut seen_types: Vec<&str> = Vec::new();
+        for ty in &raw.types {
+            if seen_types.contains(&ty.name.as_str()) {
+                return Err(format!("intent file: type `{}` is named twice", ty.name));
+            }
+            seen_types.push(&ty.name);
+            for (key, text) in [
+                ("old_invariant", &ty.old_invariant),
+                ("new_invariant", &ty.new_invariant),
+                ("relation", &ty.relation),
+            ] {
+                if let Some(text) = text {
+                    parse_expr(text)
+                        .map_err(|e| format!("intent file: `{key}` of `{}`: {e}", ty.name))?;
+                }
+            }
+        }
         Ok(Intent {
             name: raw.update.name,
             functions: raw.function,
             fields: raw.field,
+            types: raw.types,
         })
     }
 
@@ -191,6 +247,11 @@ impl Intent {
     /// unchanged.
     pub fn function(&self, name: &str) -> Option<&FunctionIntent> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    /// The declared migration contract of a type, if any.
+    pub fn type_intent(&self, name: &str) -> Option<&TypeIntent> {
+        self.types.iter().find(|t| t.name == name)
     }
 
     /// The declared field, if any.
@@ -296,7 +357,14 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         }
         if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '_'
+                    || (chars[i] == '.'
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|c| c.is_alphabetic() || *c == '_')))
+            {
                 i += 1;
             }
             tokens.push(Token::Ident(chars[start..i].iter().collect()));
