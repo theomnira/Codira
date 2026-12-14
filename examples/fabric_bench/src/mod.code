@@ -175,9 +175,9 @@ public func fan_in_arrays(tasks: i64, per_task: i64) -> i64 {
     check
 }
 
-// Parallel map over objects: `n` frozen objects, built here, mapped in
-// `chunks` tasks (each given a slice of the array: the objects are shared,
-// not copied), the results folded in order.
+// Parallel map over objects: `n` frozen objects, built once, then mapped
+// `rounds` times in `chunks` tasks (each given a slice of the array: the
+// objects are shared, not copied), each round's results folded in order.
 
 class Particle {
     let id: i64,
@@ -196,7 +196,7 @@ func map_particles(ps: [Particle]) -> [i64] {
     out
 }
 
-public func par_map_objects(n: i64, chunks: i64) -> i64 {
+public func par_map_objects(n: i64, chunks: i64, rounds: i64) -> i64 {
     var ps: [Particle] = []
     ps.reserve(n as usize)
     var i = 0
@@ -204,22 +204,28 @@ public func par_map_objects(n: i64, chunks: i64) -> i64 {
         ps.push(Particle { id: i, a: i * 7 + 3, b: i % 1000 })
         i += 1
     }
-    let parts = group {
-        var c = 0
-        while c < chunks {
-            let lo = (n * c / chunks) as usize
-            let hi = (n * (c + 1) / chunks) as usize
-            spawn map_particles(ps[lo..hi])
-            c += 1
+    var total = 0
+    var r = 0
+    while r < rounds {
+        let parts = group {
+            var c = 0
+            while c < chunks {
+                let lo = (n * c / chunks) as usize
+                let hi = (n * (c + 1) / chunks) as usize
+                spawn map_particles(ps[lo..hi])
+                c += 1
+            }
         }
-    }
-    var check = 0
-    var index = 0
-    for part in parts {
-        for x in part {
-            check = check ^ (x + index)
-            index += 1
+        var check = 0
+        var index = 0
+        for part in parts {
+            for x in part {
+                check = check ^ (x + index)
+                index += 1
+            }
         }
+        total = total * 31 + check
+        r += 1
     }
-    check
+    total
 }
