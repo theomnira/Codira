@@ -1,0 +1,74 @@
+// =============================================================================
+// std/crypto/aead.code — Authenticated encryption: ChaCha20-Poly1305, AES-256-GCM
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - One-shot authenticated encryption with associated data over the
+//   runtime's AEAD services (codira_runtime::native_aead): ChaCha20-Poly1305
+//   (RFC 8439) and AES-256-GCM (NIST SP 800-38D).
+//
+// Nothing here, and nothing in the runtime, implements a cipher. The runtime
+// calls the `chacha20poly1305` and `aes-gcm` crates of the RustCrypto
+// project: widely deployed implementations maintained and reviewed by their
+// own projects. Known-answer tests (RFC 8439 section 2.8.2, the GCM
+// specification's AES-256 cases) run in the runtime's unit tests and in a
+// Codira program end to end (crates/codira/tests/crypto_services.rs).
+//
+// Both algorithms take a 32-byte key and a 12-byte nonce and add a 16-byte
+// tag. `aead_seal` writes the ciphertext followed by the tag
+// (`len + AEAD_TAG_LEN()` bytes) and returns that length. `aead_open` takes
+// that form and writes the plaintext (`len - AEAD_TAG_LEN()` bytes) only if
+// the tag verifies; otherwise it writes nothing and returns AEAD_ERR_AUTH.
+// The output must not overlap the input. Errors are negative; nothing panics.
+//
+// A NONCE MUST NEVER REPEAT under one key. Reuse breaks both algorithms: it
+// reveals the XOR of plaintexts and, for AES-GCM and ChaCha20-Poly1305, lets
+// an attacker forge tags. The runtime cannot check it. Draw nonces from a
+// counter you own, or random 96-bit nonces (std.random.rng.os_random_bytes)
+// for at most about 2^32 messages per key.
+//
+// Secrets: the key is raw memory, not `secret`-typed, and the runtime does
+// not wipe its copies; wiping the caller's buffer is the caller's job.
+// Effects: the runtime allocates, so nothing here is `@noalloc`.
+// =============================================================================
+
+
+extern "C" {
+    func codira_aead_seal(alg: u32, key_addr: usize, nonce_addr: usize,
+                          aad_addr: usize, aad_len: usize,
+                          pt_addr: usize, pt_len: usize, dst_addr: usize) -> i32;
+    func codira_aead_open(alg: u32, key_addr: usize, nonce_addr: usize,
+                          aad_addr: usize, aad_len: usize,
+                          ct_addr: usize, ct_len: usize, dst_addr: usize) -> i32;
+}
+
+public func AEAD_CHACHA20_POLY1305() -> u32 { return 1; }
+public func AEAD_AES256_GCM() -> u32 { return 2; }
+
+public func AEAD_KEY_LEN() -> usize { return 32; }
+public func AEAD_NONCE_LEN() -> usize { return 12; }
+public func AEAD_TAG_LEN() -> usize { return 16; }
+
+public func AEAD_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+public func AEAD_ERR_UNSUPPORTED() -> i32 { return -2; }
+public func AEAD_ERR_AUTH() -> i32 { return -6; }
+
+// Encrypts [pt, pt + pt_len) and authenticates it with [aad, aad + aad_len);
+// writes ciphertext then tag to `dst` (pt_len + 16 bytes). Returns that
+// length, or a negative error.
+public func aead_seal(alg: u32, key: usize, nonce: usize, aad: usize, aad_len: usize,
+                      pt: usize, pt_len: usize, dst: usize) -> i32 {
+    return codira_aead_seal(alg, key, nonce, aad, aad_len, pt, pt_len, dst);
+}
+
+// Verifies and decrypts [ct, ct + ct_len) (ciphertext then tag); writes
+// ct_len - 16 plaintext bytes to `dst` only if it verifies. Returns the
+// plaintext length, or AEAD_ERR_AUTH.
+public func aead_open(alg: u32, key: usize, nonce: usize, aad: usize, aad_len: usize,
+                      ct: usize, ct_len: usize, dst: usize) -> i32 {
+    return codira_aead_open(alg, key, nonce, aad, aad_len, ct, ct_len, dst);
+}

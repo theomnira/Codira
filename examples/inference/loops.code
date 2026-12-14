@@ -1,0 +1,235 @@
+// Loops without invariants, each with a contract the checker cannot prove
+// on its own. `codira infer --path examples/inference` measures how many of
+// them inference recovers.
+
+func count_up(n: i64) -> i64
+    requires n >= 0
+    ensures result == n
+{
+    var i = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+func count_down(n: i64) -> i64
+    requires n >= 0
+    ensures result == 0
+{
+    var i = n
+    while i > 0 {
+        i -= 1
+    }
+    i
+}
+
+func sum_to(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result >= 0
+{
+    var i = 0
+    var s = 0
+    while i < n {
+        i += 1
+        s += i
+    }
+    s
+}
+
+func sum_bounded(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result >= 0 && result <= 1000000
+{
+    var i = 0
+    var s = 0
+    while i < n {
+        i += 1
+        s += 1000
+    }
+    s
+}
+
+func stride_by_two(n: i64) -> i64
+    requires n >= 0 && n <= 1000000
+    ensures result >= n
+{
+    var i = 0
+    while i < n {
+        i += 2
+    }
+    i
+}
+
+func mul_by_adding(a: i64, b: i64) -> i64
+    requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+    ensures result >= 0 && result <= 10000
+{
+    var r = 0
+    var k = 0
+    while k < a {
+        r += b
+        k += 1
+    }
+    r
+}
+
+func square_by_adding(n: i64) -> i64
+    requires n >= 0 && n <= 100
+    ensures result == n * n
+{
+    var total = 0
+    var i = 0
+    while i < n {
+        var j = 0
+        while j < n {
+            total += 1
+            j += 1
+        }
+        i += 1
+    }
+    total
+}
+
+func two_counters(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == 2 * n
+{
+    var a = 0
+    var b = 0
+    while a < n {
+        a += 1
+        b += 2
+    }
+    b
+}
+
+func lockstep(n: i64) -> bool
+    requires n >= 0 && n <= 1000
+    ensures result
+{
+    var i = 0
+    var j = n
+    while i < n {
+        i += 1
+        j -= 1
+    }
+    i + j == n
+}
+
+func flag_stays(n: i64) -> bool
+    requires n >= 0
+    ensures result
+{
+    var i = 0
+    var ok = true
+    while i < n {
+        ok = ok && i >= 0
+        i += 1
+    }
+    ok
+}
+
+func clamp_up(x: i64, limit: i64) -> i64
+    requires limit >= 0 && limit <= 100000
+    ensures result >= 0 && result <= limit
+{
+    var v = x
+    if v < 0 {
+        v = 0
+    }
+    while v > limit {
+        v -= 1
+    }
+    v
+}
+
+func halve_until_small(n: i64) -> i64
+    requires n >= 0
+    ensures result >= 0 && result <= 1
+{
+    var v = n
+    while v > 1 {
+        v = v / 2
+    }
+    v
+}
+
+func unsigned_down(n: u32) -> u32
+    ensures result == 0
+{
+    var i = n
+    while i > 0 {
+        i -= 1
+    }
+    i
+}
+
+func swap_count(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == n
+{
+    var a = 0
+    var b = n
+    var moved = 0
+    while b > 0 {
+        a += 1
+        b -= 1
+        moved += 1
+    }
+    moved
+}
+
+func countdown_pair(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == n
+{
+    var i = n
+    var done = 0
+    while i > 0 {
+        i -= 1
+        done += 1
+    }
+    done
+}
+
+func sum_of_range(lo: i64, hi: i64) -> i64
+    requires lo >= 0 && hi >= lo && hi <= 1000
+    ensures result >= 0
+{
+    var i = lo
+    var s = 0
+    while i < hi {
+        s += i
+        i += 1
+    }
+    s
+}
+
+func wrong_claim(n: i64) -> i64
+    requires n >= 0
+    ensures result == n + 1
+{
+    var i = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+func collatz_like(n: i64) -> i64
+    requires n >= 1 && n <= 1000
+    ensures result >= 1
+{
+    var v = n
+    var steps = 0
+    while v > 1 && steps < 1000 {
+        if v % 2 == 0 {
+            v = v / 2
+        } else {
+            v = 3 * v + 1
+        }
+        steps += 1
+    }
+    v
+}

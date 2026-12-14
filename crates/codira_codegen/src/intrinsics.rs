@@ -103,6 +103,10 @@ runtime_functions! {
     /// Runs `entry(copy of args[..size])` as a task of `scope`.
     pub fn scope_spawn(scope: usize, entry: usize, args: usize, size: usize) -> () = "codira.scope_spawn";
 
+    /// `scope_spawn` for arguments that hold references: the runtime keeps
+    /// them where the collector sees them until the task has finished.
+    pub fn scope_spawn_rooted(scope: usize, entry: usize, args: usize, size: usize) -> () = "codira.scope_spawn_rooted";
+
     /// Waits for every task of `scope`, then frees its channels and the
     /// scope itself.
     pub fn scope_end(scope: usize) -> () = "codira.scope_end";
@@ -112,6 +116,9 @@ runtime_functions! {
 
     /// Runs `entry(copy of args[..size], result slot)` as a task of `group`.
     pub fn group_spawn(group: usize, entry: usize, args: usize, size: usize) -> () = "codira.group_spawn";
+
+    /// `group_spawn` for arguments that hold references.
+    pub fn group_spawn_rooted(group: usize, entry: usize, args: usize, size: usize) -> () = "codira.group_spawn_rooted";
 
     /// Waits for every task of `group`; returns how many it has.
     pub fn group_end(group: usize) -> usize = "codira.group_end";
@@ -133,6 +140,10 @@ runtime_functions! {
     /// owned by `scope`.
     pub fn channel_new(scope: usize, capacity: usize, element_size: usize) -> usize = "codira.channel_new";
 
+    /// `channel_new` for elements that hold references: queued elements are
+    /// kept where the collector sees them.
+    pub fn channel_new_rooted(scope: usize, capacity: usize, element_size: usize) -> usize = "codira.channel_new_rooted";
+
     /// Sends the element at address `value`, waiting while the channel is full.
     pub fn channel_send(channel: usize, value: usize) -> () = "codira.channel_send";
 
@@ -150,6 +161,10 @@ runtime_functions! {
     pub fn session_open(scope: usize, out: usize) -> () = "codira.session_open";
 
     /// Sends the `size` bytes at `value` to the other endpoint.
+    /// Opens a session whose payloads have at most `payload_size` bytes and
+    /// hold references when `rooted` is not zero.
+    pub fn session_open_sized(scope: usize, out: usize, payload_size: usize, rooted: usize) -> () = "codira.session_open_sized";
+
     pub fn session_send(endpoint: usize, value: usize, size: usize) -> () = "codira.session_send";
 
     /// Receives the other endpoint's next message into the `size` bytes at `out`.
@@ -158,23 +173,27 @@ runtime_functions! {
 
 /// Every runtime function `scope`, `spawn` and channels lower to, collected
 /// together like [`print_functions`].
-pub fn task_functions() -> [&'static dyn Intrinsic; 17] {
+pub fn task_functions() -> [&'static dyn Intrinsic; 21] {
     [
         &scope_begin,
         &scope_spawn,
+        &scope_spawn_rooted,
         &scope_end,
         &group_begin,
         &group_spawn,
+        &group_spawn_rooted,
         &group_end,
         &group_first_error,
         &group_result,
         &group_free,
         &task_cancelled,
         &channel_new,
+        &channel_new_rooted,
         &channel_send,
         &channel_receive,
         &channel_select,
         &session_open,
+        &session_open_sized,
         &session_send,
         &session_receive,
     ]

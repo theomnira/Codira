@@ -42,8 +42,11 @@
 //! scope has finished -- the compiler guarantees no code can name the channel
 //! after that (see `codira_hir::expr::validator::tasks`).
 //!
-//! Elements are scalars of at most 16 bytes, copied in and out by value;
-//! tasks share nothing else. A channel whose senders and receivers do not
+//! Elements are values of any size that may cross between tasks
+//! (`codira_hir::send`), copied in and out by value; the compiler has already
+//! copied the arrays in them, so tasks share nothing mutable. A channel whose
+//! elements hold references keeps its queue in a root region (`in_flight`).
+//! A channel whose senders and receivers do not
 //! match up blocks forever, as in any language with blocking channels: a
 //! `scope` waiting for such a task never ends.
 //!
@@ -72,13 +75,16 @@
 //! collection stops it at its next allocation and scans its stack. Every
 //! wait here -- a channel operation, a `select`, a scope join -- runs inside a
 //! blocking region, so a waiting task is already parked and never holds up a
-//! collection (nor can a collection deadlock with it). A send or receive
-//! first tries a few times without waiting, as a running thread; a channel's
-//! lock is only ever held for a few instructions -- never across a wait, an
-//! allocation or a safepoint -- so a running thread that takes it delays a
-//! collection by no more than that. Values received into Codira stack slots
-//! are written by the running thread, never inside a blocking region, so
-//! nothing writes a stack a collector may be scanning.
+//! collection (nor can a collection deadlock with it). The *transfer* of an
+//! element -- from the sender's stack slot into the queue, from the queue into
+//! the receiver's -- always runs on a running thread, outside the blocking
+//! region (see `transfer`): an element may hold references, and a collection
+//! must never look at the slot and the queue while one of them is being
+//! written, or it could miss the value in both. A channel's lock is only ever
+//! held for a few instructions -- never across a wait, an allocation or a
+//! safepoint -- so a running thread that takes it delays a collection by no
+//! more than that. A task's arguments that hold references are kept in a
+//! root region from `spawn` until the task has finished.
 //!
 //! # Sessions
 //!
@@ -89,25 +95,25 @@
 //! different types at different steps; the compiler has checked that both
 //! sides agree on every step (`codira_hir::expr::session`).
 mod group;
+mod in_flight;
 mod scheduler;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 
-use codira_memory::gc::safepoint::blocking;
+use codira_memory::gc::{root_region::RootRegion, safepoint::blocking};
 use parking_lot::{Condvar, Mutex};
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
 
 use crate::{FunctionDefinition, IntoFunctionDefinition};
 
-/// The largest channel element, in bytes: an `i128`.
+/// The largest session payload, in bytes: an `i128`.
 const MAX_ELEMENT_SIZE: usize = 16;
 
 /// A `scope` task's entry point: a compiler-generated trampoline that
@@ -121,6 +127,9 @@ pub(crate) struct Job {
     entry: usize,
     /// The task's argument bytes, 16-byte aligned like any scalar needs.
     args: Box<[u128]>,
+    /// When the arguments hold references: a copy of them the collector
+    /// scans, until the task has finished (see `in_flight`).
+    roots: Option<in_flight::RootedArgs>,
     owner: Owner,
     /// The task's position among its set's tasks, in spawn order.
     index: usize,
@@ -172,6 +181,9 @@ pub(crate) struct TaskSet {
     next_index: AtomicUsize,
     /// The set has been joined; no task of it may run any more.
     ended: AtomicBool,
+    /// Where the arguments of its tasks that hold references are kept
+    /// while they run; made by the first such spawn.
+    arg_roots: std::sync::OnceLock<Arc<in_flight::ArgRoots>>,
 }
 
 /// A running task: which set it belongs to, and its index there.
@@ -212,6 +224,17 @@ impl TaskSet {
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
+            arg_roots: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The rooted copy of a new task's arguments, when they hold
+    /// references (`rooted`); called by the spawning, running mutator.
+    fn hold_args(&self, args: &[u128], size: usize, rooted: bool) -> Option<in_flight::RootedArgs> {
+        rooted.then(|| {
+            self.arg_roots
+                .get_or_init(in_flight::ArgRoots::new)
+                .hold(args, size)
         })
     }
 
@@ -303,6 +326,7 @@ fn run(job: Job) {
         {
             let _guard = codira_memory::gc::safepoint::enter();
             let region = TaskRegion::begin();
+            let roots = job.roots;
             let mut args = job.args;
             match &job.owner {
                 Owner::Scope(_) => {
@@ -314,6 +338,7 @@ fn run(job: Job) {
                 }
                 Owner::Group(group) => group.run_task(job.entry, &mut args, job.index),
             }
+            drop(roots);
             region.end();
         }
         scheduler::set_current_priority(previous_priority);
@@ -366,6 +391,7 @@ impl CancelToken {
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(1),
             ended: AtomicBool::new(false),
+            arg_roots: std::sync::OnceLock::new(),
         });
         CancelToken {
             task: Arc::new(TaskCtx { set, index: 0 }),
@@ -441,11 +467,22 @@ struct Channel {
     not_empty: Condvar,
     not_full: Condvar,
     capacity: usize,
+    /// Bytes of one element.
     element_size: usize,
+    /// Words of one element in the queue.
+    stride: usize,
+    /// For a channel whose elements hold references: the queue's words,
+    /// scanned by the collector (see `in_flight`). `None`: they are in
+    /// `ChannelState::queue`.
+    rooted: Option<Arc<RootRegion>>,
 }
 
 struct ChannelState {
-    queue: VecDeque<u128>,
+    /// The queue of a channel of plain values (its storage is unused when
+    /// the channel is rooted; the front is used either way).
+    queue: in_flight::WordQueue,
+    /// Elements queued.
+    len: usize,
     /// The `select`s sleeping until this channel changes.
     selects: Vec<Arc<SelectWaiter>>,
 }
@@ -468,45 +505,55 @@ struct SelectWaiter {
 }
 
 impl Channel {
-    /// Copies the element at `value` into the queue, which has room.
+    fn is_full(&self, state: &ChannelState) -> bool {
+        state.len >= self.capacity
+    }
+
+    /// Copies the element at `value`, `size` bytes (at most the element
+    /// size; a session's payloads differ in size), into the queue, which has
+    /// room. The caller is a running mutator (see `in_flight`).
     ///
     /// # Safety
-    /// `value` points to `element_size` readable bytes.
-    unsafe fn push(&self, state: &mut ChannelState, value: usize) {
-        let mut element = 0u128;
-        // SAFETY: guaranteed by the caller; `element` is 16 bytes and
-        // `element_size` at most that.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                value as *const u8,
-                std::ptr::from_mut(&mut element).cast::<u8>(),
-                self.element_size,
-            );
+    /// `value` points to `size` readable bytes, and `size <= element_size`.
+    unsafe fn push(&self, state: &mut ChannelState, value: usize, size: usize) {
+        let stride = self.stride;
+        match &self.rooted {
+            // SAFETY: guaranteed by the caller; `size <= stride * 8`.
+            Some(region) => region.with(|words| unsafe {
+                in_flight::WordQueue::push(words, stride, value, size);
+            }),
+            None => {
+                let (words, _) = state.queue.parts();
+                // SAFETY: as above.
+                unsafe { in_flight::WordQueue::push(words, stride, value, size) };
+            }
         }
-        state.queue.push_back(element);
+        state.len += 1;
         self.not_empty.notify_one();
         state.wake_selects();
     }
 
-    /// Moves the first element of the queue, which is not empty, to `out`.
+    /// Moves the first `size` bytes of the first element of the queue,
+    /// which is not empty, to `out`. The caller is a running mutator (see
+    /// `in_flight`).
     ///
     /// # Safety
-    /// `out` points to `element_size` writable bytes.
-    unsafe fn pop(&self, state: &mut ChannelState, out: usize) {
-        let element = state
-            .queue
-            .pop_front()
-            .expect("the caller checked that the queue is not empty");
+    /// `out` points to `size` writable bytes, and `size <= element_size`.
+    unsafe fn pop(&self, state: &mut ChannelState, out: usize, size: usize) {
+        let stride = self.stride;
+        let (words, head) = state.queue.parts();
+        match &self.rooted {
+            // SAFETY: the queue is not empty (checked by the caller), `out`
+            // has `size` bytes.
+            Some(region) => region.with(|words| unsafe {
+                in_flight::WordQueue::pop(words, head, stride, out, size);
+            }),
+            // SAFETY: as above.
+            None => unsafe { in_flight::WordQueue::pop(words, head, stride, out, size) },
+        }
+        state.len -= 1;
         self.not_full.notify_one();
         state.wake_selects();
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                std::ptr::from_ref(&element).cast::<u8>(),
-                out as *mut u8,
-                self.element_size,
-            );
-        }
     }
 }
 
@@ -539,6 +586,16 @@ fn copy_args(args: usize, size: usize) -> Box<[u128]> {
 }
 
 extern "C" fn scope_spawn(scope: usize, entry: usize, args: usize, size: usize) {
+    spawn_into_scope(scope, entry, args, size, false);
+}
+
+/// `scope_spawn` for a task whose arguments hold references: they stay
+/// where the collector sees them until the task has finished.
+extern "C" fn scope_spawn_rooted(scope: usize, entry: usize, args: usize, size: usize) {
+    spawn_into_scope(scope, entry, args, size, true);
+}
+
+fn spawn_into_scope(scope: usize, entry: usize, args: usize, size: usize, rooted: bool) {
     if entry == 0 {
         fatal("spawned a task without an entry point");
     }
@@ -549,9 +606,12 @@ extern "C" fn scope_spawn(scope: usize, entry: usize, args: usize, size: usize) 
         Arc::from_raw(scope as *const ScopeState)
     };
     let index = scope.set.add();
+    let args = copy_args(args, size);
+    let roots = scope.set.hold_args(&args, size, rooted);
     scheduler().push(Job {
         entry,
-        args: copy_args(args, size),
+        args,
+        roots,
         owner: Owner::Scope(scope),
         index,
         priority: scheduler::current_priority(),
@@ -572,21 +632,31 @@ extern "C" fn task_cancelled() -> usize {
 }
 
 extern "C" fn channel_new(scope: usize, capacity: usize, element_size: usize) -> usize {
+    new_channel(scope, capacity, element_size, false)
+}
+
+/// `channel_new` for elements that hold references: queued elements are
+/// kept where the collector sees them (see `in_flight`).
+extern "C" fn channel_new_rooted(scope: usize, capacity: usize, element_size: usize) -> usize {
+    new_channel(scope, capacity, element_size, true)
+}
+
+fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool) -> usize {
     if capacity == 0 {
         fatal("a channel needs a capacity of at least 1");
     }
-    if element_size > MAX_ELEMENT_SIZE {
-        fatal("a channel element is larger than 16 bytes");
-    }
     let channel = Box::new(Channel {
         state: Mutex::new(ChannelState {
-            queue: VecDeque::with_capacity(capacity.min(1024)),
+            queue: in_flight::WordQueue::new(),
+            len: 0,
             selects: Vec::new(),
         }),
         not_empty: Condvar::new(),
         not_full: Condvar::new(),
         capacity,
         element_size,
+        stride: element_size.div_ceil(std::mem::size_of::<usize>()).max(1),
+        rooted: rooted.then(RootRegion::new),
     });
     let handle = std::ptr::from_ref::<Channel>(&channel) as usize;
     // SAFETY: the compiler creates channels only inside an open scope.
@@ -626,81 +696,109 @@ fn with_backoff(mut attempt: impl FnMut() -> bool) -> bool {
     attempt()
 }
 
+/// Runs `attempt` (with the channel locked) until it succeeds: first as a
+/// running thread with a short backoff, then -- between attempts -- waiting
+/// on `condvar` inside a blocking region while `blocked` holds. The attempt
+/// itself always runs on a running thread, never inside the blocking
+/// region: it moves an element, which may hold references, between a stack
+/// slot and the queue (see `in_flight`), and a collection must not be able
+/// to look at either while that happens.
+///
+/// The lock is only ever held for a few instructions -- never across a
+/// wait, an allocation or a safepoint -- so a running thread may take it.
+fn transfer(
+    channel: &Channel,
+    condvar: &Condvar,
+    blocked: impl Fn(&Channel, &ChannelState) -> bool,
+    mut attempt: impl FnMut(&mut ChannelState),
+) {
+    let mut try_locked = |state: &mut ChannelState| {
+        if blocked(channel, state) {
+            return false;
+        }
+        attempt(state);
+        true
+    };
+    if with_backoff(|| {
+        channel
+            .state
+            .try_lock()
+            .is_some_and(|mut state| try_locked(&mut state))
+    }) {
+        return;
+    }
+    loop {
+        blocking(|| {
+            let mut state = channel.state.lock();
+            wait_while(condvar, &mut state, |state| blocked(channel, state));
+        });
+        // Running again: another thread may have taken the room (or the
+        // element) since the wait ended, in which case wait again.
+        if try_locked(&mut channel.state.lock()) {
+            return;
+        }
+    }
+}
+
 extern "C" fn channel_send(channel: usize, value: usize) {
     // SAFETY: the compiler only names a channel inside the scope that owns it.
     let channel = unsafe { channel_ref(channel) };
-    // Without waiting first: the lock is only ever held for a few
-    // instructions, never across a wait or a safepoint, so a running
-    // thread may take it.
-    let sent = with_backoff(|| {
-        let Some(mut state) = channel.state.try_lock() else {
-            return false;
-        };
-        if state.queue.len() >= channel.capacity {
-            return false;
-        }
-        // SAFETY: `value` is the address of a stack slot of the element
-        // type (only read).
-        unsafe { channel.push(&mut state, value) };
-        true
-    });
-    if sent {
-        return;
-    }
-    blocking(|| {
-        let mut state = channel.state.lock();
-        wait_while(&channel.not_full, &mut state, |state| {
-            state.queue.len() >= channel.capacity
-        });
-        // SAFETY: `value` is the address of a stack slot of the element type
-        // (only read).
-        unsafe { channel.push(&mut state, value) };
-    });
+    // SAFETY: `value` is the address of a stack slot of the element type.
+    unsafe { send_sized(channel, value, channel.element_size) };
 }
 
 extern "C" fn channel_receive(channel: usize, out: usize) {
     // SAFETY: the compiler only names a channel inside the scope that owns it.
     let channel = unsafe { channel_ref(channel) };
-    let mut element = 0u128;
-    let element_at = std::ptr::from_mut(&mut element) as usize;
-    // As for a send: try without waiting first.
-    let received = with_backoff(|| {
-        let Some(mut state) = channel.state.try_lock() else {
-            return false;
-        };
-        if state.queue.is_empty() {
-            return false;
-        }
-        // SAFETY: `element` has room for any element.
-        unsafe { channel.pop(&mut state, element_at) };
-        true
-    });
-    if !received {
-        blocking(|| {
-            let mut state = channel.state.lock();
-            wait_while(&channel.not_empty, &mut state, |state| {
-                state.queue.is_empty()
-            });
-            // SAFETY: `element` has room for any element.
-            unsafe { channel.pop(&mut state, element_at) };
-        });
-    }
     // SAFETY: `out` is the address of a stack slot of the element type.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(&element).cast::<u8>(),
-            out as *mut u8,
-            channel.element_size,
-        );
-    }
+    unsafe { receive_sized(channel, out, channel.element_size) };
+}
+
+/// Sends the `size` bytes at `value`.
+///
+/// # Safety
+/// `value` points to `size` readable bytes, and `size <= element_size`.
+unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
+    transfer(channel, &channel.not_full, Channel::is_full, |state| {
+        // SAFETY: guaranteed by the caller.
+        unsafe { channel.push(state, value, size) };
+    });
+}
+
+/// Receives the first `size` bytes of the next element into `out`.
+///
+/// # Safety
+/// `out` points to `size` writable bytes, and `size <= element_size`.
+unsafe fn receive_sized(channel: &Channel, out: usize, size: usize) {
+    transfer(
+        channel,
+        &channel.not_empty,
+        |_, state| state.len == 0,
+        |state| {
+            // SAFETY: guaranteed by the caller.
+            unsafe { channel.pop(state, out, size) };
+        },
+    );
 }
 
 /// Creates the two endpoints of a session in `scope` and writes their
-/// handles to the two `usize`s at `out`.
+/// handles to the two `usize`s at `out`. Its payloads are scalars of at most
+/// 16 bytes.
 extern "C" fn session_open(scope: usize, out: usize) {
-    let element_size = MAX_ELEMENT_SIZE;
-    let forth = channel_new(scope, 1, element_size);
-    let back = channel_new(scope, 1, element_size);
+    open_session(scope, out, MAX_ELEMENT_SIZE, false);
+}
+
+/// `session_open` for a protocol whose largest payload has
+/// `payload_size` bytes, and whose payloads hold references when `rooted`
+/// is not zero (they are then kept where the collector sees them while in
+/// flight).
+extern "C" fn session_open_sized(scope: usize, out: usize, payload_size: usize, rooted: usize) {
+    open_session(scope, out, payload_size.max(8), rooted != 0);
+}
+
+fn open_session(scope: usize, out: usize, payload_size: usize, rooted: bool) {
+    let forth = new_channel(scope, 1, payload_size, rooted);
+    let back = new_channel(scope, 1, payload_size, rooted);
     let first = Box::new(Endpoint {
         outgoing: forth,
         incoming: back,
@@ -729,41 +827,29 @@ unsafe fn endpoint_ref<'a>(endpoint: usize) -> &'a Endpoint {
 
 /// Sends the `size` bytes at `value` to the other endpoint.
 extern "C" fn session_send(endpoint: usize, value: usize, size: usize) {
-    if size > MAX_ELEMENT_SIZE {
-        fatal("a session payload is larger than 16 bytes");
-    }
     // SAFETY: the compiler only names an endpoint inside its scope.
     let endpoint = unsafe { endpoint_ref(endpoint) };
-    let mut element = 0u128;
-    // SAFETY: `value` is the address of a stack slot of `size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            value as *const u8,
-            std::ptr::from_mut(&mut element).cast::<u8>(),
-            size,
-        );
+    // SAFETY: as for the endpoint.
+    let channel = unsafe { channel_ref(endpoint.outgoing) };
+    if size > channel.element_size {
+        fatal("a session payload is larger than the session's largest");
     }
-    channel_send(endpoint.outgoing, std::ptr::from_ref(&element) as usize);
+    // SAFETY: `value` is the address of a stack slot of `size` bytes.
+    unsafe { send_sized(channel, value, size) };
 }
 
 /// Receives the other endpoint's next message into the `size` bytes at
 /// `out`.
 extern "C" fn session_receive(endpoint: usize, out: usize, size: usize) {
-    if size > MAX_ELEMENT_SIZE {
-        fatal("a session payload is larger than 16 bytes");
-    }
     // SAFETY: the compiler only names an endpoint inside its scope.
     let endpoint = unsafe { endpoint_ref(endpoint) };
-    let mut element = 0u128;
-    channel_receive(endpoint.incoming, std::ptr::from_mut(&mut element) as usize);
-    // SAFETY: `out` is the address of a stack slot of `size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(&element).cast::<u8>(),
-            out as *mut u8,
-            size,
-        );
+    // SAFETY: as for the endpoint.
+    let channel = unsafe { channel_ref(endpoint.incoming) };
+    if size > channel.element_size {
+        fatal("a session payload is larger than the session's largest");
     }
+    // SAFETY: `out` is the address of a stack slot of `size` bytes.
+    unsafe { receive_sized(channel, out, size) };
 }
 
 /// One operation of a `select`, as compiled code lays it out: three
@@ -841,11 +927,10 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
         woken: Mutex::new(false),
         wake: Condvar::new(),
     });
-    // A received value lands here first and is copied to its Codira stack
-    // slot once the thread runs again.
-    let mut received = 0u128;
-    let received_at = std::ptr::from_mut(&mut received) as usize;
-    let chosen = blocking(|| loop {
+    // The attempts run on a running thread, the sleeps inside a blocking
+    // region: an operation moves an element, which may hold references,
+    // between a stack slot and a queue (see `transfer`).
+    loop {
         let mut states: Vec<_> = channels.iter().map(|c| c.state.lock()).collect();
         // After a sleep, cancel the registration on every channel, including
         // the ones that did not wake this select. (Nothing to remove the
@@ -858,9 +943,9 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
                 let channel = channel_of(&cases[i]);
                 let state = &states[lock_index(channel)];
                 if cases[i].kind == SELECT_SEND {
-                    state.queue.len() < channel.capacity
+                    !channel.is_full(state)
                 } else {
-                    !state.queue.is_empty()
+                    state.len > 0
                 }
             })
             .collect();
@@ -873,8 +958,8 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             // type, as the compiler lays a case out.
             unsafe {
                 match case.kind {
-                    SELECT_SEND => channel.push(state, case.data),
-                    SELECT_RECEIVE => channel.pop(state, received_at),
+                    SELECT_SEND => channel.push(state, case.data, channel.element_size),
+                    SELECT_RECEIVE => channel.pop(state, case.data, channel.element_size),
                     _ => fatal("a `select` case of an unknown kind"),
                 }
             }
@@ -891,21 +976,11 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             state.selects.push(Arc::clone(&waiter));
         }
         drop(states);
-        let mut woken = waiter.woken.lock();
-        wait_while(&waiter.wake, &mut woken, |woken| !*woken);
-    });
-    if chosen < count && cases[chosen].kind == SELECT_RECEIVE {
-        let channel = channel_of(&cases[chosen]);
-        // SAFETY: `data` is the address of a stack slot of the element type.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                std::ptr::from_ref(&received).cast::<u8>(),
-                cases[chosen].data as *mut u8,
-                channel.element_size,
-            );
-        }
+        blocking(|| {
+            let mut woken = waiter.woken.lock();
+            wait_while(&waiter.wake, &mut woken, |woken| !*woken);
+        });
     }
-    chosen
 }
 
 /// The task functions every runtime registers.
@@ -919,10 +994,18 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
             scope_spawn as extern "C" fn(usize, usize, usize, usize),
             "codira.scope_spawn",
         ),
+        IntoFunctionDefinition::into(
+            scope_spawn_rooted as extern "C" fn(usize, usize, usize, usize),
+            "codira.scope_spawn_rooted",
+        ),
         IntoFunctionDefinition::into(scope_end as extern "C" fn(usize), "codira.scope_end"),
         IntoFunctionDefinition::into(
             channel_new as extern "C" fn(usize, usize, usize) -> usize,
             "codira.channel_new",
+        ),
+        IntoFunctionDefinition::into(
+            channel_new_rooted as extern "C" fn(usize, usize, usize) -> usize,
+            "codira.channel_new_rooted",
         ),
         IntoFunctionDefinition::into(
             channel_send as extern "C" fn(usize, usize),
@@ -939,6 +1022,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             session_open as extern "C" fn(usize, usize),
             "codira.session_open",
+        ),
+        IntoFunctionDefinition::into(
+            session_open_sized as extern "C" fn(usize, usize, usize, usize),
+            "codira.session_open_sized",
         ),
         IntoFunctionDefinition::into(
             session_send as extern "C" fn(usize, usize, usize),
@@ -1393,6 +1480,7 @@ mod tests {
                 run(Job {
                     entry: add_to_helped_sum as TaskEntry as usize,
                     args: copy_args(0, 0),
+                    roots: None,
                     owner: Owner::Scope(scope),
                     index: 0,
                     priority: Priority::Normal,

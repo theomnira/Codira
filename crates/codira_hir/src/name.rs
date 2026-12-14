@@ -139,6 +139,8 @@ pub mod known {
         // Primitives
         int, isize, i8, i16, i32, i64, i128, uint, usize, u8, u16, u32, u64, u128, float, f32, f64,
         bool, str, String,
+        // The conversion `?` passes an error through (`From[E].from`).
+        from,
     );
 
     // self/Self cannot be used as an identifier

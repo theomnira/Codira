@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 pub use ops::exe;
 use ops::{
     api_diff, attest, audit, bench, bindgen, build, certify, check, daemon, doc, doctor, envelope,
-    fmt, import_c, init, language_server, lint, new, quantum, query, run, start, synth, test,
+    fmt, import_c, infer, init, language_server, lint, new, quantum, query, run, start, synth, test,
 };
 
 #[derive(Parser)]
@@ -118,6 +118,11 @@ enum Command {
     /// Fill `??` holes and `choose` expressions with expressions proven to
     /// meet the contract, by search or by asking an external `--oracle`
     Synth(synth::Args),
+
+    /// Propose loop invariants for loops that have none, from constrained
+    /// Horn clauses, so that obligations the checker could not prove are
+    /// proven; `--apply` writes them into the source
+    Infer(infer::Args),
 }
 
 #[derive(Copy, Debug, Clone, PartialEq, Eq)]
@@ -142,7 +147,7 @@ where
     T: Into<OsString> + Clone,
 {
     let args = Args::parse_from(args);
-    match args.command {
+    let result = match args.command {
         Command::Build(args) => build::build(args),
         Command::ApiDiff(args) => api_diff::api_diff(args),
         Command::Certify(args) => certify::certify(args),
@@ -166,6 +171,11 @@ where
         Command::Query(args) => query::query(args),
         Command::Envelope(args) => envelope::envelope(args),
         Command::Synth(args) => synth::synth(args),
+        Command::Infer(args) => infer::infer(args),
         Command::ImportC(args) => import_c::import_c(args),
-    }
+    };
+    // Proofs the verifier queued for the proof cache are written by worker
+    // threads; the process must not end before they are.
+    codira_smt::cache::flush();
+    result
 }

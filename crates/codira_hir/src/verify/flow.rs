@@ -271,7 +271,14 @@ impl Checker<'_> {
                 crate::TyKind::FnDef(crate::CallableDef::Function(f), _) => Some(*f),
                 _ => None,
             },
-            Expr::MethodCall { .. } => self.frame.infer.method_resolution(call).map(Function::from),
+            Expr::MethodCall { .. } => {
+                // A trait method on a generic type keeps its declaration,
+                // whose parameters are not secret: a secret passed to it is
+                // an error, as for any call whose body is not known here.
+                let f = Function::from(self.frame.infer.method_resolution(call)?);
+                crate::traits::concrete_target(self.db, f, self.frame.infer.instantiation(call))
+                    .or(Some(f))
+            }
             _ => None,
         }
     }
