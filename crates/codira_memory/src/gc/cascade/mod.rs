@@ -539,6 +539,10 @@ impl Cascade {
 
     /// Returns the engine's counters.
     pub fn stats(&self) -> CascadeStats {
+        // Releases into the threads' own runs count in the heap's per-thread
+        // counters (`compiled.rs`). Read before the collector's lock: the
+        // lock order is the heap's lock, then the collector's.
+        let (run_objects, run_bytes) = self.heap.inner.read().released_into_runs();
         let collector = self.collector.lock();
         let mut stats = collector.stats.clone();
         stats.epoch = self.epochs.epoch();
@@ -549,7 +553,8 @@ impl Cascade {
         stats.candidate_bytes = collector.candidate_bytes;
         stats.deferred_bytes = collector.retiring_bytes + collector.candidate_bytes;
         let c = &self.counters;
-        stats.unique_reclaimed = c.unique_reclaimed.load(Ordering::Relaxed);
+        stats.unique_reclaimed = c.unique_reclaimed.load(Ordering::Relaxed) + run_objects;
+        stats.reclaimed_bytes += run_bytes;
         stats.local_reclaimed = c.local_reclaimed.load(Ordering::Relaxed);
         stats.cycle_reclaimed += c.cycle_reclaimed.load(Ordering::Relaxed);
         stats.reclaimed_bytes += c.reclaimed_bytes.load(Ordering::Relaxed);

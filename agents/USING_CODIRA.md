@@ -3050,7 +3050,7 @@ checker (`codira_hir::send`) decides, per type, how:
 | `[T]`, `T` crossing | **copied** by the sender | one allocation and copy per array, nested arrays too |
 | records, tuples, `T?`, enums (`Result` included) of crossing types | copied as values | the bytes, plus their arrays' copies |
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
-| a class with a `var` (or unmarked) field | **rejected** | -- |
+| a class with a `var` (or unmarked) field | **moved** to a spawned task when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
 | function values, `Iter`, generic `T` | rejected | -- |
 
@@ -3080,10 +3080,31 @@ may not hold an array (it would share a mutable array), so a class with
   frozen object happens before any reference to it exists, every crossing
   synchronises, and no write happens after, so no two threads ever access
   one of its fields with one of them writing.
-- **Mutable classes do not cross.** Moving one would need proof that no
-  other reference to it exists, which Codira's types cannot give; there is
-  no `unsafe` way around it. Make the shared part a frozen class, or send a
-  record and rebuild the object on the other side.
+- **Mutable objects are moved, or do not cross.** An object of a class
+  with `var` fields may be given to a `spawn`ed task when it is *moved*
+  (`codira_hir::moves`): the argument is a binding made right there, `let
+  c = Counter { .. }` (or an array built there), whose every other mention
+  never copies the reference -- a field or index base, a builtin array
+  method's receiver, a `for` over it, an argument of a same-module
+  function that keeps nothing -- and the crossing is its last use: in the
+  block that declares it, not inside a loop, closure or handler there, and
+  nothing mentions it afterwards. Then no other reference exists and the
+  sender never touches it again, so the task owns it. The class's fields
+  must all hold shareable values (no array, no object of a class with
+  `var` fields): what a moved object refers to stays shared. Anything else
+  -- a parameter, an object stored somewhere, a use after the `spawn` --
+  is rejected, with a note saying a move would work where it would. Moves
+  are checked for `spawn` arguments; a channel's element type is still
+  judged without them (a channel cannot carry such objects). A moved
+  *array* is not copied at all, on a `spawn` or a channel.
+  ```codira
+  class Counter { var n: i64, var label: String }
+  func bump(c: Counter) -> i64 { c.n += 1; c.n }
+
+  let c = Counter { n: 1, label: "c".to_string() }
+  c.n = 5                                  // a field write: not a copy
+  let r = group { spawn bump(c); }         // moved: c is not used again
+  ```
 - **The collector.** A value in flight -- a task's arguments from `spawn`
   until the task has finished, the elements queued in a channel or session
   -- that holds references is kept in a root region
@@ -3154,12 +3175,41 @@ What the numbers say, losses first:
   114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
   88 to 140 ms on both).
 
-Not done: moving a mutable object (needs uniqueness types); eliding the
-copy of an array the sender provably never uses again; `Sync`-style traits
-(when generic traits arrive, "frozen" and "crosses" can become traits a
-generic `T` is bounded by, and generic task functions can follow); maps
-and other `std` collections are classes with `var` fields, so they do not
-cross -- send an array of entries.
+**Generic code: `Send` and `Share`.** `std.task.send` declares two marker
+traits that name the judgement above, so generic code can cross:
+
+```codira
+import std.task.send.{Send, Share}
+
+func total[T: Send](xs: [T]) -> i64 { xs.len() as i64 }         // may be spawned
+func relay[T: Send](inbox: Channel[T], outbox: Channel[T]) { .. }  // channel of T
+func keep[T: Share](x: T) -> T { x }       // crosses without a copy
+
+let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
+```
+
+- A type implements `Send` when its values can cross (the table above) and
+  `Share` when they cross without a copy -- scalars, `str`, `String`,
+  frozen classes and values of those; not arrays. The compiler decides it
+  from the type; `extend T: Send` is an error. `Share` has `Send` as a
+  supertrait.
+- A generic function can be spawned (one trampoline per instance) when
+  every parameter crosses, with a type parameter counting as crossing when
+  it is bounded by `Send` or `Share`; inside a generic function a channel
+  of `T` needs `T: Send`. An unbounded `T` is an error that says to add the
+  bound. Each call checks the bound at the instance, as for any trait
+  (``the type `Counter` does not implement the trait `Send`, which `total`
+  requires of its parameter `T` ``).
+- The copy at a crossing is generated per instance, from the concrete
+  type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
+
+Not done: moving a mutable object along a channel or session (the
+channel's element type is judged where it is made, before any send); a
+move through a binding that was passed on (a parameter, a field); moving
+an object whose fields hold arrays or other mutable objects (it would take
+proof that those are unique too). Maps and other `std` collections are
+classes with `var` fields, so they cross only by a move of a fresh one,
+whose fields (arrays) rule that out -- send an array of entries.
 
 #### `group`: tasks that return values
 

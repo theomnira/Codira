@@ -82,7 +82,9 @@ export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 CARGO_INCREMENTAL=0 \
   tasks -- `String`s, arrays, frozen object chains and enums on channels
   (8 producer/consumer pairs, each consumer keeping one packet in eight to
   the end so that collections find sparse blocks) and as the arguments of
-  400 `group` tasks -- while a host thread collects back to back, with
+  400 `group` tasks, each also given a freshly built object of a class
+  with `var` fields, moved to it, which the task writes -- while a host
+  thread collects back to back, with
   relocation off and on. The sender changes its arrays and appends to its
   strings after sending; every value is checked where it arrives, and kept
   ones again at the end. Relocation must have moved objects. In GC stress

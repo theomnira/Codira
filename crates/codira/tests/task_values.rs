@@ -165,13 +165,15 @@ fn a_session_carries_strings_and_arrays() {
 }
 
 #[test]
-fn a_mutable_class_cannot_cross() {
+fn a_mutable_object_still_used_after_spawn_cannot_cross() {
     let (code, _, stderr) = run(
-        "class Counter { var n: i64 }\nfunc bump(c: Counter) { c.n += 1 }\npublic func main() { let c = Counter { n: 0 }; scope { spawn bump(c) } }\n",
+        // Used again after the `spawn`, so not moved.
+        "class Counter { var n: i64 }\nfunc bump(c: Counter) { c.n += 1 }\npublic func main() { let c = Counter { n: 0 }; scope { spawn bump(c) }; println(c.n) }\n",
     );
     assert_ne!(code, Some(0));
     assert!(
-        stderr.contains("is a class with the field `n`, which is not declared `let`"),
+        stderr.contains("is a class with the field `n`, which is not declared `let`")
+            && stderr.contains("an object of it can still be moved to the task"),
         "{stderr}"
     );
 }
@@ -258,4 +260,76 @@ public func main() {
     assert_eq!(code, Some(0), "{stderr}");
     // a0..a49: 50 + 90 = 140 bytes; bb0..bb49: 100 + 90 = 190; ten `xyz`.
     assert_eq!(stdout, "330 30\n");
+}
+
+#[test]
+fn generic_task_functions_bounded_by_send() {
+    let (code, stdout, stderr) = run(r#"
+import std.task.send.{Send, Share}
+
+class Tag { let name: String, let n: i64 }
+
+func total[T: Send](xs: [T], weight: i64) -> i64 {
+    xs.len() as i64 * weight
+}
+
+func relay[T: Send](source: Channel[T], dest: Channel[T], n: i64) {
+    var i = 0
+    while i < n { let v = <-source; dest <- v; i += 1 }
+}
+
+func pass[T: Send](n: i64, items: [T]) -> i64 {
+    scope {
+        let a = channel(2)
+        let b = channel(2)
+        spawn relay(a, b, n)
+        var got = 0
+        var i = 0
+        while i < n { a <- items[i]; let v = <-b; got += 1; i += 1 }
+        got
+    }
+}
+
+func keep[T: Share](x: T) -> T { x }
+
+public func main() {
+    let xs = [[1, 2], [3]]
+    let r = group { spawn total(xs, 10); spawn total(["a".to_string()], 5); }
+    println(r[0], " ", r[1])
+    println(pass(3, ["x".to_string(), "y".to_string(), "z".to_string()]))
+    println(pass(2, [[1], [2, 3]]))
+    let t = Tag { name: "t".to_string(), n: 4 }
+    let tags = group { spawn total([t, t, t], 1); }
+    println(tags[0], " ", keep(t).n)
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "20 5\n3\n2\n3 4\n");
+}
+
+#[test]
+fn a_fresh_object_with_var_fields_is_moved_to_a_task() {
+    let (code, stdout, stderr) = run(r#"
+class Counter { var n: i64, var label: String }
+
+func bump(c: Counter, times: i64) -> i64 {
+    var i = 0
+    while i < times { c.n += 1; i += 1 }
+    c.label += "!"
+    c.n + c.label.len() as i64
+}
+
+func sum(xs: [i64]) -> i64 { var t = 0; for x in xs { t += x }; t }
+
+public func main() {
+    let c = Counter { n: 1, label: "c".to_string() }
+    c.n = 5
+    let xs = [1, 2, 3]
+    xs.push(4)
+    let r = group { spawn bump(c, 10); spawn sum(xs); }
+    println(r[0], " ", r[1])
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "17 10\n");
 }

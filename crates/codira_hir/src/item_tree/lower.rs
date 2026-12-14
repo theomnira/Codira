@@ -638,6 +638,7 @@ impl Context {
             .flat_map(|it| it.extend_items())
             .filter_map(|item| self.lower_associated_item(&item))
             .collect();
+        let marker = crate::send::CrossingMarker::of(trait_def);
         Some(
             self.data
                 .traits
@@ -647,6 +648,7 @@ impl Context {
                     generic_params,
                     items,
                     ast_id,
+                    marker,
                 })
                 .into(),
         )
