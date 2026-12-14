@@ -376,3 +376,150 @@ fn the_fingerprint_sees_types_and_callees_not_just_text() {
     );
     let _ = BTreeMap::<u8, u8>::new();
 }
+
+// ---- the heap level -----------------------------------------------------------
+
+const CLASSES: &str = "
+    class Pair { a: i64, b: i64 }
+    class Counter { n: i64 }
+    class Other { m: i64 }
+";
+
+fn heap(source: &str) -> String {
+    format!("{CLASSES}\n{source}")
+}
+
+#[test]
+fn a_refactored_field_swap_is_proven_with_the_final_heap() {
+    let old = heap("pub func swap(p: Pair) { let t = p.a; p.a = p.b; p.b = t }");
+    let new = heap("pub func swap(p: Pair) { let a = p.a; let b = p.b; p.b = a; p.a = b }");
+    let outcome = prove(&old, &new, "swap");
+    assert_eq!(redecided(&outcome), 1, "{outcome:?}");
+}
+
+#[test]
+fn a_changed_field_write_is_refuted_with_the_component() {
+    let old = heap("pub func bump(c: Counter) { c.n = c.n + 1 }");
+    let new = heap("pub func bump(c: Counter) { c.n = c.n + 2 }");
+    let Equivalence::Refuted { counterexample } = prove(&old, &new, "bump") else {
+        panic!("a different write must be refuted")
+    };
+    assert!(
+        counterexample.contains("Counter.n:i64") && counterexample.contains("c: object #"),
+        "{counterexample}"
+    );
+    // The result alone is not the observable: the same result with a
+    // different heap is refuted too.
+    let old = heap("pub func set(c: Counter) -> i64 { c.n = 1; 0 }");
+    let new = heap("pub func set(c: Counter) -> i64 { 0 }");
+    assert!(
+        matches!(prove(&old, &new, "set"), Equivalence::Refuted { .. }),
+        "a dropped write must be refuted"
+    );
+}
+
+#[test]
+fn two_references_may_alias() {
+    // Reordering two writes is an equivalence only if they cannot alias.
+    let old = heap("pub func f(x: Counter, y: Counter) -> i64 { x.n = 1; y.n = 2; x.n }");
+    let new = heap("pub func f(x: Counter, y: Counter) -> i64 { y.n = 2; x.n = 1; x.n }");
+    let Equivalence::Refuted { counterexample } = prove(&old, &new, "f") else {
+        panic!("aliasing must be considered")
+    };
+    let objects: Vec<&str> = counterexample
+        .split(", ")
+        .filter_map(|part| part.split("object #").nth(1))
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("")
+        })
+        .collect();
+    assert!(
+        objects.len() == 2 && objects[0] == objects[1],
+        "x and y are the same object: {counterexample}"
+    );
+    // Writes to fields of two different classes commute.
+    let old = heap("pub func g(x: Counter, y: Other) { x.n = 1; y.m = 2 }");
+    let new = heap("pub func g(x: Counter, y: Other) { y.m = 2; x.n = 1 }");
+    let outcome = prove(&old, &new, "g");
+    assert_eq!(redecided(&outcome), 1, "{outcome:?}");
+}
+
+#[test]
+fn array_elements_and_bounds() {
+    let old = "pub func get(a: [i64], i: i64) -> i64 {
+        if i >= 0 && i < a.len() as i64 { a[i] } else { 0 }
+    }";
+    let new = "pub func get(a: [i64], i: i64) -> i64 {
+        if i < 0 { return 0 }
+        if i >= a.len() as i64 { return 0 }
+        a[i]
+    }";
+    let outcome = prove(old, new, "get");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+
+    // Dropping the bounds check is not admitted: the new version panics
+    // where the old one returns 0. (A length is any 64-bit value here, so
+    // this is "not proven", never a counterexample.)
+    let new = "pub func get(a: [i64], i: i64) -> i64 { a[i] }";
+    assert!(
+        matches!(prove(old, new, "get"), Equivalence::NotProven { .. }),
+        "an unchecked index must not be proven"
+    );
+
+    // Element writes are part of the final heap.
+    let old = "pub func put(a: [i64]) { if a.len() > 1 { a[0] = 1; a[1] = 2 } }";
+    let same = "pub func put(a: [i64]) { if a.len() > 1 { a[1] = 2; a[0] = 1 } }";
+    let other = "pub func put(a: [i64]) { if a.len() > 1 { a[1] = 1; a[0] = 2 } }";
+    assert!(prove(old, same, "put").is_proven());
+    assert!(!prove(old, other, "put").is_proven());
+}
+
+#[test]
+fn a_retyped_or_renamed_field_is_a_different_component() {
+    // The runtime migrates a retyped field (`i32` to `u32` saturates) and
+    // a renamed one: the new version must not be assumed to read the old
+    // bits.
+    let old = "class C { n: i32 }\npub func z(c: C) -> bool { c.n == 0 }";
+    let new = "class C { n: u32 }\npub func z(c: C) -> bool { c.n == 0 }";
+    assert!(
+        matches!(prove(old, new, "z"), Equivalence::Refuted { .. }),
+        "a retyped field is not the same component"
+    );
+    let new = "class C { m: i32 }\npub func z(c: C) -> bool { c.m == 0 }";
+    assert!(!prove(old, new, "z").is_proven());
+    // An unchanged field of a class whose other fields changed still is.
+    let old = "class C { n: i32, k: i32 }\npub func z(c: C) -> bool { c.n == 0 }";
+    let new = "class C { k: i64, n: i32 }\npub func z(c: C) -> bool { 0 == c.n }";
+    assert!(prove(old, new, "z").is_proven());
+}
+
+#[test]
+fn heap_constructs_outside_the_level_are_unsupported() {
+    let unsupported = |old: &str, new: &str, name: &str| {
+        matches!(
+            prove(&heap(old), &heap(new), name),
+            Equivalence::Unsupported { .. }
+        )
+    };
+    // A reference passed to a call: callees are pure, scalar-only.
+    assert!(unsupported(
+        "func g(c: Counter) -> i64 { c.n }\npub func f(c: Counter) -> i64 { g(c) }",
+        "func g(c: Counter) -> i64 { c.n }\npub func f(c: Counter) -> i64 { g(c) + 0 }",
+        "f"
+    ));
+    // Allocation.
+    assert!(unsupported(
+        "pub func f() -> i64 { let c = Counter { n: 1 }; c.n }",
+        "pub func f() -> i64 { 1 }",
+        "f"
+    ));
+    // A loop over the heap.
+    assert!(unsupported(
+        "pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }",
+        "pub func f(c: Counter) { while c.n > 0 { c.n = c.n - 1 } }",
+        "f"
+    ));
+}
