@@ -396,6 +396,7 @@ impl Assembly {
         dispatch_table: &DispatchTable,
         type_table: &TypeTable,
         fn_cells: &mut FnCells,
+        retired: &mut Vec<(PathBuf, Assembly)>,
     ) -> Result<(DispatchTable, TypeTable), LinkError> {
         let mut dependencies: HashMap<String, Vec<String>> = unlinked_assemblies
             .values()
@@ -551,10 +552,12 @@ impl Assembly {
         std::mem::swap(unlinked_assemblies, &mut newly_linked);
 
         for (old_path, new_assembly) in newly_linked {
-            assert!(
-                linked_assemblies.remove(&old_path).is_some(),
-                "Assembly must exist."
-            );
+            // The replaced assembly goes to the caller, which drops it (its
+            // code is unmapped) or keeps it for a rollback.
+            let old = linked_assemblies
+                .remove(&old_path)
+                .expect("Assembly must exist.");
+            retired.push((old_path.clone(), old));
 
             let new_path = new_assembly.library_path.clone();
             linked_assemblies.insert(new_path, new_assembly);
