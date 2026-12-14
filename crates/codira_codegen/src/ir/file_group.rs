@@ -293,6 +293,23 @@ pub(crate) fn gen_file_group_ir<'ink>(
             );
             needs_alloc = true;
         }
+        // Code built with `--cascade` allocates and releases the objects
+        // the uniqueness analysis proves unique through the runtime.
+        if crate::ir::body::cascade_releases(
+            code_gen.db,
+            code_gen.cascade,
+            unit.instance.function(),
+            unit.instance.is_generic(),
+        )
+        .is_some()
+        {
+            intrinsics::collect_cascade(
+                code_gen.context,
+                code_gen.target_machine.get_target_data(),
+                &mut intrinsics_map,
+            );
+            needs_alloc = true;
+        }
         intrinsics::collect_main_result(
             code_gen.context,
             code_gen.target_machine.get_target_data(),

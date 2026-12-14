@@ -169,6 +169,21 @@ fn task_groups() {
 }
 
 #[test]
+fn a_receive_is_a_call_argument() {
+    // `<-` is two tokens and not in `EXPR_FIRST`: an argument list once
+    // refused a receive in any position.
+    let parse = SourceFile::parse("func f(a: Channel[i64]) { g(<-a, 1, <-a) }");
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let args = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .find_map(ast::ArgList::cast)
+        .expect("a call");
+    assert_eq!(args.args().count(), 3);
+}
+
+#[test]
 fn select_arms() {
     insta::assert_snapshot!(SourceFile::parse(
         r#"
@@ -2028,4 +2043,45 @@ fn a_malformed_table_is_an_error_not_a_panic() {
         // The tree covers every byte of the text, errors or not.
         assert_eq!(parse.tree().syntax().text().to_string(), source);
     }
+}
+
+#[test]
+fn shape_qualifiers() {
+    // `shape` is contextual: a qualifier only directly before `(` after a
+    // type, an ordinary name everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        func mm(a: i64 shape(N, K), b: [f32] shape(..B, K, 2 * M)) -> i64 shape(N, M) { a }
+        func shape(shape: i64) -> i64 { shape }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
+fn a_malformed_shape_is_an_error_not_a_panic() {
+    for source in [
+        "func f(a: i64 shape(",
+        "func f(a: i64 shape(..)) {}",
+        "func f(a: i64 shape(.. 3)) {}",
+        "func f(a: i64 shape(1,,2)) {}",
+        "func f(a: i64 shape(1 2)) {}",
+    ] {
+        let parse = SourceFile::parse(source);
+        assert!(!parse.errors().is_empty(), "{source}");
+        assert_eq!(parse.tree().syntax().text().to_string(), source);
+    }
+}
+
+#[test]
+fn domain_qualifiers() {
+    // `domain` is contextual: a qualifier only directly before `(` after a
+    // type, an ordinary name everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        func up(h: usize domain(host), n: usize) -> usize domain(device) { h }
+        func domain(domain: i64) -> i64 { domain }
+        "#,
+    )
+    .debug_dump());
 }

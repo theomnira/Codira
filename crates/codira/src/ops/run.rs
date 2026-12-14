@@ -52,6 +52,11 @@ pub struct Args {
     #[clap(long, conflicts_with = "jit")]
     frame_alloc: bool,
 
+    /// EXPERIMENTAL: build with Cascade's ownership operations (see
+    /// `codira build --cascade`). Not available with `--jit`.
+    #[clap(long, conflicts_with = "jit")]
+    cascade: bool,
+
     /// The function to invoke
     #[clap(default_value_t = String::from("main"))]
     entry: String,
@@ -111,9 +116,11 @@ pub fn run(args: Args) -> anyhow::Result<ExitStatus> {
 
     let fuel = args.fuel;
     let frame_alloc = args.frame_alloc;
+    let cascade = args.cascade || crate::cascade_from_env();
     if !codira_compiler::compile_manifest_with(&manifest_path, config, colors, |driver| {
         driver.set_fuel_instrumentation(fuel.is_some());
         driver.set_frame_allocation(frame_alloc);
+        driver.set_cascade(cascade);
     })? {
         return Ok(ExitStatus::Error);
     }

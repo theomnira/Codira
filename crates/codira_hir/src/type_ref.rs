@@ -133,8 +133,9 @@ impl TypeRefMapBuilder {
     /// `TypeRef`.
     pub fn alloc_from_node(&mut self, node: &ast::TypeRef) -> LocalTypeRefId {
         use codira_syntax::ast::TypeRefKind::{
-            ArrayType, DualType, DynType, FunctionType, NeverType, OptionalType, ParenType, PathType,
-            ReferenceType, RefinementType, SecretType, TupleType, UnitType, VariadicType,
+            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType,
+            ParenType, PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType,
+            UnitType, VariadicType,
         };
 
         let ptr = AstPtr::new(node);
@@ -225,6 +226,16 @@ impl TypeRefMapBuilder {
             // `T unit(..)` is `T`; the dimension is read back from the
             // syntax tree by `crate::verify::units`.
             UnitType(inner) => {
+                return self.alloc_from_node_opt(inner.base().as_ref());
+            }
+            // `T shape(..)` is `T`; the shape is read back from the syntax
+            // tree by `crate::verify::shapes`.
+            ShapeType(inner) => {
+                return self.alloc_from_node_opt(inner.base().as_ref());
+            }
+            // `T domain(..)` is `T`; the domain is read back from the syntax
+            // tree by `crate::verify::domains`.
+            DomainType(inner) => {
                 return self.alloc_from_node_opt(inner.base().as_ref());
             }
         };

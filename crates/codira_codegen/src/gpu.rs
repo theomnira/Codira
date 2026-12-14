@@ -202,6 +202,7 @@ pub fn compile_gpu_kernels(
         hardware_safety: crate::HardwareSafety::NONE,
         // A kernel has no GC heap, so nothing to move off it.
         frame_allocation: false,
+        cascade: false,
         safety_refusals: Rc::default(),
         target_machine: Rc::new(machine),
     };

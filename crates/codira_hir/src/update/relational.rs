@@ -1,0 +1,1596 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - The relational verifier of a live update: given the old and the new
+//!   version of a function (each in its own compiler database), it builds a
+//!   product program in one Z3 context and proves that the two return the same
+//!   value on every input both contracts admit, or finds the input on which
+//!   they differ.
+//!
+//! # The fragment
+//!
+//! Only integer and boolean code is encoded: parameters and the result are
+//! integers (any width up to 128 bits) or `bool`; the body uses literals,
+//! locals, `let`, assignment, unary/binary operators, casts, `if`, blocks,
+//! `return`, `while` loops without `break`/`continue`/`return` inside, and
+//! calls to named functions. Anything else -- a field, an array, a string, a
+//! `match`, a closure, a method call, a builtin, a function value -- is
+//! *unsupported*, with the construct named, and the update is refused. There
+//! is no heap in this encoding; the state of both versions is the values of
+//! their locals.
+//!
+//! # The product
+//!
+//! Both bodies are executed symbolically from the *same* fresh inputs
+//! (`in!0`, `in!1`, ...; parameter `i` of one version is parameter `i` of the
+//! other). Each side has its own names for everything else (`old!..`,
+//! `new!..`), so nothing is shared by accident. A call is modelled by what
+//! the update says about its callee:
+//!
+//! * *shared* (the callee is unchanged, or `equal` everywhere): one
+//!   uninterpreted function `call!<path>` used by both sides. This is the proof
+//!   rule of regression verification (Godlin and Strichman): two versions whose
+//!   calls to equal callees agree are themselves equal; a recursive call is the
+//!   induction hypothesis. The callee must be *pure* (see [`purity`]), because
+//!   an uninterpreted function says nothing about effects: two versions that
+//!   call the same function a different number of times would otherwise be
+//!   equal.
+//! * `equal` under `when`: shared as well, and every call must satisfy `when`
+//!   on its arguments -- an extra goal of the query.
+//! * *contract* (`refines`/`replaces`): each side gets a fresh result
+//!   constrained by *its* version's `ensures`; the callee's body proof is an
+//!   obligation of its own (`contract:<path>:body`).
+//!
+//! A `while` loop is cut by the same rule, read for loops (a loop is a
+//! tail-recursive function of the variables it reads): the values the loop
+//! leaves in the locals it assigns are an uninterpreted function of the
+//! values of the locals it reads, `loop!<f>!<k>!<x>`, shared by the `k`-th
+//! loop of either version. That is justified by a separate query per loop
+//! pair: starting from the same arbitrary values of those locals, one
+//! iteration of each loop, followed by the (shared) rest of the loop, leaves
+//! the same values. Two loops that read or assign different sets of locals
+//! are not paired, and the function is reported unsupported.
+//!
+//! What a proof establishes is *partial* equivalence: wherever both versions
+//! terminate, they return the same value. Divisions are not allowed to trap:
+//! every `/` and `%` of either version must have a non-zero divisor (and no
+//! signed `MIN / -1`) on every path the premise admits, and that is part of
+//! the goal.
+//!
+//! A counterexample is reported as one only when the query used no
+//! abstraction (no call, no loop): then the model is an input on which the two
+//! versions really differ. Otherwise a satisfying model may be spurious -- an
+//! uninterpreted function can take values no real callee does -- and the
+//! result is "not proven", never "refuted".
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
+
+use codira_smt::{BoolExpr, BvExpr, CheckOutcome, Context, Sort, Term, UnknownReason};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::{
+    code_model::Function,
+    expr::{ArithOp, BinaryOp, LogicOp, Statement},
+    verify::exec::{self, kind_of, Frame, Kind, Sym},
+    Expr, ExprId, HirDatabase, IntTy, Literal, Pat, PatId, TyKind,
+};
+
+/// A predicate of an intent (`when`), over the function's parameter names.
+/// The same language as the intent file's expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pred {
+    Int(i128),
+    Bool(bool),
+    Var(String),
+    Not(Box<Pred>),
+    Neg(Box<Pred>),
+    BitNot(Box<Pred>),
+    Binary(PredOp, Box<Pred>, Box<Pred>),
+}
+
+/// The binary operators of [`Pred`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PredOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// How a call to a function is modelled in the product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalleeModel {
+    /// The same uninterpreted function on both sides; with `when`, every
+    /// call must satisfy it.
+    Shared { when: Option<Pred> },
+    /// Each side's own `ensures`.
+    Contract,
+}
+
+/// What the update says about every function a body may call, by full path.
+#[derive(Debug, Clone, Default)]
+pub struct CallEnv {
+    pub callees: BTreeMap<String, CalleeModel>,
+}
+
+/// One query of a proof, decided `unsat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenQuery {
+    /// `None` for the function's own query, `Some(k)` for the coupling of
+    /// its loop pair `k` (`0`, `0.1`, ...).
+    pub loop_id: Option<String>,
+    pub smtlib2: String,
+    /// The obligations whose conclusions this query uses: the equivalence of
+    /// each shared callee, the body proof of each contract callee, the
+    /// coupling of each loop pair it cuts.
+    pub assumes: BTreeSet<String>,
+}
+
+/// The verdict on one pair of functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Equivalence {
+    Proven {
+        /// 1 straight-line and branching code, 2 calls, 3 loops.
+        level: u8,
+        queries: Vec<ProvenQuery>,
+    },
+    /// An input on which the two versions differ (exact: no abstraction).
+    Refuted { counterexample: String },
+    /// Z3 found a model, but the query abstracted calls or loops, so it may
+    /// be spurious; or Z3 answered unknown. Either way: not proven.
+    NotProven { reason: String },
+    /// A construct outside the fragment.
+    Unsupported { construct: String },
+}
+
+impl Equivalence {
+    pub fn is_proven(&self) -> bool {
+        matches!(self, Equivalence::Proven { .. })
+    }
+}
+
+// ---- the fragment -------------------------------------------------------
+
+fn scalar(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
+    matches!(kind_of(db, ty), Kind::Int(_) | Kind::Bool)
+}
+
+fn scalar_or_unit(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
+    matches!(kind_of(db, ty), Kind::Int(_) | Kind::Bool | Kind::Unit)
+}
+
+/// Why `func` is outside the fragment, or `None` when it is inside.
+pub fn fragment_violation(db: &dyn HirDatabase, func: Function) -> Option<String> {
+    if func.is_extern(db) {
+        return Some("an `extern` declaration (no body to compare)".to_string());
+    }
+    if func.is_generic(db) {
+        return Some("a generic function".to_string());
+    }
+    let frame = Frame::new(db, func);
+    if frame.body.self_param().is_some() {
+        return Some("a method (its receiver is not an integer or `bool`)".to_string());
+    }
+    for (pat, _) in frame.body.params() {
+        if !scalar(db, &frame.infer[*pat]) {
+            return Some(format!(
+                "a parameter of type `{}`",
+                crate::HirDisplay::display(&frame.infer[*pat], db)
+            ));
+        }
+    }
+    if !scalar_or_unit(db, &func.ret_type(db)) {
+        return Some(format!(
+            "a result of type `{}`",
+            crate::HirDisplay::display(&func.ret_type(db), db)
+        ));
+    }
+    if matches!(frame.body[frame.body.body_expr()], Expr::Missing) {
+        return Some("a missing body".to_string());
+    }
+    for (id, expr) in frame.body.exprs() {
+        let why = match expr {
+            Expr::Literal(Literal::Bool(_) | Literal::Int(_))
+            | Expr::UnaryOp { .. }
+            | Expr::If { .. }
+            | Expr::Block { .. }
+            | Expr::Return { .. }
+            | Expr::While { .. }
+            | Expr::Cast { .. } => None,
+            Expr::BinaryOp { op: None, .. } => Some("an incomplete operator".to_string()),
+            Expr::BinaryOp {
+                lhs,
+                op: Some(BinaryOp::Assignment { .. }),
+                ..
+            } => match &frame.body[*lhs] {
+                Expr::Path(path) if frame.resolve_local(db, *lhs, path).is_some() => None,
+                _ => Some("an assignment to something other than a local".to_string()),
+            },
+            Expr::BinaryOp { .. } => None,
+            Expr::Path(path) => {
+                if frame.resolve_local(db, id, path).is_some() {
+                    None
+                } else if matches!(
+                    frame.infer[id].interned(),
+                    TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
+                ) && is_callee_position(&frame, id)
+                {
+                    None
+                } else {
+                    Some("a reference to something other than a local".to_string())
+                }
+            }
+            Expr::Call { callee, .. } => {
+                if frame.infer.builtin_call(id).is_some() {
+                    Some("a builtin call".to_string())
+                } else if frame.callee(*callee).is_none() {
+                    Some("a call through a function value".to_string())
+                } else {
+                    None
+                }
+            }
+            Expr::Literal(_) => Some("a literal that is not an integer or `bool`".to_string()),
+            Expr::MethodCall { .. } => Some("a method call".to_string()),
+            Expr::Index { .. } => Some("indexing (no heap model yet)".to_string()),
+            Expr::Field { .. } => Some("a field access (no heap model yet)".to_string()),
+            Expr::RecordLit { .. } => Some("a struct literal (no heap model yet)".to_string()),
+            Expr::Array(_) => Some("an array literal (no heap model yet)".to_string()),
+            Expr::Match { .. } => Some("a `match` (or `if let`)".to_string()),
+            Expr::Loop { .. } => Some("a `loop` (only `while` is paired)".to_string()),
+            Expr::For { .. } => Some("a `for` loop (only `while` is paired)".to_string()),
+            Expr::Break { .. } | Expr::Continue => Some("`break` or `continue`".to_string()),
+            Expr::Closure { .. } => Some("a closure".to_string()),
+            _ => Some("an expression the relational verifier does not model".to_string()),
+        };
+        if let Some(why) = why {
+            return Some(why);
+        }
+        if !matches!(expr, Expr::Path(_))
+            && !scalar_or_unit(db, &frame.infer[id])
+            && !matches!(frame.infer[id].interned(), TyKind::Never)
+        {
+            return Some(format!(
+                "a value of type `{}`",
+                crate::HirDisplay::display(&frame.infer[id], db)
+            ));
+        }
+    }
+    for (pat, p) in frame.body.pats() {
+        if !matches!(p, Pat::Bind { .. }) {
+            return Some("a destructuring pattern".to_string());
+        }
+        if !scalar(db, &frame.infer[pat]) {
+            return Some(format!(
+                "a local of type `{}`",
+                crate::HirDisplay::display(&frame.infer[pat], db)
+            ));
+        }
+    }
+    // `break`, `continue`, `return` inside a `while` are not paired.
+    for (_, expr) in frame.body.exprs() {
+        if let Expr::While { body, .. } = expr {
+            if contains_exit(&frame, *body) {
+                return Some("a `return` inside a `while` loop".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_callee_position(frame: &Frame, expr: ExprId) -> bool {
+    frame
+        .body
+        .exprs()
+        .any(|(_, e)| matches!(e, Expr::Call { callee, .. } if *callee == expr))
+}
+
+fn contains_exit(frame: &Frame, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        let node = &frame.body[e];
+        if matches!(
+            node,
+            Expr::Return { .. } | Expr::Break { .. } | Expr::Continue
+        ) {
+            return true;
+        }
+        node.walk_child_exprs(|c| stack.push(c));
+    }
+    false
+}
+
+/// The functions `func` calls by name.
+pub(crate) fn direct_callees(db: &dyn HirDatabase, func: Function) -> Vec<Function> {
+    let frame = Frame::new(db, func);
+    let mut out = Vec::new();
+    for (_, expr) in frame.body.exprs() {
+        if let Expr::Call { callee, .. } = expr {
+            if let Some(f) = frame.callee(*callee) {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a call to `func` can be modelled by an uninterpreted function or by
+/// its contract: it is in the fragment, every function it calls (transitively)
+/// is too, and it cannot trap -- each of its divisions is by a non-zero
+/// constant (and not `-1` for a signed one), or it has a contract of its own,
+/// whose verification (which must pass) proves its divisors non-zero. Such a
+/// function has no effect but its result, so two calls with equal arguments
+/// are interchangeable.
+pub mod purity {
+    use super::*;
+
+    /// `Err(why)` when `func` is not pure in that sense.
+    pub fn check(db: &dyn HirDatabase, func: Function) -> Result<(), String> {
+        let mut seen = FxHashSet::default();
+        check_in(db, func, &mut seen)
+    }
+
+    fn check_in(
+        db: &dyn HirDatabase,
+        func: Function,
+        seen: &mut FxHashSet<Function>,
+    ) -> Result<(), String> {
+        // A function already on the way is assumed pure: the greatest fixed
+        // point, which is right for "never performs an effect".
+        if !seen.insert(func) {
+            return Ok(());
+        }
+        let name = func.full_name(db);
+        if let Some(why) = fragment_violation(db, func) {
+            return Err(format!("`{name}` contains {why}"));
+        }
+        let frame = Frame::new(db, func);
+        let verified = crate::verify::is_participating(db, func)
+            && db.verify_function(func).failures().next().is_none();
+        for (_, expr) in frame.body.exprs() {
+            let Expr::BinaryOp {
+                rhs,
+                op:
+                    Some(
+                        BinaryOp::ArithOp(ArithOp::Divide | ArithOp::Remainder)
+                        | BinaryOp::Assignment {
+                            op: Some(ArithOp::Divide | ArithOp::Remainder),
+                        },
+                    ),
+                ..
+            } = expr
+            else {
+                continue;
+            };
+            let safe_literal = match &frame.body[*rhs] {
+                Expr::Literal(Literal::Int(int)) => int.value != 0,
+                _ => false,
+            };
+            // A literal is never negative (`-1` is a negation), so a literal
+            // divisor is never `-1`.
+            if !safe_literal && !verified {
+                return Err(format!(
+                    "`{name}` divides by a value that is not a non-zero constant, and has no \
+                     verified contract proving it non-zero"
+                ));
+            }
+        }
+        for callee in direct_callees(db, func) {
+            check_in(db, callee, seen)?;
+        }
+        Ok(())
+    }
+}
+
+// ---- symbolic execution of one side --------------------------------------
+
+#[derive(Clone)]
+struct St<'ctx> {
+    pc: BoolExpr<'ctx>,
+    vars: FxHashMap<PatId, Sym<'ctx>>,
+}
+
+fn merge<'ctx>(a: St<'ctx>, b: St<'ctx>, sel: BoolExpr<'ctx>) -> St<'ctx> {
+    let mut vars = FxHashMap::default();
+    for (pat, va) in &a.vars {
+        if let Some(vb) = b.vars.get(pat) {
+            vars.insert(*pat, exec::merge_sym(sel, *va, *vb));
+        }
+    }
+    St {
+        pc: a.pc.or(b.pc),
+        vars,
+    }
+}
+
+fn sort_of(sym: Sym<'_>) -> Option<Sort> {
+    match sym {
+        Sym::Int(bv, _) => Some(Sort::Bv(bv.width())),
+        Sym::Bool(_) => Some(Sort::Bool),
+        _ => None,
+    }
+}
+
+fn term_of(sym: Sym<'_>) -> Option<Term<'_>> {
+    match sym {
+        Sym::Int(bv, _) => Some(Term::Bv(bv)),
+        Sym::Bool(b) => Some(Term::Bool(b)),
+        _ => None,
+    }
+}
+
+fn sym_like<'ctx>(term: Term<'ctx>, like: Sym<'ctx>) -> Sym<'ctx> {
+    match (term, like) {
+        (Term::Bv(bv), Sym::Int(_, ty)) => Sym::Int(bv, ty),
+        (Term::Bool(b), _) => Sym::Bool(b),
+        _ => Sym::Opaque,
+    }
+}
+
+fn sym_eq<'ctx>(a: Sym<'ctx>, b: Sym<'ctx>) -> Option<BoolExpr<'ctx>> {
+    match (a, b) {
+        (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => Some(x.eq(y)),
+        (Sym::Bool(x), Sym::Bool(y)) => Some(x.iff(y)),
+        _ => None,
+    }
+}
+
+/// A `while` loop reached on one side, cut by its summary.
+#[derive(Clone)]
+struct LoopSite {
+    id: String,
+    condition: ExprId,
+    body: ExprId,
+    /// The locals it reads or assigns that exist before it, by name.
+    reads: Vec<(String, PatId)>,
+    /// The locals it assigns, by name.
+    writes: Vec<(String, PatId)>,
+    /// The type of each read local: an integer type, or `None` for `bool`.
+    types: Vec<Option<IntTy>>,
+}
+
+struct Side<'a, 'ctx> {
+    db: &'a dyn HirDatabase,
+    ctx: &'ctx Context,
+    frame: Frame,
+    tag: &'static str,
+    func_name: String,
+    env: &'a CallEnv,
+    fresh: u32,
+    /// Conditions the product must establish (already guarded by the path).
+    goals: Vec<BoolExpr<'ctx>>,
+    /// Facts the product may assume (already guarded by the path).
+    assumptions: Vec<BoolExpr<'ctx>>,
+    returns: Vec<(BoolExpr<'ctx>, Sym<'ctx>)>,
+    loops: Vec<LoopSite>,
+    loop_prefix: String,
+    loop_count: u32,
+    abstracted: bool,
+    level: u8,
+    assumes: BTreeSet<String>,
+}
+
+type Ev<'ctx> = Result<Option<Sym<'ctx>>, String>;
+
+impl<'a, 'ctx> Side<'a, 'ctx> {
+    fn new(
+        db: &'a dyn HirDatabase,
+        ctx: &'ctx Context,
+        func: Function,
+        tag: &'static str,
+        env: &'a CallEnv,
+    ) -> Self {
+        Side {
+            db,
+            ctx,
+            frame: Frame::new(db, func),
+            tag,
+            func_name: func.full_name(db),
+            env,
+            fresh: 0,
+            goals: Vec::new(),
+            assumptions: Vec::new(),
+            returns: Vec::new(),
+            loops: Vec::new(),
+            loop_prefix: String::new(),
+            loop_count: 0,
+            abstracted: false,
+            level: 1,
+            assumes: BTreeSet::new(),
+        }
+    }
+
+    fn fresh_name(&mut self, hint: &str) -> String {
+        self.fresh += 1;
+        format!("{}!{hint}!{}", self.tag, self.fresh)
+    }
+
+    fn fresh_like(&mut self, like: Sym<'ctx>, hint: &str) -> Sym<'ctx> {
+        match like {
+            Sym::Int(bv, ty) => {
+                let name = self.fresh_name(hint);
+                Sym::Int(self.ctx.bv_var(&name, bv.width()), ty)
+            }
+            Sym::Bool(_) => {
+                let name = self.fresh_name(hint);
+                Sym::Bool(self.ctx.bool_var(&name))
+            }
+            other => other,
+        }
+    }
+
+    fn fresh_of_ty(&mut self, ty: &crate::Ty, hint: &str) -> Sym<'ctx> {
+        match kind_of(self.db, ty) {
+            Kind::Int(int) => {
+                let name = self.fresh_name(hint);
+                Sym::Int(self.ctx.bv_var(&name, exec::int_width(int)), int)
+            }
+            Kind::Bool => {
+                let name = self.fresh_name(hint);
+                Sym::Bool(self.ctx.bool_var(&name))
+            }
+            Kind::Unit => Sym::Unit,
+            Kind::Class | Kind::Array | Kind::Value(_) | Kind::Other => Sym::Opaque,
+        }
+    }
+
+    fn known(value: Sym<'ctx>, what: &str) -> Result<Sym<'ctx>, String> {
+        match value {
+            Sym::Opaque => Err(format!("{what} the relational verifier does not model")),
+            v => Ok(v),
+        }
+    }
+
+    fn eval(&mut self, st: &mut St<'ctx>, expr: ExprId) -> Ev<'ctx> {
+        let body = Arc::clone(&self.frame.body);
+        match &body[expr] {
+            Expr::Literal(Literal::Bool(b)) => Ok(Some(Sym::Bool(if *b {
+                self.ctx.bool_true()
+            } else {
+                self.ctx.bool_false()
+            }))),
+            Expr::Literal(Literal::Int(int)) => match kind_of(self.db, &self.frame.infer[expr]) {
+                Kind::Int(ty) => Ok(Some(Sym::Int(
+                    self.ctx.bv_lit(int.value, exec::int_width(ty)),
+                    ty,
+                ))),
+                _ => Err("an integer literal of a type that is not an integer".to_string()),
+            },
+            Expr::Path(path) => {
+                let pat = self
+                    .frame
+                    .resolve_local(self.db, expr, path)
+                    .ok_or("a reference to something other than a local")?;
+                let value = st
+                    .vars
+                    .get(&pat)
+                    .copied()
+                    .ok_or("a local read before it is bound")?;
+                Ok(Some(value))
+            }
+            Expr::UnaryOp { expr: inner, op } => {
+                let Some(v) = self.eval(st, *inner)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::known(exec::unary(*op, v), "an operator")?))
+            }
+            Expr::Cast { expr: inner, .. } => {
+                let Some(v) = self.eval(st, *inner)? else {
+                    return Ok(None);
+                };
+                let ty = self.frame.infer[expr].clone();
+                Ok(Some(Self::known(
+                    exec::cast(self.db, self.ctx, v, &ty),
+                    "a cast",
+                )?))
+            }
+            Expr::BinaryOp { lhs, rhs, op } => {
+                let op = op.ok_or("an incomplete operator")?;
+                self.eval_binary(st, *lhs, *rhs, op)
+            }
+            Expr::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.eval_if(st, *condition, *then_branch, *else_branch),
+            Expr::Block { statements, tail } => {
+                for stmt in statements {
+                    match stmt {
+                        Statement::Let {
+                            pat, initializer, ..
+                        } => {
+                            let init = initializer.ok_or("a `let` without an initializer")?;
+                            let Some(v) = self.eval(st, init)? else {
+                                return Ok(None);
+                            };
+                            st.vars.insert(*pat, v);
+                        }
+                        Statement::Expr(e) => {
+                            if self.eval(st, *e)?.is_none() {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                match tail {
+                    Some(t) => self.eval(st, *t),
+                    None => Ok(Some(Sym::Unit)),
+                }
+            }
+            Expr::Return { expr: value } => {
+                let v = match value {
+                    Some(v) => match self.eval(st, *v)? {
+                        Some(v) => v,
+                        None => return Ok(None),
+                    },
+                    None => Sym::Unit,
+                };
+                self.returns.push((st.pc, v));
+                Ok(None)
+            }
+            Expr::While { condition, body } => self.eval_while(st, *condition, *body),
+            Expr::Call { callee, args } => {
+                if self.frame.infer.builtin_call(expr).is_some() {
+                    return Err("a builtin call".to_string());
+                }
+                let callee = self
+                    .frame
+                    .callee(*callee)
+                    .ok_or("a call through a function value")?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    match self.eval(st, *arg)? {
+                        Some(v) => values.push(Self::known(v, "an argument")?),
+                        None => return Ok(None),
+                    }
+                }
+                self.call(st, callee, &values).map(Some)
+            }
+            Expr::Missing => Err("a missing expression".to_string()),
+            _ => Err("an expression outside the integer fragment".to_string()),
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        st: &mut St<'ctx>,
+        lhs: ExprId,
+        rhs: ExprId,
+        op: BinaryOp,
+    ) -> Ev<'ctx> {
+        match op {
+            BinaryOp::Assignment { op: compound } => {
+                let Some(value) = self.eval(st, rhs)? else {
+                    return Ok(None);
+                };
+                let body = Arc::clone(&self.frame.body);
+                let Expr::Path(path) = &body[lhs] else {
+                    return Err("an assignment to something other than a local".to_string());
+                };
+                let pat = self
+                    .frame
+                    .resolve_local(self.db, lhs, path)
+                    .ok_or("an assignment to something other than a local")?;
+                let new = match compound {
+                    None => value,
+                    Some(arith) => {
+                        let current =
+                            *st.vars.get(&pat).ok_or("a local read before it is bound")?;
+                        self.arith(st, arith, current, value)?
+                    }
+                };
+                st.vars.insert(pat, new);
+                Ok(Some(Sym::Unit))
+            }
+            BinaryOp::LogicOp(logic) => {
+                let Some(l) = self.eval(st, lhs)? else {
+                    return Ok(None);
+                };
+                let Sym::Bool(lb) = l else {
+                    return Err("a logical operator on a value that is not `bool`".to_string());
+                };
+                let (runs, skips) = match logic {
+                    LogicOp::And => (lb, lb.not()),
+                    LogicOp::Or => (lb.not(), lb),
+                };
+                let mut rhs_st = st.clone();
+                rhs_st.pc = st.pc.and(runs);
+                let mut skip_st = st.clone();
+                skip_st.pc = st.pc.and(skips);
+                match self.eval(&mut rhs_st, rhs)? {
+                    None => {
+                        *st = skip_st;
+                        Ok(Some(Sym::Bool(match logic {
+                            LogicOp::And => self.ctx.bool_false(),
+                            LogicOp::Or => self.ctx.bool_true(),
+                        })))
+                    }
+                    Some(Sym::Bool(rb)) => {
+                        *st = merge(rhs_st, skip_st, runs);
+                        Ok(Some(Sym::Bool(match logic {
+                            LogicOp::And => lb.and(rb),
+                            LogicOp::Or => lb.or(rb),
+                        })))
+                    }
+                    Some(_) => Err("a logical operator on a value that is not `bool`".to_string()),
+                }
+            }
+            BinaryOp::ArithOp(arith) => {
+                let Some(l) = self.eval(st, lhs)? else {
+                    return Ok(None);
+                };
+                let Some(r) = self.eval(st, rhs)? else {
+                    return Ok(None);
+                };
+                self.arith(st, arith, l, r).map(Some)
+            }
+            BinaryOp::CmpOp(cmp) => {
+                let Some(l) = self.eval(st, lhs)? else {
+                    return Ok(None);
+                };
+                let Some(r) = self.eval(st, rhs)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Self::known(exec::compare(cmp, l, r), "a comparison")?))
+            }
+        }
+    }
+
+    /// Arithmetic; a division adds the goal that it does not trap.
+    fn arith(
+        &mut self,
+        st: &St<'ctx>,
+        op: ArithOp,
+        l: Sym<'ctx>,
+        r: Sym<'ctx>,
+    ) -> Result<Sym<'ctx>, String> {
+        if matches!(op, ArithOp::Divide | ArithOp::Remainder) {
+            if let (Sym::Int(a, ty), Sym::Int(b, _)) = (l, r) {
+                let width = a.width();
+                let mut safe = b.eq(self.ctx.bv_lit(0, width)).not();
+                if ty.signedness.is_signed() {
+                    let min = self.ctx.bv_lit(1u128 << (width - 1), width);
+                    let minus_one = self.ctx.bv_lit(u128::MAX, width);
+                    safe = safe.and(a.eq(min).and(b.eq(minus_one)).not());
+                }
+                self.goals.push(st.pc.implies(safe));
+            }
+        }
+        Self::known(exec::arith(op, l, r), "an operator")
+    }
+
+    fn eval_if(
+        &mut self,
+        st: &mut St<'ctx>,
+        condition: ExprId,
+        then_branch: ExprId,
+        else_branch: Option<ExprId>,
+    ) -> Ev<'ctx> {
+        let Some(c) = self.eval(st, condition)? else {
+            return Ok(None);
+        };
+        let Sym::Bool(cb) = c else {
+            return Err("a condition that is not `bool`".to_string());
+        };
+        let mut then_st = st.clone();
+        then_st.pc = st.pc.and(cb);
+        let mut else_st = st.clone();
+        else_st.pc = st.pc.and(cb.not());
+        let then_v = self.eval(&mut then_st, then_branch)?;
+        let else_v = match else_branch {
+            Some(e) => self.eval(&mut else_st, e)?,
+            None => Some(Sym::Unit),
+        };
+        Ok(match (then_v, else_v) {
+            (None, None) => None,
+            (Some(v), None) => {
+                *st = then_st;
+                Some(v)
+            }
+            (None, Some(v)) => {
+                *st = else_st;
+                Some(v)
+            }
+            (Some(a), Some(b)) => {
+                *st = merge(then_st, else_st, cb);
+                Some(Self::known(exec::merge_sym(cb, a, b), "a branch value")?)
+            }
+        })
+    }
+
+    fn call(
+        &mut self,
+        st: &mut St<'ctx>,
+        callee: Function,
+        args: &[Sym<'ctx>],
+    ) -> Result<Sym<'ctx>, String> {
+        let name = callee.full_name(self.db);
+        let model = self.env.callees.get(&name).cloned().ok_or_else(|| {
+            format!("a call to `{name}`, which the update neither keeps unchanged nor declares")
+        })?;
+        purity::check(self.db, callee)
+            .map_err(|why| format!("a call to an impure function: {why}"))?;
+        self.abstracted = true;
+        self.level = self.level.max(2);
+        let ret_ty = callee.ret_type(self.db);
+        let template = self.fresh_of_ty(&ret_ty, "ret");
+        match model {
+            CalleeModel::Shared { when } => {
+                self.assumes.insert(format!("equivalence:{name}"));
+                if let Some(when) = when {
+                    let callee_frame = Frame::new(self.db, callee);
+                    let mut names = BTreeMap::new();
+                    for (idx, ((pat, _), value)) in
+                        callee_frame.body.params().iter().zip(args).enumerate()
+                    {
+                        names.insert(exec::pat_name(&callee_frame.body, *pat, idx), *value);
+                    }
+                    let holds = encode_pred(self.ctx, &when, &names).map_err(|why| {
+                        format!("the `when` of `{name}` cannot be encoded: {why}")
+                    })?;
+                    self.goals.push(st.pc.implies(holds));
+                }
+                let Some(range) = sort_of(template) else {
+                    return Ok(template);
+                };
+                let mut domain = Vec::new();
+                let mut terms = Vec::new();
+                for arg in args {
+                    domain.push(sort_of(*arg).ok_or("an argument that is not a scalar")?);
+                    terms.push(term_of(*arg).ok_or("an argument that is not a scalar")?);
+                }
+                let f = self.ctx.func(&format!("call!{name}"), &domain, &range);
+                Ok(sym_like(f.apply(&terms), template))
+            }
+            CalleeModel::Contract => {
+                self.assumes.insert(format!("contract:{name}:body"));
+                let result = self.fresh_like(template, "result");
+                let terms = exec::contract_terms(self.db, callee, self.ctx);
+                let callee_frame = Frame::new(self.db, callee);
+                let mut pairs = Vec::new();
+                for (idx, ((pat, _), value)) in
+                    callee_frame.body.params().iter().zip(args).enumerate()
+                {
+                    let interface = exec::interface_value(
+                        self.db,
+                        self.ctx,
+                        &callee_frame.infer[*pat],
+                        &format!("p{idx}"),
+                    );
+                    if let (Some(from), Some(to)) = (term_of(interface), term_of(*value)) {
+                        pairs.push((from, to));
+                    }
+                }
+                let interface_result = exec::interface_value(self.db, self.ctx, &ret_ty, "result");
+                if let (Some(from), Some(to)) = (term_of(interface_result), term_of(result)) {
+                    pairs.push((from, to));
+                }
+                for (_, clause) in &terms.ensures {
+                    // A clause that cannot be encoded is not assumed: the
+                    // result is only less constrained.
+                    if let Ok(b) = clause {
+                        let b = b.substitute(&pairs);
+                        self.assumptions.push(st.pc.implies(b));
+                    }
+                }
+                Ok(result)
+            }
+        }
+    }
+
+    /// The locals read and assigned in `[condition, body]` that are bound
+    /// before the loop.
+    fn loop_locals(
+        &self,
+        st: &St<'ctx>,
+        condition: ExprId,
+        body: ExprId,
+    ) -> Result<(Vec<(String, PatId)>, Vec<(String, PatId)>), String> {
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        let mut stack = vec![condition, body];
+        while let Some(e) = stack.pop() {
+            let node = &self.frame.body[e];
+            if let Expr::Path(path) = node {
+                if let Some(pat) = self.frame.resolve_local(self.db, e, path) {
+                    if st.vars.contains_key(&pat) {
+                        reads.insert(pat);
+                    }
+                }
+            }
+            if let Expr::BinaryOp {
+                lhs,
+                op: Some(BinaryOp::Assignment { .. }),
+                ..
+            } = node
+            {
+                if let Expr::Path(path) = &self.frame.body[*lhs] {
+                    if let Some(pat) = self.frame.resolve_local(self.db, *lhs, path) {
+                        if st.vars.contains_key(&pat) {
+                            writes.insert(pat);
+                        }
+                    }
+                }
+            }
+            node.walk_child_exprs(|c| stack.push(c));
+        }
+        let name = |pat: PatId| match &self.frame.body[pat] {
+            Pat::Bind { name } => name.to_string(),
+            _ => format!("pat{}", u32::from(pat.into_raw())),
+        };
+        let named = |set: BTreeSet<PatId>| -> Result<Vec<(String, PatId)>, String> {
+            let mut out: Vec<(String, PatId)> = set.into_iter().map(|p| (name(p), p)).collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            if out.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err("a loop over two locals of the same name (shadowing)".to_string());
+            }
+            Ok(out)
+        };
+        reads.extend(writes.iter().copied());
+        Ok((named(reads)?, named(writes)?))
+    }
+
+    fn loop_function(&self, id: &str, local: &str) -> String {
+        format!("loop!{}!{id}!{local}", self.func_name)
+    }
+
+    fn eval_while(&mut self, st: &mut St<'ctx>, condition: ExprId, body: ExprId) -> Ev<'ctx> {
+        let id = format!("{}{}", self.loop_prefix, self.loop_count);
+        self.loop_count += 1;
+        let (reads, writes) = self.loop_locals(st, condition, body)?;
+        self.abstracted = true;
+        self.level = self.level.max(3);
+        self.assumes
+            .insert(format!("equivalence:{}:loop{id}", self.func_name));
+        let mut domain = Vec::new();
+        let mut args = Vec::new();
+        let mut types = Vec::new();
+        for (_, pat) in &reads {
+            let v = st.vars[pat];
+            domain.push(sort_of(v).ok_or("a loop over a local that is not a scalar")?);
+            args.push(term_of(v).ok_or("a loop over a local that is not a scalar")?);
+            types.push(match v {
+                Sym::Int(_, ty) => Some(ty),
+                _ => None,
+            });
+        }
+        for (local, pat) in &writes {
+            let v = st.vars[pat];
+            let range = sort_of(v).ok_or("a loop assigning a local that is not a scalar")?;
+            let f = self
+                .ctx
+                .func(&self.loop_function(&id, local), &domain, &range);
+            st.vars.insert(*pat, sym_like(f.apply(&args), v));
+        }
+        self.loops.push(LoopSite {
+            id,
+            condition,
+            body,
+            reads,
+            writes,
+            types,
+        });
+        Ok(Some(Sym::Unit))
+    }
+}
+
+// ---- predicates -----------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum PV<'ctx> {
+    Lit(i128),
+    Int(BvExpr<'ctx>, IntTy),
+    Bool(BoolExpr<'ctx>),
+}
+
+/// Encodes `pred` with its variables bound to `names`. An integer literal
+/// takes the type of the operand it meets, and must fit it.
+pub(crate) fn encode_pred<'ctx>(
+    ctx: &'ctx Context,
+    pred: &Pred,
+    names: &BTreeMap<String, Sym<'ctx>>,
+) -> Result<BoolExpr<'ctx>, String> {
+    match encode_pv(ctx, pred, names)? {
+        PV::Bool(b) => Ok(b),
+        _ => Err("the predicate is not a boolean".to_string()),
+    }
+}
+
+fn lit_as<'ctx>(ctx: &'ctx Context, value: i128, ty: IntTy) -> Result<BvExpr<'ctx>, String> {
+    let width = exec::int_width(ty);
+    let (min, max) = if ty.signedness.is_signed() {
+        if width >= 128 {
+            (i128::MIN, i128::MAX)
+        } else {
+            (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1)
+        }
+    } else if width >= 127 {
+        (0, i128::MAX)
+    } else {
+        (0, (1i128 << width) - 1)
+    };
+    if value < min || value > max {
+        return Err(format!("`{value}` does not fit the operand's type"));
+    }
+    Ok(ctx.bv_lit(value as u128, width))
+}
+
+fn encode_pv<'ctx>(
+    ctx: &'ctx Context,
+    pred: &Pred,
+    names: &BTreeMap<String, Sym<'ctx>>,
+) -> Result<PV<'ctx>, String> {
+    Ok(match pred {
+        Pred::Int(v) => PV::Lit(*v),
+        Pred::Bool(b) => PV::Bool(if *b {
+            ctx.bool_true()
+        } else {
+            ctx.bool_false()
+        }),
+        Pred::Var(name) => match names.get(name) {
+            Some(Sym::Int(bv, ty)) => PV::Int(*bv, *ty),
+            Some(Sym::Bool(b)) => PV::Bool(*b),
+            _ => return Err(format!("`{name}` is not an integer or `bool` parameter")),
+        },
+        Pred::Not(inner) => match encode_pv(ctx, inner, names)? {
+            PV::Bool(b) => PV::Bool(b.not()),
+            _ => return Err("`!` of a value that is not a boolean".to_string()),
+        },
+        Pred::Neg(inner) => match encode_pv(ctx, inner, names)? {
+            PV::Lit(v) => PV::Lit(v.checked_neg().ok_or("a literal out of range")?),
+            PV::Int(bv, ty) => PV::Int(bv.neg(), ty),
+            PV::Bool(_) => return Err("`-` of a boolean".to_string()),
+        },
+        Pred::BitNot(inner) => match encode_pv(ctx, inner, names)? {
+            PV::Int(bv, ty) => PV::Int(bv.bitnot(), ty),
+            _ => return Err("`~` of a value that is not a typed integer".to_string()),
+        },
+        Pred::Binary(op, a, b) => {
+            let a = encode_pv(ctx, a, names)?;
+            let b = encode_pv(ctx, b, names)?;
+            binary_pv(ctx, *op, a, b)?
+        }
+    })
+}
+
+fn binary_pv<'ctx>(
+    ctx: &'ctx Context,
+    op: PredOp,
+    a: PV<'ctx>,
+    b: PV<'ctx>,
+) -> Result<PV<'ctx>, String> {
+    if let (PV::Bool(x), PV::Bool(y)) = (a, b) {
+        return Ok(PV::Bool(match op {
+            PredOp::And => x.and(y),
+            PredOp::Or => x.or(y),
+            PredOp::Eq => x.iff(y),
+            PredOp::Ne => x.xor(y),
+            _ => return Err("an arithmetic operator on booleans".to_string()),
+        }));
+    }
+    let (x, y, ty) = match (a, b) {
+        (PV::Int(x, tx), PV::Int(y, ty)) => {
+            if x.width() != y.width() || tx.signedness != ty.signedness {
+                return Err("an operator on integers of different types".to_string());
+            }
+            (x, y, tx)
+        }
+        (PV::Int(x, tx), PV::Lit(v)) => (x, lit_as(ctx, v, tx)?, tx),
+        (PV::Lit(v), PV::Int(y, ty)) => (lit_as(ctx, v, ty)?, y, ty),
+        (PV::Lit(_), PV::Lit(_)) => {
+            return Err("an operator on two constants (no type to compute in)".to_string())
+        }
+        _ => return Err("an operator on a boolean and an integer".to_string()),
+    };
+    let signed = ty.signedness.is_signed();
+    let int = |e| Ok(PV::Int(e, ty));
+    let cond = |e| Ok(PV::Bool(e));
+    match op {
+        PredOp::Add => int(x.add(y)),
+        PredOp::Sub => int(x.sub(y)),
+        PredOp::Mul => int(x.mul(y)),
+        PredOp::Div if signed => int(x.sdiv(y)),
+        PredOp::Div => int(x.udiv(y)),
+        PredOp::Rem if signed => int(x.srem(y)),
+        PredOp::Rem => int(x.urem(y)),
+        PredOp::BitAnd => int(x.bitand(y)),
+        PredOp::BitOr => int(x.bitor(y)),
+        PredOp::BitXor => int(x.bitxor(y)),
+        PredOp::Shl => int(x.shl(y)),
+        PredOp::Shr if signed => int(x.ashr(y)),
+        PredOp::Shr => int(x.lshr(y)),
+        PredOp::Eq => cond(x.eq(y)),
+        PredOp::Ne => cond(x.eq(y).not()),
+        PredOp::Lt if signed => cond(x.slt(y)),
+        PredOp::Lt => cond(x.ult(y)),
+        PredOp::Le if signed => cond(x.sle(y)),
+        PredOp::Le => cond(x.ule(y)),
+        PredOp::Gt if signed => cond(x.sgt(y)),
+        PredOp::Gt => cond(x.ugt(y)),
+        PredOp::Ge if signed => cond(x.sge(y)),
+        PredOp::Ge => cond(x.uge(y)),
+        PredOp::And | PredOp::Or => Err("`&&`/`||` on integers".to_string()),
+    }
+}
+
+// ---- the product ------------------------------------------------------------
+
+/// The shared input `in!<idx>` standing for parameter `idx` of either
+/// version, of `ty`.
+fn shared_input<'ctx>(
+    db: &dyn HirDatabase,
+    ctx: &'ctx Context,
+    ty: &crate::Ty,
+    idx: usize,
+) -> Result<Sym<'ctx>, String> {
+    match kind_of(db, ty) {
+        Kind::Int(int) => Ok(Sym::Int(
+            ctx.bv_var(&format!("in!{idx}"), exec::int_width(int)),
+            int,
+        )),
+        Kind::Bool => Ok(Sym::Bool(ctx.bool_var(&format!("in!{idx}")))),
+        _ => Err("a parameter that is not an integer or `bool`".to_string()),
+    }
+}
+
+fn same_scalar(a: Sym<'_>, b: Sym<'_>) -> bool {
+    match (a, b) {
+        (Sym::Int(x, tx), Sym::Int(y, ty)) => {
+            x.width() == y.width() && tx.signedness == ty.signedness
+        }
+        (Sym::Bool(_), Sym::Bool(_)) | (Sym::Unit, Sym::Unit) => true,
+        _ => false,
+    }
+}
+
+/// `requires` of one version, over the shared inputs. A clause that cannot
+/// be encoded is dropped: the premise only gets weaker.
+fn requires_over<'ctx>(
+    db: &dyn HirDatabase,
+    ctx: &'ctx Context,
+    func: Function,
+    inputs: &[Sym<'ctx>],
+) -> BoolExpr<'ctx> {
+    let terms = exec::contract_terms(db, func, ctx);
+    let frame = Frame::new(db, func);
+    let mut pairs = Vec::new();
+    for (idx, ((pat, _), value)) in frame.body.params().iter().zip(inputs).enumerate() {
+        let interface = exec::interface_value(db, ctx, &frame.infer[*pat], &format!("p{idx}"));
+        if let (Some(from), Some(to)) = (term_of(interface), term_of(*value)) {
+            pairs.push((from, to));
+        }
+    }
+    let mut premise = ctx.bool_true();
+    for (_, clause) in &terms.requires {
+        if let Ok(b) = clause {
+            premise = premise.and(b.substitute(&pairs));
+        }
+    }
+    premise
+}
+
+/// The value a side returns: its return points folded into one `ite`.
+fn result_of<'ctx>(returns: &[(BoolExpr<'ctx>, Sym<'ctx>)]) -> Option<Sym<'ctx>> {
+    let (last, init) = returns.split_last()?;
+    let mut value = last.1;
+    for (pc, v) in init.iter().rev() {
+        value = exec::merge_sym(*pc, *v, value);
+    }
+    Some(value)
+}
+
+fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(), String> {
+    let body = Arc::clone(&side.frame.body);
+    let mut st = St {
+        pc: side.ctx.bool_true(),
+        vars: FxHashMap::default(),
+    };
+    for ((pat, _), value) in body.params().iter().zip(inputs) {
+        st.vars.insert(*pat, *value);
+    }
+    if let Some(v) = side.eval(&mut st, body.body_expr())? {
+        side.returns.push((st.pc, v));
+    }
+    Ok(())
+}
+
+struct Decided {
+    outcome: Result<(), String>,
+    smtlib2: String,
+}
+
+/// Decides `premise => goal`; `Ok` when it holds. On `sat` and `exact`, the
+/// model is described by `explain`.
+fn decide<'ctx>(
+    ctx: &'ctx Context,
+    premise: BoolExpr<'ctx>,
+    goal: BoolExpr<'ctx>,
+    rlimit: u32,
+    exact: bool,
+    explain: impl FnOnce(&codira_smt::Model<'ctx>) -> String,
+) -> Result<Decided, Equivalence> {
+    let smtlib2 = ctx.to_smtlib2(&[premise], goal.not());
+    let solver = ctx.solver();
+    solver.set_rlimit(rlimit);
+    solver.assert(premise);
+    solver.assert(goal.not());
+    match solver.check_detailed() {
+        CheckOutcome::Unsat => Ok(Decided {
+            outcome: Ok(()),
+            smtlib2,
+        }),
+        CheckOutcome::Sat => {
+            let described = solver.model().map(|m| explain(&m)).unwrap_or_default();
+            if exact {
+                Err(Equivalence::Refuted {
+                    counterexample: described,
+                })
+            } else {
+                Ok(Decided {
+                    outcome: Err(format!(
+                        "not proven: under the abstraction of calls and loops the versions may \
+                         differ ({described}); the model may be spurious"
+                    )),
+                    smtlib2,
+                })
+            }
+        }
+        CheckOutcome::Unknown(UnknownReason::ResourceLimit) => Ok(Decided {
+            outcome: Err(format!("not proven: resource limit {rlimit} exhausted")),
+            smtlib2,
+        }),
+        CheckOutcome::Unknown(UnknownReason::Other(why)) => Ok(Decided {
+            outcome: Err(format!("not proven: Z3 answered unknown ({why})")),
+            smtlib2,
+        }),
+    }
+}
+
+fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
+    match value {
+        Sym::Int(bv, ty) => match model.eval_bv_bits(bv) {
+            Some(bits) => crate::verify::Value::Int {
+                bits,
+                signed: ty.signedness.is_signed(),
+                width: bv.width(),
+            }
+            .to_string(),
+            None => "?".to_string(),
+        },
+        Sym::Bool(b) => model
+            .eval_bool(b)
+            .map_or_else(|| "?".to_string(), |b| b.to_string()),
+        Sym::Unit => "()".to_string(),
+        Sym::Opaque | Sym::Ref(..) | Sym::Struct(_) => "?".to_string(),
+    }
+}
+
+/// Proves that `new_fn` (in `new_db`) returns what `old_fn` (in `old_db`)
+/// returns, on every input satisfying both versions' `requires` and `when`,
+/// with every call modelled as `env` says. See the module docs.
+pub fn prove_equivalence(
+    old_db: &dyn HirDatabase,
+    old_fn: Function,
+    new_db: &dyn HirDatabase,
+    new_fn: Function,
+    env: &CallEnv,
+    when: Option<&Pred>,
+    rlimit: u32,
+) -> Equivalence {
+    for (db, f, label) in [(old_db, old_fn, "old"), (new_db, new_fn, "new")] {
+        if let Some(why) = fragment_violation(db, f) {
+            return Equivalence::Unsupported {
+                construct: format!("the {label} version contains {why}"),
+            };
+        }
+    }
+    let ctx = Context::new();
+    let old_frame = Frame::new(old_db, old_fn);
+    let new_frame = Frame::new(new_db, new_fn);
+    if old_frame.body.params().len() != new_frame.body.params().len() {
+        return Equivalence::Unsupported {
+            construct: "a changed number of parameters".to_string(),
+        };
+    }
+    let mut inputs = Vec::new();
+    let mut names = BTreeMap::new();
+    let mut input_names = Vec::new();
+    for (idx, ((old_pat, _), (new_pat, _))) in old_frame
+        .body
+        .params()
+        .iter()
+        .zip(new_frame.body.params())
+        .enumerate()
+    {
+        let (o, n) = match (
+            shared_input(old_db, &ctx, &old_frame.infer[*old_pat], idx),
+            shared_input(new_db, &ctx, &new_frame.infer[*new_pat], idx),
+        ) {
+            (Ok(o), Ok(n)) => (o, n),
+            (Err(why), _) | (_, Err(why)) => return Equivalence::Unsupported { construct: why },
+        };
+        if !same_scalar(o, n) {
+            return Equivalence::Unsupported {
+                construct: format!("parameter {idx} changed its type"),
+            };
+        }
+        let name = exec::pat_name(&new_frame.body, *new_pat, idx);
+        input_names.push(name.clone());
+        names.insert(name, n);
+        inputs.push(n);
+    }
+    let mut premise = requires_over(old_db, &ctx, old_fn, &inputs)
+        .and(requires_over(new_db, &ctx, new_fn, &inputs));
+    if let Some(when) = when {
+        match encode_pred(&ctx, when, &names) {
+            Ok(b) => premise = premise.and(b),
+            Err(why) => {
+                return Equivalence::Unsupported {
+                    construct: format!("its `when` cannot be encoded: {why}"),
+                }
+            }
+        }
+    }
+
+    let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
+    let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
+    for side in [&mut old, &mut new] {
+        if let Err(construct) = run_body(side, &inputs) {
+            return Equivalence::Unsupported { construct };
+        }
+    }
+    let (old_result, new_result) = (result_of(&old.returns), result_of(&new.returns));
+    let mut goal =
+        BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
+    match (old_result, new_result) {
+        (Some(a), Some(b)) => {
+            if !same_scalar(a, b) {
+                return Equivalence::Unsupported {
+                    construct: "a changed result type".to_string(),
+                };
+            }
+            if let Some(eq) = sym_eq(a, b) {
+                goal = goal.and(eq);
+            }
+        }
+        // A side that never returns is trivially partially equivalent;
+        // only with both missing is there nothing to compare.
+        _ => {}
+    }
+    for assumption in old.assumptions.iter().chain(&new.assumptions) {
+        premise = premise.and(*assumption);
+    }
+    let exact = !old.abstracted && !new.abstracted;
+    let func_name = new_fn.full_name(new_db);
+    let explain = |model: &codira_smt::Model<'_>| {
+        let args: Vec<String> = input_names
+            .iter()
+            .map(|n| format!("{n}: {}", show(model, names[n])))
+            .collect();
+        let call = format!("{func_name}({})", args.join(", "));
+        match (old_result, new_result) {
+            (Some(a), Some(b)) => {
+                let (va, vb) = (show(model, a), show(model, b));
+                if va == vb {
+                    format!("{call}: both return {va}, but a division in one version traps or a `when` of a callee fails")
+                } else {
+                    format!("{call}: the old version returns {va}, the new one {vb}")
+                }
+            }
+            _ => format!("{call}: a division traps or a `when` of a callee fails"),
+        }
+    };
+    let decided = match decide(&ctx, premise, goal, rlimit, exact, explain) {
+        Ok(d) => d,
+        Err(refuted) => return refuted,
+    };
+    if let Err(reason) = decided.outcome {
+        return Equivalence::NotProven { reason };
+    }
+    let mut level = old.level.max(new.level);
+    let mut assumes = old.assumes.clone();
+    assumes.extend(new.assumes.iter().cloned());
+    let mut queries = vec![ProvenQuery {
+        loop_id: None,
+        smtlib2: decided.smtlib2,
+        assumes,
+    }];
+
+    // The loop pairs, inner ones included.
+    let mut work: Vec<(LoopSite, LoopSite)> = match pair_loops(&old.loops, &new.loops) {
+        Ok(pairs) => pairs,
+        Err(construct) => return Equivalence::Unsupported { construct },
+    };
+    while let Some((o, n)) = work.pop() {
+        match couple(old_db, old_fn, new_db, new_fn, env, &o, &n, rlimit) {
+            Ok((query, inner)) => {
+                level = level.max(query.1);
+                queries.push(query.0);
+                work.extend(inner);
+            }
+            Err(outcome) => return outcome,
+        }
+    }
+    Equivalence::Proven { level, queries }
+}
+
+fn pair_loops(old: &[LoopSite], new: &[LoopSite]) -> Result<Vec<(LoopSite, LoopSite)>, String> {
+    if old.len() != new.len() {
+        return Err(format!(
+            "a different number of `while` loops ({} before, {} after)",
+            old.len(),
+            new.len()
+        ));
+    }
+    let mut pairs = Vec::new();
+    for (o, n) in old.iter().zip(new) {
+        let names = |site: &LoopSite, which: fn(&LoopSite) -> &Vec<(String, PatId)>| {
+            which(site)
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>()
+        };
+        if names(o, |s| &s.reads) != names(n, |s| &s.reads)
+            || names(o, |s| &s.writes) != names(n, |s| &s.writes)
+            || o.types.iter().zip(&n.types).any(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    exec::int_width(*a) != exec::int_width(*b) || a.signedness != b.signedness
+                }
+                (None, None) => false,
+                _ => true,
+            })
+        {
+            return Err(format!(
+                "loop {} reads or assigns different locals in the two versions (old: {:?} / {:?}, \
+                 new: {:?} / {:?})",
+                o.id,
+                names(o, |s| &s.reads),
+                names(o, |s| &s.writes),
+                names(n, |s| &s.reads),
+                names(n, |s| &s.writes)
+            ));
+        }
+        pairs.push((o.clone(), n.clone()));
+    }
+    Ok(pairs)
+}
+
+/// One iteration of a loop followed by the loop's summary: the value each
+/// assigned local has when the loop is entered with `reads` bound to the
+/// shared loop inputs.
+fn iterate<'ctx>(
+    side: &mut Side<'_, 'ctx>,
+    site: &LoopSite,
+    inputs: &[Sym<'ctx>],
+) -> Result<Vec<Sym<'ctx>>, String> {
+    let mut st = St {
+        pc: side.ctx.bool_true(),
+        vars: FxHashMap::default(),
+    };
+    for ((_, pat), value) in site.reads.iter().zip(inputs) {
+        st.vars.insert(*pat, *value);
+    }
+    side.loop_prefix = format!("{}.", site.id);
+    let Some(Sym::Bool(c)) = side.eval(&mut st, site.condition)? else {
+        return Err("a loop condition that is not `bool`".to_string());
+    };
+    let mut body_st = st.clone();
+    body_st.pc = st.pc.and(c);
+    if side.eval(&mut body_st, site.body)?.is_none() {
+        return Err("a loop body that does not finish".to_string());
+    }
+    let mut args = Vec::new();
+    let mut domain = Vec::new();
+    for (_, pat) in &site.reads {
+        let v = body_st.vars[pat];
+        args.push(term_of(v).ok_or("a loop local that is not a scalar")?);
+        domain.push(sort_of(v).ok_or("a loop local that is not a scalar")?);
+    }
+    let mut out = Vec::new();
+    for (local, pat) in &site.writes {
+        let before = st.vars[pat];
+        let range = sort_of(before).ok_or("a loop local that is not a scalar")?;
+        let f = side
+            .ctx
+            .func(&side.loop_function(&site.id, local), &domain, &range);
+        let again = sym_like(f.apply(&args), before);
+        out.push(exec::merge_sym(c, again, before));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn couple(
+    old_db: &dyn HirDatabase,
+    old_fn: Function,
+    new_db: &dyn HirDatabase,
+    new_fn: Function,
+    env: &CallEnv,
+    o: &LoopSite,
+    n: &LoopSite,
+    rlimit: u32,
+) -> Result<((ProvenQuery, u8), Vec<(LoopSite, LoopSite)>), Equivalence> {
+    let ctx = Context::new();
+    let mut inputs = Vec::new();
+    for ((name, _), ty) in o.reads.iter().zip(&o.types) {
+        let var = format!("loopin!{}!{name}", o.id);
+        inputs.push(match ty {
+            Some(int) => Sym::Int(ctx.bv_var(&var, exec::int_width(*int)), *int),
+            None => Sym::Bool(ctx.bool_var(&var)),
+        });
+    }
+    let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
+    let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
+    let old_out =
+        iterate(&mut old, o, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
+    let new_out =
+        iterate(&mut new, n, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
+    let mut goal =
+        BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
+    for (a, b) in old_out.iter().zip(&new_out) {
+        if let Some(eq) = sym_eq(*a, *b) {
+            goal = goal.and(eq);
+        }
+    }
+    let mut premise = ctx.bool_true();
+    for assumption in old.assumptions.iter().chain(&new.assumptions) {
+        premise = premise.and(*assumption);
+    }
+    let func_name = new_fn.full_name(new_db);
+    let decided = decide(&ctx, premise, goal, rlimit, false, |_| {
+        "one iteration of the two loops leaves different values".to_string()
+    })?;
+    if let Err(reason) = decided.outcome {
+        return Err(Equivalence::NotProven {
+            reason: format!(
+                "loop {} of `{func_name}` could not be coupled: {reason}",
+                o.id
+            ),
+        });
+    }
+    let mut assumes = old.assumes.clone();
+    assumes.extend(new.assumes.iter().cloned());
+    // The summary of this loop is its own induction hypothesis.
+    assumes.insert(format!("equivalence:{func_name}:loop{}", o.id));
+    let inner = pair_loops(&old.loops, &new.loops)
+        .map_err(|construct| Equivalence::Unsupported { construct })?;
+    Ok((
+        (
+            ProvenQuery {
+                loop_id: Some(o.id.clone()),
+                smtlib2: decided.smtlib2,
+                assumes,
+            },
+            old.level.max(new.level).max(3),
+        ),
+        inner,
+    ))
+}
+
+/// How long `f` took, in milliseconds.
+pub fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+    let started = Instant::now();
+    let value = f();
+    (value, started.elapsed().as_secs_f64() * 1000.0)
+}

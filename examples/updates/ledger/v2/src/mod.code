@@ -1,0 +1,27 @@
+// A ledger of accounts. Version 2: balances widen to 64 bits under a new
+// name, and an account can be frozen.
+
+public class Account {
+    @renamed(from: "balance")
+    cents: i64,
+    id: i64,
+    frozen: bool,
+}
+
+public func open(id: i64) -> Account {
+    Account { cents: 0, id: id, frozen: false }
+}
+
+public func deposit(a: Account, amount: i64) {
+    if amount > 0 && !a.frozen {
+        a.cents = a.cents + amount;
+    }
+}
+
+// The fee on a transfer of `amount`: one percent, rounded down.
+public func fee(amount: i64) -> i64
+    requires amount >= 0
+    ensures result >= 0 && result <= amount
+{
+    amount / 100
+}

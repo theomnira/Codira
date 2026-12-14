@@ -315,6 +315,17 @@ pub fn collect_region<'ink>(
     }
 }
 
+/// Collects the runtime functions code built with `--cascade` calls.
+pub fn collect_cascade<'ink>(
+    context: &'ink Context,
+    target: TargetData,
+    intrinsics: &mut IntrinsicsMap<'ink>,
+) {
+    for intrinsic in intrinsics::cascade_functions() {
+        collect_intrinsic(context, &target, intrinsic, intrinsics);
+    }
+}
+
 /// Collects the runtime functions fuel-instrumented code calls.
 pub fn collect_fuel<'ink>(
     context: &'ink Context,

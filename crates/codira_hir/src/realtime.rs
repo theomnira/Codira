@@ -172,10 +172,13 @@ pub enum Effect {
     /// result or `let`, an `oblivious` function, or `declassify`. Tracked
     /// for `@envelope(secrecy: none)`.
     Secret,
+    /// Needs a capability: a `@capability` value in its signature, or a
+    /// `@gated` function. Tracked for `@envelope(capability: none)`.
+    Capability,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 8] = [
+    pub const ALL: [Effect; 9] = [
         Effect::Alloc,
         Effect::Block,
         Effect::Panic,
@@ -184,10 +187,11 @@ impl Effect {
         Effect::Spawn,
         Effect::Perform,
         Effect::Secret,
+        Effect::Capability,
     ];
 
-    fn bit(self) -> u8 {
-        1 << (self as u8)
+    fn bit(self) -> u16 {
+        1 << (self as u16)
     }
 
     /// What a function with this effect does, as a verb phrase.
@@ -201,17 +205,18 @@ impl Effect {
             Effect::Spawn => "starts concurrent tasks",
             Effect::Perform => "performs algebraic effects",
             Effect::Secret => "handles `secret` data",
+            Effect::Capability => "needs a capability",
         }
     }
 }
 
 /// A set of [`Effect`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct EffectSet(u8);
+pub struct EffectSet(u16);
 
 impl EffectSet {
     pub const NONE: EffectSet = EffectSet(0);
-    pub const ALL: EffectSet = EffectSet(0b1111_1111);
+    pub const ALL: EffectSet = EffectSet(0b1_1111_1111);
     /// The four effects the `@noalloc`/`@nopanic`/`@noblock`/`@realtime`
     /// attributes are about: Alloc, Block, Panic and Unbounded.
     pub const CLASSIC: EffectSet = EffectSet(0b1111);
@@ -457,6 +462,16 @@ pub fn declared_forbidden(db: &dyn HirDatabase, func: Function) -> EffectSet {
     Attributes::of(db, func).forbidden()
 }
 
+/// The effect attributes written on `func` (`@noalloc`, `@nopanic`,
+/// `@noblock`, `@realtime`), in source order, without the `@`.
+pub fn effect_attributes(db: &dyn HirDatabase, func: Function) -> Vec<&'static str> {
+    Attributes::of(db, func)
+        .effects
+        .iter()
+        .map(|(attr, _)| &attr.name()[1..])
+        .collect()
+}
+
 impl Attributes {
     fn of(db: &dyn HirDatabase, func: Function) -> Attributes {
         let mut attrs = Attributes {
@@ -552,10 +567,12 @@ pub(crate) fn effect_sources_query(db: &dyn HirDatabase, func: Function) -> Arc<
             });
         }
         push_secret_source(db, func, &mut out);
+        push_capability_source(db, func, &mut out);
         return Arc::new(out);
     }
 
     push_secret_source(db, func, &mut out);
+    push_capability_source(db, func, &mut out);
     let frame = Frame::new(db, func);
     let root = frame.body.body_expr();
     if matches!(frame.body[root], Expr::Missing) {
@@ -596,7 +613,11 @@ fn push_secret_source(db: &dyn HirDatabase, func: Function, out: &mut EffectSour
         || src
             .syntax()
             .descendants()
-            .any(|node| node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE);
+            .any(|node| {
+                node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE
+                    || ast::TypeRef::cast(node.clone())
+                        .is_some_and(|t| crate::verify::domains::is_secret_domain(&t))
+            });
     if mentions_secret {
         out.sources.push(Source {
             effects: EffectSet::of(&[Effect::Secret]),
@@ -605,6 +626,18 @@ fn push_secret_source(db: &dyn HirDatabase, func: Function, out: &mut EffectSour
                 "`{}` takes, returns or binds a `secret` value (or is `oblivious`)",
                 func.name(db)
             ),
+        });
+    }
+}
+
+/// A function that is `@gated`, or takes or returns a `@capability` value,
+/// needs a capability (see `crate::capability`).
+fn push_capability_source(db: &dyn HirDatabase, func: Function, out: &mut EffectSources) {
+    if let Some(why) = crate::capability::needs_capability(db, func) {
+        out.sources.push(Source {
+            effects: EffectSet::of(&[Effect::Capability]),
+            site: name_site(db, func),
+            what: why,
         });
     }
 }
@@ -657,6 +690,8 @@ impl Collector<'_> {
         match &body[expr] {
             // Nothing of their own; their operands are visited below.
             Expr::Missing
+            | Expr::Old { .. }
+            | Expr::Quantifier { .. }
             | Expr::Literal(_)
             | Expr::If { .. }
             | Expr::UnaryOp { .. }
@@ -1200,6 +1235,30 @@ impl Collector<'_> {
             site: site.clone(),
             callee,
         });
+        // A `load_*`/`store_*` intrinsic is emitted inline and touches memory
+        // at an address the analysis does not know: it cannot fail only when
+        // the verifier proved it inside a region the function declares
+        // (`requires readable(..)`) and aligned for the access.
+        if let Some(
+            crate::verify::MemoryIntrinsic::Load { .. }
+            | crate::verify::MemoryIntrinsic::Store { .. },
+        ) = crate::verify::memory_intrinsic(self.db, callee)
+        {
+            if !self.proven(expr, &[ObligationKind::MemoryAccess]) {
+                self.source(
+                    expr,
+                    runtime(&[&rt::PANIC]),
+                    format!(
+                        "`{}` is a raw memory access that is not proven to lie inside a region \
+                         the function declares with `requires readable(..)`/`writable(..)` (and \
+                         to be aligned for the access); an access outside it is undefined \
+                         behaviour",
+                        callee.name(self.db)
+                    ),
+                );
+            }
+            return;
+        }
         // A call into another module goes through the dispatch table, whose
         // calling convention boxes value structs on the GC heap.
         if callee.is_extern(self.db) || callee.module(self.db) == self.frame.func.module(self.db) {
@@ -1234,9 +1293,6 @@ impl Collector<'_> {
     }
 
     fn report(&mut self) -> Option<Arc<VerificationReport>> {
-        if !crate::verify::is_participating(self.db, self.frame.func) {
-            return None;
-        }
         Some(Arc::clone(self.report.get_or_insert_with(|| {
             self.db.verify_function(self.frame.func)
         })))

@@ -302,6 +302,9 @@ public func main() {
         .arg(dir.path().join("codira.toml"))
         .env("CODIRA_STD_PATH", std_dir())
         .env("CODIRA_HEAP_LIMIT", "16MiB")
+        // The garbage must reach the collector, so Cascade must not release
+        // it first, whatever the environment of the test run says.
+        .env("CODIRA_CASCADE", "0")
         .output()
         .expect("failed to spawn codira");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

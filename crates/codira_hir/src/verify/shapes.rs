@@ -54,8 +54,10 @@
 //!
 //! # What is checked, and what is not
 //!
-//! Every function that has a `shape`, binds a value with one, or calls a
-//! function that has one. A shape is *required* where a shaped parameter, a
+//! Every function that writes a shape itself -- on a parameter, its result or
+//! a `let` -- and no other: calling a shaped function does not make a caller
+//! opt in, so a library can give its functions shapes without breaking the
+//! programs that use them without. A shape is *required* where a shaped parameter, a
 //! shaped `let` or a shaped result takes a value: a value whose shape the
 //! checker cannot establish (read from a field or an array, returned by an
 //! unshaped function, produced by an unrecognised expression) is an error
@@ -319,6 +321,8 @@ fn shape_of_type_ref(type_ref: Option<ast::TypeRef>) -> Option<Result<Shape, Str
     match type_ref?.kind() {
         ast::TypeRefKind::ShapeType(s) => Some(parse_shape(&s)),
         ast::TypeRefKind::ParenType(p) => shape_of_type_ref(p.type_ref()),
+        ast::TypeRefKind::DomainType(d) => shape_of_type_ref(d.base()),
+        ast::TypeRefKind::UnitType(u) => shape_of_type_ref(u.base()),
         _ => None,
     }
 }
@@ -613,12 +617,15 @@ pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut
         errors: Vec::new(),
     };
     let body = Arc::clone(&checker.frame.body);
-    let mentions = sig.annotated
-        || body.pats().any(|(pat, _)| checker.let_shape(pat).is_some())
-        || body.exprs().any(|(id, e)| {
-            matches!(e, Expr::Call { .. })
-                && checker.callee(id).is_some_and(|f| signature(db, f).annotated)
-        });
+    // Opt-in: only a function that writes a shape itself (a parameter, a
+    // result, a `let`) is checked. Calling a shaped function, or an
+    // `@shape_op` one, does not make a function opt in: code that never
+    // mentions shapes keeps working when a library gives its functions
+    // shapes.
+    let mentions = sig.params.iter().any(Option::is_some)
+        || sig.result.is_some()
+        || !sig.problems.is_empty()
+        || body.pats().any(|(pat, _)| checker.let_shape(pat).is_some());
     if !mentions {
         return;
     }
@@ -1153,6 +1160,7 @@ mod tests {
         assert_eq!(
             check(
                 "
+            @shape_trusted
             func mm(a: i64 shape(N, K), b: i64 shape(K, M)) -> i64 shape(N, M) { a }
             func ok(x: i64 shape(2, 3), y: i64 shape(3, 5)) -> i64 shape(2, 5) { mm(x, y) }
             func generic(x: i64 shape(P, Q), y: i64 shape(Q, R)) -> i64 shape(P, R) { mm(x, y) }
@@ -1166,6 +1174,7 @@ mod tests {
     fn a_mismatch_names_the_dimensions() {
         let d = check(
             "
+        @shape_trusted
         func mm(a: i64 shape(N, K), b: i64 shape(K, M)) -> i64 shape(N, M) { a }
         func bad(x: i64 shape(2, 3), y: i64 shape(4, 5)) -> i64 shape(2, 5) { mm(x, y) }
         ",
@@ -1213,14 +1222,14 @@ mod tests {
         let d = check(&src);
         for needle in [
             "the inner dimensions are `3` and `4`, which must be equal",
-            "`3` and `4` are not equal and neither is `1`",
+            "`2` and `4` are not equal and neither is `1`",
             "`N` and `M` are not equal and neither is `1`",
             "`matmul` needs matrices",
             "from `(2, 3)` (6 elements) to `(4, 2)` (8 elements)",
             "softmax axis 2 is out of range for shape `(2, 3)` of rank 2",
-            "the result: `(2, 3)` where `(3, 2)` is required",
+            "the result: shape `(2, 3)` does not fit `(3, 2)`",
             "the shape of this value is not known here",
-            "the result: `(N, K)` where `(K, N)` is required",
+            "the result: shape `(N, K)` does not fit `(K, N)`",
         ] {
             assert!(d.contains(needle), "wanted `{needle}` in:\n{d}");
         }
@@ -1243,14 +1252,14 @@ mod tests {
         let src = "
         @shape_trusted
         func zeros(rows: usize, cols: usize) -> i64 shape(rows, cols) { 0 }
-        func uses() -> i64 shape(2, 3) { zeros(2, 3) }
+        func caller() -> i64 shape(2, 3) { zeros(2, 3) }
         func wrong() -> i64 shape(3, 2) { zeros(2, 3) }
-        func dynamic(n: usize) -> i64 { zeros(n, 3) }
+        func dynamic(n: usize) -> i64 shape(n, 3) { zeros(n, 3) }
         ";
         let d = check(src);
-        assert!(d.contains("`(2, 3)` where `(3, 2)` is required"), "{d}");
+        assert!(d.contains("shape `(2, 3)` does not fit `(3, 2)`"), "{d}");
         assert!(d.contains("argument `rows` of `zeros` is a dimension of its shape"), "{d}");
-        assert!(!d.contains("`uses`"), "{d}");
+        assert!(!d.contains("`caller`"), "{d}");
     }
 
     #[test]
@@ -1266,3 +1275,4 @@ mod tests {
         assert!(d.contains("is not a dimension"), "{d}");
     }
 }
+

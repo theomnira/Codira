@@ -58,6 +58,13 @@ pub struct Args {
     #[clap(long)]
     manifest_path: Option<PathBuf>,
 
+    /// Directory to write the library and its certificate to, instead of
+    /// the package's `target/`. Building for several targets into one
+    /// `target/` overwrites each library with the next, so give each its own
+    /// (`--target aarch64-apple-darwin --out-dir dist/darwin-arm64`).
+    #[clap(long)]
+    out_dir: Option<PathBuf>,
+
     /// Optimization level [0,3]
     #[clap(long, short = 'O', default_value_t = 2)]
     opt_level: u8,
@@ -105,6 +112,14 @@ pub struct Args {
     /// ones and why the others stay on the heap.
     #[clap(long, conflicts_with_all = ["watch", "daemon"])]
     frame_alloc: bool,
+
+    /// EXPERIMENTAL: emit Cascade's ownership operations. Objects the
+    /// uniqueness analysis proves are referenced only by one local binding
+    /// are released at their last use, without reference counting; the
+    /// tracing collector stays the backstop. Also on when the environment
+    /// sets `CODIRA_CASCADE=1`.
+    #[clap(long, conflicts_with_all = ["watch", "daemon"])]
+    cascade: bool,
 
     /// Print every allocation site of the package with its source location
     /// and where its object lives: moved to the stack (with
@@ -297,7 +312,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
         target,
         optimization_lvl,
         mode: args.mode.build_mode(),
-        out_dir: None,
+        out_dir: args.out_dir.clone(),
         emit_ir: args.emit_ir,
     };
 
@@ -343,6 +358,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
             driver.set_superoptimize(args.superoptimize);
             driver.set_hardware_safety(safety);
             driver.set_frame_allocation(args.frame_alloc);
+            driver.set_cascade(args.cascade || crate::cascade_from_env());
             if args.explain_alloc {
                 print!("{}", driver.allocation_report());
             }

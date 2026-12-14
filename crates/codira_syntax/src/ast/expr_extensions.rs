@@ -55,6 +55,10 @@ pub enum BinOp {
     BooleanAnd,
     /// The `||` operator for boolean OR
     BooleanOr,
+    /// The `==>` operator for logical implication (`!a || b`)
+    Implies,
+    /// The `<==>` operator for logical equivalence
+    Iff,
     /// The `<<` operator for left shift
     LeftShift,
     /// The `>>` operator for right shift
@@ -137,6 +141,8 @@ impl BinExpr {
                     T![>=] => BinOp::GreatEqual,
                     T![&&] => BinOp::BooleanAnd,
                     T![||] => BinOp::BooleanOr,
+                    T![==>] => BinOp::Implies,
+                    T![<==>] => BinOp::Iff,
                     _ => return None,
                 };
                 Some((c, bin_op))
@@ -276,6 +282,39 @@ impl ast::IndexExpr {
         children(self).next()
     }
     pub fn index(&self) -> Option<ast::Expr> {
+        children(self).nth(1)
+    }
+}
+
+/// Which quantifier a [`ast::QuantifierExpr`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantifierKind {
+    Forall,
+    Exists,
+}
+
+impl ast::QuantifierExpr {
+    /// `forall` or `exists`.
+    pub fn kind(&self) -> QuantifierKind {
+        let exists = self
+            .syntax()
+            .children_with_tokens()
+            .any(|it| it.kind() == T![exists]);
+        if exists {
+            QuantifierKind::Exists
+        } else {
+            QuantifierKind::Forall
+        }
+    }
+
+    /// The range the bound variable ranges over, `lo..hi` in
+    /// `forall i in lo..hi: p`.
+    pub fn range(&self) -> Option<ast::Expr> {
+        children(self).next()
+    }
+
+    /// The quantified predicate, `p` in `forall i in lo..hi: p`.
+    pub fn body(&self) -> Option<ast::Expr> {
         children(self).nth(1)
     }
 }

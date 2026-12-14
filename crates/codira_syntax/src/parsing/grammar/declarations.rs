@@ -7,8 +7,8 @@
 use super::{
     adt, error_block, expressions, generics, name, name_recovery, opt_attribute_list,
     opt_visibility, params, paths, traits, types, Marker, Parser, TokenSet, CONST_DEF,
-    ENSURES_CLAUSE, EOF, ERROR, EXTERN, FUNCTION_DEF, IDENT, MACRO_DEF, RENAME, REQUIRES_CLAUSE,
-    RET_TYPE, USE, USES_CLAUSE, USE_TREE, USE_TREE_LIST,
+    DECREASES_CLAUSE, ENSURES_CLAUSE, EOF, ERROR, EXTERN, FUNCTION_DEF, IDENT, MACRO_DEF,
+    MODIFIES_CLAUSE, RENAME, REQUIRES_CLAUSE, RET_TYPE, USE, USES_CLAUSE, USE_TREE, USE_TREE_LIST,
 };
 use crate::parsing::grammar::paths::is_use_path_start;
 
@@ -356,8 +356,9 @@ pub(super) fn fn_def(p: &mut Parser<'_>) {
     }
 }
 
-/// Parses any number of `requires <expr>` / `ensures <expr>` clauses
-/// between a function's signature and its body.
+/// Parses any number of `requires <expr>` / `ensures <expr>` /
+/// `modifies <expr>` / `decreases <expr>` clauses between a function's
+/// signature and its body.
 ///
 /// Both words are contextual keywords: the lexer emits `IDENT`, and they are
 /// promoted only here, where nothing else can appear -- a signature is over
@@ -371,12 +372,23 @@ fn opt_contract_clauses(p: &mut Parser<'_>) {
             (T![requires], REQUIRES_CLAUSE)
         } else if p.at_contextual_kw("ensures") {
             (T![ensures], ENSURES_CLAUSE)
+        } else if p.at_contextual_kw("modifies") {
+            (T![modifies], MODIFIES_CLAUSE)
+        } else if p.at_contextual_kw("decreases") {
+            (T![decreases], DECREASES_CLAUSE)
         } else {
             break;
         };
         let m = p.start();
         p.bump_remap(kind.0);
         expressions::expr_no_struct(p);
+        // `modifies a, b.f, c`: one clause naming several locations.
+        if kind.1 == MODIFIES_CLAUSE {
+            while p.at(T![,]) {
+                p.bump(T![,]);
+                expressions::expr_no_struct(p);
+            }
+        }
         m.complete(p, kind.1);
     }
 }

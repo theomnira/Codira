@@ -466,10 +466,11 @@ fn propagation_is_a_return_point() {
 
 #[test]
 fn uncheckable_clauses_are_errors_not_silent_passes() {
+    // A float is not modelled: a clause comparing one is an error.
     let diags = diagnostics(
         r#"
-    struct P { x: i64 }
-    func get(p: P) -> i64
+    struct P { x: f64 }
+    func get(p: P) -> f64
         ensures result == p.x
     {
         p.x
@@ -480,7 +481,38 @@ fn uncheckable_clauses_are_errors_not_silent_passes() {
         diags.contains("postcondition might not hold: `result == p.x`"),
         "{diags}"
     );
-    assert!(diags.contains("contract clauses do not support"), "{diags}");
+    assert!(diags.contains("does not model"), "{diags}");
+}
+
+#[test]
+fn a_value_struct_field_is_modelled() {
+    let r = report(
+        r#"
+    struct P { x: i64, y: i64 }
+    func get(p: P) -> i64
+        ensures result == p.x
+    {
+        p.x
+    }
+    "#,
+        "get",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    let r = report(
+        r#"
+    struct P { x: i64, y: i64 }
+    func get(p: P) -> i64
+        ensures result == p.x
+    {
+        p.y
+    }
+    "#,
+        "get",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -1614,4 +1646,263 @@ fn select_and_branch_hints_on_a_secret_are_refused() {
     );
     let needle = "secret value used as the condition of a non-constant-time builtin";
     assert_eq!(diags.matches(needle).count(), 2, "{diags}");
+}
+
+// ---- implication and equivalence ------------------------------------------
+
+#[test]
+fn implication_in_a_postcondition_is_proven_and_refuted() {
+    let ok = report(
+        r#"
+    func access(has: u64, needs: u64) -> i32
+        ensures result == 0 ==> (has & needs) == needs
+    {
+        if (has & needs) != needs { return 20; }
+        0
+    }
+    "#,
+        "access",
+    );
+    assert!(all_proven(&ok), "{ok:#?}");
+
+    let bad = report(
+        r#"
+    func access(has: u64, needs: u64) -> i32
+        ensures result == 0 ==> (has & needs) == needs
+    {
+        0
+    }
+    "#,
+        "access",
+    );
+    assert!(
+        refuted(&bad, &ObligationKind::Postcondition).is_some(),
+        "{bad:#?}"
+    );
+}
+
+#[test]
+fn implication_as_a_precondition_is_assumed_and_checked_at_call_sites() {
+    let r = report(
+        r#"
+    func pick(n: i64, k: i64) -> i64
+        requires n > 0 ==> k > 0
+        ensures n > 0 ==> result > 0
+    {
+        if n > 0 { k } else { 0 }
+    }
+    func good() -> i64 { pick(3, 4) }
+    func bad() -> i64 { pick(3, 0) }
+    "#,
+        "pick",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    let ok = report(
+        r#"
+    func pick(n: i64, k: i64) -> i64
+        requires n > 0 ==> k > 0
+    { k }
+    func good() -> i64 { pick(3, 4) }
+    "#,
+        "good",
+    );
+    assert!(all_proven(&ok), "{ok:#?}");
+    let bad = report(
+        r#"
+    func pick(n: i64, k: i64) -> i64
+        requires n > 0 ==> k > 0
+    { k }
+    func bad() -> i64 { pick(3, 0) }
+    "#,
+        "bad",
+    );
+    assert!(bad.failures().next().is_some(), "{bad:#?}");
+}
+
+/// `==>` binds looser than `&&`/`||`, groups to the right, and `<==>` is the
+/// loosest of all. Each case proves the body equals the intended grouping
+/// and refutes it against the other grouping.
+#[test]
+fn implication_precedence_and_associativity() {
+    // (name, body, grouping the contract must equal, wrong grouping)
+    let proven = |body: &str, spec: &str| {
+        report(
+            &format!(
+                "func f(a: bool, b: bool, c: bool) -> bool ensures result == ({spec}) {{ {body} }}"
+            ),
+            "f",
+        )
+    };
+    // a ==> b && c  is  a ==> (b && c)
+    assert!(all_proven(&proven("!a || (b && c)", "a ==> b && c")));
+    assert!(!all_proven(&proven("(!a || b) && c", "a ==> b && c")));
+    // a && b ==> c  is  (a && b) ==> c
+    assert!(all_proven(&proven("!(a && b) || c", "a && b ==> c")));
+    assert!(!all_proven(&proven("a && (!b || c)", "a && b ==> c")));
+    // a ==> b ==> c  is  a ==> (b ==> c)
+    assert!(all_proven(&proven("!a || (!b || c)", "a ==> b ==> c")));
+    assert!(!all_proven(&proven("!(!a || b) || c", "a ==> b ==> c")));
+    // a ==> b <==> c  is  (a ==> b) <==> c
+    assert!(all_proven(&proven("(!a || b) == c", "a ==> b <==> c")));
+    assert!(!all_proven(&proven("!a || (b == c)", "a ==> b <==> c")));
+    // a <==> b <==> c  groups to the left
+    assert!(all_proven(&proven("(a == b) == c", "a <==> b <==> c")));
+}
+
+#[test]
+fn equivalence_in_a_postcondition() {
+    let r = report(
+        r#"
+    func gt3(a: i64) -> bool
+        ensures result <==> a > 3
+    { a > 3 }
+    "#,
+        "gt3",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    let bad = report(
+        r#"
+    func gt3(a: i64) -> bool
+        ensures result <==> a > 3
+    { a > 4 }
+    "#,
+        "gt3",
+    );
+    assert!(bad.failures().next().is_some(), "{bad:#?}");
+}
+
+// ---- memory accesses ------------------------------------------------------
+
+const MEMORY_PRELUDE: &str = r#"
+extern "codira-intrinsic" {
+    func load_u32(addr: usize) -> u32;
+    func store_u32(addr: usize, v: u32);
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
+}
+"#;
+
+fn memory_report(body: &str, name: &str) -> VerificationReport {
+    report(&format!("{MEMORY_PRELUDE}\n{body}"), name)
+}
+
+#[test]
+fn a_load_inside_a_declared_region_is_proven() {
+    let r = memory_report(
+        r#"
+    func get(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }
+    "#,
+        "get",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    assert!(r
+        .obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::MemoryAccess));
+}
+
+#[test]
+fn a_load_past_the_region_or_misaligned_is_refuted() {
+    // The index is not checked against `n`.
+    let unchecked = memory_report(
+        r#"
+    func get(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    { load_u32(buf + i * 4) }
+    "#,
+        "get",
+    );
+    assert!(
+        refuted(&unchecked, &ObligationKind::MemoryAccess).is_some(),
+        "{unchecked:#?}"
+    );
+    // The buffer is not known to be aligned for a `u32`.
+    let unaligned = memory_report(
+        r#"
+    func get(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }
+    "#,
+        "get",
+    );
+    assert!(
+        refuted(&unaligned, &ObligationKind::MemoryAccess).is_some(),
+        "{unaligned:#?}"
+    );
+    // One byte short.
+    let short = memory_report(
+        r#"
+    func get(buf: usize, n: usize) -> u32
+        requires readable(buf, n * 4 - 1)
+        requires buf % 4 == 0 && n >= 1 && n <= 1 << 40
+    { load_u32(buf) }
+    "#,
+        "get",
+    );
+    assert!(
+        refuted(&short, &ObligationKind::MemoryAccess).is_some(),
+        "{short:#?}"
+    );
+}
+
+#[test]
+fn a_store_needs_a_writable_region() {
+    let ro = memory_report(
+        r#"
+    func put(buf: usize, n: usize)
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n >= 1 && n <= 1 << 40
+    { store_u32(buf, 1); }
+    "#,
+        "put",
+    );
+    assert!(refuted(&ro, &ObligationKind::MemoryAccess).is_some(), "{ro:#?}");
+    let rw = memory_report(
+        r#"
+    func put(buf: usize, n: usize)
+        requires writable(buf, n * 4)
+        requires buf % 4 == 0 && n >= 1 && n <= 1 << 40
+    { store_u32(buf, 1); }
+    "#,
+        "put",
+    );
+    assert!(all_proven(&rw), "{rw:#?}");
+}
+
+#[test]
+fn a_callee_region_is_checked_at_the_call_site() {
+    let src = |call: &str| {
+        format!(
+            r#"
+    func get(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {{
+        if i >= n {{ return 0; }}
+        load_u32(buf + i * 4)
+    }}
+    func caller(buf: usize, n: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n >= 2 && n <= 1 << 40
+    {{ {call} }}
+    "#
+        )
+    };
+    // The tail of the same buffer is inside it.
+    let ok = memory_report(&src("get(buf + 4, n - 1, 0)"), "caller");
+    assert!(all_proven(&ok), "{ok:#?}");
+    // One element more than the buffer holds is not.
+    let bad = memory_report(&src("get(buf, n + 1, 0)"), "caller");
+    assert!(bad.failures().next().is_some(), "{bad:#?}");
 }

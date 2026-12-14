@@ -235,6 +235,7 @@ pub(crate) fn gen_file_ir<'ink>(
             hardware_safety: code_gen.hardware_safety,
             safety_refusals: code_gen.safety_refusals.clone(),
             frame_allocation: code_gen.frame_allocation,
+            cascade: code_gen.cascade,
         }
     };
 

@@ -29,7 +29,24 @@
 //! name = "total"
 //! may_differ = true         # a changed function may leave a different value here
 //! migrate = "saturating"    # saturating | reject (default): a retyped field's old values
+//!
+//! [[type]]
+//! name = "Account"
+//! old_invariant = "old.balance >= 0"          # holds of every live old value
+//! new_invariant = "new.cents >= 0"            # must hold after the migration
+//! relation = "new.cents == old.balance"       # the abstraction relation
 //! ```
+//!
+//! A `[[type]]` entry states what the migration of a layout-changed type must
+//! preserve, in the style of Mediator (Wang et al., POPL 2018): the new
+//! invariant and the relation between each old value and the value the
+//! runtime migrates it to, assuming the old invariant. Expressions name the
+//! integer and `bool` fields of the two layouts as `old.<field>` and
+//! `new.<field>`. The runtime checks the old invariant on the live heap before
+//! the swap (it is a premise of the proof, not proven of the old program).
+//! Without a `[[type]]` entry the relation is that every carried-over field
+//! keeps its value exactly (`new.f == old.f`), except a field the intent lets
+//! saturate.
 //!
 //! Everything the file does not name is *unchanged*, and the update is
 //! admitted only if the certificate proves it unchanged.
@@ -128,6 +145,24 @@ pub struct FieldIntent {
     pub drop: bool,
 }
 
+/// What the migration of one layout-changed type must preserve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeIntent {
+    /// The type's path.
+    pub name: String,
+    /// Holds of every live value of the old layout (checked on the heap
+    /// before the swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_invariant: Option<String>,
+    /// Must hold of every migrated value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_invariant: Option<String>,
+    /// The abstraction relation between an old value and its migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawUpdate {
@@ -144,6 +179,8 @@ struct RawIntent {
     function: Vec<FunctionIntent>,
     #[serde(default)]
     field: Vec<FieldIntent>,
+    #[serde(default, rename = "type")]
+    types: Vec<TypeIntent>,
 }
 
 /// A parsed intent file.
@@ -152,6 +189,7 @@ pub struct Intent {
     pub name: Option<String>,
     pub functions: Vec<FunctionIntent>,
     pub fields: Vec<FieldIntent>,
+    pub types: Vec<TypeIntent>,
 }
 
 impl Intent {
@@ -180,10 +218,28 @@ impl Intent {
                     .map_err(|e| format!("intent file: `when` of `{}`: {e}", function.name))?;
             }
         }
+        let mut seen_types: Vec<&str> = Vec::new();
+        for ty in &raw.types {
+            if seen_types.contains(&ty.name.as_str()) {
+                return Err(format!("intent file: type `{}` is named twice", ty.name));
+            }
+            seen_types.push(&ty.name);
+            for (key, text) in [
+                ("old_invariant", &ty.old_invariant),
+                ("new_invariant", &ty.new_invariant),
+                ("relation", &ty.relation),
+            ] {
+                if let Some(text) = text {
+                    parse_expr(text)
+                        .map_err(|e| format!("intent file: `{key}` of `{}`: {e}", ty.name))?;
+                }
+            }
+        }
         Ok(Intent {
             name: raw.update.name,
             functions: raw.function,
             fields: raw.field,
+            types: raw.types,
         })
     }
 
@@ -191,6 +247,11 @@ impl Intent {
     /// unchanged.
     pub fn function(&self, name: &str) -> Option<&FunctionIntent> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    /// The declared migration contract of a type, if any.
+    pub fn type_intent(&self, name: &str) -> Option<&TypeIntent> {
+        self.types.iter().find(|t| t.name == name)
     }
 
     /// The declared field, if any.
@@ -296,7 +357,14 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         }
         if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '_'
+                    || (chars[i] == '.'
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|c| c.is_alphabetic() || *c == '_')))
+            {
                 i += 1;
             }
             tokens.push(Token::Ident(chars[start..i].iter().collect()));
@@ -445,9 +513,93 @@ impl Expr {
     }
 }
 
+/// A value an expression is evaluated over ([`evaluate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalValue {
+    Int(i128),
+    Bool(bool),
+}
+
+/// Evaluates `expr` as a condition, with each variable's value from
+/// `lookup`, over mathematical integers -- the meaning the migration
+/// obligations give an expression (`crate::layout`). `Err` for an unknown
+/// variable, a type error, a division by zero, or a result beyond `i128`:
+/// a runtime that cannot evaluate a heap check refuses the update.
+pub fn evaluate(expr: &Expr, lookup: &dyn Fn(&str) -> Option<EvalValue>) -> Result<bool, String> {
+    match eval(expr, lookup)? {
+        EvalValue::Bool(b) => Ok(b),
+        EvalValue::Int(_) => Err("the expression is not a condition".to_string()),
+    }
+}
+
+fn eval(expr: &Expr, lookup: &dyn Fn(&str) -> Option<EvalValue>) -> Result<EvalValue, String> {
+    let overflow = || "an intermediate value beyond 128 bits".to_string();
+    Ok(match expr {
+        Expr::Int(v) => EvalValue::Int(*v),
+        Expr::Bool(b) => EvalValue::Bool(*b),
+        Expr::Var(name) => lookup(name).ok_or_else(|| format!("`{name}` has no value here"))?,
+        Expr::Unary(op, inner) => match (op, eval(inner, lookup)?) {
+            (UnOp::Not, EvalValue::Bool(b)) => EvalValue::Bool(!b),
+            (UnOp::Neg, EvalValue::Int(v)) => EvalValue::Int(v.checked_neg().ok_or_else(overflow)?),
+            (UnOp::BitNot, EvalValue::Int(v)) => EvalValue::Int(!v),
+            _ => return Err("an operator applied to the wrong kind of value".to_string()),
+        },
+        Expr::Binary(op, a, b) => match (eval(a, lookup)?, eval(b, lookup)?) {
+            (EvalValue::Bool(x), EvalValue::Bool(y)) => EvalValue::Bool(match op {
+                BinOp::And => x && y,
+                BinOp::Or => x || y,
+                BinOp::Eq => x == y,
+                BinOp::Ne => x != y,
+                _ => return Err("an arithmetic operator on booleans".to_string()),
+            }),
+            (EvalValue::Int(x), EvalValue::Int(y)) => match op {
+                BinOp::Add => EvalValue::Int(x.checked_add(y).ok_or_else(overflow)?),
+                BinOp::Sub => EvalValue::Int(x.checked_sub(y).ok_or_else(overflow)?),
+                BinOp::Mul => EvalValue::Int(x.checked_mul(y).ok_or_else(overflow)?),
+                BinOp::Div | BinOp::Rem if y == 0 => return Err("a division by zero".to_string()),
+                BinOp::Div => EvalValue::Int(x.checked_div(y).ok_or_else(overflow)?),
+                BinOp::Rem => EvalValue::Int(x.checked_rem(y).ok_or_else(overflow)?),
+                BinOp::BitAnd => EvalValue::Int(x & y),
+                BinOp::BitOr => EvalValue::Int(x | y),
+                BinOp::BitXor => EvalValue::Int(x ^ y),
+                BinOp::Shl | BinOp::Shr => {
+                    return Err("a shift (not evaluated on the live heap)".to_string())
+                }
+                BinOp::Eq => EvalValue::Bool(x == y),
+                BinOp::Ne => EvalValue::Bool(x != y),
+                BinOp::Lt => EvalValue::Bool(x < y),
+                BinOp::Le => EvalValue::Bool(x <= y),
+                BinOp::Gt => EvalValue::Bool(x > y),
+                BinOp::Ge => EvalValue::Bool(x >= y),
+                BinOp::And | BinOp::Or => return Err("`&&`/`||` on integers".to_string()),
+            },
+            _ => return Err("an operator on a boolean and an integer".to_string()),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heap_check_evaluates_over_mathematical_integers() {
+        let lookup = |name: &str| match name {
+            "old.balance" => Some(EvalValue::Int(-5)),
+            "old.open" => Some(EvalValue::Bool(true)),
+            _ => None,
+        };
+        let check = |text: &str| evaluate(&parse_expr(text).unwrap(), &lookup);
+        assert_eq!(check("old.balance >= 0"), Ok(false));
+        assert_eq!(check("old.open && old.balance * 100 == -500"), Ok(true));
+        assert_eq!(
+            check("-2147483648 <= old.balance && old.balance <= 2147483647"),
+            Ok(true)
+        );
+        assert!(check("old.missing > 0").is_err());
+        assert!(check("old.balance / 0 > 0").is_err());
+        assert!(check("old.balance").is_err());
+    }
 
     #[test]
     fn an_intent_file_names_changed_functions_and_fields() {

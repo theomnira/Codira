@@ -86,11 +86,13 @@ mod resolve;
 mod source_id;
 mod supervisor_validator;
 mod table_derive;
+pub(crate) mod capability;
 pub mod traits;
 mod ty;
 mod type_ref;
 mod unsupported_syntax;
 mod utils;
+pub mod update;
 pub mod verify;
 
 mod has_module;
@@ -106,6 +108,7 @@ mod pretty;
 pub mod semantics;
 pub mod send;
 pub mod string_escape;
+pub mod uniqueness;
 mod source_analyzer;
 #[cfg(test)]
 mod tests;

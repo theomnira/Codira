@@ -13,9 +13,9 @@ use super::{
     HANDLER_ARM_LIST, HANDLE_EXPR, HOLE_EXPR, IDENT, IF_EXPR, INDEX, INDEX_EXPR, INT_NUMBER,
     INVARIANT_CLAUSE, LET_STMT, LITERAL, LOOP_EXPR, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR,
     OFFER_EXPR, PARAM, PARAM_LIST, PAREN_EXPR, PATH_EXPR, PATH_TYPE, PERFORM_EXPR, PREFIX_EXPR,
-    PROPAGATE_EXPR, RANGE_EXPR, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_LIT, RETURN_EXPR, RET_TYPE,
-    SCOPE_EXPR, SELECT_ARM, SELECT_ARM_LIST, SELECT_EXPR, SPAWN_EXPR, STRING, TRANSFER_EXPR,
-    TRY_EXPR, TUPLE_EXPR, WHILE_EXPR,
+    PROPAGATE_EXPR, QUANTIFIER_EXPR, RANGE_EXPR, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_LIT,
+    RETURN_EXPR, RET_TYPE, SCOPE_EXPR, SELECT_ARM, SELECT_ARM_LIST, SELECT_EXPR, SPAWN_EXPR,
+    STRING, TRANSFER_EXPR, TRY_EXPR, TUPLE_EXPR, WHILE_EXPR,
 };
 use crate::{parsing::grammar::paths::PATH_FIRST, SyntaxKind::METHOD_CALL_EXPR};
 
@@ -221,7 +221,8 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
 
         p.bump(op);
 
-        expr_bp(p, r, op_bp + 1);
+        // `==>` is the one right-associative operator.
+        expr_bp(p, r, if op == T![==>] { op_bp } else { op_bp + 1 });
         let kind = if op == T![<-] {
             CHANNEL_SEND_EXPR
         } else if op == T![..] || op == T![..=] {
@@ -245,16 +246,23 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
 /// |   1 | `=` and compound assignments  |
 /// |   2 | `<-` (channel send)           |
 /// |   3 | `..` `..=` (ranges)           |
-/// |   4 | `\|\|`                        |
-/// |   5 | `&&`                          |
-/// |   6 | `==` `!=` `<` `>` `<=` `>=`   |
-/// |   7 | `\|`                          |
-/// |   8 | `^`                           |
-/// |   9 | `&`                           |
-/// |  10 | `<<` `>>`                     |
-/// |  11 | `+` `-`                       |
-/// |  12 | `*` `/` `%`                   |
-/// |  13 | `as`                          |
+/// |   4 | `<==>` (left associative)     |
+/// |   5 | `==>` (right associative)     |
+/// |   6 | `\|\|`                        |
+/// |   7 | `&&`                          |
+/// |   8 | `==` `!=` `<` `>` `<=` `>=`   |
+/// |   9 | `\|`                          |
+/// |  10 | `^`                           |
+/// |  11 | `&`                           |
+/// |  12 | `<<` `>>`                     |
+/// |  13 | `+` `-`                       |
+/// |  14 | `*` `/` `%`                   |
+/// |  15 | `as`                          |
+///
+/// `==>` and `<==>` are for contracts, where they read as logical implication
+/// and equivalence. They bind looser than every other logical operator, so
+/// `a && b ==> c || d` is `(a && b) ==> (c || d)`, and `==>` groups to the
+/// right: `a ==> b ==> c` is `a ==> (b ==> c)`.
 fn current_op(p: &Parser<'_>) -> (u8, SyntaxKind) {
     match p.current() {
         // `expr as Type` (see `expr_bp`). `as` sits at 12, one above `*`/`/`/`%`
@@ -268,48 +276,50 @@ fn current_op(p: &Parser<'_>) -> (u8, SyntaxKind) {
         // unary and postfix operators: `-x as i32` is `(-x) as i32`, and
         // `f() as u8` casts the call's result rather than the callee. That is
         // the layering Rust uses, and the one the stdlib's `as` uses assume.
-        T![as] => (13, T![as]),
+        T![as] => (15, T![as]),
         // `a..b` and `a..=b`: looser than every arithmetic, comparison and
         // logical operator, so `0..n + 1` is `0..(n + 1)`. `...` is not a
         // range (it is the variadic-type token) and is left alone.
         T![.] if p.at(T![..=]) => (3, T![..=]),
         T![.] if p.at(T![..]) && !p.at(T![...]) => (3, T![..]),
         T![+] if p.at(T![+=]) => (1, T![+=]),
-        T![+] => (11, T![+]),
+        T![+] => (13, T![+]),
         T![-] if p.at(T![-=]) => (1, T![-=]),
         // `->` is never an operator: it ends a `select` arm's operation
         // (`ch <- x -> body`), so `x` must not become `x - (> ..)`.
         T![-] if p.at(T![->]) => (0, T![_]),
-        T![-] => (11, T![-]),
+        T![-] => (13, T![-]),
         T![*] if p.at(T![*=]) => (1, T![*=]),
-        T![*] => (12, T![*]),
+        T![*] => (14, T![*]),
         T![/] if p.at(T![/=]) => (1, T![/=]),
-        T![/] => (12, T![/]),
+        T![/] => (14, T![/]),
         T![%] if p.at(T![%=]) => (1, T![%=]),
-        T![%] => (12, T![%]),
+        T![%] => (14, T![%]),
         T![&] if p.at(T![&=]) => (1, T![&=]),
-        T![&] if p.at(T![&&]) => (5, T![&&]),
-        T![&] => (9, T![&]),
-        T![|] if p.at(T![||]) => (4, T![||]),
+        T![&] if p.at(T![&&]) => (7, T![&&]),
+        T![&] => (11, T![&]),
+        T![|] if p.at(T![||]) => (6, T![||]),
         T![|] if p.at(T![|=]) => (1, T![|=]),
-        T![|] => (7, T![|]),
+        T![|] => (9, T![|]),
         T![^] if p.at(T![^=]) => (1, T![^=]),
-        T![^] => (8, T![^]),
-        T![=] if p.at(T![==]) => (6, T![==]),
+        T![^] => (10, T![^]),
+        T![=] if p.at(T![==>]) => (5, T![==>]),
+        T![=] if p.at(T![==]) => (8, T![==]),
         T![=] => (1, T![=]),
-        T![!] if p.at(T![!=]) => (6, T![!=]),
+        T![!] if p.at(T![!=]) => (8, T![!=]),
         T![>] if p.at(T![>>=]) => (1, T![>>=]),
-        T![>] if p.at(T![>>]) => (10, T![>>]),
-        T![>] if p.at(T![>=]) => (6, T![>=]),
-        T![>] => (6, T![>]),
-        T![<] if p.at(T![<=]) => (6, T![<=]),
+        T![>] if p.at(T![>>]) => (12, T![>>]),
+        T![>] if p.at(T![>=]) => (8, T![>=]),
+        T![>] => (8, T![>]),
+        T![<] if p.at(T![<==>]) => (4, T![<==>]),
+        T![<] if p.at(T![<=]) => (8, T![<=]),
         // `<-` channel send: binds looser than the arithmetic/logical
         // operators (so `ch <- x + 1` sends the whole sum) but tighter than
         // assignment, letting `ch <- x` appear as a standalone statement.
         T![<] if p.at(T![<-]) => (2, T![<-]),
         T![<] if p.at(T![<<=]) => (1, T![<<=]),
-        T![<] if p.at(T![<<]) => (10, T![<<]),
-        T![<] => (6, T![<]),
+        T![<] if p.at(T![<<]) => (12, T![<<]),
+        T![<] => (8, T![<]),
         _ => (0, T![_]),
     }
 }
@@ -461,7 +471,8 @@ fn arg_list(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(T!['(']);
     while !p.at(T![')']) && !p.at(EOF) {
-        if !p.at_ts(EXPR_FIRST) {
+        // `<-` (a receive) is two tokens, so it is not in `EXPR_FIRST`.
+        if !p.at_ts(EXPR_FIRST) && !p.at(T![<-]) {
             p.error("expected expression");
             break;
         }
@@ -577,6 +588,27 @@ fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, Bl
         p.bump(T![where]);
         expr_bp(p, r, 1);
         return Some((m.complete(p, CHOOSE_EXPR), BlockLike::NotBlock));
+    }
+
+    // `forall i in lo..hi: p` / `exists i in lo..hi: p` -- a bounded
+    // quantifier (contract clauses only; lowering rejects it elsewhere).
+    // Contextual: only `forall IDENT in` is promoted.
+    if (p.at_contextual_kw("forall") || p.at_contextual_kw("exists"))
+        && p.nth(1) == IDENT
+        && p.nth_at(2, T![in])
+    {
+        let m = p.start();
+        if p.at_contextual_kw("forall") {
+            p.bump_remap(T![forall]);
+        } else {
+            p.bump_remap(T![exists]);
+        }
+        super::name(p);
+        p.bump(T![in]);
+        expr_bp(p, r, 1);
+        p.expect(T![:]);
+        expr_bp(p, r, 1);
+        return Some((m.complete(p, QUANTIFIER_EXPR), BlockLike::NotBlock));
     }
 
     if p.at_contextual_kw("continue") && continue_stands_alone(p) {

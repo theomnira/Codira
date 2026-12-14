@@ -815,6 +815,11 @@ impl InferenceResultBuilder<'_> {
         for &clause in contracts.requires.iter().chain(contracts.ensures.iter()) {
             self.infer_expr(clause, &bool_ty);
         }
+        // A `modifies` clause names a place of any type, and a function's
+        // `decreases` measure is checked by the verifier like a loop's.
+        for &clause in contracts.modifies.iter().chain(contracts.decreases.iter()) {
+            self.infer_expr(clause, &Expectation::none());
+        }
     }
 
     /// Type-checks a loop's `invariant` clauses (each a `bool`) and its
@@ -982,6 +987,23 @@ impl InferenceResultBuilder<'_> {
                 expected.ty.clone()
             }
             Expr::Missing => error_type(),
+            // `old(e)` has the type of `e`.
+            Expr::Old { expr } => self.infer_expr_inner(*expr, expected, check_params),
+            // `forall i in a..b: p`: `i` has the bounds' type, `p` is a
+            // `bool`, and so is the whole.
+            Expr::Quantifier {
+                binder,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let bound_ty = self.infer_expr(*start, &Expectation::none());
+                self.infer_expr(*end, &Expectation::has_type(bound_ty.clone()));
+                self.set_pat_type(*binder, bound_ty);
+                self.infer_expr(*body, &Expectation::has_type(TyKind::Bool.intern()));
+                TyKind::Bool.intern()
+            }
             Expr::Path(p) => {
                 // FIXME this could be more efficient...
                 let resolver = resolver_for_expr(self.db, self.body.owner(), tgt_expr);
