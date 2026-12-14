@@ -23,12 +23,16 @@
 // app.toml: file not found` -- the outermost context first, the root cause
 // last.
 //
-// `AnyError` is a plain value: the root cause's message, the contexts added
-// on the way out, and the name of the type of the error it was made from.
-// It keeps no error value of its own (there are no trait objects), so the
-// original error cannot be recovered from it, only described: match on a
-// concrete error type (`FileError`) before converting when the cause decides
-// what to do.
+// `AnyError` holds the root cause's message, the contexts added on the way
+// out, the name of the type of the error it was made from -- and that error
+// itself, as a trait object (`dyn Error`), so a caller can recover it:
+//
+//     let file_error: FileError? = err.downcast()
+//
+// `downcast` is `nil` when the error was of another type, or when the
+// `AnyError` was made from a message (`AnyError.new`) rather than an error.
+// The original is kept by reference: making an `AnyError` from an error
+// allocates the object that holds it, once.
 //
 // How `?` converts: `AnyError.from_error` is marked `@error_conversion`, so
 // `?` in a function returning `Result[_, AnyError]` passes an `Err(e)` of
@@ -53,7 +57,7 @@ public trait Error {
     // This error as an `AnyError`: its message (after its source, if it has
     // one) and its type's name. `AnyError` itself is returned as it is.
     func into_any(self) -> AnyError {
-        AnyError.wrap(self.message(), self.source(), self.type_name())
+        AnyError.of(self)
     }
 }
 
@@ -86,22 +90,45 @@ public struct AnyError {
     // The name of the type of the error this was made from, if any: a
     // constant, so recording it allocates nothing.
     kind: str?,
+    // The error itself, when this was made from one.
+    original: dyn Error?,
 }
 
 extend AnyError {
     // An error with `message` as its root cause.
     public func new(message: String) -> AnyError {
-        AnyError { cause: message, contexts: [], kind: nil }
+        AnyError { cause: message, contexts: [], kind: nil, original: nil }
     }
 
     // The error described by `message`, caused by `source` if there is one,
     // made from an error of the type named `type_name`.
     public func wrap(message: String, source: String?, type_name: str) -> AnyError {
         if let cause = source {
-            AnyError { cause: cause, contexts: [message], kind: type_name }
+            AnyError { cause: cause, contexts: [message], kind: type_name, original: nil }
         } else {
-            AnyError { cause: message, contexts: [], kind: type_name }
+            AnyError { cause: message, contexts: [], kind: type_name, original: nil }
         }
+    }
+
+    // An error made from `error`, which it keeps: its message (and source,
+    // if it has one), its type's name, and the error itself for `downcast`.
+    public func of[E: Error](error: E) -> AnyError {
+        let any = AnyError.wrap(error.message(), error.source(), error.type_name())
+        AnyError { cause: any.cause, contexts: any.contexts, kind: any.kind, original: error }
+    }
+
+    // The error this was made from, if it was made from an `E`.
+    public func downcast[E](self) -> E? {
+        if let original = self.original {
+            let found: E? = original.downcast()
+            return found
+        }
+        nil
+    }
+
+    // The error this was made from, if any, as a trait object.
+    public func original(self) -> dyn Error? {
+        self.original
     }
 
     // `error` as an `AnyError`. `?` calls this to pass an `Err(error)` of any
@@ -121,11 +148,11 @@ extend AnyError {
     // is not changed (its context array is copied).
     func with_text(self, text: String) -> AnyError {
         if self.contexts.is_empty() {
-            return AnyError { cause: self.cause, contexts: [text], kind: self.kind }
+            return AnyError { cause: self.cause, contexts: [text], kind: self.kind, original: self.original }
         }
         let more = self.contexts.copy()
         more.push(text)
-        AnyError { cause: self.cause, contexts: more, kind: self.kind }
+        AnyError { cause: self.cause, contexts: more, kind: self.kind, original: self.original }
     }
 
     // The root cause's message.
