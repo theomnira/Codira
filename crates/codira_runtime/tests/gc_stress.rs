@@ -377,8 +377,6 @@ static COLLECTOR: AtomicPtr<GarbageCollector> = AtomicPtr::new(std::ptr::null_mu
 static POINT_SEED: AtomicU64 = AtomicU64::new(0);
 static POINT_RATE: AtomicU64 = AtomicU64::new(0);
 static POINT_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
-/// Objects moved by the host thread's collections, with relocation on.
-static MOVED: AtomicUsize = AtomicUsize::new(0);
 
 /// Called by Codira code after every operation: sometimes collects, from
 /// inside the running program (the calling thread parks itself first, so
@@ -474,7 +472,6 @@ fn host_collector<'s>(
                 std::thread::sleep(pause_unit * pause);
             }
             gc.collect_blocking().unwrap();
-            MOVED.fetch_add(gc.last_relocation().moved, Ordering::Relaxed);
             count.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -912,7 +909,9 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
     COLLECTOR.store(std::ptr::from_ref(gc).cast_mut(), Ordering::Release);
     let _clear = ClearCollector;
     POINT_RATE.store(32, Ordering::Relaxed);
-    MOVED.store(0, Ordering::Relaxed);
+    // Every collection's moves count: the host collector's and those the
+    // program starts at its safepoints (most of them).
+    let moved_before = gc.objects_moved();
     let first = first_seed();
     let deadline = Instant::now() + budget();
     let done = AtomicBool::new(false);
@@ -931,7 +930,7 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
         let mut seed = first;
         while runs == 0
             || Instant::now() < deadline
-            || (MOVED.load(Ordering::Relaxed) == 0 && runs < 200)
+            || (gc.objects_moved() == moved_before && runs < 200)
         {
             POINT_SEED.store(seed as u64, Ordering::Relaxed);
             let tasks = 3i64;
@@ -951,7 +950,7 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
             runs += 1;
         }
     });
-    let moved = MOVED.load(Ordering::Relaxed);
+    let moved = gc.objects_moved() - moved_before;
     eprintln!(
         "gc stress (relocation, regions, groups): {runs} runs from seed {first}, {} host collections, {moved} objects moved",
         host_collections.load(Ordering::Relaxed)
