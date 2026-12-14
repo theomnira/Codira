@@ -3066,7 +3066,6 @@ What the numbers say, losses first:
   114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
   88 to 140 ms on both).
 
-
 Not done: moving a mutable object (needs uniqueness types); eliding the
 copy of an array the sender provably never uses again; `Sync`-style traits
 (when generic traits arrive, "frozen" and "crosses" can become traits a
