@@ -873,3 +873,65 @@ needs, all together:
 
 Until all four exist, compiled code releases only what the uniqueness
 analysis proves has no other reference, which needs none of them.
+
+## 13. Measurements of compiled code with `--cascade`
+
+One cloud VM (4 vCPUs, Linux 6.18, stable Rust 1.97.1), shared, so the
+noise is real. Release builds.
+
+**AURORA kernels** (`scripts/cascade_ab.py`: each workload built with and
+without `--cascade` by the same compiler, run under the AURORA host and the
+suite's heap caps, interleaved in shuffled order, 11 rounds after a
+warm-up; medians, the on/off time ratio with a bootstrap 95% interval; the
+check values agree):
+
+| kernel | on/off time [95% CI] | peak RSS off/on (MiB) | peak GC heap off/on (MiB) | collections off/on | released |
+|---|---|---|---|---|---|
+| graph.binary_trees | 0.993 [0.983, 1.002] | 36.6 / 36.7 | 32.0 / 32.0 | 100 / 100 | 0 |
+| graph.cyclic_graph | 0.994 [0.971, 1.012] | 33.5 / 40.8 | 18.5 / 22.0 | 18 / 15 | 81 objects, 12.5 MiB |
+| graph.linked_list | 0.999 [0.985, 1.007] | 261.3 / 261.3 | 256.0 / 256.0 | 10 / 10 | 0 |
+| server.requests | 0.999 [0.967, 1.045] | 47.8 / 47.8 | 30.3 / 30.3 | 16 / 16 | 3 objects, 1.7 MiB |
+| server.long_run_heap_128 | 0.989 [0.969, 1.017] | 170.6 / 170.7 | 113.2 / 113.2 | 22 / 22 | 3 objects, 8.0 MiB |
+| regions.scratch_arrays_heap | 0.465 [0.451, 0.473] | 8.2 / 4.2 | 4.0 / 0.0 | 196 / 0 | 100,000 objects, 783 MiB |
+
+From an earlier 7-round run (before the resynchronisation fix below, which
+does not affect these kernels' release paths): `collections.push_10m` 1.030
+[0.986, 1.066], `map_filter_sum_eager` 0.998, `map_collect` 0.969 [0.922,
+1.018], `filter_collect` 0.987, `regions.list_heap` 1.012 [0.987, 1.032];
+their peak memory and collection counts did not change.
+
+**Reading these honestly:**
+
+- **It wins where garbage is unique and short-lived:** scratch arrays are
+  reclaimed as they die, so the kernel never collects, its peak heap stays
+  under a block and it runs 2.1 times faster.
+- **It does nothing for object graphs and string churn.** The graph
+  kernels' garbage is trees and cycles stored in fields, and the server's is
+  strings and arrays the runtime builds (`split`): a shallow release frees
+  neither. That needs counting (Section 12, not built).
+- **`graph.cyclic_graph` peaks higher: +7.3 MiB RSS, +3.5 MiB GC heap**,
+  with 3 fewer collections. Releasing its two per-round arrays lowers the
+  payload bytes pacing counts, so tracing collections run later and at
+  other points of each round, while the garbage cycles keep accumulating.
+  This is a loss, not noise (the same in both runs).
+- **A first measurement found `server.requests` 5.9% slower** [1.056,
+  1.071] while releasing three objects: attaching the engine made every
+  tracing collection run the resynchronisation's walk over the whole heap.
+  The engine now skips it when no mutator ever registered (Section 8); the
+  table above is after that fix.
+
+**Cost per release** (`cargo bench -p codira_runtime --bench cascade`, ns
+per loop iteration, median of 15, no limit and 16 MiB limit alike):
+
+| workload | off | on | collections off/on | peak heap off/on (KiB) |
+|---|---|---|---|---|
+| two small objects per iteration | 58.9 | 154.2 | 15 / 0 | 12,416 / 64 |
+| one 4-element array literal | 34.9 | 59.5 | 22 / 0 | 12,416 / 128 |
+| two 256-element arrays | 591.5 | 323.4 | 197 / 0 | 12,416 / 132 |
+
+A release costs about 25 to 48 ns, most of it the heap's write lock. For
+tiny objects that is **slower than leaving them to tracing** (2.6 times on
+the first workload), although the heap stays a few blocks instead of
+12 MiB. Freeing into the thread's own allocation run without the lock is
+the next step; until then Cascade stays opt-in, and it is a clear win only
+on larger unique objects.
