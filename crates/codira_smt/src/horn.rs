@@ -91,6 +91,13 @@ impl<'ctx> Horn<'ctx> {
         self.set_params(|p| unsafe { ffi::Z3_params_set_uint(self.ctx.raw, p, k, ms) });
     }
 
+    /// Bounds the engine's own iteration count (Spacer's `max_level`): the
+    /// same on every machine, unlike a time limit.
+    pub fn set_max_level(&self, level: u32) {
+        let k = self.symbol("spacer.max_level");
+        self.set_params(|p| unsafe { ffi::Z3_params_set_uint(self.ctx.raw, p, k, level) });
+    }
+
     /// Declares `decl` (a function into `Bool`) as an unknown predicate.
     pub fn register(&self, decl: &FuncDecl<'ctx>) {
         assert_eq!(*decl.range(), Sort::Bool, "a relation returns Bool");
@@ -262,6 +269,93 @@ fn substitute_vars(
             _ => None,
         }
     }
+}
+
+impl<'ctx> BoolExpr<'ctx> {
+    /// Whether `decl` is applied anywhere in this formula.
+    pub fn mentions(self, decl: &FuncDecl<'ctx>) -> bool {
+        let c = self.ctx.raw;
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![self.raw];
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.0 as usize) {
+                continue;
+            }
+            // Safety: every node comes from a live formula of this context.
+            unsafe {
+                if ffi::Z3_get_ast_kind(c, node) != ffi::Z3_APP_AST {
+                    continue;
+                }
+                let app = ffi::Z3_to_app(c, node);
+                if ffi::Z3_get_app_decl(c, app) == decl.raw {
+                    return true;
+                }
+                for i in 0..ffi::Z3_get_app_num_args(c, app) {
+                    stack.push(ffi::Z3_get_app_arg(c, app, i));
+                }
+            }
+        }
+        false
+    }
+}
+
+/// What to put in place of an application of a relation: given the
+/// arguments, a formula.
+pub type Definition<'a, 'ctx> = (&'a FuncDecl<'ctx>, &'a dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx>);
+
+impl<'ctx> BoolExpr<'ctx> {
+    /// This formula with every application of each relation in `defs`
+    /// replaced by its definition. Shared sub-terms are rewritten once.
+    pub fn replace_relations(self, defs: &[Definition<'_, 'ctx>]) -> BoolExpr<'ctx> {
+        let mut memo = std::collections::HashMap::new();
+        let raw = rewrite(self.ctx, self.raw, defs, &mut memo);
+        BoolExpr {
+            ctx: self.ctx,
+            raw,
+        }
+    }
+}
+
+fn rewrite<'ctx>(
+    ctx: &'ctx Context,
+    ast: ffi::Z3_ast,
+    defs: &[Definition<'_, 'ctx>],
+    memo: &mut std::collections::HashMap<usize, ffi::Z3_ast>,
+) -> ffi::Z3_ast {
+    if let Some(done) = memo.get(&(ast.0 as usize)) {
+        return *done;
+    }
+    let c = ctx.raw;
+    // Safety: `ast` is a live expression of `ctx`.
+    let out = unsafe {
+        if ffi::Z3_get_ast_kind(c, ast) != ffi::Z3_APP_AST {
+            ast
+        } else {
+            let app = ffi::Z3_to_app(c, ast);
+            let arity = ffi::Z3_get_app_num_args(c, app);
+            if arity == 0 {
+                ast
+            } else {
+                let decl = ffi::Z3_get_app_decl(c, app);
+                let args: Vec<ffi::Z3_ast> = (0..arity)
+                    .map(|i| rewrite(ctx, ffi::Z3_get_app_arg(c, app, i), defs, memo))
+                    .collect();
+                match defs.iter().find(|(d, _)| d.raw == decl) {
+                    Some((_, define)) => {
+                        let terms: Option<Vec<Term<'ctx>>> =
+                            args.iter().map(|&a| Term::from_raw(ctx, a)).collect();
+                        match terms {
+                            Some(terms) => define(&terms).raw,
+                            None => ast,
+                        }
+                    }
+                    None => ffi::Z3_mk_app(c, decl, arity, args.as_ptr()),
+                }
+            }
+        }
+    };
+    memo.insert(ast.0 as usize, out);
+    out
 }
 
 impl<'ctx> FuncDecl<'ctx> {
