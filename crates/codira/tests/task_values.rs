@@ -373,3 +373,68 @@ public func main() {
     // (0 + 2 + 4) + 3 * len("job!")
     assert_eq!(stdout, "18\n");
 }
+
+#[test]
+fn a_pipeline_passes_received_objects_on() {
+    let (code, stdout, stderr) = run(r#"
+class Job { var id: i64, var trail: String }
+
+func source(dest: Channel[Job], n: i64) {
+    var i = 0
+    while i < n {
+        let j = Job { id: i, trail: "s".to_string() }
+        dest <- j
+        i += 1
+    }
+}
+
+// Receives a job, writes it and moves it on: it owns what it received.
+func stage(from: Channel[Job], to: Channel[Job], mark: str, n: i64) {
+    var i = 0
+    while i < n {
+        let j = <-from
+        j.trail += mark
+        j.id *= 2
+        to <- j
+        i += 1
+    }
+}
+
+func grow(from: Channel[[i64]], to: Channel[[i64]], n: i64) {
+    var i = 0
+    while i < n {
+        let xs = <-from
+        xs.push(xs.len() as i64)
+        to <- xs
+        i += 1
+    }
+}
+
+public func main() {
+    scope {
+        let a = channel(2)
+        let b = channel(2)
+        let c = channel(2)
+        spawn source(a, 4)
+        spawn stage(a, b, "1", 4)
+        spawn stage(b, c, "2", 4)
+        var ids = 0
+        var trails = 0
+        var k = 0
+        while k < 4 { let j = <-c; ids += j.id; trails += j.trail.len() as i64; k += 1 }
+        println(ids, " ", trails)
+    }
+    scope {
+        let x = channel(1)
+        let y = channel(1)
+        spawn grow(x, y, 1)
+        x <- [7, 8]
+        let out = <-y
+        println(out.len(), " ", out[2])
+    }
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    // ids: 4 * (0 + 1 + 2 + 3); trails: 4 * len("s12").
+    assert_eq!(stdout, "24 12\n3 2\n");
+}

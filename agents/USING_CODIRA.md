@@ -3175,9 +3175,12 @@ may not hold an array (it would share a mutable array), so a class with
   is rejected, with a note saying a move would work where it would. A
   channel may carry such objects (`Channel[Job]`) when every value sent on
   it -- in any function, a `select` arm included -- is moved; each send is
-  checked. The receiver owns what it receives, but cannot pass it on
-  again: a received object is not a fresh binding. A moved *array* is not
-  copied at all, on a `spawn` or a channel.
+  checked. The receiver owns what it receives and may pass it on:
+  `let j = <-inbox` of an array or of such an object counts as a fresh
+  binding (its sender copied or moved it), so a stage of a worker pipeline
+  can write `j` and move it on with `outbox <- j` (a received frozen object
+  is shared, not owned, and needs no move). A moved *array* is not copied
+  at all, on a `spawn` or a channel.
   Under Cascade (`--cascade`) a moved object is never released by the
   sender: the uniqueness analysis behind Cascade's releases already
   disqualifies a binding mentioned in a `spawn` or a send, and
@@ -3293,8 +3296,8 @@ let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
   type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
 
 Not done: moving a mutable object along a session (its payload types are
-judged where the session is declared); passing a received object on, or
-a move through any binding that was passed on (a parameter, a field);
+judged where the session is declared); a move through a binding that was
+passed on (a parameter, a field) or received by `select`;
 moving
 an object whose fields hold arrays or other mutable objects (it would take
 proof that those are unique too). Maps and other `std` collections are
