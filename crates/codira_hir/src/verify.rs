@@ -79,7 +79,7 @@ use std::{fmt, sync::Arc};
 
 use codira_syntax::SyntaxNodePtr;
 
-pub use self::exec::is_participating;
+pub use self::exec::{is_participating, memory_intrinsic, MemoryIntrinsic};
 use crate::{
     code_model::Function,
     diagnostics::{ContractViolation, DiagnosticSink},
@@ -171,6 +171,10 @@ pub enum ObligationKind {
     DivisionByZero,
     /// A signed division in a verified function.
     DivisionOverflow,
+    /// A `load_*`/`store_*` intrinsic in a verified function: the bytes it
+    /// touches must lie inside a region the function's `requires` declares
+    /// with `readable`/`writable`, at an address aligned for the access.
+    MemoryAccess,
     /// One of this function's own clauses, which the verifier cannot
     /// encode; reported so it is never silently ignored.
     UncheckableClause,
@@ -348,6 +352,12 @@ impl Obligation {
                 "signed division `{}` might overflow (minimum value divided by -1)",
                 self.clause
             ),
+            ObligationKind::MemoryAccess => format!(
+                "`{}` might touch memory outside every region this function's `requires` \
+                 declares `readable`/`writable`, or an address that is not aligned for the \
+                 access",
+                self.clause
+            ),
             ObligationKind::UncheckableClause => {
                 format!("contract clause `{}` cannot be checked", self.clause)
             }
@@ -461,7 +471,12 @@ pub(crate) fn contract_diagnostics(
     // a call whose arguments the optimizer can fold would also be folded
     // past the check.
     let excused = |o: &&Obligation| o.runtime_checked && matches!(o.verdict, Verdict::Unknown(_));
-    for obligation in report.failures().filter(|o| !excused(o)) {
+    // A function without a contract has its raw memory accesses verified so
+    // that the effect analysis knows whether it can panic; an access it does
+    // not prove is not an error there (nothing asked for the proof).
+    let participates = is_participating(db, func);
+    let silent = |o: &&Obligation| !participates && o.kind == ObligationKind::MemoryAccess;
+    for obligation in report.failures().filter(|o| !excused(o) && !silent(o)) {
         let mut notes = Vec::new();
         if let Verdict::Refuted(cex) = &obligation.verdict {
             notes.push(format!("counterexample: {}", cex.call(&name)));

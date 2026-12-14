@@ -58,6 +58,7 @@ use std::{
         mpsc::{channel, Receiver},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 use assembly::LoadError;
@@ -70,7 +71,7 @@ use codira_memory::{
 pub use codira_memory::{
     gc::{
         format_bytes, format_duration,
-        safepoint::{self, blocking, MutatorGuard},
+        preempt, safepoint::{self, blocking, MutatorGuard},
         AllocError, CollectRefused, CollectionCounts, CollectionReport, GcPolicy, PauseSummary,
     },
     Field, FieldData, HasStaticType, PointerType, StructType, Type,
@@ -223,6 +224,11 @@ pub const HEAP_EXHAUSTED_EXIT_STATUS: i32 = 102;
 static EMERGENCY_RESERVE: parking_lot::Mutex<Option<Box<[u8]>>> = parking_lot::const_mutex(None);
 
 /// The size of [`EMERGENCY_RESERVE`].
+/// How long [`Runtime::update`] holds back new calls to let the ones in
+/// flight finish, when a reload finds threads inside Codira code. A call
+/// that runs longer than this defers the reload to the next update.
+pub const RELOAD_DRAIN: Duration = Duration::from_millis(100);
+
 const EMERGENCY_RESERVE_BYTES: usize = 256 * 1024;
 
 fn ensure_emergency_reserve() {
@@ -1076,6 +1082,14 @@ impl Runtime {
             &mut self.assemblies_to_relink,
         ) || self.relink_deferred;
 
+        // The compiler writes every module's library, also those this
+        // runtime never loaded (a module nothing it runs imports). Such a
+        // file is not an assembly to relink: it is loaded if a reloaded
+        // assembly starts depending on it, and ignored until then.
+        let loaded = &self.assemblies;
+        self.assemblies_to_relink
+            .retain(|old_path, _| loaded.contains_key(old_path));
+
         if requires_relink {
             if self.assemblies_to_relink.is_empty() {
                 debug!("The compiler didn't write a codiralib.");
@@ -1110,35 +1124,52 @@ impl Runtime {
                 // update's heap checks run in the same stop, before anything
                 // changes.
                 let gc = Arc::clone(&self.gc);
-                let relinked = gc::safepoint::exclusive(|| {
-                    if let Some(admitted) = &admitted {
-                        let mut refusals = Vec::new();
-                        for (_, admitted) in admitted {
-                            if let Err(reasons) = update_gate::at_swap(admitted, &gc) {
-                                refusals.extend(reasons);
+                let mut attempt = || {
+                    gc::safepoint::exclusive(|| {
+                        if let Some(admitted) = &admitted {
+                            let mut refusals = Vec::new();
+                            for (_, admitted) in admitted {
+                                if let Err(reasons) = update_gate::at_swap(admitted, &gc) {
+                                    refusals.extend(reasons);
+                                }
+                            }
+                            if !refusals.is_empty() {
+                                return Err(Swap::Refused(refusals));
                             }
                         }
-                        if !refusals.is_empty() {
-                            return Err(Swap::Refused(refusals));
-                        }
+                        let to_commit: Vec<(PathBuf, PathBuf)> = self
+                            .assemblies_to_relink
+                            .iter()
+                            .map(|(old, new)| (old.clone(), new.clone()))
+                            .collect();
+                        relink_assemblies(self)
+                            .map(|(dispatch_table, type_table)| {
+                                self.dispatch_table = dispatch_table;
+                                self.type_table = type_table;
+                                self.assemblies_to_relink.clear();
+                                // Function values created before the reload now
+                                // call the reloaded code.
+                                self.fn_cells.refresh(self.assemblies.values());
+                                to_commit
+                            })
+                            .map_err(Swap::Link)
+                    })
+                };
+                let mut relinked = attempt();
+                if relinked.is_none() {
+                    // Threads are inside Codira code. On a host that keeps
+                    // them busy there is never a moment with none, so close
+                    // the gate: the calls in flight finish, no new one
+                    // starts, and the reload goes through -- or, if a call
+                    // outlasts `RELOAD_DRAIN`, it is deferred as before.
+                    let gate = gc::safepoint::drain_gate();
+                    let deadline = Instant::now() + RELOAD_DRAIN;
+                    while relinked.is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_micros(200));
+                        relinked = attempt();
                     }
-                    let to_commit: Vec<(PathBuf, PathBuf)> = self
-                        .assemblies_to_relink
-                        .iter()
-                        .map(|(old, new)| (old.clone(), new.clone()))
-                        .collect();
-                    relink_assemblies(self)
-                        .map(|(dispatch_table, type_table)| {
-                            self.dispatch_table = dispatch_table;
-                            self.type_table = type_table;
-                            self.assemblies_to_relink.clear();
-                            // Function values created before the reload now
-                            // call the reloaded code.
-                            self.fn_cells.refresh(self.assemblies.values());
-                            to_commit
-                        })
-                        .map_err(Swap::Link)
-                });
+                    drop(gate);
+                }
                 self.relink_deferred = relinked.is_none();
                 match relinked {
                     Some(Ok(committed)) => {
