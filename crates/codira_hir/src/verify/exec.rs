@@ -426,6 +426,8 @@ struct Exec<'a, 'ctx> {
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
     /// Whether a quantifier was encoded (see `solve`).
     quantified: Cell<bool>,
+    /// A method's receiver on entry, for counterexamples.
+    receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
@@ -874,6 +876,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             frame_items: None,
             reach_memo: RefCell::default(),
             quantified: Cell::new(false),
+            receiver: None,
             infer: None,
             regions: Vec::new(),
             region_escapes,
@@ -990,6 +993,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let Some((self_pat, _)) = body.self_param() {
             let value = self.fresh_value(&self.frame.infer[*self_pat].clone(), "self");
             self.refs_in(value, &mut refs);
+            self.receiver = Some(value);
             vars.insert(*self_pat, value);
         }
         let refinements = refinement::param_refinements(self.db, self.frame.func);
@@ -2989,6 +2993,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                                         inputs: read(&self.inputs),
                                         at_site: read(&pending.at_site),
                                         heap: self.heap_of_model(&model),
+                                        receiver: self
+                                            .receiver
+                                            .and_then(|r| self.value_in(&model, r)),
                                     })
                                 }
                                 None => Verdict::Unknown(UnknownCause::Solver(

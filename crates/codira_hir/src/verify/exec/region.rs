@@ -20,11 +20,11 @@
 //! return point:
 //!
 //! 1. the returned value holds no region object;
-//! 2. no object outside the region that existed when the function was
-//!    entered, or that the function's own body allocated in straight-line
-//!    code (`Loc::Born`), refers to a region object, through any field or
-//!    array element of a type the parameters, the result and the region's
-//!    objects can reach.
+//! 2. no object outside the region that existed when the function was entered,
+//!    or that the function's own body allocated in straight-line code
+//!    (`Loc::Born`), refers to a region object, through any field or array
+//!    element of a type the parameters, the result and the region's objects can
+//!    reach.
 //!
 //! Together these close every chain of references from a parameter or the
 //! result into the region that runs through such objects: the first
@@ -47,11 +47,7 @@
 use codira_smt::{BoolExpr, Term};
 
 use super::{heap::ClassTy, Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
-use crate::{
-    code_model::Function,
-    escape::Placement,
-    ExprId, HirDatabase, Ty, TyKind,
-};
+use crate::{code_model::Function, escape::Placement, ExprId, HirDatabase, Ty, TyKind};
 
 /// Whether `func` is `@region(verified)`.
 pub(crate) fn is_verified_region(db: &dyn HirDatabase, func: Function) -> bool {

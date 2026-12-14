@@ -219,10 +219,18 @@ impl<'ctx> Exec<'_, 'ctx> {
     pub(super) fn loc_name(&self, loc: &Loc) -> String {
         match loc {
             Loc::Field { class, path } => {
-                format!("{}{}", class.ty.display(self.db), self.path_name(&class.ty, path))
+                format!(
+                    "{}{}",
+                    class.ty.display(self.db),
+                    self.path_name(&class.ty, path)
+                )
             }
             Loc::ElemField { elem, path } => {
-                format!("elems[{}]{}", elem.display(self.db), self.path_name(elem, path))
+                format!(
+                    "elems[{}]{}",
+                    elem.display(self.db),
+                    self.path_name(elem, path)
+                )
             }
             Loc::Elems(ty) => format!("elems[{}]", ty.display(self.db)),
             Loc::Len(ty) => format!("len[{}]", ty.display(self.db)),
@@ -1236,9 +1244,12 @@ impl<'ctx> Exec<'_, 'ctx> {
             return Vec::new();
         }
         let mut queue: Vec<Sym<'ctx>> = Vec::new();
-        for (_, value) in &self.inputs {
-            let mut refs = Vec::new();
-            self.refs_in(*value, &mut refs);
+        for value in self
+            .inputs
+            .iter()
+            .map(|(_, v)| v)
+            .chain(self.receiver.iter())
+        {
             if let Sym::Ref(..) = value {
                 queue.push(*value);
             }

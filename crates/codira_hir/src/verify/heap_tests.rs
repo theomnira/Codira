@@ -957,14 +957,12 @@ fn only_an_unchecked_index_must_be_proven() {
 
 fn generated(source: &str, name: &str) -> Result<Option<String>, String> {
     let (db, _) = MockDatabase::with_single_file(source);
+    // Methods too: every function of every module.
     let func = Package::all(&db)
         .iter()
         .flat_map(|pkg| pkg.modules(&db))
-        .flat_map(|module| module.declarations(&db))
-        .find_map(|def| match def {
-            ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
-            _ => None,
-        })
+        .flat_map(|module| module.all_functions(&db))
+        .find(|f| f.name(&db).to_string() == name)
         .unwrap();
     match super::testgen::no_test_reason(&db, func) {
         Some(reason) => Err(reason),
@@ -1324,7 +1322,10 @@ fn an_array_of_value_structs_is_modelled_per_field() {
     let r = report(&source("5"), "set_x");
     assert!(all_proven(&r), "{r:#?}");
     let r = report(&source("6"), "set_x");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 
     // Whole elements: a literal, read back; a store of a struct value.
     let r = report(
@@ -1362,7 +1363,10 @@ fn a_quantifier_over_a_field_of_struct_elements() {
     let r = report(&source("0"), "first_x");
     assert!(all_proven(&r), "{r:#?}");
     let r = report(&source("-1"), "first_x");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -1457,4 +1461,34 @@ fn adjacent_sortedness_does_not_loop() {
         .find(|o| o.kind == ObligationKind::Postcondition)
         .expect("a postcondition");
     assert!(matches!(post.verdict, Verdict::Refuted(_)), "{post:?}");
+}
+
+#[test]
+fn a_method_counterexample_calls_the_method_on_its_receiver() {
+    let test = generated(
+        &with_counter(
+            "
+    extend Counter {
+        func add(self, k: i64) -> i64
+            ensures result > k
+        {
+            self.n + k
+        }
+    }",
+        ),
+        "add",
+    )
+    .expect("buildable")
+    .expect("refuted");
+    assert!(test.contains("import super.Counter;\n"), "{test}");
+    assert!(!test.contains("import super.add;"), "{test}");
+    assert!(test.contains("    let obj0 = Counter { n: "), "{test}");
+    assert!(
+        test.contains("    let result = obj0.add(k);\n    result > k\n"),
+        "{test}"
+    );
+    assert!(
+        test.contains("public func Counter_add_counterexample() -> bool {"),
+        "{test}"
+    );
 }

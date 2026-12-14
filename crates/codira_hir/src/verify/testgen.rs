@@ -216,9 +216,7 @@ fn counterexample_test_or_reason(
     {
         return Ok(None);
     }
-    if func.data(db).has_self_param() {
-        return Err("a method is not called from a generated test yet".to_string());
-    }
+    let method = func.data(db).has_self_param();
     if !func.data(db).generic_params().is_empty() {
         return Err("a generic function is not called from a generated test".to_string());
     }
@@ -249,9 +247,39 @@ fn counterexample_test_or_reason(
                 .to_string(),
         );
     }
-    let objects = build_heap(&cex.heap, &cex.inputs)?;
+    // A method is called on the receiver the counterexample describes: a
+    // class instance, built like the other objects.
+    let receiver = match (method, cex.receiver) {
+        (false, _) => None,
+        (true, Some(Value::Ref(id))) => Some(id),
+        (true, _) => {
+            return Err(
+                "the receiver is a value struct or a value the counterexample gives no value for"
+                    .to_string(),
+            )
+        }
+    };
+    let mut built = cex.inputs.clone();
+    if let Some(id) = receiver {
+        built.push(("self".to_string(), Value::Ref(id)));
+    }
+    let objects = build_heap(&cex.heap, &built)?;
 
-    let name = func.name(db).to_string();
+    let function = func.name(db).to_string();
+    // `Counter_bump` for a method, so methods of different classes do not
+    // share a file.
+    let receiver_class = receiver.and_then(|id| {
+        cex.heap.iter().find_map(|o| match o {
+            HeapObject::Object { id: oid, class, .. } if *oid == id => {
+                class.split('[').next().map(str::to_string)
+            }
+            _ => None,
+        })
+    });
+    let name = match &receiver_class {
+        Some(class) => format!("{class}_{function}"),
+        None => function.clone(),
+    };
     let module_path = module_path(db, func.module(db));
     let mut out = String::new();
     out.push_str(GENERATED_MARKER);
@@ -260,7 +288,7 @@ fn counterexample_test_or_reason(
     out.push_str("// the obligation is proven.\n//\n");
     out.push_str(&format!("// Violated: {}\n", obligation.message()));
     out.push_str(&format!("//   at {}\n", location(db, &obligation.site)));
-    out.push_str(&format!("// Counterexample: {}\n", cex.call(&name)));
+    out.push_str(&format!("// Counterexample: {}\n", cex.call(&function)));
     if !cex.at_site.is_empty() {
         let values: Vec<String> = cex
             .at_site
@@ -280,11 +308,18 @@ fn counterexample_test_or_reason(
             })
             .collect::<String>();
     let args: Vec<&str> = cex.inputs.iter().map(|(p, _)| p.as_str()).collect();
-    let call = format!("{name}({})", args.join(", "));
+    let call = match receiver {
+        Some(id) => format!("obj{id}.{function}({})", args.join(", ")),
+        None => format!("{function}({})", args.join(", ")),
+    };
 
     // A clause about the entry state or with a quantifier cannot be run.
+    // So can one that names `self`, which the test has no binding for.
     let runnable = |clause: &str| {
-        !clause.contains("old(") && !clause.contains("forall ") && !clause.contains("exists ")
+        !clause.contains("old(")
+            && !clause.contains("forall ")
+            && !clause.contains("exists ")
+            && !clause.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "self")
     };
     let checked_clause = match obligation.kind {
         ObligationKind::Postcondition
@@ -302,7 +337,9 @@ fn counterexample_test_or_reason(
     // the function is imported from the parent module instead, which also
     // reaches a private function (a child module sees its parent's items).
     out.push('\n');
-    out.push_str(&format!("import super.{name};\n"));
+    if receiver.is_none() {
+        out.push_str(&format!("import super.{function};\n"));
+    }
     // The classes the test builds, imported the way the function is.
     let mut classes: Vec<&str> = cex
         .heap
