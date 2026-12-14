@@ -30,15 +30,15 @@
 //! the update says about its callee:
 //!
 //! * *shared* (the callee is unchanged, or `equal` everywhere): one
-//!   uninterpreted function `call!<path>` used by both sides. This is the
-//!   proof rule of regression verification (Godlin and Strichman): two
-//!   versions whose calls to equal callees agree are themselves equal; a
-//!   recursive call is the induction hypothesis. The callee must be *pure*
-//!   (see [`purity`]), because an uninterpreted function says nothing about
-//!   effects: two versions that call the same function a different number of
-//!   times would otherwise be equal.
-//! * `equal` under `when`: shared as well, and every call must satisfy
-//!   `when` on its arguments -- an extra goal of the query.
+//!   uninterpreted function `call!<path>` used by both sides. This is the proof
+//!   rule of regression verification (Godlin and Strichman): two versions whose
+//!   calls to equal callees agree are themselves equal; a recursive call is the
+//!   induction hypothesis. The callee must be *pure* (see [`purity`]), because
+//!   an uninterpreted function says nothing about effects: two versions that
+//!   call the same function a different number of times would otherwise be
+//!   equal.
+//! * `equal` under `when`: shared as well, and every call must satisfy `when`
+//!   on its arguments -- an extra goal of the query.
 //! * *contract* (`refines`/`replaces`): each side gets a fresh result
 //!   constrained by *its* version's `ensures`; the callee's body proof is an
 //!   obligation of its own (`contract:<path>:body`).
