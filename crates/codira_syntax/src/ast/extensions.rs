@@ -140,6 +140,16 @@ impl StructKind {
     }
 }
 
+impl ast::TableColumn {
+    /// Whether the column is written `key name: Type`: the table's primary
+    /// key.
+    pub fn is_key(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|element| element.kind() == T![key])
+    }
+}
+
 impl ast::StructDef {
     pub fn kind(&self) -> StructKind {
         StructKind::from_node(self)

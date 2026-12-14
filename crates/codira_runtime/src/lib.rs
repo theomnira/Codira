@@ -461,6 +461,7 @@ fn native_services() -> Vec<FunctionDefinition> {
     // The storage engine for `std/db/db.code`, tensors for
     // `std/ai/runtime.code`
     functions.extend(native_db::functions());
+    functions.extend(native_db::table::functions());
     functions.extend(native_ai::functions());
     functions
 }

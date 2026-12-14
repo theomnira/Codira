@@ -204,6 +204,47 @@ impl InferenceResultBuilder<'_> {
         });
     }
 
+    /// Reports an assignment to a field declared `let` -- directly, or to a
+    /// part of it (`obj.pos.x = ..` when `pos` is `let`). A `let` field is
+    /// set when its value is built (`Point { x: 1 }`) and never again,
+    /// which is what lets a class of `let` fields be shared between tasks
+    /// (see `crate::send`). An array element (`obj.items[0] = ..`) is
+    /// storage of the array, not of the field.
+    pub(super) fn check_let_field_assignment(&mut self, assignment: ExprId, lhs: ExprId) {
+        let mut place = lhs;
+        while let Expr::Field {
+            expr: receiver,
+            name,
+        } = &self.body[place]
+        {
+            let Some(receiver_ty) = self.type_of_expr.get(*receiver) else {
+                return;
+            };
+            let receiver_ty = self.resolve_ty_as_far_as_possible(receiver_ty.clone());
+            let TyKind::Struct(strukt, _) = receiver_ty.interned() else {
+                return;
+            };
+            if strukt
+                .field(self.db, name)
+                .is_some_and(|f| f.is_let(self.db))
+            {
+                self.diagnostics.push(InferenceDiagnostic::ExprError {
+                    id: assignment.into(),
+                    message: format!(
+                        "cannot assign to the field `{name}` of `{}`: it is declared `let`, so \
+                         it is set only when the value is built; declare it `var {name}`",
+                        strukt.name(self.db)
+                    ),
+                });
+                return;
+            }
+            if strukt.data(self.db).memory_kind == StructMemoryKind::Gc {
+                return;
+            }
+            place = *receiver;
+        }
+    }
+
     /// The local binding whose own storage the place `expr` names: the
     /// variable itself, or a field of a value struct (or tuple) stored in
     /// it. A field of a class or an array element is storage of a shared

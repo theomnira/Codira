@@ -1357,7 +1357,21 @@ impl Analysis<'_, '_> {
                     self.escape(&reachable, Reason::CapturedByClosure);
                 }
                 if let Some(conversion) = self.frame.infer.method_resolution(expr) {
-                    self.call(expr, Function::from(conversion), vec![value.clone()]);
+                    match crate::traits::concrete_target(
+                        self.db,
+                        Function::from(conversion),
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(target) => {
+                            self.call(expr, target, vec![value.clone()]);
+                        }
+                        None => {
+                            self.unknown_call(
+                                expr,
+                                "passed to a `From` conversion of a generic error type",
+                            );
+                        }
+                    }
                 }
                 value
             }
@@ -1691,24 +1705,22 @@ impl Analysis<'_, '_> {
         }
         match self.frame.infer.method_resolution(expr) {
             Some(f) => {
-                let f = Function::from(f);
                 // A trait method on a type parameter runs a different
                 // implementation per instantiation; the one resolution
-                // recorded is only the declaration.
-                let generic_trait = f.trait_container(self.db).is_some()
-                    && self
-                        .frame
-                        .infer
-                        .instantiation(expr)
-                        .and_then(|args| args.first())
-                        .is_none_or(crate::mono::contains_type_param);
-                if generic_trait {
+                // recorded is only the declaration. On a concrete type, the
+                // implementation it selects is what runs.
+                let target = crate::traits::concrete_target(
+                    self.db,
+                    Function::from(f),
+                    self.frame.infer.instantiation(expr),
+                );
+                let Some(f) = target else {
                     return self.unknown_call(
                         expr,
                         "passed to a trait method on a generic type, whose implementation is \
                          chosen per instantiation",
                     );
-                }
+                };
                 let mut values = vec![self.eval(receiver)];
                 values.extend(self.eval_all(args));
                 self.call(expr, f, values)

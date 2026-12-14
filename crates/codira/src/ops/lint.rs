@@ -797,7 +797,7 @@ fn noalloc_candidate(db: &dyn HirDatabase, function: Function, out: &mut Vec<Fin
 
 /// Attributes that do not make an item reachable from outside the code.
 const PASSIVE_ATTRIBUTES: &[&str] = &[
-    "noalloc", "nopanic", "noblock", "realtime", "envelope", "inline",
+    "noalloc", "nopanic", "noblock", "realtime", "envelope", "budget", "inline",
 ];
 
 fn unused(db: &dyn HirDatabase, out: &mut Vec<Finding>) {

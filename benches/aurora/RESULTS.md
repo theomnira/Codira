@@ -57,6 +57,26 @@ Later commits of main were measured against the stored baseline:
   real cost in collections since `261f4b94da` that one run cannot
   establish.
 
+- **The graph-kernel drift, bisected** (same machine, 15 runs each,
+  compilers built from `261f4b94da`, `2a5b6bc118`, and `2a5b6bc118` run
+  with `CODIRA_GC_FRAMES=0`; Rust and C++ times did not move). It is real,
+  and it is the frame records of precise stack roots, not a collection
+  cost:
+
+  | kernel | `261f4b94da` | `2a5b6bc118` | `2a5b6bc118`, no records |
+  |---|---:|---:|---:|
+  | `graph.binary_trees` (ms) | 699 [631, 716] | 797 [778, 891] (+14%) | 665 [638, 722] |
+  | `graph.cyclic_graph` (ms) | 377 [373, 380] | 408 [401, 420] (+8%) | 317 [313, 405] |
+  | `server.long_run_heap_128` (ms) | 2330 [2278, 2390] | 2314 [1970, 2531] | not run |
+
+  `long_run_heap_128` did not move in this comparison (its interval is
+  wide). Every call of a function with a record costs an indirect call to
+  fetch the thread's chain head plus the stores that fill and link the
+  record, and the two graph kernels are dominated by short recursive calls.
+  The records are what relocation and precise roots need, so the cost is
+  not removed here; reading the chain head without a call (a thread-local
+  variable the runtime and generated code share) is the next thing to try.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,

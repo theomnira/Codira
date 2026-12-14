@@ -15,6 +15,12 @@
 //! - rows: `0xFF "codira_db/rows/" len(name) u16 BE | name | pk` ->
 //!   `row version u32 | column count u16 | values`
 //!
+//! - secondary index entries: `0xFF "codira_db/idx/" len(table) u16 | table |
+//!   len(index) u16 | index | value | row key` -> the row's key. `value` is
+//!   the indexed column's value in an order-preserving, self-delimiting
+//!   encoding, so a scan of the entries of one value, or of a range of
+//!   values, is a scan of consecutive keys.
+//!
 //! The primary key is encoded so that byte order equals value order:
 //! `I64` as big-endian with the sign bit flipped, `Bool` as one byte,
 //! `Text` and `Bytes` as their raw bytes (the key ends there, so no
@@ -123,6 +129,24 @@ impl Value {
         })
     }
 
+    /// The encoding of an indexed value: byte order equals value order, and
+    /// the encoding ends where the value does (a `Text` or `Bytes` value
+    /// escapes `0x00` as `0x00 0xFF` and ends with `0x00 0x00`), so the row
+    /// key can follow it. A float is ordered as `f64::total_cmp` orders it.
+    fn index_bytes(&self) -> Vec<u8> {
+        match self {
+            Value::I64(v) => ((*v as u64) ^ (1 << 63)).to_be_bytes().to_vec(),
+            Value::F64(v) => {
+                let bits = v.to_bits();
+                let ordered = if bits >> 63 == 1 { !bits } else { bits ^ (1 << 63) };
+                ordered.to_be_bytes().to_vec()
+            }
+            Value::Bool(v) => vec![u8::from(*v)],
+            Value::Text(v) => escape_terminated(v.as_bytes()),
+            Value::Bytes(v) => escape_terminated(v),
+        }
+    }
+
     /// The order-preserving primary-key encoding.
     fn key_bytes(&self) -> Result<Vec<u8>> {
         Ok(match self {
@@ -133,6 +157,18 @@ impl Value {
             Value::F64(_) => return Err(Error::Schema("F64 cannot be a primary key".into())),
         })
     }
+}
+
+fn escape_terminated(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    for &b in bytes {
+        out.push(b);
+        if b == 0 {
+            out.push(0xFF);
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
 }
 
 /// A column definition.
@@ -180,6 +216,16 @@ pub struct Schema {
     version: u32,
     columns: Vec<Column>,
     primary_key: usize,
+    indexes: Vec<Index>,
+}
+
+/// A secondary index: a name and the column it orders rows by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Index {
+    /// The index name, unique within its table.
+    pub name: String,
+    /// The index of the indexed column.
+    pub column: usize,
 }
 
 fn check_name(what: &str, name: &str) -> Result<()> {
@@ -236,7 +282,45 @@ impl Schema {
             version: 1,
             columns,
             primary_key: pk,
+            indexes: Vec::new(),
         })
+    }
+
+    /// The same schema with secondary indexes: each `(index name, column
+    /// name)` pair orders the rows by that column. Indexes are part of the
+    /// schema a table is created with; they cannot be added later. The
+    /// primary-key column is already ordered and cannot be indexed, and two
+    /// indexes cannot share a name.
+    pub fn with_indexes(mut self, indexes: &[(&str, &str)]) -> Result<Schema> {
+        for (name, column) in indexes {
+            check_name("index", name)?;
+            if self.indexes.iter().any(|i| i.name == *name) {
+                return Err(Error::Schema(format!("duplicate index `{name}`")));
+            }
+            let column = self.column_index(column).ok_or_else(|| {
+                Error::Schema(format!("index `{name}` is on the unknown column `{column}`"))
+            })?;
+            if column == self.primary_key {
+                return Err(Error::Schema(format!(
+                    "index `{name}` is on the primary key, which is already ordered"
+                )));
+            }
+            self.indexes.push(Index {
+                name: (*name).to_string(),
+                column,
+            });
+        }
+        Ok(self)
+    }
+
+    /// The secondary indexes.
+    pub fn indexes(&self) -> &[Index] {
+        &self.indexes
+    }
+
+    /// The index called `name`.
+    pub fn index(&self, name: &str) -> Option<&Index> {
+        self.indexes.iter().find(|i| i.name == name)
     }
 
     /// The table name.
@@ -278,6 +362,15 @@ impl Schema {
                 None => w.u8(0),
             }
         }
+        // A schema without indexes encodes exactly as it did before they
+        // existed, so catalogs written by older versions still decode.
+        if !self.indexes.is_empty() {
+            w.u16(self.indexes.len() as u16);
+            for i in &self.indexes {
+                w.bytes(i.name.as_bytes());
+                w.u16(i.column as u16);
+            }
+        }
         w.buf
     }
 
@@ -306,6 +399,17 @@ impl Schema {
                 added_in,
             });
         }
+        let mut indexes = Vec::new();
+        if !r.is_empty() {
+            for _ in 0..r.u16().ok_or_else(bad)? {
+                let name = text(r.bytes().ok_or_else(bad)?).ok_or_else(bad)?;
+                let column = r.u16().ok_or_else(bad)? as usize;
+                if column >= columns.len() {
+                    return Err(bad());
+                }
+                indexes.push(Index { name, column });
+            }
+        }
         if !r.is_empty() || primary_key >= columns.len() {
             return Err(bad());
         }
@@ -314,6 +418,7 @@ impl Schema {
             version,
             columns,
             primary_key,
+            indexes,
         })
     }
 }
@@ -328,6 +433,7 @@ pub enum Migration {
 
 const CATALOG_PREFIX: &[u8] = b"\xFFcodira_db/catalog/";
 const ROW_PREFIX: &[u8] = b"\xFFcodira_db/rows/";
+const INDEX_PREFIX: &[u8] = b"\xFFcodira_db/idx/";
 
 fn catalog_key(table: &str) -> Vec<u8> {
     let mut k = CATALOG_PREFIX.to_vec();
@@ -339,6 +445,15 @@ fn row_prefix(table: &str) -> Vec<u8> {
     let mut k = ROW_PREFIX.to_vec();
     k.extend_from_slice(&(table.len() as u16).to_be_bytes());
     k.extend_from_slice(table.as_bytes());
+    k
+}
+
+fn index_prefix(table: &str, index: &str) -> Vec<u8> {
+    let mut k = INDEX_PREFIX.to_vec();
+    k.extend_from_slice(&(table.len() as u16).to_be_bytes());
+    k.extend_from_slice(table.as_bytes());
+    k.extend_from_slice(&(index.len() as u16).to_be_bytes());
+    k.extend_from_slice(index.as_bytes());
     k
 }
 
@@ -522,6 +637,43 @@ impl Table {
         Ok(row)
     }
 
+    /// The index entries of `row`, whose key is `row_key`: one key per index.
+    fn index_keys(&self, row: &[Value], row_key: &[u8]) -> Vec<Vec<u8>> {
+        self.schema
+            .indexes
+            .iter()
+            .map(|index| {
+                let mut k = index_prefix(&self.schema.name, &index.name);
+                k.extend(row[index.column].index_bytes());
+                k.extend_from_slice(row_key);
+                k
+            })
+            .collect()
+    }
+
+    /// Writes the row stored at `key`, replacing the old one (if any) and
+    /// keeping every index entry in step with it.
+    fn write_row(
+        &self,
+        txn: &mut Txn<'_>,
+        key: &[u8],
+        value: &[u8],
+        row: &[Value],
+    ) -> Result<()> {
+        if !self.schema.indexes.is_empty() {
+            if let Some(old) = txn.get(key) {
+                let old = self.decode_row(&old)?;
+                for entry in self.index_keys(&old, key) {
+                    txn.delete(&entry)?;
+                }
+            }
+            for entry in self.index_keys(row, key) {
+                txn.put(&entry, key)?;
+            }
+        }
+        txn.put(key, value)
+    }
+
     /// Inserts a row; fails with [`Error::DuplicateKey`] if its primary key
     /// is taken in the transaction's view.
     pub fn insert(&self, txn: &mut Txn<'_>, row: &[Value]) -> Result<()> {
@@ -530,14 +682,14 @@ impl Table {
         if txn.get(&key).is_some() {
             return Err(Error::DuplicateKey);
         }
-        txn.put(&key, &value)
+        self.write_row(txn, &key, &value, row)
     }
 
     /// Inserts or replaces a row.
     pub fn upsert(&self, txn: &mut Txn<'_>, row: &[Value]) -> Result<()> {
         self.check_current(txn)?;
         let (key, value) = self.encode_row(row)?;
-        txn.put(&key, &value)
+        self.write_row(txn, &key, &value, row)
     }
 
     /// The row with primary key `pk`.
@@ -553,11 +705,84 @@ impl Table {
     pub fn delete(&self, txn: &mut Txn<'_>, pk: &Value) -> Result<bool> {
         self.check_current(txn)?;
         let key = self.row_key(pk)?;
-        let existed = txn.get(&key).is_some();
-        if existed {
-            txn.delete(&key)?;
+        let Some(old) = txn.get(&key) else {
+            return Ok(false);
+        };
+        if !self.schema.indexes.is_empty() {
+            let old = self.decode_row(&old)?;
+            for entry in self.index_keys(&old, &key) {
+                txn.delete(&entry)?;
+            }
         }
-        Ok(existed)
+        txn.delete(&key)?;
+        Ok(true)
+    }
+
+    /// The rows whose value in the column of index `index` is within the
+    /// bounds, ordered by that value and then by primary key. Reads the
+    /// index, not the whole table.
+    pub fn index_scan(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+    ) -> Result<Vec<Vec<Value>>> {
+        self.check_current(txn)?;
+        let def = self
+            .schema
+            .index(index)
+            .ok_or_else(|| Error::Schema(format!("no index `{index}` on `{}`", self.schema.name)))?;
+        let ty = self.schema.columns[def.column].ty;
+        let base = index_prefix(&self.schema.name, index);
+        let at = |v: &Value| -> Result<Vec<u8>> {
+            if v.ty() != ty {
+                return Err(Error::Schema(format!(
+                    "index `{index}` is on a {ty:?} column, got {:?}",
+                    v.ty()
+                )));
+            }
+            let mut k = base.clone();
+            k.extend(v.index_bytes());
+            Ok(k)
+        };
+        let table_end = prefix_end(&base);
+        let lo: Bound<Vec<u8>> = match start {
+            Bound::Included(v) => Bound::Included(at(v)?),
+            Bound::Excluded(v) => match prefix_end(&at(v)?) {
+                Some(next) => Bound::Included(next),
+                None => return Ok(Vec::new()),
+            },
+            Bound::Unbounded => Bound::Included(base.clone()),
+        };
+        let hi: Bound<Vec<u8>> = match end {
+            Bound::Included(v) => match prefix_end(&at(v)?).or(table_end) {
+                Some(next) => Bound::Excluded(next),
+                None => Bound::Unbounded,
+            },
+            Bound::Excluded(v) => Bound::Excluded(at(v)?),
+            Bound::Unbounded => match table_end {
+                Some(next) => Bound::Excluded(next),
+                None => Bound::Unbounded,
+            },
+        };
+        let mut rows = Vec::new();
+        for (_, row_key) in txn.scan(lo.as_ref().map(Vec::as_slice), hi.as_ref().map(Vec::as_slice)) {
+            let data = txn.get(&row_key).ok_or_else(|| {
+                Error::Schema(format!(
+                    "index `{index}` of `{}` has an entry without a row",
+                    self.schema.name
+                ))
+            })?;
+            rows.push(self.decode_row(&data)?);
+        }
+        Ok(rows)
+    }
+
+    /// The rows whose value in the column of index `index` is `value`, in
+    /// primary-key order.
+    pub fn index_lookup(&self, txn: &Txn<'_>, index: &str, value: &Value) -> Result<Vec<Vec<Value>>> {
+        self.index_scan(txn, index, Bound::Included(value), Bound::Included(value))
     }
 
     /// The rows whose primary key is within the bounds, in key order.

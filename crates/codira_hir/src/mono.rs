@@ -130,7 +130,15 @@ impl Instance {
     pub fn infer(&self, db: &dyn HirDatabase) -> Arc<InferenceResult> {
         let infer = self.function.infer(db);
         if self.args.is_empty() {
-            return infer;
+            // A non-generic body can still call a generic trait's method on
+            // a concrete type (`c.conv()` with `Celsius: Conv[i64]`), which
+            // inference resolves to the trait's declaration.
+            if !calls_trait_declaration(db, &infer) {
+                return infer;
+            }
+            let mut result = (*infer).clone();
+            resolve_trait_calls(db, &mut result);
+            return Arc::new(result);
         }
         let environment = self.function.generic_environment(db);
         let mut result = infer.map_types(|ty| substitute(ty, &environment, &self.args));
@@ -168,6 +176,15 @@ impl Instance {
     }
 }
 
+/// Whether a body calls a method declared by a trait that a concrete
+/// implementation will answer.
+fn calls_trait_declaration(db: &dyn HirDatabase, infer: &InferenceResult) -> bool {
+    infer.method_resolutions.values().any(|f| {
+        let f = Function::from(*f);
+        f.trait_container(db).is_some_and(|t| t.is_generic(db))
+    })
+}
+
 /// Replaces every call of a trait method whose `Self` is now concrete with a
 /// call of the implementation for that type (see the module documentation).
 ///
@@ -185,11 +202,10 @@ fn resolve_trait_calls(db: &dyn HirDatabase, infer: &mut InferenceResult) {
         if method.trait_container(db).is_none() {
             continue;
         }
-        let Some(self_ty) = infer.instantiations.get(&call).and_then(|a| a.first()) else {
+        let Some(trait_args) = infer.instantiations.get(&call).cloned() else {
             continue;
         };
-        let Some((target, args)) = crate::traits::resolve_method(db, method, &self_ty.clone())
-        else {
+        let Some((target, args)) = crate::traits::resolve_method(db, method, &trait_args) else {
             continue;
         };
         infer.method_resolutions.insert(call, target.id);
@@ -199,6 +215,11 @@ fn resolve_trait_calls(db: &dyn HirDatabase, infer: &mut InferenceResult) {
             infer.instantiations.insert(call, args);
         }
     }
+}
+
+/// Whether any of `args` still contains a type parameter.
+pub fn contains_type_param_any(args: &[Ty]) -> bool {
+    args.iter().any(contains_type_param)
 }
 
 /// Replaces each parameter of `environment` in `ty` with the argument at the

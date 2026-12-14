@@ -295,7 +295,7 @@ fn clean_answer(answer: &str) -> String {
         .to_string()
 }
 
-fn run_oracle(command: &str, prompt: &str) -> anyhow::Result<String> {
+pub(crate) fn run_oracle(command: &str, prompt: &str) -> anyhow::Result<String> {
     let mut child = if cfg!(windows) {
         Command::new("cmd").args(["/C", command]).spawn_piped()?
     } else {

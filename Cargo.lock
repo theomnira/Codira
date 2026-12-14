@@ -1179,6 +1179,8 @@ dependencies = [
 name = "codira_smt"
 version = "0.6.0-dev"
 dependencies = [
+ "sha2 0.10.8",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
