@@ -70,7 +70,12 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let Some(uniqueness) = self.uniqueness.clone() else {
             return;
         };
-        for release in uniqueness.releases_at(block, point) {
+        // Latest binding first: the objects come back in the reverse of the
+        // order they were allocated in, so each is the last cell of its
+        // thread's run and is freed without the heap's lock.
+        let mut due: Vec<_> = uniqueness.releases_at(block, point).collect();
+        due.sort_by_key(|r| std::cmp::Reverse(u32::from(r.binding.into_raw())));
+        for release in due {
             if !self.is_cascade_allocation(release.site) {
                 continue;
             }
