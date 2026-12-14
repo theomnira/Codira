@@ -152,6 +152,15 @@ typedef struct CodiraRuntimeOptions {
      * The number of functions in the [`functions`] array.
      */
     uint32_t num_functions;
+    /**
+     * When true, a rebuilt library is swapped in only with a valid update
+     * certificate beside it (`<library>.update.json`, written by `codira
+     * update prove`); otherwise the update is refused and the process keeps
+     * running the old version (see [`codira_runtime_last_update_refusal`]).
+     * Checking needs a runtime built with the `update-certificates` feature;
+     * without it every update is refused while this is set.
+     */
+    bool require_update_certificate;
 } CodiraRuntimeOptions;
 
 /**
@@ -707,6 +716,37 @@ struct CodiraErrorHandle codira_runtime_get_type_info_by_id(struct CodiraRuntime
  * data, will lead to undefined behavior.
  */
 struct CodiraErrorHandle codira_runtime_update(struct CodiraRuntime runtime, bool *updated);
+
+/**
+ * How many updates the runtime has decided, admitted or refused, while it
+ * requires update certificates. A host that deployed a library calls
+ * [`codira_runtime_update`] until this grows, then reads
+ * [`codira_runtime_last_update_refusal`].
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_update_decisions(struct CodiraRuntime runtime,
+                                                         uint64_t *decisions);
+
+/**
+ * Why the last update was refused while the runtime requires update
+ * certificates, one reason per line; null when the last decided update was
+ * admitted or none was refused.
+ *
+ * A non-null `reasons` must be freed with [`codira_string_destroy`].
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_last_update_refusal(struct CodiraRuntime runtime,
+                                                            const char **reasons);
 
 /**
  * Registers the calling thread as running Codira code, until the matching
