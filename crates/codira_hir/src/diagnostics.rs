@@ -985,6 +985,29 @@ impl Diagnostic for UnfilledHole {
     }
 }
 
+/// A tensor-shape error: two shapes that must agree do not, or a required
+/// shape is not known (see `crate::verify::shapes`).
+#[derive(Debug)]
+pub struct ShapeMismatch {
+    pub file: FileId,
+    pub site: SyntaxNodePtr,
+    pub message: String,
+}
+
+impl Diagnostic for ShapeMismatch {
+    fn message(&self) -> String {
+        self.message.clone()
+    }
+
+    fn source(&self) -> InFile<SyntaxNodePtr> {
+        InFile::new(self.file, self.site.clone())
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + 'static) {
+        self
+    }
+}
+
 /// A units-of-measure error: two values of different dimensions added,
 /// compared, assigned, passed or returned (see `crate::verify::units`).
 #[derive(Debug)]

@@ -122,6 +122,38 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
         p.expect(T![')']);
         inner = m.complete(p, UNIT_TYPE);
     }
+    // `T shape(N, K)` -- the shape of a tensor-like value. `shape` is
+    // contextual: only a `shape` directly followed by `(` after a type is
+    // the qualifier. Dimensions are expressions; `..S` stands for any
+    // number of leading dimensions.
+    if p.at_contextual_kw("shape") && p.nth_at(1, T!['(']) {
+        let m = inner.precede(p);
+        p.bump_remap(T![shape]);
+        p.bump(T!['(']);
+        if p.at(T![..]) {
+            let rest = p.start();
+            p.bump(T![..]);
+            if p.at(crate::SyntaxKind::IDENT) {
+                let name = p.start();
+                p.bump(crate::SyntaxKind::IDENT);
+                name.complete(p, crate::SyntaxKind::NAME_REF);
+            } else {
+                p.error("expected the name of the leading dimensions after `..`");
+            }
+            rest.complete(p, crate::SyntaxKind::SHAPE_REST);
+            if !p.at(T![')']) {
+                p.expect(T![,]);
+            }
+        }
+        while !p.at(T![')']) && !p.at(crate::SyntaxKind::EOF) {
+            expressions::expr(p);
+            if !p.at(T![')']) && !p.eat(T![,]) {
+                break;
+            }
+        }
+        p.expect(T![')']);
+        inner = m.complete(p, crate::SyntaxKind::SHAPE_TYPE);
+    }
     // Refinement type: `Type { binder | predicate }`, e.g.
     // `i32 { x | x > 0 && x < MAX_ID }` (see
     // spec/self_healing_programming_language.md's refined type system).

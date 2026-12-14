@@ -3501,6 +3501,90 @@ is a literal, a zero-cost body is free however often it runs. Not done:
 run-time enforcement, counts from `const`s or from the verifier's facts
 (`requires n <= 8`), and budgets in the package envelope or in certificates.
 
+### Tensor shapes: `T shape(..)`
+
+A shape is a static claim about a value, checked in the front end: `T
+shape(N, K)` is a `T` (an `i64` tensor handle, a `[f32]`, a struct view)
+whose dimensions are `N` and `K`. It erases to `T`, so it costs nothing at
+run time, and everything it is used for is a compile-time error:
+
+```codira
+func scale(x: [f32] shape(N, K), k: f32) -> [f32] shape(N, K) { .. }
+
+func layer(x: i64 shape(B, 784), w: i64 shape(784, 10)) -> i64 shape(B, 10) {
+    ai_matmul(x, w)                 // inner dimensions 784 and 784: fine
+}
+
+func bad(x: i64 shape(2, 3), y: i64 shape(4, 5)) -> i64 {
+    ai_matmul(x, y)
+    // error: `ai_matmul` of shapes `(2, 3)` and `(4, 5)`: the inner
+    //        dimensions are `3` and `4`, which must be equal
+}
+```
+
+**Dimensions.** An integer literal, a name, or a sum or product of those:
+`shape(2 * N, K + 1)`. Dimensions are compared as canonical polynomials, so
+`shape(N + N)` equals `shape(2 * N)` and `shape(K * M)` equals `shape(M * K)`;
+`shape(N, K)` is not `shape(K, N)`. A leading `..S` stands for any number of
+leading dimensions (`shape(..S, M, K)`, a batch of matrices).
+
+**Variables.** In a signature, a name that is not a parameter is a dimension
+variable. Each call binds it from the shapes of the arguments and requires
+every other use to agree; the result's shape is the declared one with the
+variables replaced. Inside the function, its own variables are *rigid*: `N`
+is some fixed number the function knows nothing about, equal to `N` and to
+nothing else. A name that *is* a parameter (`func zeros(rows: usize, cols:
+usize) -> i64 shape(rows, cols)`) is the value of that argument, which must be
+an integer literal at the call.
+
+**Operations.** `@shape_op(name)` on a function (usually the `extern` runtime
+service or its wrapper) gives it a rule the signature cannot express:
+`matmul` (`(..A, M, K)` by `(..B, K, N)` is `(..batch, M, N)`, batch
+dimensions broadcasting), `broadcast` (elementwise on two shapes aligned
+from the right: dimensions agree when equal or when one is `1`), `same` (the
+result has the first argument's shape: `relu`), `softmax` (as `same`, and a
+literal axis must be within the rank) and `reshape` (the literal arguments
+after the first are the new dimensions, and their product must equal the
+first argument's element count). `std/ai/runtime.code` declares the runtime's
+tensor services this way (`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
+`ai_reshape2`, `ai_reshape3`; the runtime gained `codira_ai_reshape`) and gives its constructors (`ai_tensor_1d`,
+`ai_tensor_2d`) the shape they build.
+
+**What is checked.** Every function that writes a shape, binds a value with
+one (`let x: i64 shape(2, 3) = ..`) or calls a function that has one. A shape
+is *required* where a shaped parameter, `let` or result takes a value, and a
+value whose shape the checker cannot establish (read from a field or an
+array, returned by an unshaped function, an unrecognised expression) is an
+error there, never a pass. An `if` whose arms have different shapes, an
+assignment that changes a variable's shape, a dimension that is not provably
+equal, a rank that differs, a softmax axis out of range, a reshape that
+changes the element count, a broadcast of two dimensions that are neither
+equal nor `1`: all errors that print both shapes.
+
+**Trust.** An `@shape_op` and an `extern`'s shapes are declarations of what
+a service does, trusted as `@noalloc` is on an `extern` (the runtime's tests
+check them against `codira_ai`). `@shape_trusted` on a function with a body
+believes its signature and skips its body: for constructors, where the shape
+is true by construction (`ai_tensor_2d` builds a `[rows, cols]` tensor).
+Shapes describe *valid* handles; a negative result is an error code, not a
+tensor. A host that calls in through `Runtime::invoke` is trusted to pass
+tensors of the declared shapes, as it is for `requires`.
+
+**Not here:** shapes inferred from literals (`[[1, 2], [3, 4]]` has none),
+dimensions that are not polynomials (`N / 2`, `max(N, M)`), conditions
+(`requires N > 0`), and a run-time check at the boundary.
+
+**Design notes.** The qualifier follows `unit(..)`: it parses as part of the
+type, lowers to the base type, and is read back from the syntax tree by a
+front-end pass (`crates/codira_hir/src/verify/shapes.rs`), so no other
+phase knows shapes exist. There are no generics yet, so dimension variables
+are part of the signature language rather than type parameters; they unify
+per call. An unknown shape in a required position is an error, not
+"unconstrained" as in `unit(..)`, because a pass that accepts what it cannot
+follow is not a check. The rules of `@shape_op` are cross-checked against
+the runtime's behaviour by `the_runtime_agrees_with_the_static_shape_rules`
+in `native_ai/tests.rs`.
+
 ### Typed tables: `table`
 
 A `table` declaration is a typed relational table over the database engine
