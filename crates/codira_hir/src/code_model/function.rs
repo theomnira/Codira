@@ -646,7 +646,7 @@ impl Function {
         let body = self.body(db);
         body.add_diagnostics(db, self.into(), sink);
         let infer = self.infer(db);
-        infer.add_diagnostics(db, self, sink);
+        infer.add_diagnostics(db, self.id, sink);
         let validator = ExprValidator::new(self, db);
         validator.validate_body(sink);
         crate::escape::region_diagnostics(db, self, sink);

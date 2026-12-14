@@ -11,6 +11,9 @@
 //! - `std.crypto.aead`: a message sealed and opened under both algorithms
 //!   (the ciphertext of AES-256-GCM's empty-message case is the published
 //!   tag), and a tampered message refused without writing.
+//! - `std.crypto.ed25519` and `std.crypto.x25519`: the RFC 8032 and RFC 7748
+//!   vectors through a program, and a forged signature and a small-order
+//!   peer refused.
 //! - The error paths: a finished stream's handle, an unsupported algorithm,
 //!   a mismatched tag and an output longer than HKDF allows.
 
@@ -241,6 +244,81 @@ public func main() {{
         stdout,
         format!(
             "30\n14\n{plain}\n-6\n238\n30\n14\n{plain}\n-6\n238\n16\n530f8afbc74536b9a963b4f1c4cb738b\n"
+        )
+    );
+}
+
+#[test]
+fn ed25519_and_x25519_match_the_rfcs() {
+    let program = format!(
+        r#"{PRELUDE}
+import std.crypto.ed25519.*
+import std.crypto.x25519.*
+
+func unhex_into(addr: usize, text: str) {{
+    let base = str_data(text)
+    let n = str_len(text) / 2
+    var i: usize = 0
+    while i < n {{
+        let hi = nib(load_u8(base + 2 * i))
+        let lo = nib(load_u8(base + 2 * i + 1))
+        store_u8(addr + i, hi * 16 + lo)
+        i += 1
+    }}
+}}
+
+func nib(c: u8) -> u8 {{
+    if c >= 97 {{ return c - 87; }}
+    c - 48
+}}
+
+public func main() {{
+    // RFC 8032, test 2: seed, public key, signature over the byte 0x72.
+    let seed = stack_alloc(32, 8)
+    unhex_into(seed, "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let msg = stack_alloc(1, 8)
+    store_u8(msg, 114)
+    let pk = stack_alloc(32, 8)
+    println(ed25519_public_key(seed, pk))
+    print_hex(pk, 32)
+    let sig = stack_alloc(64, 8)
+    println(ed25519_sign(seed, msg, 1, sig))
+    print_hex(sig, 64)
+    println(ed25519_verify(pk, msg, 1, sig))
+    store_u8(msg, 115)
+    println(ed25519_verify(pk, msg, 1, sig))
+
+    // RFC 7748 section 6.1.
+    let alice = stack_alloc(32, 8)
+    unhex_into(alice, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob = stack_alloc(32, 8)
+    unhex_into(bob, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let apk = stack_alloc(32, 8)
+    let bpk = stack_alloc(32, 8)
+    x25519_public_key(alice, apk)
+    x25519_public_key(bob, bpk)
+    print_hex(apk, 32)
+    let s1 = stack_alloc(32, 8)
+    let s2 = stack_alloc(32, 8)
+    println(x25519_shared(alice, bpk, s1))
+    println(x25519_shared(bob, apk, s2))
+    print_hex(s1, 32)
+    print_hex(s2, 32)
+    let zero = stack_alloc(32, 8)
+    fill(zero, 32, 0)
+    println(x25519_shared(alice, zero, s1))
+}}
+"#
+    );
+    let stdout = run(&program);
+    let shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+    assert_eq!(
+        stdout,
+        format!(
+            "0\n3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\n0\n\
+             92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00\n0\n-7\n\
+             8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a\n0\n0\n{shared}\n{shared}\n-8\n"
         )
     );
 }

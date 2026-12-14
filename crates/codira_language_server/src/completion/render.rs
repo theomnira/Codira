@@ -64,7 +64,7 @@ impl<'a> Render<'a> {
         resolution: &ScopeDef,
     ) -> Option<CompletionItem> {
         use codira_hir::ModuleDef::{
-            Effect, Enum, Function, Module, PrimitiveType, Session, Struct, Trait, TypeAlias,
+            Const, Effect, Enum, Function, Module, PrimitiveType, Session, Struct, Trait, TypeAlias,
         };
 
         let kind = match resolution {
@@ -83,6 +83,7 @@ impl<'a> Render<'a> {
             }
             ScopeDef::ModuleDef(Effect(_)) => CompletionItemKind::SymbolKind(SymbolKind::Effect),
             ScopeDef::ModuleDef(Enum(_)) => CompletionItemKind::SymbolKind(SymbolKind::Enum),
+            ScopeDef::ModuleDef(Const(_)) => CompletionItemKind::SymbolKind(SymbolKind::Local),
             ScopeDef::ImplSelfType(_) => CompletionItemKind::SymbolKind(SymbolKind::SelfParam),
             ScopeDef::Local(_) => CompletionItemKind::SymbolKind(SymbolKind::Local),
             ScopeDef::Unknown => {
@@ -109,6 +110,7 @@ impl<'a> Render<'a> {
             ScopeDef::Local(local) => set_item_relevance(local.ty(self.ctx.db())),
             ScopeDef::ModuleDef(ModuleDef::Struct(st)) => set_item_relevance(st.ty(self.ctx.db())),
             ScopeDef::ModuleDef(ModuleDef::Enum(e)) => set_item_relevance(e.ty(self.ctx.db())),
+            ScopeDef::ModuleDef(ModuleDef::Const(c)) => set_item_relevance(c.ty(self.ctx.db())),
             ScopeDef::ModuleDef(ModuleDef::PrimitiveType(pt)) => {
                 set_item_relevance(pt.ty(self.ctx.db()));
             }

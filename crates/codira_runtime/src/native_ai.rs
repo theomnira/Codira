@@ -312,6 +312,27 @@ pub extern "C" fn codira_ai_add(a: i64, b: i64) -> i64 {
     })
 }
 
+/// The tensor with the same elements in shape `shape_addr[0..rank]` (`usize`
+/// values), a new handle. The element count must not change
+/// (`AI_ERR_SHAPE` otherwise). Returns a new tensor handle or a negative
+/// `AI_ERR_*` code.
+pub extern "C" fn codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64 {
+    guarded(|| {
+        if rank > AI_MAX_RANK || (shape_addr == 0 && rank != 0) {
+            return i64::from(AI_ERR_INVALID_ARGUMENT);
+        }
+        // Safety: the program passes `rank` readable `usize` values.
+        let shape: Vec<usize> = unsafe { read_array(shape_addr, rank) };
+        if let Err(code) = checked_numel(&shape) {
+            return i64::from(code);
+        }
+        publish(
+            tensor_for(tensor)
+                .and_then(|tensor| tensor.reshape(&shape).map_err(|error| error_code(&error))),
+        )
+    })
+}
+
 /// `max(x, 0)` element-wise. Returns a new tensor handle or
 /// [`AI_ERR_BAD_HANDLE`].
 pub extern "C" fn codira_ai_relu(tensor: i64) -> i64 {
@@ -505,6 +526,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_add as extern "C" fn(i64, i64) -> i64,
             "codira_ai_add",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_reshape as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_reshape",
         ),
         IntoFunctionDefinition::into(
             codira_ai_relu as extern "C" fn(i64) -> i64,
