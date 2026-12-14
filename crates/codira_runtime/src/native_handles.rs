@@ -86,6 +86,12 @@ impl<T> HandleTable<T> {
         self.slots[index].value.as_ref()
     }
 
+    /// The value of a live handle, for changing it in place.
+    pub(crate) fn get_mut(&mut self, handle: i64) -> Option<&mut T> {
+        let index = self.index(handle)?;
+        self.slots[index].value.as_mut()
+    }
+
     /// Stores `value`, returning its handle, or gives it back when the table
     /// is full.
     pub(crate) fn insert(&mut self, value: T) -> Result<i64, T> {

@@ -3488,6 +3488,94 @@ error: `count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved:
 error: `three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations
 ```
 
+### Typed tables: `table`
+
+A `table` declaration is a typed relational table over the database engine
+(`std.db.db`; see "Durable key-value transactions" for the engine, its
+snapshot isolation and its limits):
+
+```codira
+public table Users {
+    key id: i64,
+    name: String,
+    score: f64,
+    active: bool,
+    index by_name(name),
+    index by_score(score),
+}
+```
+
+`table`, `key` and `index` are keywords only in these positions; everywhere
+else they are ordinary names. The declaration is *expanded*, before the file
+is parsed, into ordinary Codira source (the way a `data struct`'s methods
+are), so every operation is type-checked by the ordinary rules and a misuse
+is an error at the call:
+
+| declared | gives |
+|---|---|
+| the columns | `struct Users { id: i64, name: String, score: f64, active: bool }`: a row; build one with a record literal |
+| the table | `Users.create_table(txn) -> i64`: creates the table if the database has none, and checks that an existing one has exactly these columns, key and indexes (`0`, or `DB_ERR_SCHEMA` `-16`) |
+| | `row.insert(txn) -> i64`, `row.upsert(txn) -> i64`: write a row (`0`, or a `DB_ERR_*` code; `-17` from `insert` when the key exists) |
+| | `Users.get(txn, id) -> Users?`: the row, or `nil` |
+| | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
+| | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
+| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
+
+```codira
+let txn = db_begin(db)
+if Users.create_table(txn) != 0 { return 1 }
+Users { id: 1, name: "ann", score: 1.5, active: true }.insert(txn)
+let ann = Users.by_name(txn, "ann")             // [Users]
+let top = Users.by_score_between(txn, 1.0, 9.0) // [Users], by score
+Users.get(txn, "one")                           // error: expected `i64`, found `str`
+Users.by_age(txn, 3)                            // error: method `by_age` does not exist
+db_commit(txn)
+```
+
+**Transactions.** `txn` is a transaction handle of `std.db.db`: the table
+operations run in the same snapshot-isolated transaction as every other key,
+see its snapshot and its own writes, and commit, abort and conflict with it
+(`db_commit` returns `-3` when another transaction committed a write to a row
+you wrote, or to the table's catalog, first). Two transactions that write
+different rows both commit. The isolation is snapshot isolation, not
+serializable: write skew between a read and a write of different rows is
+possible, as for the key-value layer.
+
+**Failures.** Writes return the `DB_ERR_*` code. Reads (`get`, `all`,
+`between`, the index queries) print a message and panic when the transaction
+handle is bad or the stored table is not the declared one: those are bugs in
+the program, not data; `nil` from `get` means only that the key is absent.
+
+**Columns.** `i64`, `f64`, `bool` and `String` (stored as UTF-8 text); any
+other type is an error naming these four. There is no `NULL`: every column
+of every row has a value. The key is one column, `i64`, `bool` or `String`
+(never `f64`, which has no equality to look up by); an index is on one other
+column. Floats in an index order as `f64::total_cmp` orders them (`-0.0`
+before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
+`all`, `between` and `self` cannot be column or index names.
+
+**Errors in a declaration** are diagnostics at the declaration: no `key`, two
+`key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
+or index, an index on an unknown column or on the key, a reserved name, a
+table with no columns. A declaration with an error expands to nothing (its
+type then does not exist, which the later errors say).
+
+**What it expands to**, and so what a program contains: a struct named like
+the table; an `extend` block with the methods above; and, once per file that
+declares a table, private `extern` declarations of the runtime's
+`codira_dbt_*` services and helpers whose names start with `__dbt_` (the
+`str_data` and `str_len` intrinsics are declared unless the file declares
+them). Rows cross to the runtime as handles, one column at a time, and text
+a byte at a time, so a row costs a few dozen runtime calls: correct, not
+fast. The runtime keeps a row's values until the generated code frees them;
+a program that stops between creating and freeing a row leaks that row.
+
+**Not here:** composite keys and indexes, `NULL`, joins, a query language,
+unique indexes, migrations (the engine's add-column migration is not exposed:
+a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
+adding an index to an existing table, and `table` in a file that cannot
+declare a struct of its own name.
+
 ### Modules & imports
 
 ```codira

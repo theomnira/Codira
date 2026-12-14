@@ -153,7 +153,12 @@ impl Context {
             ast::ModuleItemKind::TraitDef(ast) => self.lower_trait(&ast).map(Into::into),
             // `macro` and `supervisor` blocks are fully parsed (see
             // `codira_syntax`) but not lowered into name-resolvable HIR items.
-            ast::ModuleItemKind::MacroDef(_) | ast::ModuleItemKind::SupervisorDef(_) => None,
+            // A `table` is expanded to a struct and its methods before the
+            // text is parsed (see `crate::table_derive`); the declaration
+            // itself names nothing.
+            ast::ModuleItemKind::MacroDef(_)
+            | ast::ModuleItemKind::SupervisorDef(_)
+            | ast::ModuleItemKind::TableDef(_) => None,
             ast::ModuleItemKind::ExternBlock(ast) => Some(self.lower_extern_block(&ast)),
         }
     }

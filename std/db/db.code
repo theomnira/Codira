@@ -33,8 +33,11 @@
 //   second open of a directory within one process (DB_ERR_ALREADY_OPEN), but
 //   there is no lock file, and two processes opening one directory corrupt
 //   it.
-// - No range scans, typed tables, schemas or migrations here yet: the engine
-//   has them (Txn::scan, codira_db::table), the runtime does not expose them.
+// - No range scans or migrations here: the engine has them (Txn::scan,
+//   Table::open_migrated), the runtime does not expose them. Typed tables are
+//   a language feature, not a function of this module: a `table` declaration
+//   (see the language guide) expands to code that calls the runtime's
+//   `codira_dbt_*` services on the transaction handles of this module.
 // - Tested on x86-64 Linux only.
 //
 // Handles. A database handle and a transaction handle are i64 values the
@@ -134,8 +137,13 @@ public func DB_ERR_TOO_MANY_OPEN() -> i64 { return -13; }
 public func DB_ERR_PATH_TOO_LONG() -> i64 { return -14; }
 // The path is not valid UTF-8.
 public func DB_ERR_PATH_NOT_UTF8() -> i64 { return -15; }
-// Reserved for the engine's typed tables; never returned by these functions.
+// A typed-table error (see `table` in the language guide): a stored table
+// that is not the declared one, a bad schema descriptor or an unknown index.
+// Never returned by the functions of this module.
 public func DB_ERR_SCHEMA() -> i64 { return -16; }
+// A typed table's insert of a primary key the table already has. Never
+// returned by the functions of this module.
+public func DB_ERR_DUPLICATE_KEY() -> i64 { return -17; }
 
 // Whether a result is a success (a handle, a length, a timestamp or 0), not a
 // DB_ERR_* code.
