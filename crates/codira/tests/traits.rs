@@ -553,3 +553,45 @@ public func main() {
         "{stderr}"
     );
 }
+
+/// `?` passes an error on through the caller's `From[E]` implementation
+/// (`std.convert.convert`'s trait), one per error type, and the module's
+/// widening conversions run through `from` and `into`.
+#[test]
+fn question_mark_converts_through_from() {
+    let (stdout, _) = run_ok(&[("mod.code", FROM_PROGRAM)], &[]);
+    assert_eq!(stdout, "12\nio 2\nparse 30\n7\n");
+}
+
+const FROM_PROGRAM: &str = r#"
+import std.convert.convert.{From, Into}
+import std.result.result.{Result}
+struct IoError { code: i64 }
+struct ParseError { at: i64 }
+enum AppError { Io(i64), Parse(i64), Other }
+extend AppError: From[IoError] { func from(value: IoError) -> AppError { AppError.Io(value.code) } }
+extend AppError: From[ParseError] { func from(value: ParseError) -> AppError { AppError.Parse(value.at * 10) } }
+func read(ok: bool) -> Result[i64, IoError] { if ok { Result.Ok(5) } else { Result.Err(IoError { code: 2 }) } }
+func parse(ok: bool) -> Result[i64, ParseError] { if ok { Result.Ok(7) } else { Result.Err(ParseError { at: 3 }) } }
+func run(a: bool, b: bool) -> Result[i64, AppError] {
+    let x = read(a)?
+    let y = parse(b)?
+    Result.Ok(x + y)
+}
+func show(r: Result[i64, AppError]) {
+    match r {
+        Result.Ok(v) -> println(v),
+        Result.Err(AppError.Io(c)) -> println(f"io {c}"),
+        Result.Err(AppError.Parse(c)) -> println(f"parse {c}"),
+        Result.Err(AppError.Other) -> println("other"),
+    }
+}
+public func main() {
+    show(run(true, true))
+    show(run(false, true))
+    show(run(true, false))
+    let n: i64 = i64.from(3 as i32)
+    let m: i64 = (4 as i32).into()
+    println(n + m)
+}
+"#;
