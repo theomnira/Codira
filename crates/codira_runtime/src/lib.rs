@@ -28,6 +28,7 @@ mod marshal;
 pub mod memtag;
 pub mod native_ai;
 mod native_array;
+pub mod native_aead;
 pub mod native_crypto;
 pub mod native_db;
 pub mod native_fs;
@@ -446,6 +447,8 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_hash::functions());
     // Streaming hashes, HMAC and HKDF for `std/crypto/{stream,mac,kdf}.code`
     functions.extend(native_crypto::functions());
+    // Authenticated encryption for `std/crypto/aead.code`
+    functions.extend(native_aead::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());

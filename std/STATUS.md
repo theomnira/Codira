@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (99 files, the prelude included)
+its way. One row per module that exists (100 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 39 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 40 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 4 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 56 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 39 importable modules, 37 are run end to end by a program against
+Of the 40 importable modules, 38 are run end to end by a program against
 independently computed values; `std.memory.page` and
 `std.builtin.type_aliases` are imported but not run.
 
@@ -89,6 +89,7 @@ path is given.
 | `std.collections.string` | importable | on the built-in `String`: `join`, `insert`, `remove`, `substring`, `reverse`, `count`, `compare`, `split_whitespace`, code points (`std_string_modules_work`) | — | Byte indices; out-of-range or off-boundary indices panic. | L+CI |
 | `std.complex.complex` | importable | arithmetic, Smith division, `powi`, `sqrt`, polar (`std_complex_arithmetic`) | — | `complex_norm` overflows above ~1e154 (no `hypot`); see Defects. | L+CI |
 | `std.complex.complex_string` | importable | `complex_to_string` (`std_string_modules_work`) | — | — | L+CI |
+| `std.crypto.aead` | importable | One-shot ChaCha20-Poly1305 and AES-256-GCM seal/open, RustCrypto `chacha20poly1305` and `aes-gcm` in the runtime, against RFC 8439 2.8.2 and the GCM specification's AES-256 cases (`chacha20_poly1305_matches_rfc_8439`, `aes256_gcm_matches_the_gcm_test_vectors`, `tampering_and_misuse_are_refused`; `aead_seals_opens_and_refuses_tampering`) | — | **A nonce must never repeat under a key**; the runtime cannot check it. Key is raw memory, not `secret`-typed, not wiped. Allocates. | L+CI |
 | `std.crypto.hash` | importable | SHA-256, SHA-512, BLAKE3 over raw memory (RustCrypto `sha2`, `blake3` in the runtime) against NIST and BLAKE3 vectors (`a_program_computes_sha256_through_std_crypto_hash`; `crates/codira/tests/fs_and_hash.rs`: `a_codira_program_computes_the_known_answer_digests`) | — | Cryptographic. Not constant time in the length. `@noalloc @nopanic @noblock` are trusted assertions about the runtime. | L+CI |
 | `std.crypto.kdf` | importable | HKDF (RFC 5869) over SHA-256 and SHA-512, RustCrypto `hkdf` in the runtime, against RFC 5869 appendix A cases 1 to 3 (`hkdf_matches_rfc_5869` in the runtime; `streams_macs_and_kdfs_match_the_published_vectors`, `crates/codira/tests/crypto_services.rs`) | — | Not a password hash. Output at most 255 hash lengths. Keys are raw memory, not `secret`-typed; the runtime does not promise to wipe its copies. | L+CI |
 | `std.crypto.mac` | importable | One-shot HMAC-SHA-256 and HMAC-SHA-512 and a constant-time tag check, RustCrypto `hmac` in the runtime, against RFC 4231 cases 1 to 4, 6, 7 and truncation (`hmac_matches_rfc_4231`, `hmac_streaming_and_verify`; `streams_macs_and_kdfs_match_the_published_vectors`) | — | Tag comparison is constant time in the tag's contents, not its length. Keys are raw memory, not `secret`-typed. | L+CI |
@@ -310,6 +311,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | files | `codira_fs_open`, `_read`, `_write`, `_seek`, `_size`, `_fsync`, `_close`, `_remove`, `_rename`, `_sync_dir`, `_last_os_error` | `std.fs.fs` |
 | hashes | `codira_hash_sha256`, `_sha512`, `_blake3` | `std.crypto.hash` |
 | streaming hashes, MAC, KDF | `codira_crypto_hasher_new`, `_hmac_new`, `_update`, `_finish`, `_free`, `_hmac`, `_hmac_verify`, `_hkdf` | `std.crypto.stream`, `std.crypto.mac`, `std.crypto.kdf` |
+| AEAD | `codira_aead_seal`, `_open` | `std.crypto.aead` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |
 | memory | `codira_region_*`, `codira_page_*`, `codira_icache_flush`, `codira_aligned_alloc`/`_free` | `std.memory.region`, `std.memory.page` |
