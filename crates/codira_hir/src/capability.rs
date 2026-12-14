@@ -156,7 +156,7 @@ pub(crate) fn capability_diagnostics(
     let src = func.source(db).value;
     let file = func.source(db).file_id;
     let name = func.name(db).to_string();
-    let (gated, problems) = gates(db, func);
+    let (_, problems) = gates(db, func);
     let mut push = |site: codira_syntax::SyntaxNodePtr, message: String| {
         sink.push(EffectAttributeViolation {
             file,

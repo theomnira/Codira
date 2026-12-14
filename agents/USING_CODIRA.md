@@ -3969,8 +3969,10 @@ tensor services this way (`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
 `ai_reshape2`, `ai_reshape3`; the runtime gained `codira_ai_reshape`) and gives its constructors (`ai_tensor_1d`,
 `ai_tensor_2d`) the shape they build.
 
-**What is checked.** Every function that writes a shape, binds a value with
-one (`let x: i64 shape(2, 3) = ..`) or calls a function that has one. A shape
+**What is checked.** Every function that writes a shape itself: on a
+parameter, on its result, or on a `let` (`let x: i64 shape(2, 3) = ..`).
+Calling a shaped function or an `@shape_op` one does not opt a caller in, so a
+library can add shapes without breaking programs that never mention them. A shape
 is *required* where a shaped parameter, `let` or result takes a value, and a
 value whose shape the checker cannot establish (read from a field or an
 array, returned by an unshaped function, an unrecognised expression) is an
