@@ -4180,9 +4180,9 @@ What each limit counts:
   only when its declaration asserts `@noalloc` (trusted, as elsewhere).
 - `fuel`: steps of Codira code. A call costs one (charged on the callee's
   entry), and so does every iteration of a `while`, `loop` or `for`. This is
-  at least what `codira build --fuel` meters (that does not meter `for`
-  iterations), so a function proved within `fuel: N` also finishes on `N`
-  units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
+  what `codira build --fuel` meters (function entries and the iterations of
+  every loop, `for` included), so a function proved within `fuel: N` also
+  finishes on `N` units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
   Codira code and is not counted: fuel is a count of steps, not a duration.
 - `stack`: the deepest chain of calls, the function itself being 1. *Bytes*
   of stack are not bounded, because frame sizes are decided by LLVM after the
@@ -4227,10 +4227,7 @@ func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n
   open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
   Windows, as for `--fuel`). On every return the counter becomes what was
   left on entry minus what the call used, so budgets nest and an enclosing
-  budget pays for the calls inside it. With the flag, `for` iterations are
-  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
-  loops, although this section's "loop iteration" says every loop: a gap in
-  `--fuel`, left as it is).
+  budget pays for the calls inside it.
 - **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
   construct of the code the flag builds (not only inside the budgeted
   function: its callees' allocations are charged to it). Each call charges
