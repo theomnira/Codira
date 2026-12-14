@@ -43,6 +43,7 @@ mod cascade;
 pub(crate) use cascade::cascade_releases;
 mod closures;
 mod crossing;
+mod dyn_objects;
 mod effects;
 mod fabric;
 mod format;
@@ -527,6 +528,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         } else {
             value
         };
+        // A value used where a trait object is expected: see `dyn_objects`.
+        let value = match self.infer.dyn_coercion(expr).cloned() {
+            Some((value_ty, object_ty)) => self.gen_dyn_object(&value_ty, &object_ty, value),
+            None => value,
+        };
         match self.infer.optional_wrap(expr).cloned() {
             Some(optional_ty) => Some(self.wrap_optional(&optional_ty, value)),
             None => Some(value),
@@ -569,6 +575,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 }
                 if self.is_endpoint(*receiver) {
                     return self.gen_session_choose(*receiver, args);
+                }
+                // `d.downcast()` on a trait object.
+                if let Some(value_ty) = self.infer.dyn_downcast(expr).cloned() {
+                    return self.gen_dyn_downcast(expr, *receiver, &value_ty);
+                }
+                // A method of a trait object: through its vtable.
+                if self.infer.builtin_call(expr).is_none() {
+                    if let Some(slot) = self.infer.dyn_call(expr) {
+                        return self.gen_dyn_call(expr, *receiver, slot, args);
+                    }
                 }
                 self.gen_method_call(expr, *receiver, args)
             }
@@ -2111,6 +2127,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 | TyKind::Tuple(..)
                 | TyKind::Enum(..)
                 | TyKind::Function(_)
+                | TyKind::Dyn(..)
                 | TyKind::Array(_)
                 | TyKind::String,
                 BinaryOp::Assignment { op: None },
@@ -2139,7 +2156,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             }
             // A function value is a GC reference like a class instance;
             // inference admits only plain assignment for it.
-            TyKind::Function(_) => self.gen_binary_op_heap_struct(lhs, rhs, op),
+            TyKind::Function(_) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
             _ => {
                 let rhs_type = self.infer[rhs].clone();
                 unimplemented!(
@@ -3013,6 +3030,18 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let instance = call
             .and_then(|call| Instance::callee(self.db, &self.infer, call, function))
             .unwrap_or_else(|| Instance::of(function));
+        self.gen_call_instance(&instance, args)
+    }
+
+    /// Calls `instance` (of a function or a generic one) with `args`, the
+    /// receiver first for a method.
+    pub(super) fn gen_call_instance(
+        &mut self,
+        instance: &Instance,
+        args: &[BasicMetadataValueEnum<'ink>],
+    ) -> Option<BasicValueEnum<'ink>> {
+        let function = instance.function();
+        let instance = instance.clone();
         let sig = instance.sig(self.db);
         // A function this module has code for -- its own, an instance of a
         // generic one, or a copy of another module's private helper -- is
@@ -3455,7 +3484,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     }
 
     /// Wraps `value`, a `T`, into the present `T?` of type `optional_ty`.
-    fn wrap_optional(
+    pub(super) fn wrap_optional(
         &mut self,
         optional_ty: &Ty,
         value: BasicValueEnum<'ink>,

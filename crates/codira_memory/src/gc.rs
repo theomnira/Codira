@@ -10,6 +10,7 @@ pub mod frames;
 pub mod preempt;
 mod heap;
 mod mark_sweep;
+mod parallel_mark;
 mod policy;
 mod ptr;
 mod region;

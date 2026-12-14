@@ -2386,8 +2386,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   implementations); a `where` clause on a trait; bounds on a struct's own
   parameters (`struct Box[T: Shape]`: bound the `extend` instead); a trait
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
-  trait used as a type (`x: Shape`: there are no trait objects or dynamic
-  dispatch); operators on a type parameter other than the comparisons
+  bare trait used as a type (`x: Shape`: write `dyn Shape` for a trait
+  object, see "Trait objects"); operators on a type parameter other than the comparisons
   (which go through `eq` and `lt`). There are no associated types
   or constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
@@ -2480,6 +2480,80 @@ let w: Wrap[i64] = make(5)       // U = i64: Wrap[T]: From[T] is the one choice
   generic instead, `Iterator[T]`), and choosing between several
   implementations by anything but the types inference finds (a call that
   leaves the arguments open with two implementations is "cannot infer").
+
+#### Trait objects: `dyn Trait`
+
+A `dyn Trait` value holds a value of *any* type implementing the trait,
+and calls its methods through a vtable chosen when the object is made --
+dynamic dispatch, where a bound (`[T: Trait]`) is resolved per
+instantiation at compile time.
+
+```codira
+trait Shape {
+    func area(self) -> i64;
+    func describe(self) -> i64 { self.area() * 10 }   // default
+}
+struct Rect { w: i64, h: i64 }
+class Circle { r: i64 }
+extend Rect: Shape { func area(self) -> i64 { self.w * self.h } }
+extend Circle: Shape { func area(self) -> i64 { 3 * self.r * self.r } }
+
+func total(shapes: [dyn Shape]) -> i64 {            // mixed types, one array
+    var sum: i64 = 0
+    for s in shapes { sum += s.area() + s.describe() }
+    sum
+}
+func pick(big: bool) -> dyn Shape {                 // returned, either type
+    if big { Circle { r: 10 } } else { Rect { w: 1, h: 2 } }
+}
+let shapes: [dyn Shape] = [Rect { w: 2, h: 3 }, Circle { r: 2 }]
+let r: Rect? = shapes[0].downcast()                 // the value inside, if a Rect
+let it: dyn Iterator[i64] = Counter.range(0, 5)     // generic traits too
+```
+
+- **Making one.** A value is made into a trait object where a `dyn Trait`
+  (or `dyn Trait?`) is expected -- a `let` with that type, an argument, a
+  return, a field, an array element -- if its type implements the trait
+  (a type parameter bounded by it does too). Making one copies the value
+  into a new GC object: a struct is copied, a class instance is shared
+  (the object holds the reference, so the instance stays alive while the
+  object does, and changes through either are seen by both).
+- **Calling.** `d.method(..)` calls the implementation of the value's
+  type, an override or the trait's default, for the trait's methods and
+  its supertraits'. A call is three dependent loads (object, code cell,
+  code) and an indirect call. A generic function instantiated at a trait
+  object (`twice[T: Show]` called with a `dyn Show`) calls through the
+  vtable too.
+- **`d.downcast()`** returns the value as `T?`, `T` named by the expected
+  type (`let r: Rect? = d.downcast()`): present when the object was made
+  from a `T`, `nil` otherwise. It compares the object's type tag (a
+  128-bit hash of the value type's full name) and reads the value only
+  when they match.
+- **Object safety.** `dyn Trait` is an error unless every method of the
+  trait and its supertraits takes `self`, mentions `Self` nowhere else in
+  its signature (`func eq(self, other: Self)` could not be called with
+  another object), and has no type parameters of its own, and no two of
+  them share a name. The error names the method and the rule. A generic
+  trait is fine at given arguments (`dyn Conv[i64]`).
+- **Representation, the GC and hot reload.** The object is `{ cell per
+  method, type tag, value }`. Each cell is a runtime-owned code cell, as
+  a function value's is: the vtable is these cells, listed in the
+  dispatch table, linked by the runtime and **repointed by a hot reload**,
+  so an object made before a reload calls the reloaded implementation
+  after it (`crates/codira_runtime/tests/trait_objects.rs`). To the
+  collector a `dyn` field is a reference, and the object it points to is
+  traced by its own type, including the value -- a class instance inside
+  stays alive. An object whose value type changes shape across a reload
+  migrates field by field like any object.
+- **Effects.** Making an object allocates (so not in `@noalloc` code); a
+  call through one reaches code the analysis cannot see and counts as
+  every effect; `downcast` has none. The escape analysis treats a value
+  made into an object as stored in the heap; the verifier knows nothing
+  about a call's result.
+- **Not supported:** comparing objects (`==`), sending one to another task
+  (it may hold a mutable object), and `codira run --jit`, which refuses
+  "a trait object" by name and runs the program on LLVM. `{d:?}` prints
+  `<dyn Shape>`.
 
 ### Optional types
 
@@ -2755,9 +2829,14 @@ it does not keep it.
   faster than Rust's. What remains on the `Ok` path is the array's
   indirection (a handle to its payload, reloaded per call) and a bounds
   check per byte. An error is expected to be rare.
-- Not done: keeping the original error inside an `AnyError` (that needs
-  trait objects; only its message and type name are kept, so there is no
-  downcasting), a backtrace, `source` returning an error rather than its
+- **The original error** is kept: an `AnyError` made from an error
+  (`?`, `context`, `into_any`, `AnyError.of(e)`) holds it as a `dyn Error`
+  (see "Trait objects"), and `downcast()` recovers it as its own type --
+  `let limit: Limit? = err.downcast()` -- through any number of contexts;
+  `nil` for another type or for an `AnyError` made from a message
+  (`AnyError.new`). `err.original()` is the `dyn Error` itself. Keeping it
+  allocates one object on the `Err` path (the `Ok` path is unchanged).
+- Not done: a backtrace, `source` returning an error rather than its
   message, `?` converting between two different `Result` declarations, and
   `main` reporting an `Err` when it is not the root module's `main` (an
   entry run with `codira run other_entry` that returns a `Result` is refused
@@ -3050,7 +3129,7 @@ checker (`codira_hir::send`) decides, per type, how:
 | `[T]`, `T` crossing | **copied** by the sender | one allocation and copy per array, nested arrays too |
 | records, tuples, `T?`, enums (`Result` included) of crossing types | copied as values | the bytes, plus their arrays' copies |
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
-| a class with a `var` (or unmarked) field | **rejected** | -- |
+| a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
 | function values, `Iter`, generic `T` | rejected | -- |
 
@@ -3080,10 +3159,41 @@ may not hold an array (it would share a mutable array), so a class with
   frozen object happens before any reference to it exists, every crossing
   synchronises, and no write happens after, so no two threads ever access
   one of its fields with one of them writing.
-- **Mutable classes do not cross.** Moving one would need proof that no
-  other reference to it exists, which Codira's types cannot give; there is
-  no `unsafe` way around it. Make the shared part a frozen class, or send a
-  record and rebuild the object on the other side.
+- **Mutable objects are moved, or do not cross.** An object of a class
+  with `var` fields may be given to a `spawn`ed task when it is *moved*
+  (`codira_hir::moves`): the argument is a binding made right there, `let
+  c = Counter { .. }` (or an array built there), whose every other mention
+  never copies the reference -- a field or index base, a builtin array
+  method's receiver, a `for` over it, an argument of a same-module
+  function that keeps nothing -- and the crossing is its last use: in the
+  block that declares it, not inside a loop, closure or handler there, and
+  nothing mentions it afterwards. Then no other reference exists and the
+  sender never touches it again, so the task owns it. The class's fields
+  must all hold shareable values (no array, no object of a class with
+  `var` fields): what a moved object refers to stays shared. Anything else
+  -- a parameter, an object stored somewhere, a use after the `spawn` --
+  is rejected, with a note saying a move would work where it would. A
+  channel may carry such objects (`Channel[Job]`) when every value sent on
+  it -- in any function, a `select` arm included -- is moved; each send is
+  checked. The receiver owns what it receives, but cannot pass it on
+  again: a received object is not a fresh binding. A moved *array* is not
+  copied at all, on a `spawn` or a channel.
+  Under Cascade (`--cascade`) a moved object is never released by the
+  sender: the uniqueness analysis behind Cascade's releases already
+  disqualifies a binding mentioned in a `spawn` or a send, and
+  `crates/codira_runtime/tests/fabric_cascade.rs` checks it -- per loop
+  iteration one local object released, and an object and an array moved
+  to a task that writes them, and the same with objects moved along a
+  channel; the results match a build without Cascade and Cascade releases
+  exactly the local objects (2,000 of 2,000 in each).
+  ```codira
+  class Counter { var n: i64, var label: String }
+  func bump(c: Counter) -> i64 { c.n += 1; c.n }
+
+  let c = Counter { n: 1, label: "c".to_string() }
+  c.n = 5                                  // a field write: not a copy
+  let r = group { spawn bump(c); }         // moved: c is not used again
+  ```
 - **The collector.** A value in flight -- a task's arguments from `spawn`
   until the task has finished, the elements queued in a channel or session
   -- that holds references is kept in a root region
@@ -3182,10 +3292,14 @@ let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
 - The copy at a crossing is generated per instance, from the concrete
   type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
 
-Not done: moving a mutable object (needs uniqueness types); eliding the
-copy of an array the sender provably never uses again; maps and other
-`std` collections are classes with `var` fields, so they do not cross --
-send an array of entries.
+Not done: moving a mutable object along a session (its payload types are
+judged where the session is declared); passing a received object on, or
+a move through any binding that was passed on (a parameter, a field);
+moving
+an object whose fields hold arrays or other mutable objects (it would take
+proof that those are unique too). Maps and other `std` collections are
+classes with `var` fields, so they cross only by a move of a fresh one,
+whose fields (arrays) rule that out -- send an array of entries.
 
 #### `group`: tasks that return values
 
@@ -3654,9 +3768,14 @@ func zero(a: [i64])
   clauses. The verifier chooses their instantiation triggers itself (Z3 is
   never left to guess): the array reads in `p` whose index is exactly the
   bound variable, such as `a[i]`. A quantifier with no such read is an
-  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
-  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
-  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  error ("no trigger"); a read like `a[i + 1]` is no trigger by itself.
+  Where the body also reads the trigger's array at another index of the
+  bound variable (`a[i] <= a[i + 1]`), the trigger alone would instantiate
+  the quantifier again at every instance (a matching loop), so the
+  compiler makes it the multi-pattern of all those reads, `{a[i], a[i +
+  1]}`, which fires only on terms that already exist. Write `forall i in
+  0..n: forall j in i..n: a[i] <= a[j]` for full sortedness (the nested
+  quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
   together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
   to trigger. An `exists` you *assume* gives some index, never a chosen
   one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
@@ -3671,14 +3790,24 @@ func zero(a: [i64])
 - **Counterexamples** about the heap list the objects involved
   (`where object#0 = Counter { n: 3 }`, `object#1 = [i64] of length 2: [0,
   -1]`), and `codira check` writes them into the generated test as literals
-  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). When a
-  test cannot be built -- a cycle of objects, a field or parameter of a
-  type the verifier does not model, an array of more than 64 elements, a
-  method -- the diagnostic says why instead.
+  in dependency order, aliasing kept (`let a = obj0; let b = obj0;`). A
+  method's test builds its receiver and calls the method on it
+  (`obj0.add(k)`, in `Counter_add_counterexample.code`). When a test cannot
+  be built -- a cycle of objects, a field or parameter of a type the
+  verifier does not model, an array of more than 64 elements or of
+  structs, a method of a value struct -- the diagnostic says why instead.
+- **Generic classes and arrays of structs.** A generic class is modelled
+  per instantiation: `Box[i64]` and `Box[bool]` never alias, and the fields
+  of each are known. Code generic over the class's arguments (`func
+  put[T](b: Box[T], v: T)`) cannot read them, but its writes reach its
+  callers, which forget the field for every instantiation. An array of
+  value structs is modelled field by field: `a[i].x = 5` changes that one
+  field of that one element, and `forall k in 0..n: a[k].x >= 0` triggers
+  on `a[k].x`.
 - **Still unknown** (never assumed, so never proven *from*): strings,
-  floats, enums and optionals, and what is inside them; fields of generic
-  classes and elements of generic arrays; elements of arrays of value
-  structs; anything a function that spawns tasks or performs effects reads
+  floats, enums and optionals, and what is inside them; fields read in code
+  generic over the class's arguments and elements of generic arrays;
+  anything a function that spawns tasks or performs effects reads
   from the heap (other code may write it between any two steps); the
   result of a builtin other than `len`, `is_empty`, `push`, `pop`, `clear`,
   `copy` and `array_filled`. Class references compared with `==` are an
@@ -3687,10 +3816,12 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects and no object that existed on entry
-  refers to one (obligation *region objects do not escape*). It cross-checks
-  the escape analysis. Not checked: objects only reachable through the
-  result, and objects callees allocate. It costs about 5 ms of proof per
+  result holds none of those objects, and no object outside the region that
+  existed on entry or that the function itself allocated outside a loop
+  refers to one -- so no chain from a parameter or the result reaches the
+  region through such objects (obligation *region objects do not
+  escape*). It cross-checks the escape analysis. Not checked: objects that
+  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
@@ -6372,11 +6503,14 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   classes, enums, generic structs and primitive types, bounds
   (`[T: A + B]`, `where`, `extend Box[T: A]`), trait-method calls resolved
   per instantiation (see "Traits and bounds" for the limits: no
-  associated types, trait objects or arithmetic operators on a `T`;
+  associated types or arithmetic operators on a `T`;
   comparisons on a `T` go through its bounds' `eq` and `lt`); generic traits
   (`trait Conv[T]`), implemented by one type at several arguments, with
   bounds at arguments (`T: Conv[i64]`) and generic supertraits (see
   "Generic traits")
+- trait objects (`dyn Trait`): dynamic dispatch through vtables of
+  runtime-owned code cells that a hot reload repoints, `downcast()`, and
+  object-safety checks (see "Trait objects")
 - imports and visibility (`public`/`internal`/`private`)
 - importing standard-library modules, explicitly, with no prelude:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
@@ -6672,7 +6806,7 @@ types").
 
 Parsed but **not yet lowered** -- the compiler stops with "... is not
 supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: trait objects (dynamic dispatch), lazily initialised module-level values (a
+all yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
 design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the

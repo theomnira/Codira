@@ -20,17 +20,21 @@
 //! return point:
 //!
 //! 1. the returned value holds no region object;
-//! 2. no object that existed when the function was entered -- everything the
-//!    caller can reach through the parameters -- refers to a region object,
-//!    through any field or array element of a type the parameters and the
-//!    result can reach.
+//! 2. no object outside the region that existed when the function was entered,
+//!    or that the function's own body allocated in straight-line code
+//!    (`Loc::Born`), refers to a region object, through any field or array
+//!    element of a type the parameters, the result and the region's objects can
+//!    reach.
 //!
-//! Objects that callees allocate and that the function does not return are
-//! garbage when it returns, and are not checked. Neither are the fields of
-//! objects reachable only through the result. The escape analysis already
-//! rejects every allocation that may escape; this proof re-derives, from the
-//! heap model, that the ones it placed in the frame or region do not, so a
-//! bug in either is caught by the other.
+//! Together these close every chain of references from a parameter or the
+//! result into the region that runs through such objects: the first
+//! outside object on the chain that points into the region violates (2).
+//! Not checked: objects that callees allocate and objects allocated in a
+//! loop, whose fields the heap model does not pin down. A callee given no
+//! reference at all is known not to return a region object. The escape
+//! analysis already rejects every allocation that may escape; this proof
+//! re-derives, from the heap model, that the ones it placed in the frame or
+//! region do not, so a bug in either is caught by the other.
 //!
 //! # Why behind a flag
 //!
@@ -42,12 +46,8 @@
 
 use codira_smt::{BoolExpr, Term};
 
-use super::{Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
-use crate::{
-    code_model::{Function, Struct},
-    escape::Placement,
-    ExprId, HirDatabase, Ty, TyKind,
-};
+use super::{heap::ClassTy, Exec, Loc, ObligationKind, Pending, State, Sym, REF_WIDTH};
+use crate::{code_model::Function, escape::Placement, ExprId, HirDatabase, Ty, TyKind};
 
 /// Whether `func` is `@region(verified)`.
 pub(crate) fn is_verified_region(db: &dyn HirDatabase, func: Function) -> bool {
@@ -75,8 +75,10 @@ impl<'ctx> Exec<'_, 'ctx> {
         let Some(escapes) = &self.region_escapes else {
             return false;
         };
-        if region_all_sites::get() {
-            return true;
+        if let Some(forced) = region_all_sites::get() {
+            use crate::display::HirDisplay;
+            let ty = self.frame.infer[site].display(self.db).to_string();
+            return forced == "*" || ty.split('[').next() == Some(forced);
         }
         matches!(
             escapes.placement(site),
@@ -94,6 +96,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             Term::Bool(self.ctx.bool_false()),
         );
         self.heap.write(&mut state.heap, Loc::Region, empty);
+        self.heap.write(&mut state.heap, Loc::Born, empty);
     }
 
     /// At the head of an arbitrary loop iteration the region holds what it
@@ -118,11 +121,64 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.heap.write(&mut state.heap, Loc::Region, grown);
     }
 
-    /// The ref-typed leaves of every class, and the element types of every
-    /// array type, a value of one of `roots` can reach: where a reference
-    /// into the region could be kept.
-    fn reachable_slots(&self, roots: &[Ty]) -> (Vec<(Struct, Vec<u32>)>, Vec<Ty>) {
-        let mut classes: Vec<Struct> = Vec::new();
+    /// A callee given no reference at all has no way to reach a region
+    /// object (only this function's locals and region objects lead to
+    /// them, and there are no mutable globals), so it cannot return one.
+    pub(super) fn region_call_result(
+        &self,
+        state: &mut State<'ctx>,
+        receiver: Option<Sym<'ctx>>,
+        args: &[Sym<'ctx>],
+        result: Sym<'ctx>,
+    ) {
+        if self.region_escapes.is_none() {
+            return;
+        }
+        let mut given = Vec::new();
+        for value in receiver.iter().chain(args) {
+            // A value the verifier does not model (an optional, an enum, a
+            // function value), even inside a struct, may hold a reference.
+            if self.has_opaque(*value) {
+                return;
+            }
+            self.refs_in(*value, &mut given);
+        }
+        if !given.is_empty() {
+            return;
+        }
+        let mut returned = Vec::new();
+        self.refs_in(result, &mut returned);
+        let region = self.read_loc(&state.heap, &Loc::Region);
+        for r in returned {
+            if let Term::Bool(member) = region.select(Term::Bv(r)) {
+                state.pc = state.pc.and(member.not());
+            }
+        }
+    }
+
+    fn has_opaque(&self, value: Sym<'ctx>) -> bool {
+        match value {
+            Sym::Opaque => true,
+            Sym::Struct(idx) => self
+                .struct_value(idx)
+                .1
+                .into_iter()
+                .any(|field| self.has_opaque(field)),
+            _ => false,
+        }
+    }
+
+    /// Where a reference into the region could be kept, for the types a
+    /// value of one of `roots` can reach: the ref-typed leaves of every class
+    /// (at its instantiation), and the ref-typed element slots of every array
+    /// type -- an element itself (`None`), or a leaf of a value-struct
+    /// element (`Some(path)`).
+    #[allow(clippy::type_complexity)]
+    fn reachable_slots(
+        &self,
+        roots: &[Ty],
+    ) -> (Vec<(ClassTy, Vec<u32>)>, Vec<(Ty, Option<Vec<u32>>)>) {
+        let mut classes: Vec<ClassTy> = Vec::new();
         let mut arrays: Vec<Ty> = Vec::new();
         let mut stack: Vec<Ty> = roots.to_vec();
         let mut seen: Vec<Ty> = Vec::new();
@@ -132,51 +188,59 @@ impl<'ctx> Exec<'_, 'ctx> {
                 continue;
             }
             seen.push(ty.clone());
-            match ty.interned() {
-                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => {
-                    if matches!(super::kind_of(self.db, &ty), super::Kind::Class)
-                        && !classes.contains(s)
-                    {
-                        classes.push(*s);
+            match (super::kind_of(self.db, &ty), ty.interned()) {
+                (super::Kind::Class, _) => {
+                    if let Some(class) = self.class_of(self.intern_ty(&ty)) {
+                        if !classes.contains(&class) {
+                            classes.push(class);
+                        }
                     }
-                    stack.extend(self.field_tys(*s));
+                    stack.extend(self.fields_of(&ty));
                 }
-                TyKind::Array(elem) => {
-                    arrays.push(ty.clone());
+                (super::Kind::Value(_), _) => stack.extend(self.fields_of(&ty)),
+                (_, TyKind::Array(elem)) => {
+                    arrays.push(elem.clone());
                     stack.push(elem.clone());
                 }
                 _ => {}
             }
         }
-        // Leaves: ref-typed fields, through value structs.
-        let mut leaves = Vec::new();
-        for class in classes {
-            let mut work = vec![(class, Vec::<u32>::new())];
+        // The ref-typed leaves under a type, through value structs.
+        let leaves_under = |root: &Ty| {
+            let mut leaves = Vec::new();
+            let mut work = vec![(root.clone(), Vec::<u32>::new())];
             while let Some((owner, prefix)) = work.pop() {
-                for (idx, ty) in self.field_tys(owner).into_iter().enumerate() {
+                for (idx, ty) in self.fields_of(&owner).into_iter().enumerate() {
                     let mut path = prefix.clone();
                     path.push(idx as u32);
                     match super::kind_of(self.db, &ty) {
-                        super::Kind::Class | super::Kind::Array => {
-                            leaves.push((class, path));
-                        }
-                        super::Kind::Value(inner) if path.len() < 8 => work.push((inner, path)),
+                        super::Kind::Class | super::Kind::Array => leaves.push(path),
+                        super::Kind::Value(_) if path.len() < 8 => work.push((ty, path)),
                         _ => {}
                     }
                 }
             }
+            leaves
+        };
+        let mut fields = Vec::new();
+        for class in classes {
+            for path in leaves_under(&class.ty) {
+                fields.push((class.clone(), path));
+            }
         }
-        let arrays = arrays
-            .into_iter()
-            .filter_map(|a| super::heap::elem_of(&a))
-            .filter(|elem| {
-                matches!(
-                    super::kind_of(self.db, elem),
-                    super::Kind::Class | super::Kind::Array
-                )
-            })
-            .collect();
-        (leaves, arrays)
+        let mut elems = Vec::new();
+        for elem in arrays {
+            match super::kind_of(self.db, &elem) {
+                super::Kind::Class | super::Kind::Array => elems.push((elem, None)),
+                super::Kind::Value(_) => {
+                    for path in leaves_under(&elem) {
+                        elems.push((elem.clone(), Some(path)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fields, elems)
     }
 
     /// A component array as a constant, so it can be in a pattern.
@@ -232,12 +296,25 @@ impl<'ctx> Exec<'_, 'ctx> {
             Term::Bool(b) => b,
             _ => unreachable!("a set holds booleans"),
         };
+        // The objects checked: those outside the region that existed on
+        // entry or that the body itself allocated in straight-line code
+        // (`Loc::Born`), so a chain from the result into the region through
+        // any of them is caught too.
+        let born = self.read_loc(&state.heap, &Loc::Born);
+        let outside = |r: codira_smt::BvExpr<'ctx>| {
+            let (Term::Bool(b), Term::Bool(in_region)) =
+                (born.select(Term::Bv(r)), region.select(Term::Bv(r)))
+            else {
+                unreachable!("sets hold booleans")
+            };
+            in_alloc0(r).or(b).and(in_region.not())
+        };
         let o = self.ctx.bv_var(&self.fresh_name("o"), REF_WIDTH);
         let i = self.ctx.bv_var(&self.fresh_name("i"), 64);
         let mut facts: Vec<BoolExpr<'ctx>> = Vec::new();
         for (class, path) in &leaves {
             let loc = Loc::Field {
-                class: *class,
+                class: class.clone(),
                 path: path.clone().into(),
             };
             let at_exit = self.named(self.read_loc(&state.heap, &loc), "field");
@@ -250,7 +327,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let clause = self.ctx.forall(
                 &[Term::Bv(o)],
                 &[vec![at_exit.select(Term::Bv(o))]],
-                in_alloc0(o).implies(member(held).not()),
+                outside(o).implies(member(held).not()),
             );
             // The entry heap is closed: a field of an object allocated on
             // entry refers to an object allocated on entry.
@@ -270,12 +347,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        for elem in &elems {
-            let at_exit = self.named(
-                self.read_loc(&state.heap, &Loc::Elems(elem.clone())),
-                "elems",
-            );
-            let at_entry = self.read_loc(&entry, &Loc::Elems(elem.clone()));
+        for (elem, path) in &elems {
+            let slot = match path {
+                None => Loc::Elems(elem.clone()),
+                Some(path) => Loc::ElemField {
+                    elem: elem.clone(),
+                    path: path.clone().into(),
+                },
+            };
+            let at_exit = self.named(self.read_loc(&state.heap, &slot), "elems");
+            let at_entry = self.read_loc(&entry, &slot);
             let len_exit = self.named(self.read_loc(&state.heap, &Loc::Len(elem.clone())), "len");
             let len_entry = self.read_loc(&entry, &Loc::Len(elem.clone()));
             let sel2 = |a: codira_smt::ArrExpr<'ctx>| match a.select(Term::Bv(o)) {
@@ -292,7 +373,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let clause = self.ctx.forall(
                 &[Term::Bv(o), Term::Bv(i)],
                 &[vec![sel2(at_exit)]],
-                in_alloc0(o)
+                outside(o)
                     .and(i.ult(len_at(len_exit)))
                     .implies(member(held).not()),
             );
@@ -348,23 +429,24 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 }
 
-/// Tests only: treat every allocation of the function as a region object,
+/// Tests only: treat every allocation of the function (`"*"`), or every
+/// allocation of one class or array type by name, as a region object,
 /// whatever the escape analysis decided, to see the obligation refuted.
 #[cfg(test)]
 pub(crate) mod region_all_sites {
     use std::cell::Cell;
-    thread_local!(static ALL: Cell<bool> = const { Cell::new(false) });
-    pub(crate) fn get() -> bool {
-        ALL.with(Cell::get)
+    thread_local!(static FORCED: Cell<Option<&'static str>> = const { Cell::new(None) });
+    pub(crate) fn get() -> Option<&'static str> {
+        FORCED.with(Cell::get)
     }
-    pub(crate) fn set(on: bool) {
-        ALL.with(|c| c.set(on));
+    pub(crate) fn set(forced: Option<&'static str>) {
+        FORCED.with(|c| c.set(forced));
     }
 }
 
 #[cfg(not(test))]
 mod region_all_sites {
-    pub(super) fn get() -> bool {
-        false
+    pub(super) fn get() -> Option<&'static str> {
+        None
     }
 }

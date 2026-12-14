@@ -195,6 +195,35 @@ impl ExprValidator<'_> {
         }
     }
 
+    /// `channel <- value` (or a `select` send arm) on a channel whose
+    /// elements cross only by a move (`crate::moves`): `value` must be moved.
+    fn validate_moved_send(&self, channel: ExprId, value: ExprId, sink: &mut DiagnosticSink<'_>) {
+        let TyKind::Channel(element) = self.infer[channel].interned() else {
+            return;
+        };
+        if element.is_unknown()
+            || crate::send::crossing_in(self.db, element, &self.bounds()).is_ok()
+        {
+            return;
+        }
+        if crate::send::crossing_moved(self.db, element).is_err() {
+            return; // reported where the channel is made
+        }
+        if !self.db.crossing_moves(self.func).is_moved(value) {
+            self.push_task_error(
+                value,
+                format!(
+                    "a `Channel[{}]` carries objects with `var` fields, so every value sent on it \
+                     must be moved: a binding made right here (`let x = {} {{ .. }}`), never \
+                     copied, sent as its last use",
+                    element.display(self.db),
+                    element.display(self.db)
+                ),
+                sink,
+            );
+        }
+    }
+
     /// The bounds that hold in the body being validated.
     fn bounds(&self) -> Arc<crate::traits::GenericBounds> {
         self.db.function_bounds(self.func.id)
@@ -258,7 +287,13 @@ impl ExprValidator<'_> {
                 }
                 self.validate_spawned_call(*call, owner == TaskOwner::Group, sink);
             }
-            Expr::ChannelSend { channel, .. } | Expr::ChannelReceive { channel } => {
+            Expr::ChannelSend { channel, value } => {
+                if matches!(self.body[*channel], Expr::Path(_)) {
+                    allowed.insert(*channel);
+                }
+                self.validate_moved_send(*channel, *value, sink);
+            }
+            Expr::ChannelReceive { channel } => {
                 if matches!(self.body[*channel], Expr::Path(_)) {
                     allowed.insert(*channel);
                 }
@@ -320,8 +355,13 @@ impl ExprValidator<'_> {
                         );
                     }
                     if let TyKind::Channel(element) = self.infer[*init].interned() {
-                        if let Err(why) = crate::send::crossing_in(self.db, element, &self.bounds())
-                        {
+                        // A channel of objects that only a move may hand
+                        // over: every send on it is checked to be one.
+                        let movable = crate::send::crossing_moved(self.db, element).is_ok();
+                        if let (Err(why), false) = (
+                            crate::send::crossing_in(self.db, element, &self.bounds()),
+                            movable,
+                        ) {
                             self.push_task_error(
                                 *init,
                                 format!(
@@ -427,10 +467,16 @@ impl ExprValidator<'_> {
         let mut seen_default = false;
         for arm in arms {
             match arm.op {
-                SelectOp::Receive { channel } | SelectOp::Send { channel, .. } => {
+                SelectOp::Receive { channel } => {
                     if matches!(self.body[channel], Expr::Path(_)) {
                         allowed.insert(channel);
                     }
+                }
+                SelectOp::Send { channel, value } => {
+                    if matches!(self.body[channel], Expr::Path(_)) {
+                        allowed.insert(channel);
+                    }
+                    self.validate_moved_send(channel, value, sink);
                 }
                 SelectOp::Default => {
                     if seen_default {
@@ -514,11 +560,35 @@ impl ExprValidator<'_> {
         let Some(sig) = function.ty(self.db).callable_sig(self.db) else {
             return;
         };
-        for param in sig.params() {
+        let args: &[ExprId] = match &self.body[call] {
+            Expr::Call { args, .. } => args,
+            _ => &[],
+        };
+        let moves = self.db.crossing_moves(self.func);
+        for (index, param) in sig.params().iter().enumerate() {
             if param.is_unknown() {
                 continue;
             }
-            if let Some(problem) = task_argument_problem(self.db, param, in_group, &callee_bounds) {
+            // An object moved here (its binding's last use, never copied)
+            // may be of a class with `var` fields: the task owns it.
+            let moved = args.get(index).is_some_and(|&arg| moves.is_moved(arg));
+            if moved && crate::send::crossing_moved(self.db, param).is_ok() {
+                continue;
+            }
+            if let Some(mut problem) =
+                task_argument_problem(self.db, param, in_group, &callee_bounds)
+            {
+                match crate::send::crossing_moved(self.db, param) {
+                    Ok(_) => problem.push_str(
+                        "; an object of it can still be moved to the task: pass a binding made \
+                         right here (`let x = T { .. }`), never copied, as its last use",
+                    ),
+                    // A class that a move would not admit either: say why.
+                    Err(why) if why != problem => {
+                        problem.push_str(&format!("; nor can one be moved: {why}"));
+                    }
+                    Err(_) => {}
+                }
                 let kind = if in_group {
                     "a task in a `group`"
                 } else {
@@ -824,6 +894,99 @@ mod tests {
     }
 
     #[test]
+    fn an_object_moved_to_a_task_may_have_var_fields() {
+        assert_clean(
+            r#"
+    class Counter { var n: i64, var label: String }
+    func bump(c: Counter) -> i64 { c.n += 1; c.n }
+    func main() -> i64 {
+        let c = Counter { n: 1, label: "c".to_string() };
+        c.n = 5;
+        let r = group { spawn bump(c); };
+        r[0]
+    }
+    "#,
+        );
+    }
+
+    #[test]
+    fn a_move_must_be_the_last_use_of_a_fresh_object() {
+        // Used after the crossing.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() -> i64 { let c = C { n: 1 }; let r = group { spawn f(c); }; c.n }",
+            "an object of it can still be moved to the task",
+        );
+        // Crossing in a loop: it would cross more than once.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; var k = 0; while k < 2 { let r = group { spawn f(c); }; k += 1; } }",
+            "an object of it can still be moved to the task",
+        );
+        // Copied into another binding first.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; let d = c; let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+        // Not fresh: a parameter.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main(c: C) { let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+    }
+
+    #[test]
+    fn a_moved_object_holds_only_shareable_values() {
+        assert_reports(
+            "class Bag { var items: [i64] }\nfunc f(b: Bag) -> i64 { 1 }\nfunc main() { let b = Bag { items: [1] }; let r = group { spawn f(b); }; }",
+            "nor can one be moved: moving an object of `Bag` needs every field to hold a value that can be shared, and the field `items` holds a `[i64]`",
+        );
+    }
+
+    #[test]
+    fn a_channel_of_objects_with_var_fields_takes_only_moves() {
+        assert_clean(
+            r#"
+    class Job { var done: i64, var name: String }
+    func work(inbox: Channel[Job], n: i64) -> i64 {
+        var t = 0;
+        var i = 0;
+        while i < n { let j = <-inbox; j.done += 1; t += j.done; i += 1; }
+        t
+    }
+    func main() -> i64 {
+        scope {
+            let ch = channel(4);
+            spawn work(ch, 2);
+            let a = Job { done: 1, name: "a".to_string() };
+            ch <- a;
+            let b = Job { done: 2, name: "b".to_string() };
+            b.done += 1;
+            select { ch <- b -> {} };
+            0
+        }
+    }
+    "#,
+        );
+        assert_reports(
+            "class Job { var done: i64 }\nfunc main(j: Job) { scope { let ch = channel(1); ch <- j; } }",
+            "carries objects with `var` fields, so every value sent on it must be moved",
+        );
+        assert_reports(
+            "class Job { var done: i64 }\nfunc main() -> i64 { scope { let ch = channel(1); let j = Job { done: 1 }; ch <- j; j.done } }",
+            "must be moved",
+        );
+        // In another function the channel was passed to.
+        assert_reports(
+            "class Job { var done: i64 }\nfunc relay(ch: Channel[Job], j: Job) { ch <- j }",
+            "must be moved",
+        );
+        // Fields that hold arrays: not even a move.
+        assert_reports(
+            "class Bag { var items: [i64] }\nfunc main() { scope { let ch = channel(1); let b = Bag { items: [1] }; ch <- b; } }",
+            "a channel cannot carry `Bag`",
+        );
+    }
+
+    #[test]
     fn a_let_field_is_set_only_when_built() {
         assert_reports(
             "class C { let n: i64 }\nfunc f(c: C) { c.n = 2 }",
@@ -866,7 +1029,7 @@ mod tests {
     fn channel_of_values_that_cannot_cross() {
         assert_reports(
             "class C { var n: i64 }\nfunc main(c: C) { scope { let ch = channel(1); ch <- c } }",
-            "a channel cannot carry `C`",
+            "carries objects with `var` fields, so every value sent on it must be moved",
         );
         assert_clean(
             "func main() -> i64 { scope { let ch = channel(1); ch <- [1, 2]; let xs = <-ch; xs[1] } }",

@@ -155,6 +155,7 @@ pub enum SyntaxKind {
     OFFER_KW,
     OR_KW,
     DUAL_KW,
+    DYN_KW,
     CHOOSE_KW,
     CONTINUE_KW,
     UNIT_KW,
@@ -267,6 +268,7 @@ pub enum SyntaxKind {
     SESSION_PROTOCOL,
     SESSION_STEP,
     DUAL_TYPE,
+    DYN_TYPE,
     OFFER_EXPR,
     HANDLE_EXPR,
     HANDLER_ARM_LIST,
@@ -705,6 +707,9 @@ macro_rules! T {
     (dual) => {
         $crate::SyntaxKind::DUAL_KW
     };
+    (dyn) => {
+        $crate::SyntaxKind::DYN_KW
+    };
     (choose) => {
         $crate::SyntaxKind::CHOOSE_KW
     };
@@ -812,6 +817,7 @@ impl SyntaxKind {
         | OFFER_KW
         | OR_KW
         | DUAL_KW
+        | DYN_KW
         | CHOOSE_KW
         | CONTINUE_KW
         | UNIT_KW
@@ -1019,6 +1025,7 @@ impl SyntaxKind {
             OFFER_KW => &SyntaxInfo { name: "OFFER_KW" },
             OR_KW => &SyntaxInfo { name: "OR_KW" },
             DUAL_KW => &SyntaxInfo { name: "DUAL_KW" },
+            DYN_KW => &SyntaxInfo { name: "DYN_KW" },
             CHOOSE_KW => &SyntaxInfo { name: "CHOOSE_KW" },
             CONTINUE_KW => &SyntaxInfo { name: "CONTINUE_KW" },
             UNIT_KW => &SyntaxInfo { name: "UNIT_KW" },
@@ -1131,6 +1138,7 @@ impl SyntaxKind {
             SESSION_PROTOCOL => &SyntaxInfo { name: "SESSION_PROTOCOL" },
             SESSION_STEP => &SyntaxInfo { name: "SESSION_STEP" },
             DUAL_TYPE => &SyntaxInfo { name: "DUAL_TYPE" },
+            DYN_TYPE => &SyntaxInfo { name: "DYN_TYPE" },
             OFFER_EXPR => &SyntaxInfo { name: "OFFER_EXPR" },
             HANDLE_EXPR => &SyntaxInfo { name: "HANDLE_EXPR" },
             HANDLER_ARM_LIST => &SyntaxInfo { name: "HANDLER_ARM_LIST" },
