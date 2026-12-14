@@ -774,10 +774,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
     }
 
     /// The class instance a reference value is.
-    fn object(
-        &self,
-        value: Sym<'ctx>,
-    ) -> Result<(BvExpr<'ctx>, ClassTy), String> {
+    fn object(&self, value: Sym<'ctx>) -> Result<(BvExpr<'ctx>, ClassTy), String> {
         match value {
             Sym::Ref(obj, idx) => match self.tys[idx as usize].interned() {
                 TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => Ok((
