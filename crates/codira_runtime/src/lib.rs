@@ -382,6 +382,17 @@ extern "C" fn cascade_new_array(
     handle
 }
 
+/// Marks an array a runtime function has just built and returned as a
+/// unique Cascade object (see `codira_hir::uniqueness`).
+extern "C" fn cascade_adopt(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) {
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: generated code adopts only the result of `split`, `lines`,
+    // `chars` or `bytes`, which allocate a new array on every call, right
+    // after the call returns and before anything else can refer to it.
+    unsafe { cascade_engine(&allocator).adopt_compiled(gc::GcPtr::from(object)) };
+}
+
 /// Releases a unique object at the last use the compiler proved (see
 /// `codira_hir::uniqueness`); the runtime re-checks its ownership word.
 extern "C" fn cascade_release_unique(
@@ -475,6 +486,10 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
     functions.push(IntoFunctionDefinition::into(
         cascade_release_unique as extern "C" fn(*const *mut ffi::c_void, *mut ffi::c_void),
         "codira.cascade.release_unique",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        cascade_adopt as extern "C" fn(*const *mut ffi::c_void, *mut ffi::c_void),
+        "codira.cascade.adopt",
     ));
     // The functions compiled `print`/`println` calls lower to.
     functions.extend(builtins::definitions());
