@@ -184,6 +184,11 @@ static LOWS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
 static HIGHS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
 
 /// Returns true if `pc` is in the code of a loaded Codira library.
+// Only the Linux signal handler interrupts compiled code.
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 fn in_codira_code(pc: usize) -> bool {
     (0..SLOTS).any(|slot| {
         let hi = HIGHS[slot].load(Ordering::Acquire);
@@ -205,8 +210,16 @@ impl Drop for CodeRanges {
 }
 
 /// Serializes registration (the handler only reads).
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 static REGISTER: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 fn register_range(lo: usize, hi: usize, ranges: &mut CodeRanges) {
     let _register = REGISTER.lock();
     if let Some(slot) = (0..SLOTS).find(|&slot| HIGHS[slot].load(Ordering::Acquire) == 0) {

@@ -4724,41 +4724,101 @@ cvc5 or Carcara fails the command; `--require-independent` also fails on any
 uncovered obligation. A certificate's queries are validated to be plain
 declarations and two assertions before any program sees them.
 
-### Proof-gated live updates: the `codira_update` crate
+### Proof-gated live updates: `codira update prove|check`
 
-A running process should admit a new version of a library only if it carries a
-certificate it can re-check with Z3 alone. The checking side exists today as the
-crate `codira_update` (no parser, type checker or code generator): the intent
-file, the update certificate, the checker and the admission interface. The
-prover that writes certificates (the relational verifier) and the CLI
-(`codira update prove|check`) are not built yet; see the status lines below as
-they land.
+A running process can be made to admit a new version of a library only if
+it carries a certificate the process re-checks with Z3 alone.
 
-- **Intent** (`intent.toml`): `[[function]] name, relation = equal | refines |
-  replaces | added | removed`, optional `when = "<expr over parameters>"` for an
-  `equal` that is only required where it holds, `effects_may_differ`;
-  `[[field]] type, name, may_differ, migrate = "reject" | "saturating", drop`.
-  Whatever is not named is unchanged and must be proven unchanged.
-- **Certificate**: header (old and new library hashes, intent hash, solver id,
-  rlimit), per-function code and source hashes in both libraries, obligations
-  tagged `equivalence | contract | effect | migration` (SMT-LIB2 queries, each
-  `unsat`; effect obligations are *attested*, not re-proved), rejections, the
-  affected set and the migration plan. `codira_update::check(cert, old, new)`
-  re-decides every query under the checker's own rlimit, checks hashes and
-  coverage, recomputes the migration verdicts and the affected set.
-- **Admission**: `trait UpdateAdmission { fn check(&self, update: &[u8]) ->
-  Admission }`, `Admission::{Admitted(Box<Report>), Rejected(Vec<String>)}`.
-  `Z3Admission` is the real one; `TestAdmission` is a scripted double for the
-  runtime. An update travels as an `UpdateBundle` (certificate + new library).
-- **Affected set**: the functions of the old program whose frames must not be
-  live at the swap: the changed ones, those that touch or hold a type whose
-  layout changed (transitively), closure bodies and their creators, per generic
-  instance; plus `inlining_exposed`, the callers that may contain inlined
-  copies. `AffectedSet::blockers(active, assume_inlining)`.
-- **Trusted base**: Z3, the compiler's verification-condition generator and
-  call-graph fact extractor, the SHA-256 binding of queries to bytes. The
-  certificate does not show the intent is the right intent, nor that machine
-  code matches source. It is not signed.
+```bash
+codira update prove old/ new/ -o upd/   # writes upd/update.cert.json, upd/old/<lib>,
+                                         # upd/new/<lib> (+ <lib>.update.json), upd/update.bundle
+codira update check upd/update.cert.json # re-checks with codira_update + Z3, no front end
+```
+
+`prove` builds both packages (keeping function symbols, as `--certify`),
+reads the intent from `--intent` or `update.toml` in the new package, and
+exits non-zero when anything is not proven. The certificate is written
+anyway: its rejections record why, and no checker admits it.
+
+- **Intent** (`update.toml`):
+  - `[[function]] name, relation = equal | refines | replaces | added | removed`.
+    `equal` takes an optional `when = "<expr over parameters>"`.
+  - `[[field]] type, name, migrate = "reject" | "saturating", drop`.
+  - `[[type]] name, old_invariant, new_invariant, relation`: expressions over
+    `old.<field>` and `new.<field>` of integer and `bool` fields.
+  - Whatever is not named is unchanged and must be proven unchanged.
+- **Per unnamed function:**
+  - If its fingerprint is identical in both versions, the obligation rests on
+    identity, with no query. The fingerprint is the source text, every inferred
+    type, and every callee path. Identity requires no indirect call and no use of
+    a layout-changed type. It assumes each callee's equivalence or, for a callee
+    declared changed, that callee's contract.
+  - Otherwise the relational verifier (`codira_hir::update`) proves it returns
+    the same value on every input both versions' `requires` admit. This is
+    partial equivalence, and no division may trap.
+- **Fragment of the relational verifier:**
+  - Supported: integer and `bool` parameters, locals and results; `let`,
+    assignment, operators, casts, `if`, `return`; `while` without
+    `break`/`continue`/`return` inside; calls to named functions.
+  - Calls: an unchanged callee is one shared uninterpreted function (it must be
+    pure: in the fragment, no trapping division). A `refines`/`replaces` callee
+    is its own `ensures` on each side.
+  - Loops: paired `while` loops are cut by shared summaries, and a separate
+    iteration query per pair justifies each summary.
+  - Not supported: fields, arrays, strings, `match`, methods, closures, `for`,
+    builtins. They are reported as unsupported and the update is refused; there
+    is no heap model yet.
+  - A counterexample is printed when the query used no call or loop abstraction
+    (it is then a real input on which the versions differ).
+  - 64-bit multiplication and division often exhaust the rlimit; such an update
+    is refused as undecided.
+- **Per named function:**
+  - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
+    => old ensures) and `body` (the new body's own verification queries).
+  - `replaces`: `body`, plus `callers` (the call-site obligations of every call
+    to it in the new program).
+  - A function declared `refines`/`replaces` with no contract is recorded as
+    `uncontracted`: no claim is made about it, and `check` says so.
+  - Effect attributes are *attested* from the effect analysis, not re-proved.
+- **Layout changes:**
+  - Both field lists are recorded. The checker re-derives the runtime's mapping
+    itself: by name, `@renamed`, saturating integer retype, a new field
+    zeroed, an unmatched old field dropped.
+  - It also builds the query `old_invariant && guards => new_invariant &&
+    relation`, evaluated over 256-bit integers. The default relation is that every
+    carried-over integer or `bool` field keeps its value, except saturating ones.
+  - The query's premises (the old invariant, the exact range of a narrowed
+    `reject` field) become *heap checks* the runtime evaluates on every live
+    object before the swap. A value struct cannot be scanned, so an update with
+    heap checks on one is refused.
+  - A removed field needs `drop = true`; a removed type is refused.
+- **Runtime gate:**
+  - Turned on with `Runtime::builder(lib).update_policy(UpdatePolicy::RequireCertificate)`.
+    It needs the `update-certificates` feature of `codira_runtime`, which links
+    Z3 and is on in the `codira` tool. Without it every gated update is refused.
+  - A rebuilt library is linked only when `<library>.update.json` beside it
+    re-checks against the bytes the process is running and the new file.
+  - The swap then happens inside the stop-the-world, and only when no thread
+    holds Codira frames. That is the quiescence condition
+    (`codira_update::quiescence`); it is coarser than "no affected frame".
+  - The heap checks are evaluated during that stop.
+  - A refusal leaves code and heap unchanged. `Runtime::last_update_refusal()`
+    says why, and `Runtime::update_decisions()` counts decisions.
+  - The admitted bytes become the base of the next update. A gated update may
+    not bring a new dependency library.
+  - The C API does not expose the policy yet.
+- **Trusted base:**
+  - Z3, the verification-condition generator, the relational verifier, the
+    fingerprints, the fact extractor and the recorded layouts.
+  - The SHA-256 binding of queries and machine code to the libraries.
+  - The certificate does not show the intent is the right intent, nor that
+    machine code matches source. It is not signed.
+- **Not built:** heap-aware relational proofs, effect-trace comparison,
+  snapshot/rollback/watch window, quiescence by affected frame,
+  user-written migration functions.
+- **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
+  `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
+  <codira>` measures them.
 
 ### Targets
 

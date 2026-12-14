@@ -7,14 +7,15 @@
 //!   ([`intent`]), the certificate a prover produces
 //!   ([`cert::UpdateCertificate`]), the checker a running process calls
 //!   ([`check::check`], [`UpdateAdmission`]), the migration verdicts
-//!   ([`migration`]) and the set of functions that must not be active at the
-//!   swap ([`affected`]).
+//!   ([`migration`], [`layout`]), the set of functions that must not be active
+//!   at the swap ([`affected`]) and the condition under which the swap may
+//!   happen ([`quiescence`]).
 //!
 //! This crate never sees source code: it depends on `codira_certificate`
 //! (query checking, code ranges, hashes) and `codira_smt` (Z3) and on nothing
 //! of the parser, type checker, verifier or code generator. The *prover*
-//! lives in `codira_hir::update`, next to the symbolic executor it reuses; it
-//! produces the types defined here.
+//! lives in `codira_hir::update`, next to the symbolic executor it reuses, and
+//! `codira update prove` turns its results into the types defined here.
 //!
 //! # What an admission rests on
 //!
@@ -49,7 +50,9 @@ pub mod cert;
 pub mod check;
 pub mod facts;
 pub mod intent;
+pub mod layout;
 pub mod migration;
+pub mod quiescence;
 
 pub use admission::{Admission, TestAdmission, UpdateAdmission, UpdateBundle, Z3Admission};
 pub use affected::{AffectedNode, AffectedSet, Reason};
@@ -59,5 +62,7 @@ pub use cert::{
 };
 pub use check::{check, CheckOptions, ObligationResult, Report};
 pub use facts::{Facts, FnFacts, NodeKind, TypeFacts};
-pub use intent::{FieldIntent, FunctionIntent, Intent, MigrationPolicy, Relation};
+pub use intent::{FieldIntent, FunctionIntent, Intent, MigrationPolicy, Relation, TypeIntent};
+pub use layout::{FieldLayout, HeapCheck, LayoutChange};
 pub use migration::{FieldChange, MigrationOutcome, MigrationRecord};
+pub use quiescence::{admissible, ActiveFrames};

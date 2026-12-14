@@ -65,6 +65,13 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
   `@renamed(from:)`, retyped fields with defined conversions), and the whole
   GC heap can be saved and restored into another runtime.
 
+- **Proof-gated live updates (early)** - `codira update prove old new`
+  writes a certificate that unchanged functions still return the same results,
+  changed ones keep their declared contracts, and live objects migrate under
+  declared invariants. A runtime built with
+  `UpdatePolicy::RequireCertificate` re-checks it with Z3 and swaps only
+  then. Integer and `bool` code only for now: no heap model, no rollback.
+
 - **A verifying optimizer** - Eidos optimizes with equality saturation and
   checks its transformations by translation validation; library authors can
   ship `@rewrite` rules that are proven before they are used.
@@ -209,7 +216,7 @@ flowchart TD
 
             %% Roadmap: advanced effects and proof-carrying runtime evolution.
             N3["Multi-shot continuations<br/>sample / observe; posterior checks<br/>currently fail"]
-            N6["Proof-gated live updates<br/>relational prover + runtime protocol<br/>not compiling yet"]
+            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>integer/bool relational prover; no heap model,<br/>no rollback yet"]
         end
         Infer --> VERIFY
     end

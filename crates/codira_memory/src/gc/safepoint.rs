@@ -432,6 +432,10 @@ fn park() {
 /// Called by the preemption signal's handler when it interrupted compiled
 /// code (see `preempt`): parks the thread if a stop is requested, its whole
 /// stack scanned conservatively.
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) fn park_preempted() {
     if MODE.with(Cell::get) != RUNNING || !STOP.load(Ordering::SeqCst) {
         return;

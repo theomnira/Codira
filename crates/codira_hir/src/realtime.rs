@@ -453,6 +453,16 @@ pub fn declared_forbidden(db: &dyn HirDatabase, func: Function) -> EffectSet {
     Attributes::of(db, func).forbidden()
 }
 
+/// The effect attributes written on `func` (`@noalloc`, `@nopanic`,
+/// `@noblock`, `@realtime`), in source order, without the `@`.
+pub fn effect_attributes(db: &dyn HirDatabase, func: Function) -> Vec<&'static str> {
+    Attributes::of(db, func)
+        .effects
+        .iter()
+        .map(|(attr, _)| &attr.name()[1..])
+        .collect()
+}
+
 impl Attributes {
     fn of(db: &dyn HirDatabase, func: Function) -> Attributes {
         let mut attrs = Attributes {
