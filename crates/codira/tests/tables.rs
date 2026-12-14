@@ -217,6 +217,96 @@ public func events_roundtrip() -> i64 {
 }
 "#;
 
+/// A composite index, and a join along a `references` column.
+const SHOP: &str = r#"
+table Customers {
+    key id: i64,
+    name: String,
+    city: String,
+}
+
+table Orders {
+    key id: i64,
+    customer: i64 references Customers.id,
+    gift_for: i64? references Customers.id,
+    city: String,
+    total: i64,
+    index by_city_total(city, total),
+}
+
+func order(id: i64, customer: i64, gift: i64?, city: String, total: i64) -> Orders {
+    Orders { id: id, customer: customer, gift_for: gift, city: city, total: total }
+}
+
+func ids(rows: [Orders]) -> i64 {
+    var out: i64 = 0;
+    for r in rows { out = out * 10 + r.id; }
+    out
+}
+
+func open_shop() -> i64 {
+    let dir = "{dir}/shop";
+    codira_db_open(str_data(dir), str_len(dir), 2, 0)
+}
+
+public func shop_write() -> i64 {
+    let db = open_shop();
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    if Customers.create_table(txn) != 0 { return 2; }
+    if Orders.create_table(txn) != 0 { return 3; }
+    let ann = Customers { id: 1, name: "ann", city: "oslo" };
+    let bob = Customers { id: 2, name: "bob", city: "rome" };
+    if ann.insert(txn) != 0 { return 4; }
+    if bob.insert(txn) != 0 { return 5; }
+    let two: i64? = 2;
+    if order(1, 1, nil, "oslo", 30).insert(txn) != 0 { return 6; }
+    if order(2, 2, nil, "oslo", 10).insert(txn) != 0 { return 7; }
+    if order(3, 1, two, "oslo", 20).insert(txn) != 0 { return 8; }
+    if order(4, 2, nil, "rome", 20).insert(txn) != 0 { return 9; }
+    // An order for a customer that does not exist is not in the join.
+    if order(5, 9, nil, "rome", 5).insert(txn) != 0 { return 10; }
+    if codira_db_commit(txn) <= 0 { return 11; }
+    if codira_db_close(db) != 0 { return 12; }
+    0
+}
+
+public func shop_read() -> i64 {
+    let db = open_shop();
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    if Orders.create_table(txn) != 0 { return 2; }
+    // Every column of the index, in order.
+    if ids(Orders.by_city_total(txn, "oslo", 20)) != 3 { return 3; }
+    if Orders.by_city_total(txn, "oslo", 99).len() != 0 { return 4; }
+    // The first column alone, in order of the second.
+    if ids(Orders.by_city_total_prefix1(txn, "oslo")) != 231 { return 5; }
+    if ids(Orders.by_city_total_prefix1(txn, "rome")) != 54 { return 6; }
+    // A range on every column: the entries between the two tuples.
+    if ids(Orders.by_city_total_between(txn, "oslo", 15, "rome", 20)) != 3154 { return 7; }
+    if ids(Orders.by_city_total_between(txn, "oslo", 10, "oslo", 20)) != 23 { return 8; }
+    // The join: pairs of an order and its customer, in order key order.
+    let pairs = Orders.join_customer(txn);
+    if pairs.len() != 4 { return 9; }
+    if pairs[0].0.id != 1 || pairs[0].1.name != "ann" { return 10; }
+    if pairs[1].1.name != "bob" { return 11; }
+    if pairs[3].0.id != 4 || pairs[3].1.city != "rome" { return 12; }
+    // A nullable reference joins only the rows that have a value.
+    let gifts = Orders.join_gift_for(txn);
+    if gifts.len() != 1 || gifts[0].0.id != 3 || gifts[0].1.name != "bob" { return 13; }
+    // One row, followed to its target.
+    let o = Orders.get(txn, 1);
+    if o == nil { return 14; }
+    let who = o!.customer_target(txn);
+    if who == nil || who!.name != "ann" { return 15; }
+    let lost = Orders.get(txn, 5)!.customer_target(txn);
+    if lost != nil { return 16; }
+    if codira_db_commit(txn) <= 0 { return 17; }
+    if codira_db_close(db) != 0 { return 18; }
+    0
+}
+"#;
+
 /// The same table as `USERS` with the score column an `i64`: not the stored
 /// one.
 const DIFFERENT_USERS: &str = r#"
@@ -328,6 +418,19 @@ fn composite_keys_and_nullable_columns_work_through_a_program() {
     let runtime = load(project.path(), &source);
     let step: i64 = runtime.invoke("events_roundtrip", ()).unwrap();
     assert_eq!(step, 0, "step {step} of `events_roundtrip` failed");
+}
+
+#[test]
+fn composite_indexes_and_joins_work_through_a_program() {
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let source = format!("{DECLARATIONS}{SHOP}").replace("{dir}", &literal(data.path()));
+    let runtime = load(project.path(), &source);
+    // Written in one process image, read back after the database is reopened.
+    for name in ["shop_write", "shop_read"] {
+        let step: i64 = runtime.invoke(name, ()).unwrap();
+        assert_eq!(step, 0, "step {step} of `{name}` failed");
+    }
 }
 
 #[test]
