@@ -1,0 +1,288 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 14, 2026
+//!
+//! Functionality:
+//! - Which values may cross between tasks -- as a task's argument, on a
+//!   channel or on a session endpoint -- and what crossing one costs. The
+//!   task validator (`expr::validator::tasks`) enforces the judgement; code
+//!   generation and the runtime use [`Crossing`] to copy and root what is in
+//!   flight.
+//!
+//! # The model: every crossing is a snapshot
+//!
+//! A value that crosses to another task is one the sender can no longer
+//! change under the receiver, and the receiver cannot change under the
+//! sender. Each kind of type gets there its own way:
+//!
+//! * **Scalars and `str`** are copied (a `str` is static bytes).
+//! * **`String`** is shared: the bytes a value covers are never written
+//!   again, and only the buffer's owner thread appends in place (see
+//!   `codira_runtime`'s `string` module; the argument holds for any crossing
+//!   that synchronises, which every crossing here does).
+//! * **Arrays** are mutable and shared by reference, so an array is *copied*
+//!   at the crossing, by the sender, before the value is published: the
+//!   receiver gets an array nobody else can reach. Arrays nested in the value
+//!   (`[[i64]]`, a record or enum holding an array) are copied too.
+//! * **Records, tuples, optionals and enums** (`Result` included) are values:
+//!   they cross when every field or payload can, and the arrays in them are
+//!   copied as above.
+//! * **Classes** are shared by reference, never copied (that would change
+//!   what `===`-style identity and later writes mean). A class may cross
+//!   only when it is *frozen*: every field is declared `let` -- so nothing
+//!   writes the object after it is built, which the checker enforces -- and
+//!   holds a *shareable* type. Shareable is "crosses without a copy":
+//!   scalars, `str`, `String`, frozen classes, and records, tuples, optionals
+//!   and enums of those. An array is not shareable: a frozen object holding
+//!   one would share a mutable array. A class with a `var` field cannot
+//!   cross at all: moving it would need proof that no other reference to it
+//!   exists, which Codira's types cannot give.
+//!
+//! The data-race rule for frozen objects: every write to the object happens
+//! when it is built, before any reference to it exists; every crossing is a
+//! synchronising operation (a channel's lock, the scheduler's queue, a
+//! group's join), so the building thread's writes happen before the
+//! receiver's reads; and no write happens after. So no two threads ever
+//! access a frozen object's fields with one of them writing.
+//!
+//! Never sendable: channels and session endpoints (they are scope-bound and
+//! linear; a task gets them as parameters, not as values on a channel),
+//! function values (a closure carries captured references nothing checks),
+//! lazy pipelines, and unresolved generic parameters.
+use rustc_hash::FxHashSet;
+
+use crate::{code_model::StructMemoryKind, HirDatabase, HirDisplay, Ty, TyKind};
+
+/// What it takes for a value of a sendable type to cross between tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Crossing {
+    /// The value may hold GC references: while it is in flight -- queued
+    /// in a channel or waiting in a task's arguments -- the runtime must
+    /// keep it where the collector sees it.
+    pub references: bool,
+    /// The value holds an array (outside any frozen class): the sender
+    /// copies it before the value crosses.
+    pub copies: bool,
+}
+
+impl Crossing {
+    fn join(self, other: Crossing) -> Crossing {
+        Crossing {
+            references: self.references || other.references,
+            copies: self.copies || other.copies,
+        }
+    }
+}
+
+/// How `ty` crosses between tasks, or why it cannot: the message names the
+/// part of the type that stops it.
+pub fn crossing(db: &dyn HirDatabase, ty: &Ty) -> Result<Crossing, String> {
+    Judge {
+        db,
+        frozen_in_progress: FxHashSet::default(),
+        values_in_progress: FxHashSet::default(),
+    }
+    .crossing(ty)
+}
+
+/// Whether `ty` crosses without a copy, so that it may be shared: a field
+/// of a frozen class must be.
+pub fn is_shareable(db: &dyn HirDatabase, ty: &Ty) -> bool {
+    crossing(db, ty).is_ok_and(|c| !c.copies)
+}
+
+/// Every array type a value of type `ty` is made of, outside frozen
+/// classes: the types the copy at a crossing allocates.
+pub fn crossing_arrays(db: &dyn HirDatabase, ty: &Ty) -> Vec<Ty> {
+    fn walk(db: &dyn HirDatabase, ty: &Ty, seen: &mut FxHashSet<Ty>, out: &mut Vec<Ty>) {
+        if !seen.insert(ty.clone()) {
+            return;
+        }
+        match ty.interned() {
+            TyKind::TypeAlias(alias) => walk(db, &alias.target_type(db), seen, out),
+            TyKind::Array(element) => {
+                out.push(ty.clone());
+                walk(db, element, seen, out);
+            }
+            TyKind::Tuple(_, elements) => {
+                for element in elements.iter() {
+                    walk(db, element, seen, out);
+                }
+            }
+            TyKind::Optional(inner) => walk(db, inner, seen, out),
+            TyKind::Struct(strukt, _)
+                if strukt.data(db).memory_kind == StructMemoryKind::Value =>
+            {
+                for field in crate::mono::struct_field_types(db, ty) {
+                    walk(db, &field, seen, out);
+                }
+            }
+            TyKind::Enum(e, args) => {
+                for slot in e.layout_at(db, args).slots.iter() {
+                    walk(db, &slot.ty, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    walk(db, ty, &mut seen, &mut out);
+    out
+}
+
+struct Judge<'a> {
+    db: &'a dyn HirDatabase,
+    /// Classes whose frozenness is being decided: a class that refers to
+    /// itself (`let next: Node?`) is frozen if everything else is.
+    frozen_in_progress: FxHashSet<Ty>,
+    /// Records and enums being judged. A type can only contain itself
+    /// through an array or a class, which account for themselves, so a
+    /// type met again adds nothing.
+    values_in_progress: FxHashSet<Ty>,
+}
+
+impl Judge<'_> {
+    fn show(&self, ty: &Ty) -> String {
+        ty.display(self.db).to_string()
+    }
+
+    fn all<'t>(&mut self, tys: impl IntoIterator<Item = &'t Ty>) -> Result<Crossing, String> {
+        let mut total = Crossing::default();
+        for ty in tys {
+            total = total.join(self.crossing(ty)?);
+        }
+        Ok(total)
+    }
+
+    fn crossing(&mut self, ty: &Ty) -> Result<Crossing, String> {
+        let aggregate = matches!(ty.interned(), TyKind::Enum(..) | TyKind::Struct(..));
+        if aggregate && !self.values_in_progress.insert(ty.clone()) {
+            return Ok(Crossing::default());
+        }
+        let result = self.crossing_of(ty);
+        if aggregate {
+            self.values_in_progress.remove(ty);
+        }
+        result
+    }
+
+    fn crossing_of(&mut self, ty: &Ty) -> Result<Crossing, String> {
+        let plain = Crossing::default();
+        match ty.interned() {
+            TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Bool
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Unknown => Ok(plain),
+            TyKind::String => Ok(Crossing {
+                references: true,
+                copies: false,
+            }),
+            TyKind::TypeAlias(alias) => self.crossing(&alias.target_type(self.db)),
+            TyKind::Tuple(_, elements) => self.all(elements.iter()),
+            TyKind::Optional(inner) => self.crossing(inner),
+            TyKind::Array(element) => {
+                self.crossing(element).map_err(|why| {
+                    format!("`{}` holds a value that cannot: {why}", self.show(ty))
+                })?;
+                Ok(Crossing {
+                    references: true,
+                    copies: true,
+                })
+            }
+            TyKind::Enum(e, args) => {
+                let mut total = plain;
+                for variant in e.variants(self.db) {
+                    let payloads = variant.field_types_at(self.db, args);
+                    total = total.join(self.all(payloads.iter()).map_err(|why| {
+                        format!(
+                            "`{}` has the variant `{}`, whose payload cannot: {why}",
+                            self.show(ty),
+                            variant.name(self.db)
+                        )
+                    })?);
+                }
+                Ok(total)
+            }
+            TyKind::Struct(strukt, _) => {
+                let fields = crate::mono::struct_field_types(self.db, ty);
+                match strukt.data(self.db).memory_kind {
+                    StructMemoryKind::Value => self.all(fields.iter()).map_err(|why| {
+                        format!("`{}` has a field that cannot: {why}", self.show(ty))
+                    }),
+                    StructMemoryKind::Gc => {
+                        self.frozen(ty, *strukt, &fields)?;
+                        Ok(Crossing {
+                            references: true,
+                            copies: false,
+                        })
+                    }
+                }
+            }
+            TyKind::Channel(_) | TyKind::Session(..) => Err(format!(
+                "`{}` is a channel or session endpoint, which belongs to its `scope`: pass it to \
+                 a task as a parameter instead",
+                self.show(ty)
+            )),
+            TyKind::Function(_) | TyKind::FnDef(..) => Err(format!(
+                "`{}` is a function value, and a closure may carry references to mutable \
+                 objects",
+                self.show(ty)
+            )),
+            TyKind::Iter(_) => Err(format!(
+                "`{}` is a lazy pipeline: collect it into an array first",
+                self.show(ty)
+            )),
+            TyKind::TypeParam(..) | TyKind::InferenceVar(_) => Err(format!(
+                "`{}` is not known here, so nothing proves it safe to share",
+                self.show(ty)
+            )),
+        }
+    }
+
+    /// A class crosses when it is frozen (see the module documentation).
+    fn frozen(
+        &mut self,
+        ty: &Ty,
+        strukt: crate::Struct,
+        field_types: &[Ty],
+    ) -> Result<(), String> {
+        if !self.frozen_in_progress.insert(ty.clone()) {
+            return Ok(());
+        }
+        let result = (|| {
+            for (field, field_ty) in strukt.fields(self.db).into_iter().zip(field_types) {
+                let name = field.name(self.db);
+                if !field.is_let(self.db) {
+                    return Err(format!(
+                        "`{}` is a class with the field `{name}`, which is not declared `let`: a \
+                         class crosses between tasks only when every field is `let` (it is then \
+                         shared, and nothing writes it after it is built)",
+                        self.show(ty)
+                    ));
+                }
+                let inner = self.crossing(field_ty).map_err(|why| {
+                    format!(
+                        "`{}` has the field `{name}`, which cannot: {why}",
+                        self.show(ty)
+                    )
+                })?;
+                if inner.copies {
+                    return Err(format!(
+                        "`{}` has the field `{name}` of type `{}`, which holds an array: a \
+                         shared object cannot hold a mutable array",
+                        self.show(ty),
+                        self.show(field_ty)
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.frozen_in_progress.remove(ty);
+        }
+        result
+    }
+}

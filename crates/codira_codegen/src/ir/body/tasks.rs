@@ -469,6 +469,20 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         for arg in args {
             values.push(self.gen_expr(*arg)?);
         }
+        // Every argument crosses to the task: its arrays are copied now, by
+        // the spawner, and when it holds references the runtime keeps it
+        // where the collector sees it until the task has finished.
+        let params: Vec<Ty> = function
+            .ty(self.db)
+            .callable_sig(self.db)
+            .expect("a function has a signature")
+            .params()
+            .to_vec();
+        let mut rooted = false;
+        for (value, param) in values.iter_mut().zip(&params) {
+            rooted |= self.crossing(param).references;
+            *value = self.gen_crossing_copy(param, *value);
+        }
 
         let scope = *self
             .tasks
@@ -505,11 +519,12 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let entry = self.address_of(trampoline.as_global_value().as_pointer_value());
         let args_address = self.address_of(args_ptr);
         let spawn_args = [scope.into(), entry.into(), args_address.into(), size.into()];
-        if in_group {
-            self.call_runtime(&intrinsics::group_spawn, &spawn_args);
-        } else {
-            self.call_runtime(&intrinsics::scope_spawn, &spawn_args);
-        }
+        match (in_group, rooted) {
+            (true, false) => self.call_runtime(&intrinsics::group_spawn, &spawn_args),
+            (true, true) => self.call_runtime(&intrinsics::group_spawn_rooted, &spawn_args),
+            (false, false) => self.call_runtime(&intrinsics::scope_spawn, &spawn_args),
+            (false, true) => self.call_runtime(&intrinsics::scope_spawn_rooted, &spawn_args),
+        };
         Some(self.gen_empty())
     }
 
@@ -672,10 +687,24 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let scope = self
             .innermost_scope()
             .expect("the task validator rejects a channel created outside a `scope`");
-        self.call_runtime(
-            &intrinsics::channel_new,
-            &[scope.into(), capacity.into(), element_size.into()],
-        )
+        let rooted = match self.infer[expr].interned() {
+            TyKind::Channel(element) => self.crossing(element).references,
+            _ => false,
+        };
+        let args = [scope.into(), capacity.into(), element_size.into()];
+        if rooted {
+            self.call_runtime(&intrinsics::channel_new_rooted, &args)
+        } else {
+            self.call_runtime(&intrinsics::channel_new, &args)
+        }
+    }
+
+    /// The element type of the channel `expr` evaluates to.
+    fn channel_element(&self, expr: ExprId) -> Ty {
+        match self.infer[expr].interned() {
+            TyKind::Channel(element) => element.clone(),
+            _ => unreachable!("inference types a channel operand as a channel"),
+        }
     }
 
     /// The size, as a `usize` constant, of the elements of the channel `expr`
@@ -694,7 +723,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         };
         self.hir_types
             .get_basic_type(element)
-            .expect("the task validator only allows scalar channel elements")
+            .expect("a channel element has a basic type")
     }
 
     /// `channel <- value`, or a send on a session endpoint.
@@ -709,6 +738,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             self.session_send(handle.into_int_value(), value);
             return Some(self.gen_empty());
         }
+        let element = self.channel_element(channel);
+        let value = self.gen_crossing_copy(&element, value);
         let element_ty = self.channel_element_type(channel);
         let slot = self
             .new_alloca_builder()
@@ -935,6 +966,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                 SelectOp::Send { channel, value } => {
                     let handle = self.gen_expr(channel)?.into_int_value();
                     let value = self.gen_expr(value)?;
+                    let element = self.channel_element(channel);
+                    let value = self.gen_crossing_copy(&element, value);
                     let element_ty = self.channel_element_type(channel);
                     let slot = self
                         .new_alloca_builder()

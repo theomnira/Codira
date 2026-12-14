@@ -12,12 +12,15 @@
 //!   arm is a function of its own), so there is always a scope to join it.
 //! * `spawn` takes a direct call `f(args)` to a non-generic function of the
 //!   same module that declares no effects (a task has no handler to perform
-//!   through), and every parameter of `f` is a scalar -- an integer, a float or
-//!   `bool` -- or a `Channel[T]`. Tasks share nothing else, so they cannot race
-//!   on memory.
+//!   through), and every parameter of `f` is a value that may cross between
+//!   tasks (`crate::send`: scalars, `String`s, arrays -- copied at the
+//!   crossing -- records, tuples, optionals, enums and frozen classes) or a
+//!   `Channel[T]` or session endpoint. Nothing mutable is shared, so tasks
+//!   cannot race on memory.
 //! * `channel(capacity)` appears only as the initializer of `let name = ..`
-//!   inside a `scope`, and carries scalars. The channel belongs to that scope
-//!   and is freed when it ends, after every task of the scope has finished.
+//!   inside a `scope`, and carries values that may cross between tasks. The
+//!   channel belongs to that scope and is freed when it ends, after every
+//!   task of the scope has finished.
 //! * A channel value is only ever *used*: as the operand of `<-`, or as an
 //!   argument passed to a function or to `spawn`. It is never stored, returned,
 //!   copied into another binding, or made the value of a block. Bindings are
@@ -33,8 +36,8 @@
 //!   at most one `default`. Every other arm is a channel operation (`name =
 //!   <-ch`, `<-ch` or `ch <- value`), and only a receive binds a name.
 //! * `group { .. }` is a `scope` whose tasks return values. A `spawn` belongs
-//!   to the innermost `scope` or `group` around it. A group's tasks take only
-//!   integers, floats and `bool` -- no channels or endpoints: the group does
+//!   to the innermost `scope` or `group` around it. A group's tasks take
+//!   values that may cross (as above) but no channels or endpoints: the group does
 //!   not start the tasks after a failed one, and a task that never runs must
 //!   not leave a sibling waiting on a channel. A group spawns at least one task
 //!   (its value's type comes from them), and its tasks return a value -- not
@@ -60,14 +63,6 @@ use crate::{
     TyKind,
 };
 
-/// Whether values of `ty` may cross between tasks.
-fn is_scalar(ty: &Ty) -> bool {
-    matches!(
-        ty.interned(),
-        TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool
-    )
-}
-
 /// The innermost `scope` or `group` around an expression, in the same
 /// function.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,12 +83,18 @@ fn bad_group_result(ty: &Ty) -> Option<&'static str> {
     found
 }
 
-/// Whether values of `ty` may be passed to a task.
-fn is_task_argument(ty: &Ty) -> bool {
+/// Why values of `ty` may not be passed to a task, if they may not.
+fn task_argument_problem(db: &dyn crate::HirDatabase, ty: &Ty, in_group: bool) -> Option<String> {
     match ty.interned() {
-        TyKind::Channel(element) => is_scalar(element),
-        TyKind::Session(..) => true,
-        _ => is_scalar(ty),
+        TyKind::Channel(_) | TyKind::Session(..) if in_group => Some(
+            "a channel or session endpoint: the group does not start the tasks after a failed \
+             one, and one that never runs must not leave another waiting on a channel (spawn \
+             it in a `scope` instead)"
+                .to_string(),
+        ),
+        // A channel's element type is checked where the channel is made.
+        TyKind::Channel(_) | TyKind::Session(..) => None,
+        _ => crate::send::crossing(db, ty).err(),
     }
 }
 
@@ -303,12 +304,12 @@ impl ExprValidator<'_> {
                         );
                     }
                     if let TyKind::Channel(element) = self.infer[*init].interned() {
-                        if !is_scalar(element) && !element.is_unknown() {
+                        if let Err(why) = crate::send::crossing(self.db, element) {
                             self.push_task_error(
                                 *init,
                                 format!(
-                                    "a channel carries integers, floats or `bool`, not `{}`: \
-                                     tasks share nothing else",
+                                    "a channel cannot carry `{}`, because values on it cross \
+                                     between tasks: {why}",
                                     element.display(self.db)
                                 ),
                                 sink,
@@ -503,26 +504,15 @@ impl ExprValidator<'_> {
             return;
         };
         for param in sig.params() {
-            if in_group && !is_scalar(param) && !param.is_unknown() {
-                self.push_task_error(
-                    call,
-                    format!(
-                        "a task in a `group` can only be given integers, floats and `bool`, but \
-                         `{name}` takes a `{}`: the group does not start the tasks after a \
-                         failed one, and one that never runs must not leave another waiting on \
-                         a channel (spawn it in a `scope` instead)",
-                        param.display(self.db)
-                    ),
-                    sink,
-                );
-                break;
+            if param.is_unknown() {
+                continue;
             }
-            if !is_task_argument(param) {
+            if let Some(problem) = task_argument_problem(self.db, param, in_group) {
+                let kind = if in_group { "a task in a `group`" } else { "a task" };
                 self.push_task_error(
                     call,
                     format!(
-                        "a task can only be given integers, floats, `bool` and channels, but \
-                         `{name}` takes a `{}`: tasks share nothing else, so they cannot race",
+                        "{kind} cannot be given a `{}` (a parameter of `{name}`): {problem}",
                         param.display(self.db)
                     ),
                     sink,
@@ -634,7 +624,7 @@ mod tests {
         }
     }
     ",
-            "a task in a `group` can only be given integers, floats and `bool`",
+            "a task in a `group` cannot be given a `Channel[i64]`",
         );
     }
 
@@ -699,11 +689,81 @@ mod tests {
     }
 
     #[test]
-    fn spawned_function_takes_only_scalars_and_channels() {
-        assert_reports(
-            "func work(xs: [i32]) {}\nfunc main() { scope { spawn work([1]) } }",
-            "a task can only be given integers, floats, `bool` and channels",
+    fn spawned_function_takes_values_that_cross() {
+        assert_clean(
+            r#"
+    enum Shape { Circle(f64), Many([Shape]) }
+    struct Pair { a: String, b: [i64] }
+    class Frozen { let name: String, let size: i64 }
+    func work(xs: [i32], s: String, p: Pair, shape: Shape, f: Frozen, o: Frozen?) {}
+    func main() {
+        scope {
+            let p = Pair { a: "a".to_string(), b: [1] };
+            let f = Frozen { name: "f".to_string(), size: 1 };
+            spawn work([1], "s".to_string(), p, Shape.Circle(1.0), f, nil)
+        }
+    }
+    "#,
         );
+    }
+
+    #[test]
+    fn a_class_with_a_var_field_cannot_cross() {
+        assert_reports(
+            "class Counter { var n: i64 }\nfunc work(c: Counter) {}\nfunc main(c: Counter) { scope { spawn work(c) } }",
+            "is a class with the field `n`, which is not declared `let`",
+        );
+        // An unmarked field is not `let` either.
+        assert_reports(
+            "class Counter { n: i64 }\nfunc work(c: Counter) {}\nfunc main(c: Counter) { scope { spawn work(c) } }",
+            "which is not declared `let`",
+        );
+    }
+
+    #[test]
+    fn a_frozen_class_cannot_hold_an_array() {
+        assert_reports(
+            "class Bag { let items: [i64] }\nfunc work(b: Bag) {}\nfunc main(b: Bag) { scope { spawn work(b) } }",
+            "which holds an array: a shared object cannot hold a mutable array",
+        );
+    }
+
+    #[test]
+    fn a_frozen_class_may_refer_to_itself() {
+        assert_clean(
+            r"
+    class Node { let value: i64, let next: Node? }
+    func work(n: Node) {}
+    func main(n: Node) { scope { spawn work(n) } }
+    ",
+        );
+    }
+
+    #[test]
+    fn a_function_value_cannot_cross() {
+        assert_reports(
+            "func work(f: func(i64) -> i64) {}\nfunc main() { scope { spawn work(func(x: i64) -> i64 { x }) } }",
+            "is a function value",
+        );
+    }
+
+    #[test]
+    fn a_let_field_is_set_only_when_built() {
+        assert_reports(
+            "class C { let n: i64 }\nfunc f(c: C) { c.n = 2 }",
+            "cannot assign to the field `n` of `C`: it is declared `let`",
+        );
+        assert_reports(
+            "struct P { x: i64 }\nclass C { let p: P }\nfunc f(c: C) { c.p.x = 2 }",
+            "cannot assign to the field `p` of `C`",
+        );
+        assert_reports(
+            "struct P { let x: i64 }\nfunc f() { var p = P { x: 1 }; p.x += 2 }",
+            "cannot assign to the field `x` of `P`",
+        );
+        // An array a `let` field holds is the array's storage.
+        assert_clean("class C { let xs: [i64] }\nfunc f(c: C) { c.xs[0] = 2 }");
+        assert_clean("class C { var n: i64 }\nfunc f(c: C) { c.n = 2 }");
     }
 
     #[test]
@@ -727,10 +787,13 @@ mod tests {
     }
 
     #[test]
-    fn channel_of_non_scalars() {
+    fn channel_of_values_that_cannot_cross() {
         assert_reports(
-            "func main() { scope { let ch = channel(1); ch <- [1] } }",
-            "a channel carries integers, floats or `bool`",
+            "class C { var n: i64 }\nfunc main(c: C) { scope { let ch = channel(1); ch <- c } }",
+            "a channel cannot carry `C`",
+        );
+        assert_clean(
+            "func main() -> i64 { scope { let ch = channel(1); ch <- [1, 2]; let xs = <-ch; xs[1] } }",
         );
     }
 
