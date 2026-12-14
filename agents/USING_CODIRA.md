@@ -3768,9 +3768,14 @@ func zero(a: [i64])
   clauses. The verifier chooses their instantiation triggers itself (Z3 is
   never left to guess): the array reads in `p` whose index is exactly the
   bound variable, such as `a[i]`. A quantifier with no such read is an
-  error ("no trigger"); a read like `a[i + 1]` is no trigger, so write
-  `forall i in 0..n: forall j in i..n: a[i] <= a[j]` for sortedness (the
-  nested quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
+  error ("no trigger"); a read like `a[i + 1]` is no trigger by itself.
+  Where the body also reads the trigger's array at another index of the
+  bound variable (`a[i] <= a[i + 1]`), the trigger alone would instantiate
+  the quantifier again at every instance (a matching loop), so the
+  compiler makes it the multi-pattern of all those reads, `{a[i], a[i +
+  1]}`, which fires only on terms that already exist. Write `forall i in
+  0..n: forall j in i..n: a[i] <= a[j]` for full sortedness (the nested
+  quantifiers are encoded as one, triggered by `a[i]` and `a[j]`
   together). The bound variable needs a 64-bit type (`usize`, `i64`, ...)
   to trigger. An `exists` you *assume* gives some index, never a chosen
   one; one you *prove* needs its witness read somewhere (`a[2] == 9` proves
