@@ -85,10 +85,14 @@ impl Cascade {
             address,
             Word::UNTRACKED.with_state(OwnershipState::Reclaimed),
         );
-        let mut freed = vec![address];
+        if self.config.on_reclaim.is_some() {
+            self.report_reclaim(address);
+        }
+        // One cell, no buffer: this is the whole cost of a release besides
+        // the lock.
         let bytes = {
             let mut inner = self.heap.inner.write();
-            self.release_to_heap(&mut inner, &mut freed)
+            inner.reclaim_objects(&[address])
         };
         self.counters
             .unique_reclaimed
