@@ -24,15 +24,14 @@
 //!    (a class instance, an array literal, an array built by `array_filled`,
 //!    `copy`, `map`, `filter` or a slice). Every evaluation of the `let`
 //!    binds a new object that nothing else refers to yet.
-//! 2. **No reference outlives the call, and no heap object holds it.** The
-//!    escape analysis does not report the site as escaping
-//!    ([`crate::escape::Reason::is_escape`] is false, or it is a frame
-//!    placement that code generation leaves on the heap). That rules out
-//!    returns, stores into any object, captures, tasks, channels, effects
-//!    and unknown code.
-//! 3. **No other local refers to it.** Every mention of the binding is one
-//!    of these *non-copying uses*, so no second local reference can be
-//!    made:
+//! 2. **It is an ordinary heap object of this function's own code.** Not a
+//!    frame or region object (code generation leaves those alone), not a
+//!    closure's function value object, and not allocated inside a closure
+//!    body, a `handle` or a `spawn`.
+//! 3. **Nothing else ever refers to it.** Every mention of the binding is
+//!    one of these *non-copying uses*, so no second reference -- in a
+//!    local, a field, an element, a closure, a task, the host or the
+//!    runtime -- can be made:
 //!    - the base of a field access (`x.f`, `x.f = v`) or of an index
 //!      (`x[i]`, `x[i] = v`);
 //!    - the receiver of a builtin array method (`x.push(v)`, `x.len()`,
@@ -46,8 +45,11 @@
 //!
 //!    Assigning to the binding, copying it into another binding, a field,
 //!    an element, a tuple, an optional or a closure, returning it, printing
-//!    it, comparing it, or mentioning it inside a closure body, a `handle`
-//!    arm or a `spawn` all disqualify it.
+//!    it, comparing it, taking one of its methods as a value, or mentioning
+//!    it inside a closure body, a `handle` arm or a `spawn` all disqualify
+//!    it. This rule alone rules out every escape, so the escape analysis's
+//!    verdict is not needed for it; that is what admits arrays the runtime
+//!    grows (`push`), which the escape analysis keeps out of the frame.
 //! 4. **The point comes after every mention.** It is the last statement
 //!    of the declaring block that mentions the binding (or the block's tail
 //!    expression). A path that leaves the block early -- `return`, `break`,
@@ -215,15 +217,18 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionUniqueness {
                     // generation skips it when it is in the frame.
                     Placement::Frame => Ok(()),
                     Placement::Region(_) => Err("allocated in the function's region".to_string()),
-                    Placement::Heap(reason) if reason.is_escape() => {
-                        Err(format!("escapes: {}", reason.phrase()))
-                    }
                     Placement::Heap(Reason::ClosureObject) => {
                         Err("a closure's function value object".to_string())
                     }
                     Placement::Heap(Reason::InsideOpaque { what }) => {
                         Err(format!("allocated inside {what}"))
                     }
+                    // Whatever the escape analysis found, the uses decide
+                    // (rule 3): an object that escapes was mentioned in a
+                    // copying position, which disqualifies it below. What
+                    // the escape analysis reports only because the frame
+                    // cannot hold the object (growth by the runtime, a
+                    // length known at run time) does not.
                     Placement::Heap(_) => Ok(()),
                 };
                 let ty = &infer[*pat];
@@ -410,7 +415,18 @@ impl Walk<'_> {
                     }
                 }
             }
-            Expr::Field { expr: base, .. } => self.visit(*base, Use::Base, opaque),
+            Expr::Field { expr: base, .. } => {
+                // A field access that yields a function value may capture
+                // its base.
+                let use_ = if self.infer.function_value(expr).is_some()
+                    || self.infer[expr].callable_sig(self.db).is_some()
+                {
+                    Use::Value("a method taken as a value")
+                } else {
+                    Use::Base
+                };
+                self.visit(*base, use_, opaque)
+            }
             Expr::Index { base, index } => {
                 self.visit(*base, Use::Base, opaque);
                 self.visit(*index, Use::Value("used as an index"), opaque);

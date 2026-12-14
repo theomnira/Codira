@@ -71,7 +71,7 @@ fn a_returned_object_is_not_released() {
         "func f() -> Point {\n let p = Point { x: 1, y: 2 }\n p\n}",
         "f",
     );
-    assert!(r.starts_with("`p`: not released: escapes: returned"), "{r}");
+    assert_eq!(r, "`p`: not released: copied as a value");
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn storing_into_a_heap_object_escapes() {
         "func f(h: Holder) {\n let p = Point { x: 1, y: 2 }\n keep(h, p)\n}",
         "f",
     );
-    assert!(r.starts_with("`p`: not released: escapes"), "{r}");
+    assert_eq!(r, "`p`: not released: passed to a parameter that escapes");
 }
 
 #[test]
@@ -162,15 +162,15 @@ fn an_array_element_store_into_a_unique_array_keeps_it_unique() {
 }
 
 #[test]
-fn a_grown_array_is_left_to_the_escape_analysis_verdict() {
-    // Growth runs in the runtime, which the escape analysis does not model
-    // as non-escaping; neither the array nor what it holds is released.
+fn a_grown_array_is_released_but_what_it_holds_is_not() {
+    // Growth runs in the runtime on the array itself, which keeps nothing:
+    // the array is unique; the element pushed into it is not.
     let r = report(
         "func f() -> i64 {\n let ps: [Point] = []\n let p = Point { x: 1, y: 2 }\n ps.push(p)\n ps.len() as i64\n}",
         "f",
     );
     assert!(
-        r.contains("`ps`: not released: escapes: grown by `push`"),
+        r.contains("`ps`: unique, released after the block's value"),
         "{r}"
     );
     assert!(r.contains("`p`: not released"), "{r}");
