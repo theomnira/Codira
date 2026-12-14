@@ -2706,6 +2706,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             None
         };
 
+        if let Some(contract) = self.frame.body.contracts().loops.get(&for_expr).cloned() {
+            for clause in contract.invariants {
+                let premise = state.pc;
+                self.uncheckable(
+                    clause,
+                    "an invariant on a `for` loop is not checked yet".to_string(),
+                    premise,
+                );
+            }
+        }
+
         let assigned_set = self.assigned_locals(for_expr);
         self.havoc_loop_heap(state, for_expr, &assigned_set);
         let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
