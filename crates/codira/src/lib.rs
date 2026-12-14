@@ -169,3 +169,9 @@ where
         Command::ImportC(args) => import_c::import_c(args),
     }
 }
+
+/// Whether the environment turns Cascade's ownership operations on for
+/// every build (`CODIRA_CASCADE=1`; see `codira build --cascade`).
+pub(crate) fn cascade_from_env() -> bool {
+    std::env::var("CODIRA_CASCADE").is_ok_and(|v| v == "1")
+}

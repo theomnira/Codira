@@ -106,6 +106,14 @@ pub struct Args {
     #[clap(long, conflicts_with_all = ["watch", "daemon"])]
     frame_alloc: bool,
 
+    /// EXPERIMENTAL: emit Cascade's ownership operations. Objects the
+    /// uniqueness analysis proves are referenced only by one local binding
+    /// are released at their last use, without reference counting; the
+    /// tracing collector stays the backstop. Also on when the environment
+    /// sets `CODIRA_CASCADE=1`.
+    #[clap(long, conflicts_with_all = ["watch", "daemon"])]
+    cascade: bool,
+
     /// Print every allocation site of the package with its source location
     /// and where its object lives: moved to the stack (with
     /// `--frame-alloc`), or on the heap and why (`escapes: returned from
@@ -317,6 +325,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
             driver.set_superoptimize(args.superoptimize);
             driver.set_hardware_safety(safety);
             driver.set_frame_allocation(args.frame_alloc);
+            driver.set_cascade(args.cascade || crate::cascade_from_env());
             if args.explain_alloc {
                 print!("{}", driver.allocation_report());
             }
