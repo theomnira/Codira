@@ -900,6 +900,8 @@ impl Collector<'_> {
                     }
                 }
             }
+            // `x^` is the value of `x`: nothing happens at run time.
+            Expr::Transfer { .. } => {}
             Expr::Unwrap { .. } => self.source(
                 expr,
                 runtime(&[&rt::PANIC]),

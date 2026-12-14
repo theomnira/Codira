@@ -185,6 +185,27 @@ against the array as it is then. For other types (`String`, arrays,
 classes, value structs, optionals) the right operand comes first and then
 the place.
 
+#### Transfer: `x^`
+
+```codira
+for i in 0..3 {
+    let row: [i64] = [i, i * 10]
+    send(row^)                    // `row` is handed off; it is dead from here
+}
+```
+
+`x^` is the value of the local binding `x` (a `let`, `var` or parameter),
+and `x` is dead afterwards: no reference to `x` may follow the transfer in
+the source (a plain assignment `x = ..` is allowed; it writes), and a
+transfer inside a loop must name a binding declared inside that loop, so no
+iteration transfers a value a previous one handed off. Each break of the
+rule is an error naming the binding. At run time `x^` costs nothing: it is
+`x`. The rule is flow-insensitive, so it rejects a few safe programs -- a
+read of `x` in the `else` of an `if` whose `then` transfers it, or after
+`x = ..` reassigned it: make the transfer the binding's last mention. The
+operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
+compile it.
+
 #### Module-level `let`: constants
 
 ```codira
@@ -6317,6 +6338,8 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
 - `public` functions that take and return value structs, called from
   other modules and from the host
 - algebraic effects and structured concurrency (see below)
+- postfix `^` (transfer): the value of a binding that is dead afterwards
+  (see "Transfer")
 - function values: named functions as values, closures with by-value
   captures, calls through locals, fields and arrays (see "Function values
   and closures")
@@ -6594,9 +6617,7 @@ operations (fair, with an optional `default`), and session types (two
 tasks following dual protocols, checked at compile time; see "Session
 types").
 
-Parsed but **not yet lowered** -- the compiler stops with "... is not
-supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: lazily initialised module-level values (a
+Not available yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
 design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
 `mut T`/`&mut T`, rejected with "... are not supported yet"), the

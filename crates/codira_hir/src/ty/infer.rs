@@ -1182,6 +1182,8 @@ impl InferenceResultBuilder<'_> {
                 precision,
                 ..
             } => self.infer_format(*value, *width, *precision),
+            // `x^`: the value of `x`, at `x`'s type.
+            Expr::Transfer { expr } => self.infer_expr_inner(*expr, expected, &CheckParams::default()),
             Expr::Unwrap { expr } => {
                 let inner_ty = self.infer_expr(*expr, &Expectation::none());
                 match self.normalize(&inner_ty).interned() {
