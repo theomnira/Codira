@@ -3488,6 +3488,19 @@ error: `count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved:
 error: `three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations
 ```
 
+**Design notes.** A budget is a claim about the source, proved through
+everything the function calls like `@noalloc`; one that cannot be proved is an
+error that says where a count is missing, never a check deferred to run time
+(making a limit a run-time check needs per-call counters in both code
+generators, a different feature from a promise the compiler proves). The
+analysis (`crates/codira_hir/src/realtime/budget.rs`) walks each body once and
+reuses the effect analysis for allocation sites, call edges and opaque code,
+so what is unknown there is unknown here. Bounds are upper bounds: `if` and
+`match` take the worst branch, a loop multiplies its body only when its count
+is a literal, a zero-cost body is free however often it runs. Not done:
+run-time enforcement, counts from `const`s or from the verifier's facts
+(`requires n <= 8`), and budgets in the package envelope or in certificates.
+
 ### Typed tables: `table`
 
 A `table` declaration is a typed relational table over the database engine
@@ -3575,6 +3588,24 @@ unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
 declare a struct of its own name.
+
+**Design notes.** There are no generic traits yet, so a library `Table[Row]`
+cannot be typed; a declaration states the columns and the compiler gives the
+row and every operation a concrete signature, so a wrong key type or a
+misspelled index is an ordinary type error at the call. The expansion
+(`crates/codira_hir/src/table_derive.rs`) is source text spliced on before
+parsing, so the checks, the effect analysis, the verifier and both code
+generators treat it like hand-written code; the syntax tree still holds the
+`table`, so it is formatted, documented and diagnosed as written. The
+engine does the work: rows and secondary indexes are `codira_db::table`'s
+(an index entry per row per index, keyed `value | row key` in an
+order-preserving, self-delimiting encoding, kept in step by `insert`,
+`upsert` and `delete` in the same transaction), and the runtime's
+`codira_dbt_*` services (`native_db/table.rs`) only translate between row
+handles and the engine, validating every handle, column, descriptor, UTF-8
+text and column type. The schema descriptor is compared with the stored
+schema on every call, so a program built against another declaration is
+refused rather than reading rows as the wrong type.
 
 ### Modules & imports
 
