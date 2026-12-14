@@ -211,9 +211,7 @@ impl Checker<'_> {
             let message = format!(
                 "`{}` is used while this task also holds `{}`, the other end of its session: \
                  the task could wait for itself; pass `{}` to a task (`spawn`) first",
-                info.name,
-                self.endpoints[&other].name,
-                self.endpoints[&other].name
+                info.name, self.endpoints[&other].name, self.endpoints[&other].name
             );
             self.error(at, message);
         }

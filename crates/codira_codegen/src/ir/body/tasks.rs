@@ -780,7 +780,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             })
         });
         let (mut largest, mut rooted) = (8u64, false);
-        for payload in session.map(|s| s.payload_types(self.db)).unwrap_or_default() {
+        for payload in session
+            .map(|s| s.payload_types(self.db))
+            .unwrap_or_default()
+        {
             rooted |= self.crossing(&payload).references;
             if let Some(ty) = self.hir_types.get_basic_type(&payload) {
                 largest = largest.max(self.hir_types.target_data().get_abi_size(&ty));

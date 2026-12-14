@@ -42,8 +42,11 @@
 //! scope has finished -- the compiler guarantees no code can name the channel
 //! after that (see `codira_hir::expr::validator::tasks`).
 //!
-//! Elements are scalars of at most 16 bytes, copied in and out by value;
-//! tasks share nothing else. A channel whose senders and receivers do not
+//! Elements are values of any size that may cross between tasks
+//! (`codira_hir::send`), copied in and out by value; the compiler has already
+//! copied the arrays in them, so tasks share nothing mutable. A channel whose
+//! elements hold references keeps its queue in a root region (`in_flight`).
+//! A channel whose senders and receivers do not
 //! match up blocks forever, as in any language with blocking channels: a
 //! `scope` waiting for such a task never ends.
 //!
@@ -72,13 +75,16 @@
 //! collection stops it at its next allocation and scans its stack. Every
 //! wait here -- a channel operation, a `select`, a scope join -- runs inside a
 //! blocking region, so a waiting task is already parked and never holds up a
-//! collection (nor can a collection deadlock with it). A send or receive
-//! first tries a few times without waiting, as a running thread; a channel's
-//! lock is only ever held for a few instructions -- never across a wait, an
-//! allocation or a safepoint -- so a running thread that takes it delays a
-//! collection by no more than that. Values received into Codira stack slots
-//! are written by the running thread, never inside a blocking region, so
-//! nothing writes a stack a collector may be scanning.
+//! collection (nor can a collection deadlock with it). The *transfer* of an
+//! element -- from the sender's stack slot into the queue, from the queue into
+//! the receiver's -- always runs on a running thread, outside the blocking
+//! region (see `transfer`): an element may hold references, and a collection
+//! must never look at the slot and the queue while one of them is being
+//! written, or it could miss the value in both. A channel's lock is only ever
+//! held for a few instructions -- never across a wait, an allocation or a
+//! safepoint -- so a running thread that takes it delays a collection by no
+//! more than that. A task's arguments that hold references are kept in a
+//! root region from `spawn` until the task has finished.
 //!
 //! # Sessions
 //!

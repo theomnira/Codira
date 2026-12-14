@@ -212,7 +212,11 @@ impl InferenceResultBuilder<'_> {
     /// storage of the array, not of the field.
     pub(super) fn check_let_field_assignment(&mut self, assignment: ExprId, lhs: ExprId) {
         let mut place = lhs;
-        while let Expr::Field { expr: receiver, name } = &self.body[place] {
+        while let Expr::Field {
+            expr: receiver,
+            name,
+        } = &self.body[place]
+        {
             let Some(receiver_ty) = self.type_of_expr.get(*receiver) else {
                 return;
             };
@@ -220,7 +224,10 @@ impl InferenceResultBuilder<'_> {
             let TyKind::Struct(strukt, _) = receiver_ty.interned() else {
                 return;
             };
-            if strukt.field(self.db, name).is_some_and(|f| f.is_let(self.db)) {
+            if strukt
+                .field(self.db, name)
+                .is_some_and(|f| f.is_let(self.db))
+            {
                 self.diagnostics.push(InferenceDiagnostic::ExprError {
                     id: assignment.into(),
                     message: format!(
