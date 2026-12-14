@@ -827,6 +827,9 @@ impl InferenceResultBuilder<'_> {
     /// `decreases` measure (any type here; the verifier reports a measure
     /// that is not an integer).
     fn infer_loop_contract(&mut self, loop_expr: ExprId) {
+        if let Some(&index) = self.body.contracts().for_index.get(&loop_expr) {
+            self.set_pat_type(index, TyKind::Int(IntTy::usize()).intern());
+        }
         let Some(contract) = self.body.contracts().loops.get(&loop_expr) else {
             return;
         };

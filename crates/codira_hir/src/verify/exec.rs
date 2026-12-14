@@ -443,6 +443,22 @@ struct Exec<'a, 'ctx> {
     regions: Vec<Region<'ctx>>,
 }
 
+/// The index of a `for` loop as its invariants see it: the number of the
+/// next iteration.
+#[derive(Clone, Copy)]
+struct ForIndex<'ctx> {
+    /// The binding the clauses name it by.
+    pat: PatId,
+    ty: IntTy,
+    start: BvExpr<'ctx>,
+    /// Where the loop ends, when that is known.
+    end: Option<BvExpr<'ctx>>,
+    inclusive: bool,
+    /// Whether the loop variable is the index (a range), as opposed to a
+    /// ghost one beside an element.
+    is_loop_var: bool,
+}
+
 /// Where a column of a loop predicate gets its value from.
 #[derive(Clone)]
 enum ColumnSource {
@@ -450,6 +466,8 @@ enum ColumnSource {
     Var(PatId),
     /// The parameter's value on entry to the function.
     Entry(PatId),
+    /// A local read as the signed integer of its width (`x as i64`).
+    AsSigned(PatId),
     /// The length of the array a local holds, in the state's heap.
     Len {
         pat: PatId,
@@ -2484,6 +2502,16 @@ impl<'ctx> Exec<'_, 'ctx> {
         let sym = match source {
             ColumnSource::Var(pat) => *state.vars.get(pat)?,
             ColumnSource::Entry(pat) => *self.entry_vars.get(pat)?,
+            ColumnSource::AsSigned(pat) => match *state.vars.get(pat)? {
+                Sym::Int(bv, int) => Sym::Int(
+                    bv,
+                    IntTy {
+                        signedness: crate::primitive_type::Signedness::Signed,
+                        ..int
+                    },
+                ),
+                _ => return None,
+            },
             ColumnSource::Len {
                 pat,
                 elem,
@@ -2567,7 +2595,18 @@ impl<'ctx> Exec<'_, 'ctx> {
             } else {
                 self.expressible_name(loop_expr, pat)
             };
-            add(ColumnSource::Var(pat), name, ty);
+            add(ColumnSource::Var(pat), name.clone(), ty);
+            // An unsigned loop index is also offered as a signed number, so
+            // it can be compared with the signed locals it counts.
+            if let (Some(name), ColumnTy::Int { signed: false, width }, true) =
+                (name, ty, loop_var == Some(pat))
+            {
+                add(
+                    ColumnSource::AsSigned(pat),
+                    Some(format!("({name} as i{width})")),
+                    ColumnTy::Int { signed: true, width },
+                );
+            }
             if let Some(entry) = self.entry_vars.get(&pat) {
                 let same = match (sym, *entry) {
                     (Sym::Int(a, _), Sym::Int(b, _)) => a.is_identical(b),
@@ -2739,6 +2778,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         loop_body: ExprId,
     ) -> Option<Sym<'ctx>> {
         let body = Arc::clone(&self.frame.body);
+        let mut iterated: Option<Sym<'ctx>> = None;
         let range = if let Expr::Range {
             start,
             end,
@@ -2749,7 +2789,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let end = self.eval(state, *end)?;
             Some((start, end, *inclusive))
         } else {
-            self.eval(state, iterable)?;
+            iterated = Some(self.eval(state, iterable)?);
             None
         };
 
@@ -2761,36 +2801,66 @@ impl<'ctx> Exec<'_, 'ctx> {
             .get(&for_expr)
             .cloned()
             .unwrap_or_default();
-        // What the invariants say the loop variable is: the index of the
-        // next iteration (see the doc of this function). Only a range of
-        // integers has one.
-        let counter = match range {
-            Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive))
+        // What the invariants say the index is: the number of the next
+        // iteration. Over a range of integers it is the loop variable itself;
+        // over anything else it is the ghost `index` (see `BodyContracts::
+        // for_index`), counting from zero, bounded by an array's length.
+        let index_pat = self.frame.body.contracts().for_index.get(&for_expr).copied();
+        let counter = match (range, index_pat) {
+            (Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive)), _)
                 if start.width() == end.width() =>
             {
-                Some((start, end, inclusive, ty))
+                Some(ForIndex {
+                    pat,
+                    ty,
+                    start,
+                    end: Some(end),
+                    inclusive,
+                    is_loop_var: true,
+                })
+            }
+            (None, Some(ip)) => {
+                let ty = IntTy::usize().resolve(&self.db.target_data_layout());
+                let width = int_width(ty);
+                let end = match iterated {
+                    Some(Sym::Ref(arr, ty_idx)) if self.heap_on => {
+                        self.array_elem(ty_idx).map(|elem| {
+                            self.read_len(&state.heap, arr, &elem).resize(width, false)
+                        })
+                    }
+                    _ => None,
+                };
+                Some(ForIndex {
+                    pat: ip,
+                    ty,
+                    start: self.ctx.bv_lit(0, width),
+                    end,
+                    inclusive: false,
+                    is_loop_var: false,
+                })
             }
             _ => None,
         };
+        let idx_pat = counter.map_or(pat, |c| c.pat);
         let entry_state = state.clone();
         let mut inferred: Option<usize> = None;
         if self.infer.is_some()
             && contract.invariants.is_empty()
             && !self.contains_break(for_expr)
         {
-            if let Some((start, _, _, ty)) = counter {
+            if let Some(ForIndex { start, ty, .. }) = counter {
                 let mut at_start = entry_state.clone();
-                self.bind(&mut at_start, pat, Sym::Int(start, ty));
+                self.bind(&mut at_start, idx_pat, Sym::Int(start, ty));
                 let mut assigned: Vec<PatId> =
                     self.assigned_locals(for_expr).into_iter().collect();
                 assigned.sort_by_key(|p| u32::from(p.into_raw()));
-                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(pat));
+                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(idx_pat));
             }
         }
         if self.check_own {
             for &inv in &contract.invariants {
-                let value = counter.map(|(start, _, _, ty)| Sym::Int(start, ty));
-                let goal = self.for_invariant(state, pat, value, inv);
+                let value = counter.map(|c| Sym::Int(c.start, c.ty));
+                let goal = self.for_invariant(state, idx_pat, value, inv);
                 let text = self.frame.text(self.db, inv);
                 self.oblige(
                     state,
@@ -2820,47 +2890,50 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         let mut body_state = state.clone();
         let element = self.fresh_for_ty(&self.frame.infer[pat].clone(), "for");
-        if let (Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive)), Sym::Int(i, _)) =
-            (range, element)
-        {
-            if start.width() == i.width() && end.width() == i.width() {
-                let signed = ty.signedness.is_signed();
-                let from = if signed { start.sle(i) } else { start.ule(i) };
-                let to = match (inclusive, signed) {
+        // The index at the head of an arbitrary iteration, with what is known
+        // of it: not before the start, before the end where there is one.
+        let head_index: Option<Sym<'ctx>> = counter.and_then(|c| {
+            if c.is_loop_var {
+                return Some(element);
+            }
+            let name = self.fresh_name("index");
+            Some(Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty))
+        });
+        let head_facts = match (counter, head_index) {
+            (Some(c), Some(Sym::Int(i, _))) if c.start.width() == i.width() => {
+                let signed = c.ty.signedness.is_signed();
+                let from = if signed { c.start.sle(i) } else { c.start.ule(i) };
+                let to = c.end.map(|end| match (c.inclusive, signed) {
                     (false, true) => i.slt(end),
                     (false, false) => i.ult(end),
                     (true, true) => i.sle(end),
                     (true, false) => i.ule(end),
-                };
-                body_state.pc = body_state.pc.and(from).and(to);
+                });
+                Some(match to {
+                    Some(to) => from.and(to),
+                    None => from,
+                })
             }
+            _ => None,
+        };
+        if let Some(facts) = head_facts {
+            body_state.pc = body_state.pc.and(facts);
         }
         for &inv in &contract.invariants {
-            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, pat, counter.and(Some(element)), inv)
-            {
+            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, idx_pat, head_index, inv) {
                 body_state.pc = body_state.pc.and(b);
             }
         }
-        if let (Some(k), Some((start, end, inclusive, ty)), Sym::Int(i, _)) =
-            (inferred, counter, element)
-        {
-            let signed = ty.signedness.is_signed();
-            let from = if signed { start.sle(i) } else { start.ule(i) };
-            let to = match (inclusive, signed) {
-                (false, true) => i.slt(end),
-                (false, false) => i.ult(end),
-                (true, true) => i.sle(end),
-                (true, false) => i.ule(end),
-            };
+        if let (Some(k), Some(index), Some(facts)) = (inferred, head_index, head_facts) {
             let mut at_head = body_state.clone();
-            self.bind(&mut at_head, pat, element);
+            self.bind(&mut at_head, idx_pat, index);
             if let (Some(atom), Some(terms)) =
                 (self.inferred_atom(k, &at_head), self.inferred_terms(k, &at_head))
             {
                 body_state.pc = body_state.pc.and(atom);
                 if let Some(infer) = self.infer.as_mut() {
                     infer.loops[k].head = terms;
-                    infer.loops[k].cond = Some(from.and(to));
+                    infer.loops[k].cond = Some(facts);
                 }
             }
         }
@@ -2889,23 +2962,23 @@ impl<'ctx> Exec<'_, 'ctx> {
         if (self.check_own && !contract.invariants.is_empty()) || inferred.is_some() {
             let back_edges = end_of_body.map(|_| body_state).into_iter().chain(continues);
             for edge in back_edges {
-                let next = match (counter, element) {
-                    (Some((_, _, _, ty)), Sym::Int(i, _)) => {
+                let next = match (counter, head_index) {
+                    (Some(c), Some(Sym::Int(i, _))) => {
                         let one = self.ctx.bv_lit(1, i.width());
-                        Some(Sym::Int(i.add(one), ty))
+                        Some(Sym::Int(i.add(one), c.ty))
                     }
                     _ => None,
                 };
                 if let (Some(k), Some(next)) = (inferred, next) {
                     let mut at_next = edge.clone();
-                    self.bind(&mut at_next, pat, next);
+                    self.bind(&mut at_next, idx_pat, next);
                     self.inferred_step(k, &at_next);
                 }
                 if !self.check_own {
                     continue;
                 }
                 for &inv in &contract.invariants {
-                    let goal = self.for_invariant(&edge, pat, next, inv);
+                    let goal = self.for_invariant(&edge, idx_pat, next, inv);
                     let text = self.frame.text(self.db, inv);
                     self.oblige(
                         &edge,
@@ -2935,29 +3008,39 @@ impl<'ctx> Exec<'_, 'ctx> {
                     exit.vars.insert(local, fresh);
                 }
             }
-            let last = counter.map(|(start, end, inclusive, ty)| {
-                let signed = ty.signedness.is_signed();
-                let ran = match (inclusive, signed) {
-                    (false, true) => start.slt(end),
-                    (false, false) => start.ult(end),
-                    (true, true) => start.sle(end),
-                    (true, false) => start.ule(end),
-                };
-                let past = if inclusive {
-                    end.add(self.ctx.bv_lit(1, end.width()))
-                } else {
-                    end
-                };
-                Sym::Int(ran.ite_bv(past, start), ty)
+            let last = counter.map(|c| {
+                let (start, ty) = (c.start, c.ty);
+                match c.end {
+                    Some(end) => {
+                        let signed = ty.signedness.is_signed();
+                        let ran = match (c.inclusive, signed) {
+                            (false, true) => start.slt(end),
+                            (false, false) => start.ult(end),
+                            (true, true) => start.sle(end),
+                            (true, false) => start.ule(end),
+                        };
+                        let past = if c.inclusive {
+                            end.add(self.ctx.bv_lit(1, end.width()))
+                        } else {
+                            end
+                        };
+                        Sym::Int(ran.ite_bv(past, start), ty)
+                    }
+                    // No known length: some count of iterations ran.
+                    None => {
+                        let name = self.fresh_name("index_exit");
+                        Sym::Int(self.ctx.bv_var(&name, start.width()), ty)
+                    }
+                }
             });
             for &inv in &contract.invariants {
-                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, pat, last, inv) {
+                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, idx_pat, last, inv) {
                     exit.pc = exit.pc.and(b);
                 }
             }
             if let (Some(k), Some(last)) = (inferred, last) {
                 let mut at_exit = exit.clone();
-                self.bind(&mut at_exit, pat, last);
+                self.bind(&mut at_exit, idx_pat, last);
                 if let Some(atom) = self.inferred_atom(k, &at_exit) {
                     exit.pc = exit.pc.and(atom);
                 }

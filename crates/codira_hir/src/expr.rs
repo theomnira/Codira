@@ -109,6 +109,11 @@ pub struct BodyContracts {
     /// `invariant`/`decreases` clauses, keyed by the `Loop`/`While`/`For`
     /// expression they belong to.
     pub loops: FxHashMap<ExprId, LoopContract>,
+    /// The binding `index` resolves to in the `invariant` clauses of a
+    /// `for` loop over something other than a range: the number of
+    /// iterations completed so far (a `usize`). Keyed by the `For`
+    /// expression.
+    pub for_index: FxHashMap<ExprId, PatId>,
     /// `ghost let` statements, keyed by the block they appear in. Each is
     /// paired with the index of the (non-ghost) statement it precedes in that
     /// block's `statements`, so a block of `n` statements has positions
@@ -1927,6 +1932,15 @@ impl<'a> ExprCollector<'a> {
             syntax_node_ptr,
         );
         self.collect_loop_contract(id, expr.invariant_clauses(), None);
+        // A loop over an array or an iterator has no index of its own for
+        // the clauses to name: give them one.
+        if !matches!(self.exprs[iterable], Expr::Range { .. }) {
+            let index = self.pats.alloc(Pat::Bind {
+                name: Name::new("index"),
+            });
+            self.contracts.for_index.insert(id, index);
+            self.contracts.ghost_pats.insert(index);
+        }
         id
     }
 

@@ -304,6 +304,14 @@ fn compute_expr_scopes(expr: ExprId, body: &Body, scopes: &mut ExprScopes, scope
                 scopes.add_bindings(body, inner, *pat);
                 inner
             }
+            Expr::For { .. } => match body.contracts().for_index.get(&expr) {
+                Some(&index) => {
+                    let inner = scopes.new_scope(scope);
+                    scopes.add_bindings(body, inner, index);
+                    inner
+                }
+                None => scope,
+            },
             _ => scope,
         };
         for &clause in contract.invariants.iter().chain(contract.decreases.iter()) {
