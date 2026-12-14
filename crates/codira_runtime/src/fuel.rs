@@ -71,10 +71,18 @@ impl FuelCounter {
 
 /// Called by instrumented code when the counter drops below zero.
 pub(crate) extern "C" fn fuel_exhausted() {
-    eprintln!(
-        "codira runtime: fuel exhausted -- the call used up its budget of function entries and \
-         loop iterations."
-    );
+    let open = open_budgets();
+    if open.is_empty() {
+        eprintln!(
+            "codira runtime: fuel exhausted -- the call used up its budget of function entries \
+             and loop iterations."
+        );
+    } else {
+        eprintln!(
+            "codira runtime: fuel exhausted -- the call used up its budget of function entries \
+             and loop iterations (open `@budget`s: {open})."
+        );
+    }
     raise_fuel_exhausted();
     // Only reached if something handled the exception and resumed here.
     std::process::abort();
@@ -94,3 +102,88 @@ fn raise_fuel_exhausted() {
 
 #[cfg(not(windows))]
 fn raise_fuel_exhausted() {}
+
+// ---- run-time budgets (`codira build --enforce-budgets`) -----------------
+
+use std::cell::RefCell;
+
+/// The run-time budget of one `@budget(.., check: runtime)` call in progress
+/// on this thread.
+struct BudgetFrame {
+    name: String,
+    /// Allocating operations the call may run, or `None` when its `alloc`
+    /// is not enforced at run time.
+    alloc_limit: Option<u64>,
+    alloc_used: u64,
+}
+
+thread_local! {
+    static BUDGETS: RefCell<Vec<BudgetFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The names of the open budgets of this thread, innermost first, for a
+/// message.
+fn open_budgets() -> String {
+    BUDGETS.with(|budgets| {
+        let names: Vec<String> = budgets
+            .borrow()
+            .iter()
+            .rev()
+            .map(|b| format!("`{}`", b.name))
+            .collect();
+        names.join(", inside ")
+    })
+}
+
+/// Opens a budget for the call of `name` (a function with a run-time
+/// `@budget`). A negative `alloc_limit` enforces none.
+pub(crate) extern "C" fn budget_enter(name: *const u8, name_len: usize, alloc_limit: i64) {
+    // Safety: the generated code passes the bytes of a string literal.
+    let name = unsafe { std::slice::from_raw_parts(name, name_len) };
+    BUDGETS.with(|budgets| {
+        budgets.borrow_mut().push(BudgetFrame {
+            name: String::from_utf8_lossy(name).into_owned(),
+            alloc_limit: u64::try_from(alloc_limit).ok(),
+            alloc_used: 0,
+        });
+    });
+}
+
+/// Closes the innermost budget.
+pub(crate) extern "C" fn budget_exit() {
+    BUDGETS.with(|budgets| {
+        budgets.borrow_mut().pop();
+    });
+}
+
+/// Charges one allocating operation to every open budget; ends the call
+/// when one is over its limit.
+pub(crate) extern "C" fn budget_alloc() {
+    let over = BUDGETS.with(|budgets| {
+        let mut over = None;
+        for frame in budgets.borrow_mut().iter_mut() {
+            frame.alloc_used = frame.alloc_used.saturating_add(1);
+            if let Some(limit) = frame.alloc_limit {
+                if frame.alloc_used > limit && over.is_none() {
+                    over = Some((frame.name.clone(), limit));
+                }
+            }
+        }
+        over
+    });
+    if let Some((name, limit)) = over {
+        eprintln!(
+            "codira runtime: the `@budget(alloc: {limit})` of `{name}` is exhausted -- it ran more \
+             than {limit} allocating operations."
+        );
+        raise_fuel_exhausted();
+        std::process::abort();
+    }
+}
+
+/// Clears this thread's open budgets (a call ended without closing them:
+/// a handler caught the exhaustion that ended it).
+#[allow(dead_code)]
+pub(crate) fn reset_budgets() {
+    BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+}

@@ -4139,9 +4139,45 @@ What is *not* checkable, and so is rejected rather than accepted unchecked:
 `time`, `latency` and `energy` (they need a model of the target CPU, as for
 `@deadline`) and `memory` in bytes (frame sizes). Unknown keys, repeated
 keys, non-literal values, `@budget` on an `extern` declaration and a second
-`@budget` on a function are errors. Nothing is enforced at run time: for
-fuel, `--fuel` remains the meter, and a budget that cannot be proved is an
-error, not a promise checked later.
+`@budget` on a function are errors.
+
+**Run-time enforcement: `check: runtime`.** A limit whose bound cannot be
+proved is an error by default. `@budget(fuel: 1000, alloc: 8, check: runtime)`
+instead accepts what cannot be proved and has the *build* enforce it:
+
+```codira
+@budget(fuel: 1000, check: runtime)
+func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n }
+```
+
+- Only a limit that is *unknown* is deferred: one the analysis proves needs
+  nothing, one it proves exceeded is still an error, and `stack` cannot be
+  enforced at run time (frames are not counted by the runtime), so an unknown
+  `stack` stays an error.
+- It needs `codira build --enforce-budgets` (or `codira run
+  --enforce-budgets`; not with `--jit`). Without the flag the function is a
+  compile error, in `check` too: nothing is ever an unchecked promise.
+- **Fuel** is enforced through the `--fuel` counter, which the flag turns on:
+  on entry the counter is capped at the limit, so the call runs dry exactly
+  when it has used the limit and the runtime ends it ("fuel exhausted ..
+  open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
+  Windows, as for `--fuel`). On every return the counter becomes what was
+  left on entry minus what the call used, so budgets nest and an enclosing
+  budget pays for the calls inside it. With the flag, `for` iterations are
+  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
+  loops, although this section's "loop iteration" says every loop: a gap in
+  `--fuel`, left as it is).
+- **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
+  construct of the code the flag builds (not only inside the budgeted
+  function: its callees' allocations are charged to it). Each call charges
+  every open budget of the thread, and the runtime ends the call with
+  "the `@budget(alloc: N)` of `f` is exhausted" when one is over.
+- **Cost and limits.** A build without the flag contains none of this. With
+  it, a budgeted function pays a few instructions and a runtime call on entry
+  and on each return, and every allocating construct pays a call. Only code
+  compiled with the flag is charged: an allocation inside a library built
+  without it is not counted. A thread's budgets are not cleared if a handler
+  catches the exhaustion and resumes.
 
 ```text
 error: `count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved:
@@ -4151,15 +4187,16 @@ error: `three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations
 
 **Design notes.** A budget is a claim about the source, proved through
 everything the function calls like `@noalloc`; one that cannot be proved is an
-error that says where a count is missing, never a check deferred to run time
-(making a limit a run-time check needs per-call counters in both code
-generators, a different feature from a promise the compiler proves). The
+error that says where a count is missing, unless the program asks for
+`check: runtime` and builds with `--enforce-budgets`, in which case the
+build checks it while the program runs (a different promise from a proved
+one, and never silent). The
 analysis (`crates/codira_hir/src/realtime/budget.rs`) walks each body once and
 reuses the effect analysis for allocation sites, call edges and opaque code,
 so what is unknown there is unknown here. Bounds are upper bounds: `if` and
 `match` take the worst branch, a loop multiplies its body only when its count
 is a literal, a zero-cost body is free however often it runs. Not done:
-run-time enforcement, counts from `const`s or from the verifier's facts
+run-time enforcement of `stack`, counts from `const`s or from the verifier's facts
 (`requires n <= 8`), and budgets in the package envelope or in certificates.
 
 ### Tensor shapes: `T shape(..)`

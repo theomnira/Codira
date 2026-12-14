@@ -1483,3 +1483,56 @@ fn a_load_from_the_functions_own_stack_memory_is_proven() {
     // Not an error without a contract: only `@nopanic` was asked for.
     assert!(!diags.contains("might touch memory outside"), "{diags}");
 }
+
+#[test]
+fn a_runtime_check_defers_only_what_cannot_be_proved() {
+    let src = r#"
+    class P { x: i64 }
+    func spin(n: i64) -> i64 { var i = 0; while i < n { i += 1 }; i }
+    func grow(n: i64) -> i64 {
+        var i = 0
+        while i < n { let p = P { x: i }; i += p.x - p.x + 1 }
+        i
+    }
+    @budget(fuel: 100, check: runtime)
+    func a(n: i64) -> i64 { spin(n) }
+    @budget(fuel: 100, alloc: 4, check: runtime)
+    func b(n: i64) -> i64 { grow(n) }
+    @budget(fuel: 100, check: runtime)
+    func proved() -> i64 { 1 + 2 }
+    @budget(fuel: 1, check: runtime)
+    func exceeded() -> i64 { proved() }
+    @budget(stack: 2, check: runtime)
+    func deep(n: i64) -> i64 { if n < 1 { 0 } else { deep(n - 1) } }
+    @budget(fuel: 100, check: sometimes)
+    func word() {}
+    "#;
+    let d = diagnostics(src);
+    // Unproved fuel and alloc are accepted (enforced at run time) ...
+    assert!(!d.contains("`a` is"), "{d}");
+    assert!(!d.contains("`b` is"), "{d}");
+    // ... a proved-exceeded limit stays an error ...
+    assert!(d.contains("`exceeded` is `@budget(fuel: 1)` but can use"), "{d}");
+    // ... `stack` cannot be enforced at run time ...
+    assert!(d.contains("`stack` cannot be enforced at run time"), "{d}");
+    // ... and the key takes two values.
+    assert!(d.contains("key `check` takes `static`"), "{d}");
+
+    let (db, _) = MockDatabase::with_single_file(src);
+    let limits = |name: &str| {
+        let func = Package::all(&db)
+            .iter()
+            .flat_map(|pkg| pkg.modules(&db))
+            .flat_map(|module| module.declarations(&db))
+            .find_map(|def| match def {
+                ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        super::budget::runtime_limits(&db, func)
+    };
+    assert_eq!(limits("a").map(|l| (l.fuel, l.alloc)), Some((Some(100), None)));
+    assert_eq!(limits("b").map(|l| (l.fuel, l.alloc)), Some((Some(100), Some(4))));
+    // Proved: nothing to enforce.
+    assert_eq!(limits("proved"), None);
+}
