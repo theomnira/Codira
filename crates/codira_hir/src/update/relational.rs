@@ -109,7 +109,7 @@ use crate::{
     expr::{ArithOp, BinaryOp, LogicOp, Statement},
     verify::{
         exec::{self, kind_of, Frame, Kind, Sym},
-        heap::{elem_of, ClassTy, HeapModel, HeapState, Loc, REF_WIDTH},
+        heap::{elem_of, HeapModel, HeapState, Loc, REF_WIDTH},
     },
     Expr, ExprId, HirDatabase, HirDisplay, IntTy, Literal, Pat, PatId, TyKind,
 };
@@ -721,24 +721,25 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
 
     fn field_comp(
         &mut self,
-        class: ClassTy,
+        class: crate::code_model::Struct,
         name: &crate::Name,
     ) -> Result<(Comp, crate::Ty), String> {
         let field = class
-            .strukt
             .field(self.db, name)
             .ok_or("a field its class does not declare")?;
         let ty = field.ty(self.db);
         let leaf = self.leaf_sort(&ty)?;
-        let class_name = class.strukt.full_name(self.db);
         let comp = Comp {
             loc: Loc::Field {
-                class,
+                class: crate::verify::heap::ClassTy {
+                    strukt: class,
+                    ty: class.ty(self.db),
+                },
                 path: vec![field.index(self.db)].into(),
             },
             name: format!(
                 "{}.{}:{}",
-                class_name,
+                class.full_name(self.db),
                 field.name(self.db),
                 ty_key(self.db, &ty)
             ),
@@ -774,16 +775,15 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
     }
 
     /// The class instance a reference value is.
-    fn object(&self, value: Sym<'ctx>) -> Result<(BvExpr<'ctx>, ClassTy), String> {
+    fn object(
+        &self,
+        value: Sym<'ctx>,
+    ) -> Result<(BvExpr<'ctx>, crate::code_model::Struct), String> {
         match value {
             Sym::Ref(obj, idx) => match self.tys[idx as usize].interned() {
-                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => Ok((
-                    obj,
-                    ClassTy {
-                        strukt: *s,
-                        ty: self.tys[idx as usize].clone(),
-                    },
-                )),
+                TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(self.db) => {
+                    Ok((obj, *s))
+                }
                 _ => Err("a field of a value that is not a class instance".to_string()),
             },
             _ => Err("a field of a value that is not a class instance".to_string()),

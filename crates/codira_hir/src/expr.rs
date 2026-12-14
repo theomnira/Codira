@@ -106,7 +106,7 @@ pub struct BodyContracts {
     /// The binding `result` resolves to inside an `ensures` clause. Present
     /// only when the function has at least one.
     pub result_pat: Option<PatId>,
-    /// `invariant`/`decreases` clauses, keyed by the `Loop`/`While`
+    /// `invariant`/`decreases` clauses, keyed by the `Loop`/`While`/`For`
     /// expression they belong to.
     pub loops: FxHashMap<ExprId, LoopContract>,
     /// `ghost let` statements, keyed by the block they appear in. Each is
@@ -1910,14 +1910,16 @@ impl<'a> ExprCollector<'a> {
         let pat = self.collect_pat_opt(expr.pat());
         let iterable = self.collect_expr_opt(expr.iterable());
         let body = self.collect_block_opt(expr.loop_body());
-        self.alloc_expr(
+        let id = self.alloc_expr(
             Expr::For {
                 pat,
                 iterable,
                 body,
             },
             syntax_node_ptr,
-        )
+        );
+        self.collect_loop_contract(id, expr.invariant_clauses(), None);
+        id
     }
 
     fn finish(mut self) -> (Body, BodySourceMap) {
