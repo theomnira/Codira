@@ -1592,3 +1592,27 @@ fn an_adopted_object_stays_releasable_across_a_tracing_collection() {
     assert_eq!(state(&gc, a), OwnershipState::Unique);
     assert!(unsafe { cascade.release_compiled(a) });
 }
+
+/// The collector finds host roots through a registry of objects that were
+/// rooted (`Heap::rooted_objects`). An object rooted once, then freed by
+/// Cascade outside any collection -- here a large array, whose memory goes
+/// back to the system -- must not be read through its stale entry.
+#[test]
+fn a_once_rooted_object_cascade_frees_is_forgotten_by_the_collector() {
+    let (gc, _) = runtime(CascadeConfig::default());
+    let t = types();
+    let mut m = gc.cascade_mutator().unwrap();
+    let big = m.alloc_array(&t.list, 100_000).unwrap();
+    gc.root(big);
+    gc.unroot(big);
+    let before = gc.stats().allocated_memory;
+    m.drop_local(big);
+    m.reclaim_local();
+    assert!(gc.stats().allocated_memory < before, "Cascade freed the array");
+    // The registry still names it; the collection resolves the address
+    // through the heap's lookup first and drops the entry.
+    gc.collect_blocking().unwrap();
+    gc.collect_blocking().unwrap();
+    drop(m);
+    assert_eq!(gc.stats().allocated_memory, 0);
+}

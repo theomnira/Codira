@@ -752,9 +752,7 @@ where
                         || {
                             let result = self.heap.alloc(ty, layout);
                             if let Ok(header) = result {
-                                unsafe { header.as_ref() }
-                                    .roots
-                                    .fetch_add(1, Ordering::AcqRel);
+                                self.heap.add_roots(header, 1);
                             }
                             result
                         },
@@ -1122,17 +1120,16 @@ where
 
         // Mark all roots
         let mut stack: Vec<NonNull<ObjectHeader>> = Vec::new();
-        inner.for_each_object(|object| {
-            let header = object.as_ptr();
-            unsafe {
-                if (*header).roots.load(std::sync::atomic::Ordering::Acquire) > 0
-                    && (*header).color == COLOR_WHITE
-                {
+        // Safety: the world is stopped and the heap's lock held.
+        unsafe {
+            self.heap.rooted_objects(&inner, |object| {
+                let header = object.as_ptr();
+                if (*header).color == COLOR_WHITE {
                     (*header).color = COLOR_BLACK;
                     stack.push(object);
                 }
-            }
-        });
+            });
+        }
 
         // With Cascade attached, the objects its API mutators hold are
         // pinned like stack-referenced ones, and every other address it
@@ -1494,9 +1491,7 @@ where
     }
 
     fn root(&self, handle: GcPtr) {
-        unsafe { header_of(handle).as_ref() }
-            .roots
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.heap.add_roots(header_of(handle), 1);
     }
 
     fn unroot(&self, handle: GcPtr) {
