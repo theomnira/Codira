@@ -205,6 +205,9 @@ Grammar(
         // Tensor shapes (see `codira_hir`'s `verify::shapes`): `T shape(N, K)`
         // after a type. Promoted only when `(` follows.
         "shape",
+        // Memory domains (see `codira_hir`'s `verify::domains`): `T
+        // domain(host)` after a type. Promoted only when `(` follows.
+        "domain",
         "send",
         "recv",
         "offer",
@@ -295,6 +298,7 @@ Grammar(
         "SECRET_TYPE",
         "UNIT_TYPE",
         "SHAPE_TYPE",
+        "DOMAIN_TYPE",
         "SHAPE_REST",
 
         "SUPERVISOR_DEF",
@@ -814,6 +818,10 @@ Grammar(
             collections: [("dims", "Expr")],
         ),
         "ShapeRest": (options: ["NameRef"]),
+        // `T domain(host)` -- the memory domain a pointer or buffer is in.
+        // Erases to `T` everywhere except the domain checker (and the
+        // information-flow checker, for `domain(secret)`).
+        "DomainType": (options: [["base", "TypeRef"], ["domain", "Expr"]]),
         "TypeRef": (
             enum: [
                 "PathType",
@@ -830,6 +838,7 @@ Grammar(
                 "DualType",
                 "UnitType",
                 "ShapeType",
+                "DomainType",
             ]
         ),
 
