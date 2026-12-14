@@ -42,6 +42,7 @@ pub mod native_time;
 mod reflection;
 pub mod string;
 pub mod tasks;
+pub mod update_gate;
 mod utils;
 
 use std::{
@@ -89,6 +90,7 @@ use notify::{
     event::{ModifyKind, RenameMode},
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
+pub use update_gate::{certificate_path as update_certificate_path, UpdatePolicy};
 
 pub use crate::{
     adt::{RootedStruct, StructRef},
@@ -147,6 +149,9 @@ pub struct RuntimeOptions {
     /// Test-only: the GC allocation that fails, counted from 1 once the
     /// library is loaded. See [`RuntimeBuilder::fail_nth_allocation`].
     pub fail_nth_allocation: Option<u64>,
+    /// What a rebuilt library needs before it is swapped in. See
+    /// [`RuntimeBuilder::update_policy`].
+    pub update_policy: UpdatePolicy,
 }
 
 /// Environment variable that arms test-only allocation fault injection in
@@ -486,6 +491,7 @@ impl RuntimeBuilder {
                 compaction: false,
                 fuel: None,
                 fail_nth_allocation: None,
+                update_policy: UpdatePolicy::Unchecked,
             },
         }
     }
@@ -545,6 +551,21 @@ impl RuntimeBuilder {
     /// limit and on request.
     pub fn gc_growth(mut self, percent: Option<u32>) -> Self {
         self.options.gc_policy.growth_percent = percent;
+        self
+    }
+
+    /// Requires every rebuilt library to carry a valid update certificate
+    /// before hot reload swaps it in (proof-gated live updates; see
+    /// [`UpdatePolicy`] and `codira update prove`). The certificate is read
+    /// from `<library>.update.json` beside the new library and re-checked with
+    /// Z3 against the library running now; at the swap, with the world
+    /// stopped, the quiescence condition and the certificate's heap checks
+    /// are verified. A refused update leaves the process on the old version
+    /// ([`Runtime::last_update_refusal`] says why). Checking needs the
+    /// `update-certificates` feature; without it every gated update is
+    /// refused.
+    pub fn update_policy(mut self, policy: UpdatePolicy) -> Self {
+        self.options.update_policy = policy;
         self
     }
 
@@ -637,6 +658,22 @@ pub struct Runtime {
     fuel: fuel::FuelCounter,
     /// The code cells function values call through (see `fn_cells`).
     fn_cells: fn_cells::FnCells,
+    /// What a rebuilt library needs before it is swapped in.
+    update_policy: UpdatePolicy,
+    /// The bytes of each loaded library as it was loaded (or last updated):
+    /// what the next update's certificate is checked against, since the
+    /// file on disk may already have been overwritten by the new build.
+    library_bytes: HashMap<PathBuf, Vec<u8>>,
+    /// Why the last gated update was refused, if it was.
+    last_update_refusal: Option<Vec<String>>,
+    /// How many gated updates were decided (admitted or refused).
+    update_decisions: u64,
+}
+
+/// Why a relink inside the stop did not happen.
+enum Swap {
+    Link(LinkError),
+    Refused(Vec<String>),
 }
 
 impl Runtime {
@@ -702,6 +739,10 @@ impl Runtime {
             gc: Arc::new(self::garbage_collector::GarbageCollector::default()),
             fuel: fuel::FuelCounter::new(options.fuel),
             fn_cells: fn_cells::FnCells::default(),
+            update_policy: options.update_policy,
+            library_bytes: HashMap::new(),
+            last_update_refusal: None,
+            update_decisions: 0,
         };
         runtime.gc.set_heap_limit(options.heap_limit);
         runtime.gc.set_heap_limit_note(options.heap_limit_note);
@@ -802,6 +843,11 @@ impl Runtime {
         )?;
 
         for (library_path, assembly) in loaded {
+            if self.update_policy == UpdatePolicy::RequireCertificate {
+                let bytes = std::fs::read(&library_path)
+                    .map_err(|e| LinkError::LoadAssembly(LoadError::Other(e)))?;
+                self.library_bytes.insert(library_path.clone(), bytes);
+            }
             self.watcher
                 .watch(library_path.parent().unwrap(), RecursiveMode::NonRecursive)
                 .expect("Path must exist as we just loaded the library");
@@ -927,6 +973,17 @@ impl Runtime {
                     if !loaded.contains_key(&library_path)
                         && !runtime.assemblies.contains_key(&library_path)
                     {
+                        // A certificate covers the libraries it names; a
+                        // gated update may not bring a new one along.
+                        if runtime.update_policy == UpdatePolicy::RequireCertificate {
+                            return Err(LinkError::LoadAssembly(LoadError::Other(
+                                std::io::Error::other(format!(
+                                    "the update brings a new dependency '{}', which no \
+                                     certificate covers",
+                                    library_path.display()
+                                )),
+                            )));
+                        }
                         to_load.insert(old_path.clone(), library_path);
                     }
                 }
@@ -951,27 +1008,83 @@ impl Runtime {
             if self.assemblies_to_relink.is_empty() {
                 debug!("The compiler didn't write a codiralib.");
             } else {
+                // A gated update is checked first, outside the stop: a
+                // certificate check runs Z3 and must not stall other threads.
+                if self.update_policy == UpdatePolicy::RequireCertificate {
+                    // Other files that changed beside a library are not
+                    // updates of anything this process runs.
+                    let assemblies = &self.assemblies;
+                    self.assemblies_to_relink
+                        .retain(|old_path, _| assemblies.contains_key(old_path));
+                    if self.assemblies_to_relink.is_empty() {
+                        return false;
+                    }
+                }
+                let admitted = if self.update_policy == UpdatePolicy::RequireCertificate {
+                    match self.admit_pending_update() {
+                        Ok(admitted) => Some(admitted),
+                        Err(reasons) => {
+                            self.refuse_update(reasons);
+                            return false;
+                        }
+                    }
+                } else {
+                    None
+                };
                 // Relinking swaps the code and migrates the heap in place, so
                 // no frame of the old code may be live anywhere: it runs with
                 // the world stopped, and only when no thread is inside Codira
-                // code. Otherwise it is retried by the next `update`.
+                // code. Otherwise it is retried by the next `update`. A gated
+                // update's heap checks run in the same stop, before anything
+                // changes.
+                let gc = Arc::clone(&self.gc);
                 let relinked = gc::safepoint::exclusive(|| {
-                    relink_assemblies(self).map(|(dispatch_table, type_table)| {
-                        self.dispatch_table = dispatch_table;
-                        self.type_table = type_table;
-                        self.assemblies_to_relink.clear();
-                        // Function values created before the reload now
-                        // call the reloaded code.
-                        self.fn_cells.refresh(self.assemblies.values());
-                    })
+                    if let Some(admitted) = &admitted {
+                        let mut refusals = Vec::new();
+                        for (_, admitted) in admitted {
+                            if let Err(reasons) = update_gate::at_swap(admitted, &gc) {
+                                refusals.extend(reasons);
+                            }
+                        }
+                        if !refusals.is_empty() {
+                            return Err(Swap::Refused(refusals));
+                        }
+                    }
+                    let to_commit: Vec<(PathBuf, PathBuf)> = self
+                        .assemblies_to_relink
+                        .iter()
+                        .map(|(old, new)| (old.clone(), new.clone()))
+                        .collect();
+                    relink_assemblies(self)
+                        .map(|(dispatch_table, type_table)| {
+                            self.dispatch_table = dispatch_table;
+                            self.type_table = type_table;
+                            self.assemblies_to_relink.clear();
+                            // Function values created before the reload now
+                            // call the reloaded code.
+                            self.fn_cells.refresh(self.assemblies.values());
+                            to_commit
+                        })
+                        .map_err(Swap::Link)
                 });
                 self.relink_deferred = relinked.is_none();
                 match relinked {
-                    Some(Ok(())) => {
+                    Some(Ok(committed)) => {
+                        if self.update_policy == UpdatePolicy::RequireCertificate {
+                            // The next update is checked against what runs now.
+                            for (old_path, new_path) in committed {
+                                if let Ok(bytes) = std::fs::read(&new_path) {
+                                    self.library_bytes.insert(old_path, bytes);
+                                }
+                            }
+                            self.last_update_refusal = None;
+                            self.update_decisions += 1;
+                        }
                         info!("Succesfully reloaded assemblies.");
                         return true;
                     }
-                    Some(Err(e)) => error!("Failed to relink assemblies: {e}"),
+                    Some(Err(Swap::Link(e))) => error!("Failed to relink assemblies: {e}"),
+                    Some(Err(Swap::Refused(reasons))) => self.refuse_update(reasons),
                     None => info!(
                         "Deferring the reload: another thread is running Codira code; the next \
                          update retries."
@@ -981,6 +1094,55 @@ impl Runtime {
         }
 
         false
+    }
+
+    /// Checks the certificate of every library waiting to be relinked
+    /// against the bytes running now (see [`UpdatePolicy`]).
+    fn admit_pending_update(&self) -> Result<Vec<(PathBuf, update_gate::Admitted)>, Vec<String>> {
+        let mut admitted = Vec::new();
+        for (old_path, new_path) in &self.assemblies_to_relink {
+            let Some(old) = self.library_bytes.get(old_path) else {
+                return Err(vec![format!(
+                    "'{}' was not loaded under the certificate policy, so there are no bytes to \
+                     check an update of it against",
+                    old_path.display()
+                )]);
+            };
+            let admission = update_gate::admit(old, new_path).map_err(|reasons| {
+                reasons
+                    .into_iter()
+                    .map(|r| format!("{}: {r}", new_path.display()))
+                    .collect::<Vec<_>>()
+            })?;
+            admitted.push((old_path.clone(), admission));
+        }
+        Ok(admitted)
+    }
+
+    /// Records a refused update; the process stays on the old version.
+    fn refuse_update(&mut self, reasons: Vec<String>) {
+        for reason in &reasons {
+            error!("Refusing the update: {reason}");
+        }
+        self.assemblies_to_relink.clear();
+        self.relink_deferred = false;
+        self.last_update_refusal = Some(reasons);
+        self.update_decisions += 1;
+    }
+
+    /// How many updates were decided under
+    /// [`UpdatePolicy::RequireCertificate`], admitted or refused: a host
+    /// that deployed a library waits for this to grow, then reads
+    /// [`Runtime::last_update_refusal`].
+    pub fn update_decisions(&self) -> u64 {
+        self.update_decisions
+    }
+
+    /// Why the last update was refused under
+    /// [`UpdatePolicy::RequireCertificate`], or `None` when the last
+    /// gated update was admitted (or none was refused yet).
+    pub fn last_update_refusal(&self) -> Option<&[String]> {
+        self.last_update_refusal.as_deref()
     }
 
     /// Returns a shared reference to the runtime's garbage collector.
@@ -1264,6 +1426,13 @@ fn drain_watcher_events(
                 .extension()
                 .is_some_and(|extension| extension == abi::OUTPUT_TEMP_EXTENSION)
             {
+                continue;
+            }
+            // An update certificate beside a library is not a library.
+            if path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .ends_with(update_gate::CERTIFICATE_SUFFIX)
+            }) {
                 continue;
             }
             if is_lockfile(&path) {
@@ -1793,6 +1962,16 @@ mod tests {
 
     /// While the compiler is still writing its temporary file, events about
     /// the file itself must not make the runtime try to load it.
+    #[test]
+    fn an_update_certificate_is_never_an_assembly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (library, canonical) = existing_file(dir.path(), "mod.codiralib");
+        let (certificate, _) = existing_file(dir.path(), "mod.codiralib.update.json");
+        let drained = drain(vec![Ok(modified(&certificate)), Ok(modified(&library))]);
+        assert_eq!(drained.assemblies_to_relink.len(), 1);
+        assert!(drained.assemblies_to_relink.contains_key(&canonical));
+    }
+
     #[test]
     fn compiler_temporary_files_are_never_assemblies() {
         let dir = tempfile::tempdir().unwrap();
