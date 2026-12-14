@@ -1,0 +1,43 @@
+// =============================================================================
+// std/crypto/kdf.code — HKDF-SHA-256 and HKDF-SHA-512
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - HKDF (RFC 5869) extract-and-expand over SHA-256 and SHA-512, over the
+//   runtime's crypto services (codira_runtime::native_crypto): derive
+//   `dst_len` bytes of key material from input keying material, an optional
+//   salt and a context `info`.
+//
+// The runtime calls the `hkdf` crate of the RustCrypto project. The RFC 5869
+// appendix A test cases 1 to 3 run in the runtime's unit tests and in a
+// Codira program end to end.
+//
+// HKDF is a key derivation function, not a password hash: input that is
+// guessable needs a slow hash, which this module is not. The output length is
+// at most 255 times the hash length (8160 bytes for SHA-256, 16320 for
+// SHA-512); more is refused (CRYPTO_ERR_INVALID_ARGUMENT, nothing written).
+// A salt of length 0 means "no salt", which RFC 5869 treats as a string of
+// zeros.
+// =============================================================================
+
+
+extern "C" {
+    func codira_crypto_hkdf(alg: u32, salt_addr: usize, salt_len: usize,
+                            ikm_addr: usize, ikm_len: usize,
+                            info_addr: usize, info_len: usize,
+                            dst_addr: usize, dst_len: usize) -> i32;
+}
+
+public func HKDF_SHA256() -> u32 { return 1; }
+public func HKDF_SHA512() -> u32 { return 2; }
+
+// Derives `dst_len` bytes into `dst`. Returns 0, or a negative CRYPTO_ERR_*
+// (std/crypto/stream.code).
+public func hkdf(alg: u32, salt: usize, salt_len: usize, ikm: usize, ikm_len: usize,
+                 info: usize, info_len: usize, dst: usize, dst_len: usize) -> i32 {
+    return codira_crypto_hkdf(alg, salt, salt_len, ikm, ikm_len, info, info_len, dst, dst_len);
+}
