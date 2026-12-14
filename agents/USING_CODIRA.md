@@ -3176,6 +3176,13 @@ may not hold an array (it would share a mutable array), so a class with
   are checked for `spawn` arguments; a channel's element type is still
   judged without them (a channel cannot carry such objects). A moved
   *array* is not copied at all, on a `spawn` or a channel.
+  Under Cascade (`--cascade`) a moved object is never released by the
+  sender: the uniqueness analysis behind Cascade's releases already
+  disqualifies a binding mentioned in a `spawn` or a send, and
+  `crates/codira_runtime/tests/fabric_cascade.rs` checks it -- per loop
+  iteration one local object released, and an object and an array moved
+  to a task that writes them; the results match a build without Cascade
+  and Cascade releases exactly the local objects (2,000 of 2,000).
   ```codira
   class Counter { var n: i64, var label: String }
   func bump(c: Counter) -> i64 { c.n += 1; c.n }
