@@ -503,13 +503,14 @@ impl Channel {
         state.len >= self.capacity
     }
 
-    /// Copies the element at `value` into the queue, which has room. The
-    /// caller is a running mutator (see `in_flight`).
+    /// Copies the element at `value`, `size` bytes (at most the element
+    /// size; a session's payloads differ in size), into the queue, which has
+    /// room. The caller is a running mutator (see `in_flight`).
     ///
     /// # Safety
-    /// `value` points to `element_size` readable bytes.
-    unsafe fn push(&self, state: &mut ChannelState, value: usize) {
-        let (stride, size) = (self.stride, self.element_size);
+    /// `value` points to `size` readable bytes, and `size <= element_size`.
+    unsafe fn push(&self, state: &mut ChannelState, value: usize, size: usize) {
+        let stride = self.stride;
         match &self.rooted {
             // SAFETY: guaranteed by the caller; `size <= stride * 8`.
             Some(region) => region.with(|words| unsafe {
@@ -526,13 +527,14 @@ impl Channel {
         state.wake_selects();
     }
 
-    /// Moves the first element of the queue, which is not empty, to `out`.
-    /// The caller is a running mutator (see `in_flight`).
+    /// Moves the first `size` bytes of the first element of the queue,
+    /// which is not empty, to `out`. The caller is a running mutator (see
+    /// `in_flight`).
     ///
     /// # Safety
-    /// `out` points to `element_size` writable bytes.
-    unsafe fn pop(&self, state: &mut ChannelState, out: usize) {
-        let (stride, size) = (self.stride, self.element_size);
+    /// `out` points to `size` writable bytes, and `size <= element_size`.
+    unsafe fn pop(&self, state: &mut ChannelState, out: usize, size: usize) {
+        let stride = self.stride;
         let (words, head) = state.queue.parts();
         match &self.rooted {
             // SAFETY: the queue is not empty (checked by the caller), `out`
@@ -735,34 +737,62 @@ fn transfer(
 extern "C" fn channel_send(channel: usize, value: usize) {
     // SAFETY: the compiler only names a channel inside the scope that owns it.
     let channel = unsafe { channel_ref(channel) };
-    transfer(channel, &channel.not_full, Channel::is_full, |state| {
-        // SAFETY: `value` is the address of a stack slot of the element
-        // type (only read).
-        unsafe { channel.push(state, value) };
-    });
+    // SAFETY: `value` is the address of a stack slot of the element type.
+    unsafe { send_sized(channel, value, channel.element_size) };
 }
 
 extern "C" fn channel_receive(channel: usize, out: usize) {
     // SAFETY: the compiler only names a channel inside the scope that owns it.
     let channel = unsafe { channel_ref(channel) };
+    // SAFETY: `out` is the address of a stack slot of the element type.
+    unsafe { receive_sized(channel, out, channel.element_size) };
+}
+
+/// Sends the `size` bytes at `value`.
+///
+/// # Safety
+/// `value` points to `size` readable bytes, and `size <= element_size`.
+unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
+    transfer(channel, &channel.not_full, Channel::is_full, |state| {
+        // SAFETY: guaranteed by the caller.
+        unsafe { channel.push(state, value, size) };
+    });
+}
+
+/// Receives the first `size` bytes of the next element into `out`.
+///
+/// # Safety
+/// `out` points to `size` writable bytes, and `size <= element_size`.
+unsafe fn receive_sized(channel: &Channel, out: usize, size: usize) {
     transfer(
         channel,
         &channel.not_empty,
         |_, state| state.len == 0,
         |state| {
-            // SAFETY: `out` is the address of a stack slot of the element
-            // type.
-            unsafe { channel.pop(state, out) };
+            // SAFETY: guaranteed by the caller.
+            unsafe { channel.pop(state, out, size) };
         },
     );
 }
 
 /// Creates the two endpoints of a session in `scope` and writes their
-/// handles to the two `usize`s at `out`.
+/// handles to the two `usize`s at `out`. Its payloads are scalars of at most
+/// 16 bytes.
 extern "C" fn session_open(scope: usize, out: usize) {
-    let element_size = MAX_ELEMENT_SIZE;
-    let forth = channel_new(scope, 1, element_size);
-    let back = channel_new(scope, 1, element_size);
+    open_session(scope, out, MAX_ELEMENT_SIZE, false);
+}
+
+/// `session_open` for a protocol whose largest payload has
+/// `payload_size` bytes, and whose payloads hold references when `rooted`
+/// is not zero (they are then kept where the collector sees them while in
+/// flight).
+extern "C" fn session_open_sized(scope: usize, out: usize, payload_size: usize, rooted: usize) {
+    open_session(scope, out, payload_size.max(8), rooted != 0);
+}
+
+fn open_session(scope: usize, out: usize, payload_size: usize, rooted: bool) {
+    let forth = new_channel(scope, 1, payload_size, rooted);
+    let back = new_channel(scope, 1, payload_size, rooted);
     let first = Box::new(Endpoint {
         outgoing: forth,
         incoming: back,
@@ -791,41 +821,29 @@ unsafe fn endpoint_ref<'a>(endpoint: usize) -> &'a Endpoint {
 
 /// Sends the `size` bytes at `value` to the other endpoint.
 extern "C" fn session_send(endpoint: usize, value: usize, size: usize) {
-    if size > MAX_ELEMENT_SIZE {
-        fatal("a session payload is larger than 16 bytes");
-    }
     // SAFETY: the compiler only names an endpoint inside its scope.
     let endpoint = unsafe { endpoint_ref(endpoint) };
-    let mut element = 0u128;
-    // SAFETY: `value` is the address of a stack slot of `size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            value as *const u8,
-            std::ptr::from_mut(&mut element).cast::<u8>(),
-            size,
-        );
+    // SAFETY: as for the endpoint.
+    let channel = unsafe { channel_ref(endpoint.outgoing) };
+    if size > channel.element_size {
+        fatal("a session payload is larger than the session's largest");
     }
-    channel_send(endpoint.outgoing, std::ptr::from_ref(&element) as usize);
+    // SAFETY: `value` is the address of a stack slot of `size` bytes.
+    unsafe { send_sized(channel, value, size) };
 }
 
 /// Receives the other endpoint's next message into the `size` bytes at
 /// `out`.
 extern "C" fn session_receive(endpoint: usize, out: usize, size: usize) {
-    if size > MAX_ELEMENT_SIZE {
-        fatal("a session payload is larger than 16 bytes");
-    }
     // SAFETY: the compiler only names an endpoint inside its scope.
     let endpoint = unsafe { endpoint_ref(endpoint) };
-    let mut element = 0u128;
-    channel_receive(endpoint.incoming, std::ptr::from_mut(&mut element) as usize);
-    // SAFETY: `out` is the address of a stack slot of `size` bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(&element).cast::<u8>(),
-            out as *mut u8,
-            size,
-        );
+    // SAFETY: as for the endpoint.
+    let channel = unsafe { channel_ref(endpoint.incoming) };
+    if size > channel.element_size {
+        fatal("a session payload is larger than the session's largest");
     }
+    // SAFETY: `out` is the address of a stack slot of `size` bytes.
+    unsafe { receive_sized(channel, out, size) };
 }
 
 /// One operation of a `select`, as compiled code lays it out: three
@@ -934,8 +952,8 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             // type, as the compiler lays a case out.
             unsafe {
                 match case.kind {
-                    SELECT_SEND => channel.push(state, case.data),
-                    SELECT_RECEIVE => channel.pop(state, case.data),
+                    SELECT_SEND => channel.push(state, case.data, channel.element_size),
+                    SELECT_RECEIVE => channel.pop(state, case.data, channel.element_size),
                     _ => fatal("a `select` case of an unknown kind"),
                 }
             }
@@ -998,6 +1016,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             session_open as extern "C" fn(usize, usize),
             "codira.session_open",
+        ),
+        IntoFunctionDefinition::into(
+            session_open_sized as extern "C" fn(usize, usize, usize, usize),
+            "codira.session_open_sized",
         ),
         IntoFunctionDefinition::into(
             session_send as extern "C" fn(usize, usize, usize),

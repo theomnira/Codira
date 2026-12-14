@@ -232,9 +232,11 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                     }
                 }
             }
-        } else if let codira_hir::Expr::ChannelSend { channel, .. } = expr {
-            if let codira_hir::TyKind::Channel(element) = infer[*channel].interned() {
-                self.collect_crossing_arrays(element);
+        } else if let codira_hir::Expr::ChannelSend { channel, value } = expr {
+            match infer[*channel].interned() {
+                codira_hir::TyKind::Channel(element) => self.collect_crossing_arrays(element),
+                codira_hir::TyKind::Session(..) => self.collect_crossing_arrays(&infer[*value]),
+                _ => {}
             }
         } else if let codira_hir::Expr::Select { arms } = expr {
             for arm in arms {
