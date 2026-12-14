@@ -136,6 +136,10 @@ pub(crate) enum Loc {
     /// the escape analysis placed in the frame or the region. Empty on
     /// entry; no call or havoc changes it.
     Region,
+    /// The objects a `@region(verified)` function's own body allocated in
+    /// straight-line code (not in a loop), region or not: the objects whose
+    /// every field the function itself wrote. Ghost state like `Region`.
+    Born,
 }
 
 /// What a function (or a loop body) may write, at the granularity of the
@@ -176,7 +180,7 @@ impl WriteSet {
     /// state no code writes.
     pub(crate) fn covers(&self, loc: &Loc) -> bool {
         match loc {
-            Loc::Alloc | Loc::Region => false,
+            Loc::Alloc | Loc::Region | Loc::Born => false,
             _ if self.all => true,
             Loc::Field { class, path } => path
                 .first()

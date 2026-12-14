@@ -1138,11 +1138,11 @@ fn an_escaping_region_object_is_refuted() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            super::exec::region::region_all_sites::set(false);
+            super::exec::region::region_all_sites::set(None);
         }
     }
     let _reset = Reset;
-    super::exec::region::region_all_sites::set(true);
+    super::exec::region::region_all_sites::set(Some("*"));
     let r = report(
         &format!(
             "{HOLDER}
@@ -1382,4 +1382,48 @@ fn a_generic_object_in_a_counterexample_is_built_by_its_bare_name() {
     .expect("refuted");
     assert!(test.contains("import super.Box;\n"), "{test}");
     assert!(test.contains("    let obj0 = Box { val: "), "{test}");
+}
+
+/// Through the result: an object the function creates outside the region
+/// and returns may not hold a region object either.
+#[test]
+fn a_region_object_reachable_from_the_result_is_refuted() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::exec::region::region_all_sites::set(None);
+        }
+    }
+    let _reset = Reset;
+    // Only the `Node`s are region objects; the returned `Holder` is not.
+    super::exec::region::region_all_sites::set(Some("Node"));
+    let r = report(
+        &format!(
+            "{HOLDER}
+    @region(verified)
+    func wrap(v: i64) -> Holder {{
+        let n = Node {{ value: v }}
+        Holder {{ item: n }}
+    }}"
+        ),
+        "wrap",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::RegionEscape).is_some(),
+        "{r:#?}"
+    );
+    // A `Node` of the region read and dropped, a fresh heap one returned.
+    let r = report(
+        &format!(
+            "{HOLDER}
+    func node(v: i64) -> Node {{ Node {{ value: v }} }}
+    @region(verified)
+    func rewrap(v: i64) -> Holder {{
+        let n = Node {{ value: v }}
+        Holder {{ item: node(n.value) }}
+    }}"
+        ),
+        "rewrap",
+    );
+    assert!(region_kind_proven(&r), "{r:#?}");
 }
