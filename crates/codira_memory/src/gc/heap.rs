@@ -350,8 +350,6 @@ pub(crate) struct HeapInner {
     /// Objects and payload bytes that exited threads released into their
     /// own runs ([`Heap::release_last_cell`]).
     retired_released: (u64, u64),
-    locked_released: usize,
-    released_at_sweep: usize,
     /// Live payload bytes the last sweep found.
     live_after_sweep: usize,
     /// Pacing (see [`crate::gc::GcPolicy`]): grow by this percentage over
@@ -450,8 +448,6 @@ impl HeapInner {
             retired_bytes_total: 0,
             retired_objects_total: 0,
             retired_released: (0, 0),
-            locked_released: 0,
-            released_at_sweep: 0,
             live_after_sweep: 0,
             growth_percent: None,
             min_heap: 0,
@@ -493,22 +489,9 @@ impl HeapInner {
     /// growing arrays), so the per-object fast path pays nothing for it.
     #[inline]
     fn check_trigger(&self) {
-        if self.trigger != usize::MAX && self.paced_bytes() > self.trigger {
+        if self.trigger != usize::MAX && self.allocated_bytes() > self.trigger {
             self.due.store(true, Ordering::Relaxed);
         }
-    }
-
-    /// What pacing compares with its trigger. EXPERIMENT (CODIRA_PACE_GROSS):
-    /// optionally the bytes Cascade released since the last sweep count as
-    /// still allocated.
-    fn paced_bytes(&self) -> usize {
-        static GROSS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let gross = *GROSS.get_or_init(|| std::env::var_os("CODIRA_PACE_GROSS").is_some());
-        if !gross {
-            return self.allocated_bytes();
-        }
-        let released = self.released_into_runs().1 as usize + self.locked_released;
-        self.allocated_bytes() + released.saturating_sub(self.released_at_sweep)
     }
 
     /// Objects and payload bytes released into the threads' own runs
@@ -1205,7 +1188,6 @@ impl HeapInner {
         // thread counters can be folded into the exact total.
         let thread_bytes: usize = self.thread_counters.iter().map(|c| c.net_bytes()).sum();
         self.global_bytes = live_bytes as isize - thread_bytes as isize;
-        self.released_at_sweep = self.released_into_runs().1 as usize + self.locked_released;
         self.sweeps += 1;
         self.live_after_sweep = live_bytes;
         self.recompute_trigger();
@@ -1494,7 +1476,6 @@ impl HeapInner {
             }
         }
         self.global_bytes -= released as isize;
-        self.locked_released += released;
         released
     }
 
