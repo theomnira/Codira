@@ -101,13 +101,6 @@ pub struct RuntimeOptions {
     /// The number of functions in the [`functions`] array.
     pub num_functions: u32,
 
-    /// When true, a rebuilt library is swapped in only with a valid update
-    /// certificate beside it (`<library>.update.json`, written by `codira
-    /// update prove`); otherwise the update is refused and the process keeps
-    /// running the old version (see [`codira_runtime_last_update_refusal`]).
-    /// Checking needs a runtime built with the `update-certificates` feature;
-    /// without it every update is refused while this is set.
-    pub require_update_certificate: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -115,7 +108,6 @@ impl Default for RuntimeOptions {
         RuntimeOptions {
             functions: std::ptr::null(),
             num_functions: 0,
-            require_update_certificate: false,
         }
     }
 }
@@ -215,11 +207,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         compaction: false,
         fuel: None,
         fail_nth_allocation: None,
-        update_policy: if options.require_update_certificate {
-            codira_runtime::UpdatePolicy::RequireCertificate
-        } else {
-            codira_runtime::UpdatePolicy::Unchecked
-        },
+        update_policy: codira_runtime::UpdatePolicy::Unchecked,
         update_rollback: false,
     };
 
@@ -390,6 +378,41 @@ pub unsafe extern "C" fn codira_runtime_update(
     ErrorHandle::default()
 }
 
+/// Sets what a rebuilt library needs before the runtime swaps it in: with
+/// `require_certificate`, a valid update certificate beside it
+/// (`<library>.update.json`, written by `codira update prove`), re-checked
+/// against the library running now; otherwise the update is refused and the
+/// process keeps running the old version (see
+/// [`codira_runtime_last_update_refusal`]). Without it, any rebuilt library
+/// is swapped in, as before. It can be called at any time; an update is
+/// checked against the bytes of the library as it was loaded or last
+/// updated.
+///
+/// Checking needs a runtime library built with the `update-certificates`
+/// feature (which links Z3); without it every update is refused while a
+/// certificate is required.
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_set_update_policy(
+    runtime: Runtime,
+    require_certificate: bool,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner_mut()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    runtime.set_update_policy(if require_certificate {
+        codira_runtime::UpdatePolicy::RequireCertificate
+    } else {
+        codira_runtime::UpdatePolicy::Unchecked
+    });
+    ErrorHandle::default()
+}
+
 /// How many updates the runtime has decided, admitted or refused, while it
 /// requires update certificates. A host that deployed a library calls
 /// [`codira_runtime_update`] until this grows, then reads
@@ -461,6 +484,7 @@ mod tests {
         runtime_get_type_info_by_name(ptr::null(), ptr::null_mut(), ptr::null_mut()),
         runtime_get_type_info_by_id(ptr::null(), ptr::null_mut(), ptr::null_mut()),
         runtime_update(ptr::null_mut()),
+        runtime_set_update_policy(true),
         runtime_update_decisions(ptr::null_mut()),
         runtime_last_update_refusal(ptr::null_mut())
     );
@@ -492,11 +516,11 @@ mod tests {
 
         let lib_path = CString::new(lib.to_str().unwrap()).unwrap();
         let mut runtime = Runtime(ptr::null_mut());
-        let options = RuntimeOptions {
-            require_update_certificate: true,
-            ..RuntimeOptions::default()
+        let error = unsafe {
+            codira_runtime_create(lib_path.as_ptr(), RuntimeOptions::default(), &mut runtime)
         };
-        let error = unsafe { codira_runtime_create(lib_path.as_ptr(), options, &mut runtime) };
+        assert_eq!(error.0, ptr::null());
+        let error = unsafe { codira_runtime_set_update_policy(runtime, true) };
         assert_eq!(error.0, ptr::null());
 
         let decisions = || {
@@ -609,7 +633,6 @@ mod tests {
         let options = RuntimeOptions {
             functions: functions.as_ptr(),
             num_functions: 1,
-            require_update_certificate: false,
         };
 
         let mut handle = MaybeUninit::uninit();
@@ -636,7 +659,6 @@ mod tests {
         let options = RuntimeOptions {
             functions: functions.as_ptr(),
             num_functions: 1,
-            require_update_certificate: false,
         };
 
         let mut handle = MaybeUninit::uninit();
@@ -662,7 +684,6 @@ mod tests {
         let options = RuntimeOptions {
             functions: functions.as_ptr(),
             num_functions: 1,
-            require_update_certificate: false,
         };
 
         let mut handle = MaybeUninit::uninit();
@@ -689,7 +710,6 @@ mod tests {
         let options = RuntimeOptions {
             functions: functions.as_ptr(),
             num_functions: 1,
-            require_update_certificate: false,
         };
 
         let mut handle = MaybeUninit::uninit();
@@ -717,7 +737,6 @@ mod tests {
         let options = RuntimeOptions {
             functions: functions.as_ptr(),
             num_functions: 1,
-            require_update_certificate: false,
         };
 
         let mut handle = MaybeUninit::uninit();

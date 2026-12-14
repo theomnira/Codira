@@ -32,6 +32,10 @@ export function openRuntime(libraryPath: string) {
     codira_gc_unroot: { args: [P, P], returns: P },
     codira_gc_collect: { args: [P, P], returns: P },
     codira_error_destroy: { args: [P], returns: FFIType.void },
+    codira_runtime_set_update_policy: { args: [P, FFIType.bool], returns: P },
+    codira_runtime_update_decisions: { args: [P, P], returns: P },
+    codira_runtime_last_update_refusal: { args: [P, P], returns: P },
+    codira_string_destroy: { args: [P], returns: FFIType.void },
   });
   return lib.symbols;
 }
@@ -77,6 +81,29 @@ export class Runtime {
     const out = new Uint8Array(1);
     check(this.api, this.api.codira_runtime_update(this.handle, ptr(out)), "runtime_update");
     return out[0] !== 0;
+  }
+
+  /** Requires (or stops requiring) an update certificate before a reload. */
+  requireUpdateCertificate(on: boolean) {
+    check(this.api, this.api.codira_runtime_set_update_policy(this.handle, on), "runtime_set_update_policy");
+  }
+
+  /** How many reloads were decided (admitted or refused) under the certificate policy. */
+  updateDecisions(): number {
+    const out = new BigUint64Array(1);
+    check(this.api, this.api.codira_runtime_update_decisions(this.handle, ptr(out)), "runtime_update_decisions");
+    return Number(out[0]);
+  }
+
+  /** Why the last reload was refused, one reason per line; `undefined` when it was admitted. */
+  lastUpdateRefusal(): string | undefined {
+    const out = new BigUint64Array(1);
+    check(this.api, this.api.codira_runtime_last_update_refusal(this.handle, ptr(out)), "runtime_last_update_refusal");
+    if (out[0] === 0n) return undefined;
+    const text = Number(out[0]) as unknown as Pointer;
+    const reasons = new (require("bun:ffi").CString)(text).toString();
+    this.api.codira_string_destroy(text);
+    return reasons;
   }
 
   /** A function's address, for calling through `CFunction`; `undefined` when absent. */
