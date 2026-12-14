@@ -13,14 +13,14 @@
 //! * `spawn` takes a direct call `f(args)` to a non-generic function of the
 //!   same module that declares no effects (a task has no handler to perform
 //!   through), and every parameter of `f` is a value that may cross between
-//!   tasks (`crate::send`: scalars, `String`s, arrays -- copied at the
-//!   crossing -- records, tuples, optionals, enums and frozen classes) or a
-//!   `Channel[T]` or session endpoint. Nothing mutable is shared, so tasks
-//!   cannot race on memory.
+//!   tasks (`crate::send`: scalars, `String`s, arrays -- copied at the crossing
+//!   -- records, tuples, optionals, enums and frozen classes) or a `Channel[T]`
+//!   or session endpoint. Nothing mutable is shared, so tasks cannot race on
+//!   memory.
 //! * `channel(capacity)` appears only as the initializer of `let name = ..`
 //!   inside a `scope`, and carries values that may cross between tasks. The
-//!   channel belongs to that scope and is freed when it ends, after every
-//!   task of the scope has finished.
+//!   channel belongs to that scope and is freed when it ends, after every task
+//!   of the scope has finished.
 //! * A channel value is only ever *used*: as the operand of `<-`, or as an
 //!   argument passed to a function or to `spawn`. It is never stored, returned,
 //!   copied into another binding, or made the value of a block. Bindings are
@@ -36,10 +36,10 @@
 //!   at most one `default`. Every other arm is a channel operation (`name =
 //!   <-ch`, `<-ch` or `ch <- value`), and only a receive binds a name.
 //! * `group { .. }` is a `scope` whose tasks return values. A `spawn` belongs
-//!   to the innermost `scope` or `group` around it. A group's tasks take
-//!   values that may cross (as above) but no channels or endpoints: the group does
-//!   not start the tasks after a failed one, and a task that never runs must
-//!   not leave a sibling waiting on a channel. A group spawns at least one task
+//!   to the innermost `scope` or `group` around it. A group's tasks take values
+//!   that may cross (as above) but no channels or endpoints: the group does not
+//!   start the tasks after a failed one, and a task that never runs must not
+//!   leave a sibling waiting on a channel. A group spawns at least one task
 //!   (its value's type comes from them), and its tasks return a value -- not
 //!   `()` (that is a `scope`), not a `secret` (the value crosses to the joining
 //!   task outside the secrecy checker's sight), not a channel or endpoint. Any
@@ -53,6 +53,8 @@
 //!   closure, or a named function passed around as a value): a closure carries
 //!   captured references, and nothing proves those safe to share with another
 //!   task.
+use std::sync::Arc;
+
 use rustc_hash::FxHashSet;
 
 use super::ExprValidator;
@@ -84,7 +86,12 @@ fn bad_group_result(ty: &Ty) -> Option<&'static str> {
 }
 
 /// Why values of `ty` may not be passed to a task, if they may not.
-fn task_argument_problem(db: &dyn crate::HirDatabase, ty: &Ty, in_group: bool) -> Option<String> {
+fn task_argument_problem(
+    db: &dyn crate::HirDatabase,
+    ty: &Ty,
+    in_group: bool,
+    env: &crate::traits::GenericBounds,
+) -> Option<String> {
     match ty.interned() {
         TyKind::Channel(_) | TyKind::Session(..) if in_group => Some(
             "a channel or session endpoint: the group does not start the tasks after a failed \
@@ -94,7 +101,7 @@ fn task_argument_problem(db: &dyn crate::HirDatabase, ty: &Ty, in_group: bool) -
         ),
         // A channel's element type is checked where the channel is made.
         TyKind::Channel(_) | TyKind::Session(..) => None,
-        _ => crate::send::crossing(db, ty).err(),
+        _ => crate::send::crossing_in(db, ty, env).err(),
     }
 }
 
@@ -186,6 +193,11 @@ impl ExprValidator<'_> {
                 );
             }
         }
+    }
+
+    /// The bounds that hold in the body being validated.
+    fn bounds(&self) -> Arc<crate::traits::GenericBounds> {
+        self.db.function_bounds(self.func.id)
     }
 
     fn push_task_error(&self, expr: ExprId, message: String, sink: &mut DiagnosticSink<'_>) {
@@ -308,7 +320,8 @@ impl ExprValidator<'_> {
                         );
                     }
                     if let TyKind::Channel(element) = self.infer[*init].interned() {
-                        if let Err(why) = crate::send::crossing(self.db, element) {
+                        if let Err(why) = crate::send::crossing_in(self.db, element, &self.bounds())
+                        {
                             self.push_task_error(
                                 *init,
                                 format!(
@@ -487,16 +500,10 @@ impl ExprValidator<'_> {
             );
             return;
         }
-        if function.is_generic(self.db) {
-            // A task starts through a trampoline made per function, and a
-            // generic function has one body per instantiation.
-            self.push_task_error(
-                call,
-                format!("`spawn` cannot run the generic function `{name}` yet"),
-                sink,
-            );
-            return;
-        }
+        // A generic function is spawned at the instance its call infers
+        // (one trampoline per instance); its parameters are judged by its own
+        // bounds -- `T: Send` -- which every call already had to meet.
+        let callee_bounds = self.db.function_bounds(function.id);
         if !function.effects(self.db).is_empty() {
             self.push_task_error(
                 call,
@@ -507,11 +514,35 @@ impl ExprValidator<'_> {
         let Some(sig) = function.ty(self.db).callable_sig(self.db) else {
             return;
         };
-        for param in sig.params() {
+        let args: &[ExprId] = match &self.body[call] {
+            Expr::Call { args, .. } => args,
+            _ => &[],
+        };
+        let moves = self.db.crossing_moves(self.func);
+        for (index, param) in sig.params().iter().enumerate() {
             if param.is_unknown() {
                 continue;
             }
-            if let Some(problem) = task_argument_problem(self.db, param, in_group) {
+            // An object moved here (its binding's last use, never copied)
+            // may be of a class with `var` fields: the task owns it.
+            let moved = args.get(index).is_some_and(|&arg| moves.is_moved(arg));
+            if moved && crate::send::crossing_moved(self.db, param).is_ok() {
+                continue;
+            }
+            if let Some(mut problem) =
+                task_argument_problem(self.db, param, in_group, &callee_bounds)
+            {
+                match crate::send::crossing_moved(self.db, param) {
+                    Ok(_) => problem.push_str(
+                        "; an object of it can still be moved to the task: pass a binding made \
+                         right here (`let x = T { .. }`), never copied, as its last use",
+                    ),
+                    // A class that a move would not admit either: say why.
+                    Err(why) if why != problem => {
+                        problem.push_str(&format!("; nor can one be moved: {why}"));
+                    }
+                    Err(_) => {}
+                }
                 let kind = if in_group {
                     "a task in a `group`"
                 } else {
@@ -752,6 +783,115 @@ mod tests {
         assert_reports(
             "func work(f: func(i64) -> i64) {}\nfunc main() { scope { spawn work(func(x: i64) -> i64 { x }) } }",
             "is a function value",
+        );
+    }
+
+    /// The standard library's marker traits, declared as `std.task.send`
+    /// declares them.
+    const MARKERS: &str =
+        "@marker(send) public trait Send {}\n@marker(share) public trait Share: Send {}\n";
+
+    #[test]
+    fn a_generic_task_function_bounded_by_send_is_spawned() {
+        assert_clean(&format!(
+            "{MARKERS}{}",
+            r#"
+    func total[T: Send](xs: [T]) -> i64 { xs.len() as i64 }
+    func relay[T: Send](a: Channel[T], b: Channel[T]) { let v = <-a; b <- v }
+    func both[T: Send](x: T) -> i64 {
+        scope { let a = channel(1); let b = channel(1); spawn relay(a, b); a <- x; let y = <-b; 1 }
+    }
+    func main() -> i64 {
+        let r = group { spawn total([1, 2]); spawn total([[3]]); };
+        r[0] + both("s".to_string())
+    }
+    "#
+        ));
+    }
+
+    #[test]
+    fn an_unbounded_type_parameter_does_not_cross() {
+        assert_reports(
+            "func size[T](xs: [T]) -> i64 { 1 }\nfunc main() { let r = group { spawn size([1]); }; }",
+            "`T` is a type parameter that may stand for anything: bound it, `T: Send`",
+        );
+        assert_reports(
+            "func make[T](x: T) { scope { let ch = channel(1); ch <- x; } }",
+            "a channel cannot carry `T`",
+        );
+    }
+
+    #[test]
+    fn markers_follow_the_type() {
+        assert_reports(
+            &format!(
+                "{MARKERS}class Counter {{ var n: i64 }}\nfunc total[T: Send](x: T) -> i64 {{ 1 }}\nfunc main(c: Counter) {{ let n = total(c); }}"
+            ),
+            "the type `Counter` does not implement the trait `Send`",
+        );
+        // An array crosses, but by a copy: it is `Send`, not `Share`.
+        assert_reports(
+            &format!("{MARKERS}func keep[T: Share](x: T) -> T {{ x }}\nfunc main() {{ let n = keep([1]); }}"),
+            "the type `[i32]` does not implement the trait `Share`",
+        );
+        assert_clean(&format!(
+            "{MARKERS}class Tag {{ let name: String }}\nfunc keep[T: Share](x: T) -> T {{ x }}\nfunc main(t: Tag) {{ let u = keep(t); let s = keep(\"a\".to_string()); }}"
+        ));
+    }
+
+    #[test]
+    fn a_marker_is_not_implemented_by_hand() {
+        assert_reports(
+            &format!("{MARKERS}struct Mine {{ x: i64 }}\nextend Mine: Send {{}}"),
+            "`Send` cannot be implemented by hand",
+        );
+    }
+
+    #[test]
+    fn an_object_moved_to_a_task_may_have_var_fields() {
+        assert_clean(
+            r#"
+    class Counter { var n: i64, var label: String }
+    func bump(c: Counter) -> i64 { c.n += 1; c.n }
+    func main() -> i64 {
+        let c = Counter { n: 1, label: "c".to_string() };
+        c.n = 5;
+        let r = group { spawn bump(c); };
+        r[0]
+    }
+    "#,
+        );
+    }
+
+    #[test]
+    fn a_move_must_be_the_last_use_of_a_fresh_object() {
+        // Used after the crossing.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() -> i64 { let c = C { n: 1 }; let r = group { spawn f(c); }; c.n }",
+            "an object of it can still be moved to the task",
+        );
+        // Crossing in a loop: it would cross more than once.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; var k = 0; while k < 2 { let r = group { spawn f(c); }; k += 1; } }",
+            "an object of it can still be moved to the task",
+        );
+        // Copied into another binding first.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main() { let c = C { n: 1 }; let d = c; let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+        // Not fresh: a parameter.
+        assert_reports(
+            "class C { var n: i64 }\nfunc f(c: C) -> i64 { c.n }\nfunc main(c: C) { let r = group { spawn f(c); }; }",
+            "an object of it can still be moved to the task",
+        );
+    }
+
+    #[test]
+    fn a_moved_object_holds_only_shareable_values() {
+        assert_reports(
+            "class Bag { var items: [i64] }\nfunc f(b: Bag) -> i64 { 1 }\nfunc main() { let b = Bag { items: [1] }; let r = group { spawn f(b); }; }",
+            "nor can one be moved: moving an object of `Bag` needs every field to hold a value that can be shared, and the field `items` holds a `[i64]`",
         );
     }
 

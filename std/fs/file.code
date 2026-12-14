@@ -16,18 +16,30 @@
 // returning `Result[_, AnyError]`, `read_file(path)?` passes it on too, and
 // `read_file(path).context(f"reading {path}")` says which file.
 //
-// Use std/fs/fs.code directly for writing, seeking, durability and the raw
-// FS_ERR_* codes.
+// The same layer covers the rest of what a program does with a path:
+// `read_to_string`, `write_file` and `write_string` (whole-file, replacing),
+// `create_dir_all`, `remove_dir`, `list_dir`, `metadata` and `exists`.
+//
+// Use std/fs/fs.code directly for streaming reads and writes, seeking,
+// durability and the raw FS_ERR_* codes, and std/fs/dir.code for the raw
+// directory, metadata and temporary-file calls.
 // =============================================================================
 
 import root.error.error.{Error};
-import root.fs.fs.{fs_open, fs_read, fs_size, fs_close, FS_READ, FS_ERR_NOT_FOUND,
-                   FS_ERR_PERMISSION_DENIED, FS_ERR_IS_A_DIRECTORY};
+import root.fs.fs.{fs_open, fs_read, fs_write_all, fs_size, fs_close, FS_READ, FS_WRITE,
+                   FS_CREATE, FS_TRUNCATE, FS_ERR_NOT_FOUND, FS_ERR_PERMISSION_DENIED,
+                   FS_ERR_IS_A_DIRECTORY, FS_ERR_ALREADY_EXISTS, FS_ERR_NOT_A_DIRECTORY,
+                   FS_ERR_DIRECTORY_NOT_EMPTY};
+import root.fs.dir.{fs_mkdir_all, fs_rmdir, fs_stat, fs_dir_open, fs_dir_next, fs_dir_close,
+                    stat_kind, stat_size, stat_mtime_secs, stat_mtime_nanos, stat_readonly,
+                    FS_KIND_FILE, FS_KIND_DIR, FS_KIND_SYMLINK};
 import root.result.result.{Result};
 
 extern "codira-intrinsic" {
     func stack_alloc(size: usize, align: usize) -> usize;
     func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+    func string_data(s: String) -> usize;
 }
 
 // Why a file could not be read.
@@ -35,6 +47,11 @@ public enum FileError {
     NotFound
     PermissionDenied
     IsADirectory
+    AlreadyExists
+    NotADirectory
+    DirectoryNotEmpty
+    // The file's bytes are not UTF-8 (`read_to_string`).
+    NotUtf8
     // Any other FS_ERR_* code (see std/fs/fs.code).
     Other(i64)
 }
@@ -47,6 +64,10 @@ extend FileError: Error {
             FileError.NotFound -> "file not found".to_string(),
             FileError.PermissionDenied -> "permission denied".to_string(),
             FileError.IsADirectory -> "is a directory".to_string(),
+            FileError.AlreadyExists -> "already exists".to_string(),
+            FileError.NotADirectory -> "not a directory".to_string(),
+            FileError.DirectoryNotEmpty -> "directory not empty".to_string(),
+            FileError.NotUtf8 -> "not valid UTF-8".to_string(),
             FileError.Other(code) -> f"I/O error {code}",
         }
     }
@@ -60,6 +81,12 @@ public func file_error(code: i64) -> FileError {
         FileError.PermissionDenied
     } else if code == FS_ERR_IS_A_DIRECTORY() {
         FileError.IsADirectory
+    } else if code == FS_ERR_ALREADY_EXISTS() {
+        FileError.AlreadyExists
+    } else if code == FS_ERR_NOT_A_DIRECTORY() {
+        FileError.NotADirectory
+    } else if code == FS_ERR_DIRECTORY_NOT_EMPTY() {
+        FileError.DirectoryNotEmpty
     } else {
         FileError.Other(code)
     }
@@ -117,4 +144,159 @@ func copy_prefix(bytes: [u8], n: usize) -> [u8] {
         i += 1
     }
     out
+}
+
+// The text of the file at `path`; FileError.NotUtf8 if its bytes are not
+// UTF-8.
+public func read_to_string(path: str) -> Result[String, FileError] {
+    let bytes = read_file(path)?
+    if let text = string_from_utf8(bytes) {
+        Result.Ok(text)
+    } else {
+        Result.Err(FileError.NotUtf8)
+    }
+}
+
+// Replaces the file at `path` (created if missing) with `bytes`. Returns the
+// number of bytes written. The bytes are written, not made durable: see
+// std/fs/fs.code for fsync, and the replace-by-rename recipe there when a
+// reader must never see half a file.
+public func write_file(path: str, bytes: [u8]) -> Result[i64, FileError] {
+    let fd = fs_result(fs_open(path, FS_WRITE() | FS_CREATE() | FS_TRUNCATE()))?
+    let written = write_bytes(fd, bytes)
+    fs_close(fd)
+    written
+}
+
+func write_bytes(fd: i64, bytes: [u8]) -> Result[i64, FileError] {
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    let size = bytes.len()
+    var done: usize = 0
+    while done < size {
+        let want = if size - done < chunk { size - done } else { chunk }
+        var i: usize = 0
+        while i < want {
+            store_u8(buf + i, bytes[done + i])
+            i += 1
+        }
+        fs_result(fs_write_all(fd, buf, want))?
+        done += want
+    }
+    Result.Ok(size as i64)
+}
+
+// Replaces the file at `path` with the bytes of `text`. Returns the number
+// of bytes written.
+public func write_string(path: str, text: String) -> Result[i64, FileError] {
+    let fd = fs_result(fs_open(path, FS_WRITE() | FS_CREATE() | FS_TRUNCATE()))?
+    let written = fs_result(fs_write_all(fd, string_data(text), text.len()))
+    fs_close(fd)
+    written
+}
+
+// Creates `path` and any missing parents; an existing directory is not an
+// error.
+public func create_dir_all(path: str) -> Result[i64, FileError] {
+    fs_result(fs_mkdir_all(path) as i64)
+}
+
+// Removes the empty directory at `path`.
+public func remove_dir(path: str) -> Result[i64, FileError] {
+    fs_result(fs_rmdir(path) as i64)
+}
+
+// What a path is.
+public enum FileKind {
+    File
+    Directory
+    Symlink
+    Other
+}
+
+// A path's metadata (`metadata`).
+public struct Metadata {
+    public kind: FileKind,
+    public size: u64,
+    // Modification time: whole seconds since the Unix epoch, and nanoseconds.
+    // Both 0 on a platform without one.
+    public modified_secs: i64,
+    public modified_nanos: u32,
+    public readonly: bool,
+}
+
+// The metadata of `path`, following a final symbolic link.
+public func metadata(path: str) -> Result[Metadata, FileError] {
+    metadata_of(path, true)
+}
+
+// The metadata of `path` itself: a symbolic link is described, not followed.
+public func symlink_metadata(path: str) -> Result[Metadata, FileError] {
+    metadata_of(path, false)
+}
+
+func metadata_of(path: str, follow: bool) -> Result[Metadata, FileError] {
+    let record = stack_alloc(32, 8)
+    fs_result(fs_stat(path, follow, record) as i64)?
+    let code = stat_kind(record)
+    let kind = if code == FS_KIND_FILE() {
+        FileKind.File
+    } else if code == FS_KIND_DIR() {
+        FileKind.Directory
+    } else if code == FS_KIND_SYMLINK() {
+        FileKind.Symlink
+    } else {
+        FileKind.Other
+    }
+    Result.Ok(Metadata {
+        kind: kind,
+        size: stat_size(record),
+        modified_secs: stat_mtime_secs(record),
+        modified_nanos: stat_mtime_nanos(record),
+        readonly: stat_readonly(record),
+    })
+}
+
+// Whether `path` exists (following symbolic links). An error other than
+// "not found", such as a permission error, also reads as false.
+public func exists(path: str) -> bool {
+    let record = stack_alloc(32, 8)
+    fs_stat(path, true, record) == 0
+}
+
+// The names of the entries of the directory `path` (not "." or ".."), in the
+// operating system's order, not sorted. An entry whose name is not UTF-8 is
+// skipped.
+public func list_dir(path: str) -> Result[[String], FileError] {
+    let dir = fs_result(fs_dir_open(path))?
+    let names: [String] = []
+    let cap: usize = 4096
+    let buf = stack_alloc(cap, 8)
+    var failure: i64 = 0
+    var going = true
+    while going {
+        let n = fs_dir_next(dir, buf, cap)
+        if n == 0 {
+            going = false
+        } else if n > 0 {
+            let bytes = array_filled(0 as u8, n as usize)
+            var i: usize = 0
+            while i < n as usize {
+                bytes[i] = load_u8(buf + i)
+                i += 1
+            }
+            if let name = string_from_utf8(bytes) {
+                names.push(name)
+            }
+        } else if n != -8 {
+            failure = n
+            going = false
+        }
+    }
+    fs_dir_close(dir)
+    if failure < 0 {
+        Result.Err(file_error(failure))
+    } else {
+        Result.Ok(names)
+    }
 }

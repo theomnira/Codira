@@ -56,6 +56,9 @@ pub struct TraitData {
     pub generic_params: Vec<Name>,
     /// Every method, in declaration order.
     pub items: Vec<crate::ids::FunctionId>,
+    /// Which marker trait for crossing values this is, if one
+    /// (`crate::send`).
+    pub marker: Option<crate::send::CrossingMarker>,
 }
 
 impl TraitData {
@@ -80,6 +83,7 @@ impl TraitData {
             visibility: item_tree[trait_def.visibility].clone(),
             generic_params: trait_def.generic_params.to_vec(),
             items,
+            marker: trait_def.marker,
         })
     }
 }
@@ -95,6 +99,12 @@ impl Trait {
 
     pub fn data(self, db: &dyn DefDatabase) -> Arc<TraitData> {
         db.trait_data(self.id)
+    }
+
+    /// Which marker trait for values that cross between tasks this is, if
+    /// one: `Send` or `Share` (see `crate::send`).
+    pub fn crossing_marker(self, db: &dyn DefDatabase) -> Option<crate::send::CrossingMarker> {
+        self.data(db).marker
     }
 
     pub fn name(self, db: &dyn DefDatabase) -> Name {

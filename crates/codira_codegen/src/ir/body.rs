@@ -1837,6 +1837,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                         self.builder
                             .build_store(ptr, value)
                             .expect("failed to build store for let binding");
+                        self.gen_cascade_adopt(pat, value);
                     };
                 }
             }

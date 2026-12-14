@@ -100,6 +100,7 @@ pub struct RuntimeOptions {
 
     /// The number of functions in the [`functions`] array.
     pub num_functions: u32,
+
 }
 
 impl Default for RuntimeOptions {
@@ -207,6 +208,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         fuel: None,
         fail_nth_allocation: None,
         update_policy: codira_runtime::UpdatePolicy::Unchecked,
+        update_rollback: false,
     };
 
     let runtime = match codira_runtime::Runtime::new(runtime_options) {
@@ -376,6 +378,94 @@ pub unsafe extern "C" fn codira_runtime_update(
     ErrorHandle::default()
 }
 
+/// Sets what a rebuilt library needs before the runtime swaps it in: with
+/// `require_certificate`, a valid update certificate beside it
+/// (`<library>.update.json`, written by `codira update prove`), re-checked
+/// against the library running now; otherwise the update is refused and the
+/// process keeps running the old version (see
+/// [`codira_runtime_last_update_refusal`]). Without it, any rebuilt library
+/// is swapped in, as before. It can be called at any time; an update is
+/// checked against the bytes of the library as it was loaded or last
+/// updated.
+///
+/// Checking needs a runtime library built with the `update-certificates`
+/// feature (which links Z3); without it every update is refused while a
+/// certificate is required.
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_set_update_policy(
+    runtime: Runtime,
+    require_certificate: bool,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner_mut()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    runtime.set_update_policy(if require_certificate {
+        codira_runtime::UpdatePolicy::RequireCertificate
+    } else {
+        codira_runtime::UpdatePolicy::Unchecked
+    });
+    ErrorHandle::default()
+}
+
+/// How many updates the runtime has decided, admitted or refused, while it
+/// requires update certificates. A host that deployed a library calls
+/// [`codira_runtime_update`] until this grows, then reads
+/// [`codira_runtime_last_update_refusal`].
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_update_decisions(
+    runtime: Runtime,
+    decisions: *mut u64,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    let decisions = try_deref_mut!(decisions);
+    *decisions = runtime.update_decisions();
+    ErrorHandle::default()
+}
+
+/// Why the last update was refused while the runtime requires update
+/// certificates, one reason per line; null when the last decided update was
+/// admitted or none was refused.
+///
+/// A non-null `reasons` must be freed with [`codira_string_destroy`].
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_last_update_refusal(
+    runtime: Runtime,
+    reasons: *mut *const c_char,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    let reasons = try_deref_mut!(reasons);
+    *reasons = match runtime.last_update_refusal() {
+        None => std::ptr::null(),
+        Some(lines) => std::ffi::CString::new(lines.join("\n").replace('\0', " "))
+            .expect("NUL bytes were replaced")
+            .into_raw()
+            .cast_const(),
+    };
+    ErrorHandle::default()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{ffi::CString, mem::MaybeUninit, ptr};
@@ -393,8 +483,87 @@ mod tests {
         runtime_find_function_definition(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()),
         runtime_get_type_info_by_name(ptr::null(), ptr::null_mut(), ptr::null_mut()),
         runtime_get_type_info_by_id(ptr::null(), ptr::null_mut(), ptr::null_mut()),
-        runtime_update(ptr::null_mut())
+        runtime_update(ptr::null_mut()),
+        runtime_set_update_policy(true),
+        runtime_update_decisions(ptr::null_mut()),
+        runtime_last_update_refusal(ptr::null_mut())
     );
+
+    #[test]
+    fn a_runtime_that_requires_certificates_refuses_an_uncertified_rebuild() {
+        use std::{ffi::CStr, io::stderr, time::Instant};
+
+        use codira_compiler::{Config, DisplayColor, Driver, PathOrInline, RelativePathBuf};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            out_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let (mut driver, file_id) = Driver::with_file(
+            config,
+            PathOrInline::Inline {
+                rel_path: RelativePathBuf::from("mod.code"),
+                contents: "public func answer() -> i64 { 41 }".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(!driver
+            .emit_diagnostics(&mut stderr(), DisplayColor::Disable)
+            .unwrap());
+        let lib = driver.assembly_output_path_from_file(file_id);
+        driver.write_all_assemblies(false).unwrap();
+
+        let lib_path = CString::new(lib.to_str().unwrap()).unwrap();
+        let mut runtime = Runtime(ptr::null_mut());
+        let error = unsafe {
+            codira_runtime_create(lib_path.as_ptr(), RuntimeOptions::default(), &mut runtime)
+        };
+        assert_eq!(error.0, ptr::null());
+        let error = unsafe { codira_runtime_set_update_policy(runtime, true) };
+        assert_eq!(error.0, ptr::null());
+
+        let decisions = || {
+            let mut n = 0u64;
+            let error = unsafe { codira_runtime_update_decisions(runtime, &mut n) };
+            assert_eq!(error.0, ptr::null());
+            n
+        };
+        let refusal = || {
+            let mut text: *const c_char = ptr::null();
+            let error = unsafe { codira_runtime_last_update_refusal(runtime, &mut text) };
+            assert_eq!(error.0, ptr::null());
+            if text.is_null() {
+                None
+            } else {
+                let owned = unsafe { CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { codira_capi_utils::codira_string_destroy(text) };
+                Some(owned)
+            }
+        };
+        assert_eq!(decisions(), 0);
+        assert_eq!(refusal(), None);
+
+        // A rebuild with no certificate beside it.
+        driver
+            .set_file_text("mod.code", "public func answer() -> i64 { 42 }")
+            .unwrap();
+        driver.write_all_assemblies(false).unwrap();
+        let started = Instant::now();
+        while decisions() == 0 {
+            let mut updated = false;
+            let error = unsafe { codira_runtime_update(runtime, &mut updated) };
+            assert_eq!(error.0, ptr::null());
+            assert!(!updated, "an uncertified rebuild must not be swapped in");
+            assert!(started.elapsed().as_secs() < 20, "no decision");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let reasons = refusal().expect("the refusal is reported");
+        assert!(reasons.contains("certificate"), "{reasons}");
+        codira_runtime_destroy(runtime);
+    }
 
     #[test]
     fn test_runtime_create_invalid_lib_path() {

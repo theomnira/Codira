@@ -60,11 +60,20 @@ runtime_functions! {
     /// `codira_hir::uniqueness`); the runtime re-checks the word and
     /// otherwise leaves the object to tracing.
     pub fn cascade_release_unique(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) -> () = "codira.cascade.release_unique";
+
+    /// Marks a fresh array a runtime function returned as a unique Cascade
+    /// object.
+    pub fn cascade_adopt(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) -> () = "codira.cascade.adopt";
 }
 
 /// The runtime functions code built with `--cascade` calls.
-pub fn cascade_functions() -> [&'static dyn Intrinsic; 3] {
-    [&cascade_new, &cascade_new_array, &cascade_release_unique]
+pub fn cascade_functions() -> [&'static dyn Intrinsic; 4] {
+    [
+        &cascade_new,
+        &cascade_new_array,
+        &cascade_release_unique,
+        &cascade_adopt,
+    ]
 }
 
 /// The runtime functions a `@region` function calls.

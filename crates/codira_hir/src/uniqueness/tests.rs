@@ -175,3 +175,24 @@ fn a_grown_array_is_released_but_what_it_holds_is_not() {
     );
     assert!(r.contains("`p`: not released"), "{r}");
 }
+
+#[test]
+fn arrays_the_runtime_builds_are_released() {
+    let r = report(
+        "func f(line: String) -> i64 {\n let words = line.split(\" \")\n let n = words.len() as i64\n let cs = line.chars()\n n + cs.len() as i64 + words[0].len() as i64\n}",
+        "f",
+    );
+    assert_eq!(
+        r,
+        "`words`: unique, released after the block's value\n`cs`: unique, released after the block's value"
+    );
+}
+
+#[test]
+fn a_runtime_built_array_that_is_returned_is_not_released() {
+    let r = report(
+        "func f(line: String) -> [String] {\n let words = line.split(\",\")\n words\n}",
+        "f",
+    );
+    assert_eq!(r, "`words`: not released: copied as a value");
+}
