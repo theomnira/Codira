@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (96 files, the prelude included)
+its way. One row per module that exists (99 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 36 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 39 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 4 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 56 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 36 importable modules, 34 are run end to end by a program against
+Of the 39 importable modules, 37 are run end to end by a program against
 independently computed values; `std.memory.page` and
 `std.builtin.type_aliases` are imported but not run.
 
@@ -90,6 +90,9 @@ path is given.
 | `std.complex.complex` | importable | arithmetic, Smith division, `powi`, `sqrt`, polar (`std_complex_arithmetic`) | — | `complex_norm` overflows above ~1e154 (no `hypot`); see Defects. | L+CI |
 | `std.complex.complex_string` | importable | `complex_to_string` (`std_string_modules_work`) | — | — | L+CI |
 | `std.crypto.hash` | importable | SHA-256, SHA-512, BLAKE3 over raw memory (RustCrypto `sha2`, `blake3` in the runtime) against NIST and BLAKE3 vectors (`a_program_computes_sha256_through_std_crypto_hash`; `crates/codira/tests/fs_and_hash.rs`: `a_codira_program_computes_the_known_answer_digests`) | — | Cryptographic. Not constant time in the length. `@noalloc @nopanic @noblock` are trusted assertions about the runtime. | L+CI |
+| `std.crypto.kdf` | importable | HKDF (RFC 5869) over SHA-256 and SHA-512, RustCrypto `hkdf` in the runtime, against RFC 5869 appendix A cases 1 to 3 (`hkdf_matches_rfc_5869` in the runtime; `streams_macs_and_kdfs_match_the_published_vectors`, `crates/codira/tests/crypto_services.rs`) | — | Not a password hash. Output at most 255 hash lengths. Keys are raw memory, not `secret`-typed; the runtime does not promise to wipe its copies. | L+CI |
+| `std.crypto.mac` | importable | One-shot HMAC-SHA-256 and HMAC-SHA-512 and a constant-time tag check, RustCrypto `hmac` in the runtime, against RFC 4231 cases 1 to 4, 6, 7 and truncation (`hmac_matches_rfc_4231`, `hmac_streaming_and_verify`; `streams_macs_and_kdfs_match_the_published_vectors`) | — | Tag comparison is constant time in the tag's contents, not its length. Keys are raw memory, not `secret`-typed. | L+CI |
+| `std.crypto.stream` | importable | Incremental SHA-256, SHA-512, BLAKE3 and HMAC behind generation-checked handles (`streaming_matches_the_published_digests`, `handles_are_checked`; `streams_macs_and_kdfs_match_the_published_vectors`) | — | Not `@noalloc`/`@noblock`. A finished or freed handle is refused. The runtime does not wipe key material when a stream ends. | L+CI |
 | `std.db.db` | importable | snapshot-isolation transactions, commit, conflict, reopen (`db_and_ai.rs`: `the_std_wrappers_compile_and_work`, `a_codira_program_commits_reopens_and_reads_back`, `a_codira_program_observes_a_write_write_conflict`) | — | Experimental. Snapshot isolation, not serializable (write skew). One process per directory, no lock file. Whole data set in memory. | L+CI |
 | `std.error.error` | importable | the `Error` trait (`message`, `source`, `into_any`), `AnyError` (a root cause, contexts, the original error's type name; `to_string` writes `outer: inner: root`), `context`/`with_context` on `Result[T, E: Error]`, and `?` converting any `E: Error` to `AnyError` through its `@error_conversion`; `FileError` and `ParseError` implement `Error` (`crates/codira/tests/error_context.rs`: `a_three_level_context_chain_through_question_mark_and_read_file`, `question_mark_converts_every_error_type_and_passes_any_error_on`, `main_returning_an_err_prints_the_chain_and_exits_with_status_1`) | — | An `AnyError` keeps the original error's message and type name, not the error itself (no trait objects): it cannot be downcast. Adding a context copies the context array. | L+CI |
 | `std.format.format` | importable | `format(template, [args])` with `{}` and `{0}`, `format_int`/`format_uint` in a base, `hex`/`bin`/`oct`, `pad_left`/`pad_right`/`center` (`std_string_modules_work`) | — | A template is read at run time: an unmatched placeholder is kept as written, not an error (`f".."` is checked at compile time). | L+CI |
@@ -306,6 +309,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 |---|---|---|
 | files | `codira_fs_open`, `_read`, `_write`, `_seek`, `_size`, `_fsync`, `_close`, `_remove`, `_rename`, `_sync_dir`, `_last_os_error` | `std.fs.fs` |
 | hashes | `codira_hash_sha256`, `_sha512`, `_blake3` | `std.crypto.hash` |
+| streaming hashes, MAC, KDF | `codira_crypto_hasher_new`, `_hmac_new`, `_update`, `_finish`, `_free`, `_hmac`, `_hmac_verify`, `_hkdf` | `std.crypto.stream`, `std.crypto.mac`, `std.crypto.kdf` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |
 | memory | `codira_region_*`, `codira_page_*`, `codira_icache_flush`, `codira_aligned_alloc`/`_free` | `std.memory.region`, `std.memory.page` |

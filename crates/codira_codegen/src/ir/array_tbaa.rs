@@ -1,5 +1,5 @@
-//! Type-based alias metadata for array lengths and array elements
-//! (experimental, opt-in with `CODIRA_ARRAY_TBAA=1`).
+//! Type-based alias metadata for array lengths, array elements and class
+//! fields (on by default; `CODIRA_ARRAY_TBAA=0` turns it off).
 //!
 //! An indexed access `xs[i]` checks `i` against the array's length, which
 //! it loads from the array header. In a loop that also stores to an array
@@ -51,6 +51,23 @@
 //! load intrinsic has no lowering today; lowering it for array types would
 //! need to drop these tags).
 //!
+//! Class fields. Every field of a class is its own alias class, tagged on
+//! the loads and stores that reach it through a class instance (a heap
+//! object behind its handle), together with the load of the object's data
+//! pointer from its handle (the same class as an array's handle load). The
+//! soundness argument: safe Codira has no type punning, so a class field's
+//! bytes are only ever accessed as that field. A class instance is its own
+//! allocation, so it never overlaps an array payload or another object, and
+//! the language has no reference to a field or to an element (arguments are
+//! passed by copy; `inout` and `&mut` are rejected), so a pointer to the
+//! field cannot reach it under another name. Fields of inline value structs
+//! and tuples are not tagged, because an array element can hold such a
+//! value and the element class would then overlap the field. Every access
+//! that is not tagged (struct literals, pattern bindings, runtime calls,
+//! foreign code, `unchecked_get`, raw-memory intrinsics) may alias
+//! anything, as before. Generic classes share one class per name and field
+//! index across their instantiations, which is coarser, not unsound.
+//!
 //! The variable is read once per process. A build daemon started without
 //! it keeps building without it.
 
@@ -70,15 +87,35 @@ pub(crate) enum ArrayAccess {
     Handle,
 }
 
-/// Whether `CODIRA_ARRAY_TBAA=1` was set when the process first asked.
+/// Whether the alias classes are on: they are, unless `CODIRA_ARRAY_TBAA=0`
+/// was set when the process first asked.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("CODIRA_ARRAY_TBAA").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("CODIRA_ARRAY_TBAA").is_none_or(|v| v != "0"))
 }
 
 /// Attaches the access tag of `kind` to `instruction` when enabled. The
 /// instruction must already be in a basic block.
 pub(crate) fn tag(instruction: InstructionValue<'_>, kind: ArrayAccess) {
+    let name = match kind {
+        ArrayAccess::Length => "codira array length",
+        ArrayAccess::Element => "codira array element",
+        ArrayAccess::Handle => "codira array handle data pointer",
+    };
+    tag_named(instruction, name);
+}
+
+/// Tags a load or store of field number `index` of the class `class`, where
+/// the access goes through a class instance (a garbage-collected object),
+/// never through an inline value. Every class field is its own alias class.
+pub(crate) fn tag_field(instruction: InstructionValue<'_>, class: &str, index: u32) {
+    if !enabled() {
+        return;
+    }
+    tag_named(instruction, &format!("codira class field {class}.{index}"));
+}
+
+fn tag_named(instruction: InstructionValue<'_>, name: &str) {
     if !enabled() {
         return;
     }
@@ -89,11 +126,6 @@ pub(crate) fn tag(instruction: InstructionValue<'_>, kind: ArrayAccess) {
     let zero = context.i64_type().const_zero();
     let root =
         context.metadata_node(&[context.metadata_string("codira array alias classes").into()]);
-    let name = match kind {
-        ArrayAccess::Length => "codira array length",
-        ArrayAccess::Element => "codira array element",
-        ArrayAccess::Handle => "codira array handle data pointer",
-    };
     let ty = context.metadata_node(&[
         context.metadata_string(name).into(),
         root.into(),
