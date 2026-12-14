@@ -579,3 +579,247 @@ fn indexes_stay_after_a_migration_and_cover_old_rows() {
     assert_eq!(rows[0][4], Value::Text("-".into()));
     assert_eq!(ids(&migrated.index_lookup(&t, "by_age", &Value::I64(31)).unwrap()), vec![1]);
 }
+
+// ---- composite keys and NULL ---------------------------------------------
+
+fn events_schema() -> Schema {
+    Schema::new(
+        "events",
+        vec![
+            Column::new("day", ColumnType::I64),
+            Column::new("who", ColumnType::Text),
+            Column::new("seq", ColumnType::I64),
+            Column::nullable("note", ColumnType::Text),
+            Column::nullable("weight", ColumnType::F64),
+        ],
+        "day",
+    )
+    .unwrap()
+    .with_key(&["day", "who", "seq"])
+    .unwrap()
+    .with_indexes(&[("by_note", "note"), ("by_weight", "weight")])
+    .unwrap()
+}
+
+fn event(day: i64, who: &str, seq: i64, note: Option<&str>, weight: Option<f64>) -> Vec<Value> {
+    vec![
+        Value::I64(day),
+        Value::Text(who.into()),
+        Value::I64(seq),
+        note.map_or(Value::Null, |n| Value::Text(n.into())),
+        weight.map_or(Value::Null, Value::F64),
+    ]
+}
+
+fn keys(rows: &[Vec<Value>]) -> Vec<(i64, String, i64)> {
+    rows.iter()
+        .map(|r| match (&r[0], &r[1], &r[2]) {
+            (Value::I64(d), Value::Text(w), Value::I64(s)) => (*d, w.clone(), *s),
+            _ => panic!("not a key"),
+        })
+        .collect()
+}
+
+fn with_events(db: &Db) -> Table {
+    let mut t = db.begin();
+    let events = Table::create(&mut t, events_schema()).unwrap();
+    for row in [
+        event(2, "bob", 1, Some("x"), Some(1.5)),
+        event(1, "zed", 9, None, None),
+        event(1, "ann", 2, Some("y"), None),
+        event(1, "ann", 1, None, Some(-1.0)),
+        event(1, "an", 5, Some("x"), None),
+        event(-3, "a\0b", 0, None, None),
+    ] {
+        events.insert(&mut t, &row).unwrap();
+    }
+    t.commit().unwrap();
+    events
+}
+
+#[test]
+fn composite_keys_order_by_each_column_in_turn() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let events = with_events(&db);
+    let t = db.begin();
+    // Negative day first; within a day by name ("an" < "ann" < "zed", a
+    // prefix sorts first and the NUL byte is just a byte), then by seq.
+    let all = events.scan_prefix(&t, &[]).unwrap();
+    assert_eq!(
+        keys(&all),
+        vec![
+            (-3, "a\0b".to_string(), 0),
+            (1, "an".to_string(), 5),
+            (1, "ann".to_string(), 1),
+            (1, "ann".to_string(), 2),
+            (1, "zed".to_string(), 9),
+            (2, "bob".to_string(), 1),
+        ]
+    );
+    // A prefix of the key: the first column, then two.
+    assert_eq!(events.scan_prefix(&t, &[Value::I64(1)]).unwrap().len(), 4);
+    let ann = events
+        .scan_prefix(&t, &[Value::I64(1), Value::Text("ann".into())])
+        .unwrap();
+    assert_eq!(keys(&ann).len(), 2);
+    // `an` is not a prefix match of `ann`: the encoding is self-delimiting.
+    let an = events
+        .scan_prefix(&t, &[Value::I64(1), Value::Text("an".into())])
+        .unwrap();
+    assert_eq!(keys(&an), vec![(1, "an".to_string(), 5)]);
+    assert!(events.scan_prefix(&t, &[Value::I64(7)]).unwrap().is_empty());
+    // A whole key finds one row.
+    let key = [Value::I64(2), Value::Text("bob".into()), Value::I64(1)];
+    assert!(events.get_key(&t, &key).unwrap().is_some());
+    assert!(events
+        .get_key(&t, &[Value::I64(2), Value::Text("bob".into()), Value::I64(2)])
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn composite_key_misuse_and_validation() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let events = with_events(&db);
+    let mut t = db.begin();
+    for (result, needle) in [
+        (events.get(&t, &Value::I64(1)).map(|_| ()), "3 column(s), got 1"),
+        (events.get_key(&t, &[Value::I64(1), Value::I64(2), Value::I64(3)]).map(|_| ()), "is Text, got I64"),
+        (events.get_key(&t, &[Value::Null, Value::Text("a".into()), Value::I64(1)]).map(|_| ()), "got NULL"),
+        (events.scan_prefix(&t, &[Value::I64(1), Value::Text("a".into()), Value::I64(1), Value::I64(1)]).map(|_| ()), "got 4 value(s)"),
+        (events.scan(&t, Bound::Unbounded, Bound::Unbounded).map(|_| ()), "") ,
+    ] {
+        match result {
+            Err(Error::Schema(m)) => assert!(m.contains(needle), "{m}"),
+            Ok(()) if needle.is_empty() => {}
+            other => panic!("{needle}: {other:?}"),
+        }
+    }
+    // A duplicate full key is a duplicate.
+    assert!(matches!(
+        events.insert(&mut t, &event(1, "ann", 1, None, None)),
+        Err(Error::DuplicateKey)
+    ));
+    // Deleting by full key removes the row and its index entries.
+    assert!(events
+        .delete_key(&mut t, &[Value::I64(1), Value::Text("ann".into()), Value::I64(2)])
+        .unwrap());
+    let y = events.index_lookup(&t, "by_note", &Value::Text("y".into())).unwrap();
+    assert!(y.is_empty());
+
+    let base = || {
+        Schema::new(
+            "t",
+            vec![
+                Column::new("a", ColumnType::I64),
+                Column::new("b", ColumnType::F64),
+                Column::nullable("c", ColumnType::I64),
+            ],
+            "a",
+        )
+        .unwrap()
+    };
+    for (key, needle) in [
+        (vec![], "1 to 16"),
+        (vec!["a", "a"], "given twice"),
+        (vec!["a", "b"], "F64 cannot be a primary key"),
+        (vec!["a", "c"], "cannot be nullable"),
+        (vec!["a", "zz"], "no primary-key column"),
+    ] {
+        match base().with_key(&key) {
+            Err(Error::Schema(m)) => assert!(m.contains(needle), "{key:?}: {m}"),
+            other => panic!("{key:?}: {other:?}"),
+        }
+    }
+    // A nullable single key column, and an index on a key column.
+    assert!(matches!(
+        Schema::new("t", vec![Column::nullable("a", ColumnType::I64)], "a"),
+        Err(Error::Schema(m)) if m.contains("nullable")
+    ));
+    assert!(base().with_indexes(&[("i", "c")]).unwrap().with_key(&["a", "c"]).is_err());
+}
+
+#[test]
+fn null_values_are_stored_indexed_and_typed() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let events = with_events(&db);
+    let t = db.begin();
+    let nulls = events.index_lookup(&t, "by_note", &Value::Null).unwrap();
+    assert_eq!(nulls.len(), 3);
+    let xs = events.index_lookup(&t, "by_note", &Value::Text("x".into())).unwrap();
+    assert_eq!(keys(&xs), vec![(1, "an".to_string(), 5), (2, "bob".to_string(), 1)]);
+    // NULL sorts before every value.
+    let ordered = events
+        .index_scan(&t, "by_weight", Bound::Unbounded, Bound::Unbounded)
+        .unwrap();
+    let weights: Vec<&Value> = ordered.iter().map(|r| &r[4]).collect();
+    assert_eq!(
+        weights,
+        vec![
+            &Value::Null, &Value::Null, &Value::Null, &Value::Null,
+            &Value::F64(-1.0), &Value::F64(1.5)
+        ]
+    );
+    // A range of values does not include NULLs.
+    let some = events
+        .index_scan(&t, "by_weight", Bound::Included(&Value::F64(-5.0)), Bound::Unbounded)
+        .unwrap();
+    assert_eq!(some.len(), 2);
+    // A NULL in a column that is not nullable, a value of the wrong type in
+    // a nullable one.
+    let mut t = db.begin();
+    let mut bad = event(5, "q", 1, None, None);
+    bad[1] = Value::Null;
+    assert!(matches!(events.insert(&mut t, &bad), Err(Error::Schema(_))));
+    let mut wrong = event(5, "q", 1, None, None);
+    wrong[3] = Value::I64(1);
+    assert!(matches!(events.insert(&mut t, &wrong), Err(Error::Schema(m)) if m.contains("(nullable)")));
+    // Upserting NULL over a value moves the index entry.
+    events.upsert(&mut t, &event(2, "bob", 1, None, None)).unwrap();
+    assert_eq!(
+        keys(&events.index_lookup(&t, "by_note", &Value::Text("x".into())).unwrap()),
+        vec![(1, "an".to_string(), 5)]
+    );
+    assert_eq!(events.index_lookup(&t, "by_note", &Value::Null).unwrap().len(), 4);
+}
+
+#[test]
+fn composite_keys_and_nulls_survive_reopen_and_migration() {
+    let storage = Arc::new(FaultStorage::new());
+    {
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_events(&db);
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    let db = Db::open(storage, opts()).unwrap();
+    let mut t = db.begin();
+    let events = Table::open(&t, "events").unwrap();
+    assert_eq!(events.schema().primary_keys(), &[0, 1, 2]);
+    assert!(events.schema().columns()[3].nullable);
+    assert_eq!(events.scan_prefix(&t, &[]).unwrap().len(), 6);
+    // A column added later may be nullable with a NULL default: old rows read NULL.
+    let migrated = Table::open_migrated(
+        &mut t,
+        "events",
+        &[Migration::AddColumn(
+            Column::nullable("extra", ColumnType::Bool).defaulting_to(Value::Null),
+        )],
+    )
+    .unwrap();
+    let rows = migrated.scan_prefix(&t, &[Value::I64(2)]).unwrap();
+    assert_eq!(rows[0][5], Value::Null);
+    assert_eq!(migrated.schema().primary_keys(), &[0, 1, 2]);
+    // A non-nullable column cannot default to NULL.
+    assert!(matches!(
+        Table::open_migrated(
+            &mut db.begin(),
+            "events",
+            &[
+                Migration::AddColumn(Column::nullable("extra", ColumnType::Bool)),
+                Migration::AddColumn(Column::with_default("bad", ColumnType::Bool, Value::Null)),
+            ],
+        ),
+        Err(Error::Schema(m)) if m.contains("default")
+    ));
+}
