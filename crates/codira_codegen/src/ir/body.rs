@@ -291,10 +291,20 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             .map(|(pat, _ty)| *pat)
             .collect();
 
+        let inout = self
+            .hir_types
+            .inout_slots(&self.instance.clone());
         for (i, pat) in param_pats.iter().enumerate() {
             let body = self.body.clone(); // Avoid borrow issues
 
             match &body[*pat] {
+                // Passed in place: the parameter is the caller's storage,
+                // read and written through the address it arrives as.
+                Pat::Bind { name } if inout.get(i).copied().unwrap_or(false) => {
+                    let param = self.fn_value.get_nth_param(i as u32).unwrap();
+                    self.pat_to_local.insert(*pat, param.into_pointer_value());
+                    self.pat_to_name.insert(*pat, name.to_string());
+                }
                 Pat::Bind { name } => {
                     let name = name.to_string();
                     let param = self.fn_value.get_nth_param(i as u32).unwrap();
@@ -616,10 +626,21 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 // Get the callable definition from the map
                 match self.infer[*callee].as_callable_def() {
                     Some(codira_hir::CallableDef::Function(def)) => {
-                        // Get all the arguments
+                        // Get all the arguments: an in-place one as the
+                        // address of the caller's storage.
+                        let inout = def.data(self.db).inout_params().to_vec();
                         let args: Vec<BasicMetadataValueEnum<'_>> = args
                             .iter()
-                            .map(|expr| self.gen_expr(*expr).expect("expected a value").into())
+                            .enumerate()
+                            .map(|(i, expr)| {
+                                if inout.get(i).copied().unwrap_or(false) {
+                                    return self
+                                        .gen_place_expr(*expr)
+                                        .expect("an in-place argument is a place")
+                                        .into();
+                                }
+                                self.gen_expr(*expr).expect("expected a value").into()
+                            })
                             .collect();
 
                         // An `extern "codira-intrinsic"` callee has no symbol
@@ -1740,7 +1761,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             // can never run.
             call_args.push(self.gen_expr(receiver)?.into());
         }
-        for arg in args {
+        let inout = function.data(self.db).inout_params().to_vec();
+        for (i, arg) in args.iter().enumerate() {
+            if inout.get(i).copied().unwrap_or(false) {
+                // Passed in place: the address of the caller's storage.
+                call_args.push(
+                    self.gen_place_expr(*arg)
+                        .expect("an in-place argument is a place")
+                        .into(),
+                );
+                continue;
+            }
             call_args.push(self.gen_expr(*arg)?.into());
         }
 
