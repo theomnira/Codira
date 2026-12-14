@@ -2005,6 +2005,24 @@ fn table_declarations() {
 }
 
 #[test]
+fn composite_indexes_and_references() {
+    // `references` is contextual: a keyword only after a column's type.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        table Orders {
+            key id: i64,
+            user_id: i64 references Users.id,
+            city: String,
+            total: i64,
+            index by_city_total(city, total),
+            references: i64
+        }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
 fn a_malformed_table_is_an_error_not_a_panic() {
     for source in [
         "table T",

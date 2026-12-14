@@ -4358,7 +4358,9 @@ is an error at the call:
 | | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
-| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
+| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo_name, hi_name) -> [Users]` (rows with a value in `lo_name..=hi_name`, in value order, then key order) |
+| `index by_ab(a, b)` | `by_ab(txn, a, b)`, `by_ab_prefix1(txn, a)` (and `_prefix<k>` for the first `k` columns, `k < n`) and `by_ab_between(txn, lo_a, lo_b, hi_a, hi_b)`: the entries between the two tuples, in index order |
+| `col: T references U.k` | `row.col_target(txn) -> U?` (the row it points at, or `nil`) and `T.join_col(txn) -> [(T, U)]` (every row paired with its target, in key order) |
 
 ```codira
 let txn = db_begin(db)
@@ -4409,8 +4411,9 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 
 **Errors in a declaration** are diagnostics at the declaration: no `key`, two
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
-or index, an index on an unknown column or on the key, a reserved name, a
-table with no columns. A declaration with an error expands to nothing (its
+or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
+table or to a column that is not its single-column key, or of another type, a
+reserved name, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4423,7 +4426,28 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite indexes, joins, a query language,
+**Composite indexes.** `index by_city_total(city, total)` orders entries by
+`city`, then `total`, then the row key (1 to 16 columns, none the key, none
+twice). `by_city_total` takes every column; `by_city_total_prefix1` takes
+the first one and returns that city's rows in `total` order;
+`by_city_total_between(txn, lo_city, lo_total, hi_city, hi_total)` returns
+the entries from the low tuple to the high tuple, both ends included, in index
+order (so it is a range over the *tuple*, not a box over each column). A
+single-column index is the same with one column.
+
+**Joins.** `customer: i64 references Customers.id` states that the column
+holds the key of a row in `Customers`; the target must be a table declared in
+the same file, the column the target's single-column key, and the types equal
+(`T` or `T?` against the key's `T`). `Orders.join_customer(txn)` is an inner
+join: pairs `(order, customer)` in order-key order, skipping rows whose
+column is `nil` and rows whose target does not exist. The reference is *not*
+enforced on write (no foreign-key constraint: an order may name a customer
+that is not there yet), and not part of the stored schema, so adding or
+removing one is not a schema change. The join does one key lookup per row, in
+the same transaction.
+
+**Not here:** a query language, joins other than along a reference, joins on
+indexes or on composite keys, foreign-key enforcement,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
