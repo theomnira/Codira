@@ -26,17 +26,23 @@ body:
   store %Foo { i32 3, i32 4 }, ptr %"ref->data", align 4
   store ptr %ref, ptr %a, align 8
   %a1 = load ptr, ptr %a, align 8
-  %"a1->data" = load ptr, ptr %a1, align 8
+  %"a1->data" = load ptr, ptr %a1, align 8, !tbaa !0
   %field = getelementptr inbounds nuw %Foo, ptr %"a1->data", i32 0, i32 1
-  %old = load i32, ptr %field, align 4
+  %old = load i32, ptr %field, align 4, !tbaa !3
   %add = add i32 %old, 3
-  %"a1->data2" = load ptr, ptr %a1, align 8
+  %"a1->data2" = load ptr, ptr %a1, align 8, !tbaa !0
   %field3 = getelementptr inbounds nuw %Foo, ptr %"a1->data2", i32 0, i32 1
-  store i32 %add, ptr %field3, align 4
+  store i32 %add, ptr %field3, align 4, !tbaa !3
   %a4 = load ptr, ptr %a, align 8
   store ptr %a4, ptr %b, align 8
   ret void
 }
+
+!0 = !{!1, !1, i64 0}
+!1 = !{!"codira array handle data pointer", !2, i64 0}
+!2 = !{!"codira array alias classes"}
+!3 = !{!4, !4, i64 0}
+!4 = !{!"codira class field Foo.1", !2, i64 0}
 
 ; == GROUP IR (mod) ====================================
 ; ModuleID = 'group_name'
