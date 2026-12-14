@@ -338,6 +338,59 @@ extern "C" fn new_array(
     }
 }
 
+/// The Cascade engine of `allocator`, attached the first time code built
+/// with `--cascade` allocates through it.
+fn cascade_engine(allocator: &GarbageCollector) -> &gc::cascade::Cascade {
+    if allocator.cascade().is_none() {
+        allocator.enable_cascade(gc::cascade::CascadeConfig::default());
+    }
+    allocator.cascade().expect("the engine was just attached")
+}
+
+/// `new` for an object the compiler may release at its last use (`codira
+/// build --cascade`; see `codira_memory::gc::cascade::compiled`).
+extern "C" fn cascade_new(
+    type_handle: *const ffi::c_void,
+    alloc_handle: *mut ffi::c_void,
+) -> *const *mut ffi::c_void {
+    let handle = new(type_handle, alloc_handle);
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: allocated by this thread just now; nothing refers to it.
+    unsafe { cascade_engine(&allocator).adopt_compiled(gc::GcPtr::from(handle)) };
+    handle
+}
+
+/// `new_array` for an array the compiler may release at its last use.
+extern "C" fn cascade_new_array(
+    type_handle: *const ffi::c_void,
+    length: usize,
+    alloc_handle: *mut ffi::c_void,
+) -> *const *mut ffi::c_void {
+    let handle = new_array(type_handle, length, alloc_handle);
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: allocated by this thread just now; nothing refers to it.
+    unsafe { cascade_engine(&allocator).adopt_compiled(gc::GcPtr::from(handle)) };
+    handle
+}
+
+/// Releases a unique object at the last use the compiler proved (see
+/// `codira_hir::uniqueness`); the runtime re-checks its ownership word.
+extern "C" fn cascade_release_unique(
+    object: *const *mut ffi::c_void,
+    alloc_handle: *mut ffi::c_void,
+) {
+    // Safety: see `new`.
+    let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    // Safety: generated code releases each object it allocated through
+    // `cascade_new*` at most once, after its last use. Without an engine
+    // nothing was adopted, so there is nothing to release.
+    if let Some(cascade) = allocator.cascade() {
+        unsafe { cascade.release_compiled(gc::GcPtr::from(object)) };
+    }
+}
+
 /// Opens a region arena for a `@region` function.
 extern "C" fn region_open(alloc_handle: *mut ffi::c_void) -> *mut ffi::c_void {
     // Safety: see `new`.
@@ -397,6 +450,25 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
             "new_array",
         ),
     ];
+    // Cascade's ownership operations (`codira build --cascade`).
+    functions.push(IntoFunctionDefinition::into(
+        cascade_new
+            as extern "C" fn(*const ffi::c_void, *mut ffi::c_void) -> *const *mut ffi::c_void,
+        "codira.cascade.new",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        cascade_new_array
+            as extern "C" fn(
+                *const ffi::c_void,
+                usize,
+                *mut ffi::c_void,
+            ) -> *const *mut ffi::c_void,
+        "codira.cascade.new_array",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        cascade_release_unique as extern "C" fn(*const *mut ffi::c_void, *mut ffi::c_void),
+        "codira.cascade.release_unique",
+    ));
     // The functions compiled `print`/`println` calls lower to.
     functions.extend(builtins::definitions());
     // Growing arrays, and the array operations generated code delegates.
