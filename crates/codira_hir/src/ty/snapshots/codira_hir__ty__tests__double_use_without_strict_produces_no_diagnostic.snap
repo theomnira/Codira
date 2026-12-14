@@ -1,6 +1,5 @@
 ---
 source: crates/codira_hir/src/ty/tests.rs
-assertion_line: 764
 expression: "infer(r#\"\n    func take(consuming buf: i32) -> i32 {\n        buf + buf\n    }\n    \"#)"
 snapshot_kind: text
 ---
