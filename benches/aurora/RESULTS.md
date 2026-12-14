@@ -74,8 +74,15 @@ Later commits of main were measured against the stored baseline:
   fetch the thread's chain head plus the stores that fill and link the
   record, and the two graph kernels are dominated by short recursive calls.
   The records are what relocation and precise roots need, so the cost is
-  not removed here; reading the chain head without a call (a thread-local
-  variable the runtime and generated code share) is the next thing to try.
+  not removed here. **Tried and dropped:** finding the chain head from the
+  thread pointer plus an offset the runtime passes to `set_gc_hooks` (no
+  call; correct, with a fallback to the call when the head is not in the
+  static thread-local block) made no measurable difference, same library
+  and runtime, 15 interleaved runs: `binary_trees` 744 [660, 852] ms with
+  the call, 765 [669, 844] with the thread pointer, 736 [668, 808] with the
+  runtime switched back to the call; `cyclic_graph` 399, 398, 404 ms. The
+  indirect call is not where the cost is; the record's stores, the spills
+  and their effect on the optimizer are. The change was not kept.
 
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
