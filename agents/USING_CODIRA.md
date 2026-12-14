@@ -3640,9 +3640,28 @@ func sum_to(n: i64) -> i64
   is unknown at its head. A `while`/`loop` recovers facts through its
   `invariant`s, which must hold at the end of the body and at every
   `continue`; its `decreases` measure must drop on both paths too. A `for`
-  loop takes no clauses: inside it the variable is known to lie in its range
-  (an array element is unknown), and after it every local it assigns is
-  unknown.
+  loop takes `invariant` clauses (no `decreases`: its iteration count is fixed
+  before it starts). Inside the loop the variable is known to lie in its range
+  (an array element is unknown). Over a range, the loop variable in an
+  `invariant` means the index of the *next* iteration: the invariant must hold
+  with it at `start` on entry, and again with it one higher at the end of the
+  body and at every `continue`. After the loop it holds with the index at
+  `end` (`end + 1` for `a..=b`; `start` when the range is empty). A loop with a
+  `break` leaves from anywhere, so it recovers nothing after it. Without
+  invariants every local the loop assigns is unknown after it.
+
+  ```codira
+  func twice(n: i64) -> i64
+      requires n >= 0 && n <= 1000
+      ensures result == 2 * n
+  {
+      var s = 0
+      for i in 0..n invariant s == 2 * i {
+          s += 2
+      }
+      s
+  }
+  ```
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
