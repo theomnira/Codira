@@ -1182,9 +1182,8 @@ mod tests {
     fn sessions_carry_values_that_cross() {
         let diags = diagnostics("class P { var x: i32 }\nsession S { send P }");
         assert!(diags.contains("a session cannot carry `P`"), "{diags}");
-        let diags = diagnostics(
-            "struct P { x: i32, names: [String] }\nsession S { send P; recv String }",
-        );
+        let diags =
+            diagnostics("struct P { x: i32, names: [String] }\nsession S { send P; recv String }");
         assert!(diags.is_empty(), "{diags}");
     }
 

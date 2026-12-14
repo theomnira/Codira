@@ -110,9 +110,7 @@ pub fn crossing_arrays(db: &dyn HirDatabase, ty: &Ty) -> Vec<Ty> {
                 }
             }
             TyKind::Optional(inner) => walk(db, inner, seen, out),
-            TyKind::Struct(strukt, _)
-                if strukt.data(db).memory_kind == StructMemoryKind::Value =>
-            {
+            TyKind::Struct(strukt, _) if strukt.data(db).memory_kind == StructMemoryKind::Value => {
                 for field in crate::mono::struct_field_types(db, ty) {
                     walk(db, &field, seen, out);
                 }
@@ -243,12 +241,7 @@ impl Judge<'_> {
     }
 
     /// A class crosses when it is frozen (see the module documentation).
-    fn frozen(
-        &mut self,
-        ty: &Ty,
-        strukt: crate::Struct,
-        field_types: &[Ty],
-    ) -> Result<(), String> {
+    fn frozen(&mut self, ty: &Ty, strukt: crate::Struct, field_types: &[Ty]) -> Result<(), String> {
         if !self.frozen_in_progress.insert(ty.clone()) {
             return Ok(());
         }
