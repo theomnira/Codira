@@ -2035,14 +2035,14 @@ if unlikely(i >= limit) { .. }       // branch weights for the optimizer
 ```codira
 // Value type: copied on assignment/pass, value semantics.
 struct Point {
-    x: f64
-    y: f64
+    x: f64,
+    y: f64,
 }
 
 // Reference type: heap-allocated, garbage collected, shared mutability.
 class Actor {
-    var position: Point
-    var health: f64
+    var position: Point,
+    var health: f64,
 }
 
 // Every field `let`: set when built, never assigned again (checked), so a
