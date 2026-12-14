@@ -293,9 +293,21 @@ fn compute_expr_scopes(expr: ExprId, body: &Body, scopes: &mut ExprScopes, scope
     }
     // A loop's `invariant`/`decreases` clauses are evaluated at the loop
     // head, so they see exactly what the loop expression itself sees.
+    //
+    // A `for` loop over a range is the exception: its clauses also see the
+    // loop variable, which in a clause means the index of the next iteration
+    // (see `verify::exec`).
     if let Some(contract) = body.contracts().loops.get(&expr) {
+        let clause_scope = match &body[expr] {
+            Expr::For { pat, iterable, .. } if matches!(body[*iterable], Expr::Range { .. }) => {
+                let inner = scopes.new_scope(scope);
+                scopes.add_bindings(body, inner, *pat);
+                inner
+            }
+            _ => scope,
+        };
         for &clause in contract.invariants.iter().chain(contract.decreases.iter()) {
-            compute_expr_scopes(clause, body, scopes, scope);
+            compute_expr_scopes(clause, body, scopes, clause_scope);
         }
     }
 }
