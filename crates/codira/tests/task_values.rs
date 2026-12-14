@@ -188,3 +188,25 @@ fn a_task_that_could_wait_for_itself_is_rejected() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_fresh_array_is_not_copied_but_the_arrays_in_it_are() {
+    // `[inner]` and `xs[0..2]` are made by the crossing expression, so only
+    // the arrays inside them are copied: the task's writes reach neither
+    // `inner` nor `xs`.
+    let (code, stdout, stderr) = run(r#"
+func scribble(xss: [[i64]]) -> i64 {
+    xss[0][0] = 99
+    xss[0][0]
+}
+
+public func main() {
+    let inner = [1, 2]
+    let xs = [[5], [6], [7]]
+    let r = group { spawn scribble([inner]); spawn scribble(xs[0..2]); }
+    println(r[0], " ", r[1], " ", inner[0], " ", xs[0][0])
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "99 99 1 5\n");
+}
