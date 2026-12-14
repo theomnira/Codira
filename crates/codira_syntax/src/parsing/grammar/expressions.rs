@@ -461,7 +461,8 @@ fn arg_list(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(T!['(']);
     while !p.at(T![')']) && !p.at(EOF) {
-        if !p.at_ts(EXPR_FIRST) {
+        // `<-` (a receive) is two tokens, so it is not in `EXPR_FIRST`.
+        if !p.at_ts(EXPR_FIRST) && !p.at(T![<-]) {
             p.error("expected expression");
             break;
         }
