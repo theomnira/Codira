@@ -119,6 +119,16 @@ pub struct InferenceResult {
     /// `T` used where a `T?` is expected. Maps each such expression to the
     /// optional type it becomes; the expression's own type stays `T`.
     pub(crate) optional_wraps: FxHashMap<ExprId, Ty>,
+    /// Values made into trait objects where a `dyn Trait` is expected, with
+    /// the type of the value (`Point`, or a type parameter bounded by the
+    /// trait; see `try_coerce_dyn`).
+    pub(crate) dyn_coercions: FxHashMap<ExprId, (Ty, Ty)>,
+    /// Method calls on a trait object: the method's position in the vtable
+    /// (see `traits::dyn_methods`).
+    pub(crate) dyn_calls: FxHashMap<ExprId, usize>,
+    /// `d.downcast()` on a trait object: the type it tests for and
+    /// extracts (from the expected `T?`).
+    pub(crate) dyn_downcasts: FxHashMap<ExprId, Ty>,
     /// `str` expressions used where a `String` is expected, which become a
     /// `String` copy of the text. The expression's own type stays `str`.
     pub(crate) string_conversions: FxHashSet<ExprId>,
@@ -272,7 +282,38 @@ impl InferenceResult {
             .map(|(_, ty)| ty)
             .chain(self.type_of_pat.iter().map(|(_, ty)| ty))
             .chain(self.optional_wraps.values())
+            .chain(self.dyn_coercions.values().flat_map(|(a, b)| [a, b]))
             .chain(self.propagations.values())
+    }
+
+    /// The type of the value `expr` makes into a trait object, if `expr` is
+    /// used where a `dyn Trait` is expected.
+    /// The pair is the value's type and the trait object type.
+    pub fn dyn_coercion(&self, expr: ExprId) -> Option<&(Ty, Ty)> {
+        self.dyn_coercions.get(&expr)
+    }
+
+    /// Every value made into a trait object, with its type and the object
+    /// type, in arena order.
+    pub fn dyn_coercions(&self) -> Vec<(ExprId, (Ty, Ty))> {
+        let mut all: Vec<_> = self
+            .dyn_coercions
+            .iter()
+            .map(|(e, pair)| (*e, pair.clone()))
+            .collect();
+        all.sort_by_key(|(e, _)| e.into_raw());
+        all
+    }
+
+    /// The type `d.downcast()` extracts, if `expr` is one.
+    pub fn dyn_downcast(&self, expr: ExprId) -> Option<&Ty> {
+        self.dyn_downcasts.get(&expr)
+    }
+
+    /// The vtable slot a method call on a trait object calls, if `expr` is
+    /// one.
+    pub fn dyn_call(&self, expr: ExprId) -> Option<usize> {
+        self.dyn_calls.get(&expr).copied()
     }
 
     /// The type `x?` returns early with (the enclosing result type), if
@@ -376,6 +417,17 @@ impl InferenceResult {
             instantiations,
             optional_wraps: self
                 .optional_wraps
+                .iter()
+                .map(|(expr, ty)| (*expr, f(ty)))
+                .collect(),
+            dyn_coercions: self
+                .dyn_coercions
+                .iter()
+                .map(|(expr, (value, object))| (*expr, (f(value), f(object))))
+                .collect(),
+            dyn_calls: self.dyn_calls.clone(),
+            dyn_downcasts: self
+                .dyn_downcasts
                 .iter()
                 .map(|(expr, ty)| (*expr, f(ty)))
                 .collect(),
@@ -534,6 +586,9 @@ struct InferenceResultBuilder<'a> {
     field_calls: FxHashSet<ExprId>,
     /// Expressions implicitly wrapped into an optional
     optional_wraps: FxHashMap<ExprId, Ty>,
+    dyn_coercions: FxHashMap<ExprId, (Ty, Ty)>,
+    dyn_calls: FxHashMap<ExprId, usize>,
+    dyn_downcasts: FxHashMap<ExprId, Ty>,
     string_conversions: FxHashSet<ExprId>,
 
     /// Variant constructions and variant patterns (see `InferenceResult`).
@@ -586,6 +641,9 @@ impl<'a> InferenceResultBuilder<'a> {
             field_calls: FxHashSet::default(),
 
             optional_wraps: FxHashMap::default(),
+            dyn_coercions: FxHashMap::default(),
+            dyn_calls: FxHashMap::default(),
+            dyn_downcasts: FxHashMap::default(),
             string_conversions: FxHashSet::default(),
             variant_exprs: FxHashMap::default(),
             pat_variants: FxHashMap::default(),
@@ -643,6 +701,9 @@ impl<'a> InferenceResultBuilder<'a> {
                     InferenceDiagnostic::DualOfNonSession { id }
                 }
                 LowerDiagnostic::TraitAsType { id } => InferenceDiagnostic::TraitAsType { id },
+                LowerDiagnostic::DynError { id, message } => {
+                    InferenceDiagnostic::DynError { id, message }
+                }
                 LowerDiagnostic::TypeIsPrivate { id } => InferenceDiagnostic::TypeIsPrivate { id },
             };
             self.diagnostics.push(diag);
@@ -803,6 +864,9 @@ impl InferenceResultBuilder<'_> {
     /// Returns the type after possible coercion. Adds a diagnostic message
     /// if coercion failed.
     fn coerce_expr_ty(&mut self, expr: ExprId, ty: Ty, expected: &Expectation) -> Ty {
+        if let Some(object) = self.try_coerce_dyn(expr, &ty, &expected.ty) {
+            return object;
+        }
         if let Some(wrapped) = self.try_wrap_optional(expr, &ty, &expected.ty) {
             return wrapped;
         }
@@ -823,6 +887,55 @@ impl InferenceResultBuilder<'_> {
         };
 
         self.resolve_ty_as_far_as_possible(ty)
+    }
+
+    /// The implicit conversion of a value to a trait object: a `Point` used
+    /// where a `dyn Show` is expected (or a `dyn Show?`) becomes an object
+    /// holding it, when `Point` implements `Show` -- also a type parameter
+    /// bounded by `Show`. Records `expr` for code generation and returns the
+    /// expected type, or `None` when no conversion applies.
+    fn try_coerce_dyn(&mut self, expr: ExprId, ty: &Ty, expected: &Ty) -> Option<Ty> {
+        let expected = self.normalize(expected);
+        let (target, optional) = match expected.interned() {
+            TyKind::Dyn(..) => (expected.clone(), false),
+            TyKind::Optional(inner) if matches!(self.normalize(inner).interned(), TyKind::Dyn(..)) => {
+                (self.normalize(inner), true)
+            }
+            _ => return None,
+        };
+        let TyKind::Dyn(trait_, args) = target.interned() else {
+            return None;
+        };
+        let actual = self.normalize(ty);
+        match actual.interned() {
+            TyKind::Dyn(..)
+            | TyKind::InferenceVar(_)
+            | TyKind::Never
+            | TyKind::Unknown
+            | TyKind::Optional(_) => return None,
+            _ => {}
+        }
+        let trait_ref = crate::traits::TraitRef {
+            trait_: *trait_,
+            args: args.clone(),
+        };
+        if !crate::traits::implements(self.db, &actual, &trait_ref, &self.bounds) {
+            self.diagnostics.push(InferenceDiagnostic::ExprError {
+                id: expr.into(),
+                message: format!(
+                    "the type `{}` does not implement `{}`, so it cannot be used as a `{}`",
+                    actual.display(self.db),
+                    trait_ref.display(self.db),
+                    target.display(self.db)
+                ),
+            });
+            return Some(expected);
+        }
+        self.dyn_coercions.insert(expr, (actual, target.clone()));
+        if optional {
+            self.optional_wraps.insert(expr, expected.clone());
+        }
+        Some(expected)
     }
 
     /// The implicit `T` to `T?` conversion: a value used where an optional
@@ -1539,6 +1652,56 @@ impl InferenceResultBuilder<'_> {
                         receiver_ty: receiver_ty.clone(),
                     });
                 resolved
+            }
+            // A method of a trait object: one of its trait's (or
+            // supertraits') methods, called through the object's vtable.
+            Err(None) if matches!(self.normalize(&receiver_ty).interned(), TyKind::Dyn(..)) => {
+                let TyKind::Dyn(trait_, trait_args) = self.normalize(&receiver_ty).interned().clone()
+                else {
+                    unreachable!("matched above")
+                };
+                let object = crate::traits::TraitRef {
+                    trait_,
+                    args: trait_args,
+                };
+                let methods = crate::traits::dyn_methods(self.db, &object).unwrap_or_default();
+                match methods.iter().position(|m| &m.method.name(self.db) == method_name) {
+                    Some(slot) => {
+                        let found = methods[slot].clone();
+                        self.dyn_calls.insert(tgt_expr, slot);
+                        self.call_trait_args.insert(tgt_expr, found.trait_ref.args);
+                        found.method.id
+                    }
+                    // `d.downcast()`: the value the object holds, if it is of
+                    // the type the expected `T?` names.
+                    None if method_name.as_str() == Some("downcast") && args.is_empty() => {
+                        let target = self.type_variables.new_type_var();
+                        self.dyn_downcasts.insert(tgt_expr, target.clone());
+                        return TyKind::Optional(target).intern();
+                    }
+                    None if matches!(method_name.as_str(), Some("debug_string" | "type_name")) => {
+                        let op = if method_name.as_str() == Some("type_name") {
+                            crate::StringOp::TypeName
+                        } else {
+                            crate::StringOp::DebugString
+                        };
+                        return self.infer_string_method(tgt_expr, op, &receiver_ty, args);
+                    }
+                    None => {
+                        for &arg in args {
+                            self.infer_expr(arg, &Expectation::none());
+                        }
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: tgt_expr.into(),
+                            message: format!(
+                                "`{}` has no method `{method_name}`: a trait object has the \
+                                 methods of its trait and supertraits",
+                                receiver_ty.display(self.db)
+                            ),
+                        });
+                        return error_type();
+                    }
+                }
             }
             // A method of a type parameter is one its bounds declare:
             // `x.show()` for `x: T` and `T: Show`. It resolves to the
@@ -2853,6 +3016,30 @@ impl InferenceResultBuilder<'_> {
         for ty in optional_wraps.values_mut() {
             *ty = self.type_variables.resolve_ty_completely(ty.clone());
         }
+        let mut dyn_downcasts = std::mem::take(&mut self.dyn_downcasts);
+        for (expr, ty) in dyn_downcasts.iter_mut() {
+            let resolved = self.type_variables.resolve_ty_completely(ty.clone());
+            let unknown = {
+                let mut unknown = false;
+                resolved.walk(&mut |inner| unknown |= inner.is_unknown());
+                unknown
+            };
+            if unknown || matches!(resolved.interned(), TyKind::Dyn(..)) {
+                self.diagnostics.push(InferenceDiagnostic::ExprError {
+                    id: (*expr).into(),
+                    message: "`downcast()` needs the type it extracts from the expected type: \
+                              write `let p: Point? = d.downcast()` (a concrete type, not a \
+                              trait object)"
+                        .to_owned(),
+                });
+            }
+            *ty = resolved;
+        }
+        let mut dyn_coercions = std::mem::take(&mut self.dyn_coercions);
+        for (value, object) in dyn_coercions.values_mut() {
+            *value = self.type_variables.resolve_ty_completely(value.clone());
+            *object = self.type_variables.resolve_ty_completely(object.clone());
+        }
         let mut propagations = std::mem::take(&mut self.propagations);
         for ty in propagations.values_mut() {
             *ty = self.type_variables.resolve_ty_completely(ty.clone());
@@ -2888,6 +3075,9 @@ impl InferenceResultBuilder<'_> {
             field_calls: self.field_calls,
 
             optional_wraps,
+            dyn_coercions,
+            dyn_calls: self.dyn_calls,
+            dyn_downcasts,
             string_conversions: self.string_conversions,
             variant_exprs: self.variant_exprs,
             variant_pats: self.pat_variants,
@@ -3994,6 +4184,10 @@ mod diagnostics {
         TraitAsType {
             id: LocalTypeRefId,
         },
+        DynError {
+            id: LocalTypeRefId,
+            message: String,
+        },
         CyclicType {
             id: LocalTypeRefId,
         },
@@ -4205,10 +4399,15 @@ mod diagnostics {
                     sink.push(crate::diagnostics::TraitError {
                         file,
                         node: type_ref,
-                        message: "a trait is not a type: values of a trait type (dynamic dispatch) are not \
-                          supported; take a generic parameter bounded by the trait instead \
-                          (`[T: Trait]`)"
-                            .to_string(),
+                        message: crate::ty::lower::diagnostics::TRAIT_AS_TYPE.to_string(),
+                    });
+                }
+                InferenceDiagnostic::DynError { id, message } => {
+                    let type_ref = type_node(*id);
+                    sink.push(crate::diagnostics::TraitError {
+                        file,
+                        node: type_ref,
+                        message: message.clone(),
                     });
                 }
                 InferenceDiagnostic::DualOfNonSession { id } => {

@@ -1739,6 +1739,27 @@ fn secret_and_oblivious_are_contextual() {
     assert_eq!(secret_types, 3);
 }
 
+/// `dyn Trait` (with arguments, in an array, optional) is a trait object
+/// type only where a path follows; `dyn` stays an ordinary name elsewhere.
+#[test]
+fn dyn_is_a_contextual_type_qualifier() {
+    let parse = SourceFile::parse(
+        r#"
+    func f(s: dyn Show, xs: [dyn Conv[i64]], o: dyn Show?) -> dyn Show { s }
+    func g(dyn: i64) -> i64 { dyn + 1 }
+    "#,
+    );
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let dyn_types: Vec<String> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::DYN_TYPE)
+        .map(|n| n.text().to_string())
+        .collect();
+    assert_eq!(dyn_types, ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]);
+}
+
 /// `for x in a..b { .. }`, `a..=b`, `for (i, v) in xs`, and `continue`.
 #[test]
 fn for_loops_ranges_and_continue() {

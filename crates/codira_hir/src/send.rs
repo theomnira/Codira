@@ -324,6 +324,10 @@ impl Judge<'_> {
                  a task as a parameter instead",
                 self.show(ty)
             )),
+            TyKind::Dyn(..) => Err(format!(
+                "`{}` is a trait object, which may hold a reference to a mutable object",
+                self.show(ty)
+            )),
             TyKind::Function(_) | TyKind::FnDef(..) => Err(format!(
                 "`{}` is a function value, and a closure may carry references to mutable \
                  objects",
