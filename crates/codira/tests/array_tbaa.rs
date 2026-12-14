@@ -36,11 +36,7 @@ fn codira(dir: &Path, command: &str, extra: &[&str], tbaa: bool) -> std::process
         .arg("--color")
         .arg("disable")
         .args(extra);
-    if tbaa {
-        cmd.env("CODIRA_ARRAY_TBAA", "1");
-    } else {
-        cmd.env_remove("CODIRA_ARRAY_TBAA");
-    }
+    cmd.env("CODIRA_ARRAY_TBAA", if tbaa { "1" } else { "0" });
     cmd.output().expect("failed to spawn codira")
 }
 
@@ -176,7 +172,7 @@ public func main() {
 }
 
 #[test]
-fn alias_metadata_appears_only_when_asked_for() {
+fn alias_metadata_is_emitted_unless_turned_off() {
     let dir = package_with(ARRAYS);
     let ir = |tbaa: bool| {
         let out = codira(dir.path(), "build", &["-O", "0", "--emit-ir"], tbaa);
@@ -191,7 +187,7 @@ fn alias_metadata_appears_only_when_asked_for() {
     let on = ir(true);
     assert!(
         !off.contains("codira array"),
-        "tags emitted without the variable"
+        "tags emitted with CODIRA_ARRAY_TBAA=0"
     );
     for class in [
         "codira array length",
@@ -200,4 +196,112 @@ fn alias_metadata_appears_only_when_asked_for() {
     ] {
         assert!(on.contains(class), "no `{class}` tag in the IR");
     }
+}
+
+const FIELDS: &str = r#"
+class Acc { total: i64, other: i64 }
+class Node { v: i64, next: Node? }
+struct Pair { a: i64, b: i64 }
+class Holder { p: Pair, n: i64 }
+
+func through_alias(x: Acc, y: Acc, xs: [i64]) -> i64 {
+    // `x` and `y` may be the same object.
+    var i: usize = 0
+    while i < xs.len() {
+        x.total += xs[i]
+        y.total += 1
+        i += 1
+    }
+    x.total * 1000 + y.total
+}
+
+func store_then_read(a: Acc, b: Acc) -> i64 {
+    a.total = 1
+    b.total = 2
+    a.total
+}
+
+func two_fields(a: Acc, xs: [i64]) -> i64 {
+    for x in xs { a.total += x; a.other -= x }
+    a.total * 7 + a.other
+}
+
+func grow_in_loop(a: Acc, xs: [i64]) -> i64 {
+    var ys = xs
+    for x in xs { a.total += x; ys.push(a.total) }
+    a.total + (ys.len() as i64)
+}
+
+func chain(n: Node?) -> i64 {
+    var t: i64 = 0
+    var cur = n
+    while true {
+        match cur {
+            nil -> { return t }
+            node -> { node.v += 1; t += node.v; cur = node.next }
+        }
+    }
+    t
+}
+
+func nested(h: Holder, xs: [i64]) -> i64 {
+    for x in xs { h.p.a += x; h.n += 1 }
+    h.p.a * 10 + h.n
+}
+
+func pairs(ps: [Pair]) -> i64 {
+    var t: i64 = 0
+    var i: usize = 0
+    while i < ps.len() { ps[i].a += 1; let q = ps[i]; t += q.a + q.b; i += 1 }
+    t
+}
+
+public func main() {
+    let xs = array_filled(3, 100)
+    let a = Acc { total: 0, other: 0 }
+    println(through_alias(a, a, xs))
+    let b = Acc { total: 0, other: 0 }
+    let c = Acc { total: 0, other: 0 }
+    println(through_alias(b, c, xs))
+    println(store_then_read(a, a))
+    println(store_then_read(a, b))
+    println(two_fields(Acc { total: 0, other: 0 }, xs))
+    println(grow_in_loop(Acc { total: 0, other: 0 }, xs))
+    println(chain(Node { v: 1, next: Node { v: 2, next: nil } }))
+    println(nested(Holder { p: Pair { a: 1, b: 2 }, n: 0 }, xs))
+    println(pairs([Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }]))
+}
+"#;
+
+#[test]
+fn class_field_programs_print_the_same_with_and_without_alias_classes() {
+    let dir = package_with(FIELDS);
+    for level in ["0", "2", "3"] {
+        let off = codira(dir.path(), "run", &["-O", level], false);
+        let on = codira(dir.path(), "run", &["-O", level], true);
+        assert!(
+            off.status.success(),
+            "-O {level}: {}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        assert!(
+            on.status.success(),
+            "-O {level}: {}",
+            String::from_utf8_lossy(&on.stderr)
+        );
+        let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
+        assert_eq!(text(&off), text(&on), "-O {level}");
+        assert_eq!(text(&on).lines().count(), 9, "-O {level}: {}", text(&on));
+    }
+}
+
+#[test]
+fn class_field_alias_classes_reach_the_ir() {
+    let dir = package_with(FIELDS);
+    let out = codira(dir.path(), "build", &["-O", "0", "--emit-ir"], true);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(dir.path().join("target/mod.ll")).unwrap();
+    assert!(ir.contains("codira class field Acc.0"));
+    assert!(ir.contains("codira class field Node.0"));
+    assert!(!ir.contains("codira class field Pair"), "value fields are not tagged");
 }
