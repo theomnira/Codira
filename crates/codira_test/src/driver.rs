@@ -58,6 +58,7 @@ impl CompileTestDriver {
         // Initialize the driver from the fixture content
         let (_, mut driver) =
             Driver::with_package_path(temp_source_dir.path().join("codira.toml"), config).unwrap();
+        driver.set_cascade(cascade_from_env());
         configure(&mut driver);
         if let Some(compiler_errors) = driver
             .emit_diagnostics_to_string(DisplayColor::Disable)
@@ -107,6 +108,7 @@ impl CompileTestDriver {
             contents: text.to_owned(),
         };
         let (mut driver, file_id) = Driver::with_file(config, input).unwrap();
+        driver.set_cascade(cascade_from_env());
         configure(&mut driver);
         if let Some(compiler_errors) = driver
             .emit_diagnostics_to_string(DisplayColor::Disable)
@@ -273,6 +275,21 @@ impl CompileAndRunTestDriver {
         Ok(Self { driver, runtime })
     }
 
+    /// Like [`CompileAndRunTestDriver::new`], but compiles with Cascade's
+    /// ownership operations on or off (`--cascade`), whatever
+    /// `CODIRA_CASCADE` says.
+    pub fn with_cascade(
+        text: &str,
+        enabled: bool,
+        config_fn: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
+    ) -> Result<Self, InitError> {
+        let driver = CompileTestDriver::from_file_with(text, |d| d.set_cascade(enabled));
+        let builder = Runtime::builder(driver.lib_path());
+        // Safety: we compiled the library ourselves.
+        let runtime = unsafe { config_fn(builder).finish() }?;
+        Ok(Self { driver, runtime })
+    }
+
     /// Updates the text of the Codira source and ensures that the generated
     /// assembly has been reloaded.
     ///
@@ -295,4 +312,11 @@ impl CompileAndRunTestDriver {
             }
         }
     }
+}
+
+/// Whether `CODIRA_CASCADE=1` asks for every test program to be built with
+/// Cascade's ownership operations (`--cascade`): the whole suite then runs
+/// as a differential test of Cascade against the tracing collector alone.
+pub fn cascade_from_env() -> bool {
+    std::env::var("CODIRA_CASCADE").is_ok_and(|v| v == "1")
 }

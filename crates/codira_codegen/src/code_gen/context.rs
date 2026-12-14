@@ -50,6 +50,9 @@ pub struct CodeGenContext<'db, 'ink> {
     /// Whether non-escaping objects go to the stack frame
     /// ([`crate::CodeGenDatabase::frame_allocation`]).
     pub frame_allocation: bool,
+    /// Whether unique objects are released at their last use
+    /// ([`crate::CodeGenDatabase::cascade`]).
+    pub cascade: bool,
     /// What generating code under `hardware_safety` refused, as
     /// `file:line:column: reason` lines; a non-empty list fails the build.
     pub safety_refusals: std::rc::Rc<RefCell<Vec<String>>>,
@@ -83,6 +86,7 @@ impl<'db, 'ink> CodeGenContext<'db, 'ink> {
             // frame object is untagged stack memory, so the two modes are
             // not combined.
             frame_allocation: db.frame_allocation() && !hardware_safety.is_enabled(),
+            cascade: db.cascade(),
             hardware_safety,
             safety_refusals: std::rc::Rc::default(),
             db,

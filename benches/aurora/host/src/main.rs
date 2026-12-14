@@ -88,6 +88,14 @@ fn main() {
         "@@ gc_last_moved={} gc_last_unmovable={}",
         moved.moved, moved.pinned
     );
+    // Code built with `--cascade` attaches the engine: what it released.
+    if let Some(cascade) = runtime.gc().cascade() {
+        let c = cascade.stats();
+        println!(
+            "@@ cascade_released={} cascade_released_bytes={} cascade_refused={}",
+            c.unique_reclaimed, c.reclaimed_bytes, c.unique_fallbacks
+        );
+    }
 }
 
 /// `rss_peak_kb=<n>` from `/proc/self/status`, or nothing where there is no

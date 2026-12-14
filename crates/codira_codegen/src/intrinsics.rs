@@ -48,6 +48,25 @@ runtime_functions! {
     pub fn region_close(region: *mut ffi::c_void, alloc: *mut ffi::c_void) -> () = "codira.region_close";
 }
 
+runtime_functions! {
+    /// `new` for an object the compiler may release at its last use
+    /// (`--cascade`): its Cascade ownership word starts as `UNIQUE`.
+    pub fn cascade_new(type_handle: *const ffi::c_void, alloc_handle: *mut ffi::c_void) -> *const *mut ffi::c_void = "codira.cascade.new";
+
+    /// `new_array` for an array the compiler may release at its last use.
+    pub fn cascade_new_array(type_handle: *const ffi::c_void, length: usize, alloc_handle: *mut ffi::c_void) -> *const *mut ffi::c_void = "codira.cascade.new_array";
+
+    /// Releases a unique object at its last use (see
+    /// `codira_hir::uniqueness`); the runtime re-checks the word and
+    /// otherwise leaves the object to tracing.
+    pub fn cascade_release_unique(object: *const *mut ffi::c_void, alloc_handle: *mut ffi::c_void) -> () = "codira.cascade.release_unique";
+}
+
+/// The runtime functions code built with `--cascade` calls.
+pub fn cascade_functions() -> [&'static dyn Intrinsic; 3] {
+    [&cascade_new, &cascade_new_array, &cascade_release_unique]
+}
+
 /// The runtime functions a `@region` function calls.
 pub fn region_functions() -> [&'static dyn Intrinsic; 3] {
     [&region_open, &region_alloc, &region_close]
@@ -480,6 +499,7 @@ pub fn runtime_function_declarations() -> Vec<&'static dyn Intrinsic> {
         &gc_foreign_leave,
     ];
     all.extend(region_functions());
+    all.extend(cascade_functions());
     all.extend(print_functions());
     all.extend(string_functions());
     all.extend(array_functions());

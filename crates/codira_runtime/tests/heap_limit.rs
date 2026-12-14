@@ -39,7 +39,9 @@ const CHURN: &str = r#"
 
 #[test]
 fn allocation_beyond_the_cap_collects_and_continues() {
-    let driver = CompileAndRunTestDriver::new(CHURN, |builder| builder.heap_limit(4 * BLOCK))
+    // The collector's own behaviour is under test: its garbage must reach it,
+    // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder.heap_limit(4 * BLOCK))
         .expect("Failed to build test driver");
 
     let n = 200_000i64;
@@ -54,7 +56,9 @@ fn allocation_beyond_the_cap_collects_and_continues() {
 
 #[test]
 fn without_a_cap_nothing_is_collected_at_a_limit() {
-    let driver = CompileAndRunTestDriver::new(CHURN, |builder| builder)
+    // The collector's own behaviour is under test: its garbage must reach it,
+    // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder)
         .expect("Failed to build test driver");
     let n = 20_000i64;
     let total: i64 = driver.runtime.invoke("churn", (n,)).unwrap();
@@ -67,7 +71,9 @@ fn without_a_cap_nothing_is_collected_at_a_limit() {
 /// the heap stays near its 4 MiB floor while the program allocates 32 MB.
 #[test]
 fn without_a_cap_pacing_collects() {
-    let driver = CompileAndRunTestDriver::new(CHURN, |builder| builder)
+    // The collector's own behaviour is under test: its garbage must reach it,
+    // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder)
         .expect("Failed to build test driver");
     let n = 2_000_000i64; // 16-byte payloads: 32 MB in total
     let total: i64 = driver.runtime.invoke("churn", (n,)).unwrap();
@@ -95,7 +101,9 @@ fn without_a_cap_pacing_collects() {
 /// allocations.
 #[test]
 fn with_pacing_off_and_no_cap_the_heap_grows() {
-    let driver = CompileAndRunTestDriver::new(CHURN, |builder| builder.gc_growth(None))
+    // The collector's own behaviour is under test: its garbage must reach it,
+    // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder.gc_growth(None))
         .expect("Failed to build test driver");
     let n = 400_000i64;
     let _: i64 = driver.runtime.invoke("churn", (n,)).unwrap();

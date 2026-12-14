@@ -66,3 +66,13 @@ Only functions whose parameters and return are scalars bind (see
 `codira bindgen`). A Codira function that allocates garbage-collected objects
 needs the Codira runtime, which a plain `dlopen` does not set up; keep the
 exported surface to scalars and caller-owned buffers.
+
+## Decision kernels and the runtime C API
+
+`examples/decision_kernel` is a package of pure integer decisions exported
+with the C ABI; `test/decision_kernel.test.ts` compares each against a
+TypeScript twin (`bun test`), `bench/decision_kernel.ts` measures the per-call
+latency distribution, and `spike/` drives the runtime C API
+(`codira_runtime_create`, `codira_thread_enter`/`leave`, `codira_gc_root`,
+`codira_runtime_update`) from `bun:ffi` with many workers. See "Embedding
+Codira decision kernels from Bun" in `agents/USING_CODIRA.md`.

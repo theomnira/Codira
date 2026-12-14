@@ -206,6 +206,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         compaction: false,
         fuel: None,
         fail_nth_allocation: None,
+        update_policy: codira_runtime::UpdatePolicy::Unchecked,
     };
 
     let runtime = match codira_runtime::Runtime::new(runtime_options) {

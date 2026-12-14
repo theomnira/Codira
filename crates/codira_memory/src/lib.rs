@@ -17,7 +17,7 @@ pub mod ffi {
 }
 
 pub mod arena;
-mod cast;
+pub mod cast;
 pub mod diff;
 pub mod gc;
 pub mod mapping;
