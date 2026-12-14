@@ -532,11 +532,14 @@ Cascade's collector state; mutator handshakes take only the inbox lock.
 Cascade steps never poll a safepoint while holding a lock, so a
 stop-the-world can always make progress.
 
-## 9. What compiler integration needs (not on this branch)
+## 9. What compiler integration needs
 
-This branch adds no retain or release insertion, and compiled programs keep
-exactly today's behaviour. Integration needs the following, most of it from
-the escape and uniqueness analysis:
+Item 4's `release_unique` is built (Section 12): compiled code built with
+`--cascade` releases unique objects at their last use. Everything else in
+this list is not built yet, and compiled code emits no retains, releases
+of shared objects, write barriers, publications or handshakes. The full
+integration needs the following, most of it from the escape and
+uniqueness analysis:
 
 1. **Allocation:** allocate through the Cascade entry point when the
    program opts in, so the word starts as `UNIQUE`.
@@ -773,3 +776,100 @@ before the budget did.
 - Thread CPU time can exceed the lock-held time. It includes the wait for
   the lock and the pressure-triggered tracing collections, neither of which
   is counted as the step's own work.
+
+## 12. Compiled code: unique objects released at their last use
+
+`codira build --cascade` (or `CODIRA_CASCADE=1`; `codira run --cascade`)
+turns on the part of Section 9 that needs no knowledge of stack slots:
+item 4, `release_unique` at the last use of an object the compiler proves
+unique. It is off by default.
+
+**The analysis** (`codira_hir::uniqueness`, query `unique_releases`). A
+`let` binding of a plain name whose initializer is a heap allocation site
+of the function's own code (a class instance, an array literal, an array
+built by `array_filled`, `copy`, `map`, `filter` or a slice) holds the
+only reference to its object if every mention of the binding is a
+*non-copying use*: the base of a field access or an index, the receiver of
+a builtin array method, the iterable of a `for` loop over an array, or an
+argument of a direct call to a function of the same module whose escape
+summary says the parameter neither escapes nor is returned. Any other
+mention -- an assignment, a copy into a binding, field, element, tuple or
+closure, a return, a comparison, a mention inside a closure, `handle` arm
+or `spawn` -- disqualifies it. That rule alone rules out every other
+reference, in a local, the heap, a task, the host or the runtime, so the
+escape analysis's verdict is not required: arrays the runtime grows with
+`push` (which the escape analysis keeps out of frames) qualify. The release
+point is after the last statement of the declaring block that mentions
+the binding, or after the block's tail. A path that leaves the block early
+skips the release and leaves the object to tracing.
+
+**Code generation** (`codira_codegen`'s `ir/body/cascade.rs`). The sites
+the analysis lists allocate through `codira.cascade.new` or
+`codira.cascade.new_array`, which set the ownership word to `UNIQUE`; the
+release calls `codira.cascade.release_unique`. Nothing is emitted for a
+site placed in the frame (`--frame-alloc`) or a region, in a function that
+declares `@noalloc` or `@realtime` (a release takes the heap's lock), or in
+an instance of a generic function. Every other object is allocated and
+collected exactly as without `--cascade`.
+
+**The runtime** (`src/gc/cascade/compiled.rs`). The engine is attached the
+first time such code allocates. `release_compiled` reclaims the object at
+once only if its word is exactly that of a fresh unique object (`UNIQUE`,
+unpublished, no count, no borrow, no queue flag), the cell is allocated,
+and the host does not root it; otherwise it counts a refusal
+(`CascadeStats::unique_fallbacks`) and leaves the object to tracing. The
+release is *shallow*: compiled code maintains no counts, so the objects
+the released one refers to are left to tracing. Stale copies of the
+reference in dead stack slots or spill words are harmless: the collector
+resolves every stack word through the heap's object lookup, precise words
+included, so such a word names a free cell (ignored) or a reused one
+(whose live object it keeps one collection longer).
+
+**Thread locality and publication.** A unique object is never sent to
+another thread: a `spawn`, a channel, a group result or the host would be
+a copying use. Today `spawn` takes scalars only, channels carry scalars,
+and a group's result is the only compiled-code value that crosses threads,
+so publication has nothing to do for unique objects; it becomes necessary
+with counted shared objects, which are not built.
+
+**Tests.** `codira_hir`'s `uniqueness::tests` (one per disqualifying use
+and release point); `crates/codira_runtime/tests/cascade_compiled.rs`
+(results with and without `--cascade`, exact release counts, no refusals,
+early exits, collections forced by a heap limit, fewer collections);
+`frame_alloc_differential::cascade_does_not_change_results` (seeded random
+programs with Cascade off and on, frame allocation off and on, `-O 0`; a
+refusal fails the test, since it would mean the analysis was wrong);
+`tests/cascade.rs`'s `compiled_*` tests (refusals for untracked, rooted
+and counted objects; releases across a collection). Every test program of
+the runtime and compiler suites runs with `--cascade` when the environment
+sets `CODIRA_CASCADE=1` (`codira_test`'s drivers read it), which turns
+those suites into a differential test of Cascade against tracing alone.
+
+**What is not built, and why it is not done piecemeal.** Counting shared
+objects of compiled code (retain and release where an object can be
+shared, plain-store bookkeeping where it is thread-local, publication when
+it reaches another thread) is sound only if *every* creation of a heap
+reference to a counted object is counted. A count that misses one
+reference under-approximates, and the object is reclaimed while reachable.
+That rules out turning barriers on one construct at a time. The pieces it
+needs, all together:
+
+1. A write barrier at every store of a reference into heap memory in
+   generated code: class fields, array elements, value structs, tuples,
+   optionals and enums holding references, record literals, closure
+   environments, `spawn` argument blocks.
+2. The same in the runtime wherever it copies references into objects:
+   `copy`, `map`, `filter`, slices, `append`, `insert`, growth (which moves
+   references and so needs none), group results, snapshots, hot-reload
+   migration, and the host API. Each must count, or make what it touches
+   untracked (sticky) before the copy exists.
+3. A self-scan of the thread's own stack (frame records precisely, the
+   rest conservatively, region root spans) at each handshake, to validate
+   zero-count objects before reclaiming them: compiled code's locals are
+   not counted (deferred counting, Section 4).
+4. Publication of everything a value reaches before it crosses to another
+   thread: today only a group's result does; values crossing tasks will
+   add more.
+
+Until all four exist, compiled code releases only what the uniqueness
+analysis proves has no other reference, which needs none of them.
