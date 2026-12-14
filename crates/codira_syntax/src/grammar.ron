@@ -646,9 +646,13 @@ Grammar(
         "BreakExpr": (options: ["Expr"]),
         // `for pat in iterable { .. }`. The iterable is the first `Expr`
         // child and the body the `BlockExpr` that follows it.
+        // `invariant` clauses sit between the iterable and the body, as on a
+        // `while`; a `for` loop has no `decreases` (its iteration count is
+        // fixed before the first iteration).
         "ForExpr": (
             traits: ["LoopBodyOwner"],
             options: [ "Pat", ["iterable", "Expr"] ],
+            collections: [ ("invariant_clauses", "InvariantClause") ],
         ),
         "ContinueExpr": (),
         // `a..b` (half-open) or `a..=b` (inclusive). The operands are read

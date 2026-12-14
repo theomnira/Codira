@@ -1577,6 +1577,10 @@ impl AstNode for ForExpr {
 }
 impl ast::LoopBodyOwner for ForExpr {}
 impl ForExpr {
+    pub fn invariant_clauses(&self) -> impl Iterator<Item = InvariantClause> {
+        super::children(self)
+    }
+
     pub fn pat(&self) -> Option<Pat> {
         super::child_opt(self)
     }
