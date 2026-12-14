@@ -10,6 +10,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -103,6 +104,79 @@ func compute(tasks, iterations int64) int64 {
 	return check
 }
 
+// Producer/consumer with strings over a buffered channel of 64.
+func stringsPipeline(n int64) int64 {
+	ch := make(chan string, 64)
+	go func() {
+		for i := int64(0); i < n; i++ {
+			ch <- "item-" + strconv.FormatInt(i, 10)
+		}
+	}()
+	var total int64
+	for i := int64(0); i < n; i++ {
+		total += int64(len(<-ch))
+	}
+	return total
+}
+
+func fold(parts [][]int64) int64 {
+	var check, index int64
+	for _, part := range parts {
+		for _, x := range part {
+			check ^= x + index
+			index++
+		}
+	}
+	return check
+}
+
+// Fan-out/fan-in returning slices: each goroutine makes its own slice.
+func fanInArrays(tasks, perTask int64) int64 {
+	parts := make([][]int64, tasks)
+	var wg sync.WaitGroup
+	wg.Add(int(tasks))
+	for t := int64(0); t < tasks; t++ {
+		go func(t int64) {
+			out := make([]int64, 0, perTask)
+			for k := int64(0); k < perTask; k++ {
+				out = append(out, mix(t*perTask+k))
+			}
+			parts[t] = out
+			wg.Done()
+		}(t)
+	}
+	wg.Wait()
+	return fold(parts)
+}
+
+type particle struct{ id, a, b int64 }
+
+func score(p *particle) int64 { return mix(p.a^(p.b*31)) + p.id }
+
+// Parallel map over heap objects (pointers), one goroutine per chunk.
+func parMapObjects(n, chunks int64) int64 {
+	ps := make([]*particle, 0, n)
+	for i := int64(0); i < n; i++ {
+		ps = append(ps, &particle{id: i, a: i*7 + 3, b: i % 1000})
+	}
+	parts := make([][]int64, chunks)
+	var wg sync.WaitGroup
+	wg.Add(int(chunks))
+	for c := int64(0); c < chunks; c++ {
+		go func(c int64) {
+			chunk := ps[n*c/chunks : n*(c+1)/chunks]
+			out := make([]int64, 0, len(chunk))
+			for _, p := range chunk {
+				out = append(out, score(p))
+			}
+			parts[c] = out
+			wg.Done()
+		}(c)
+	}
+	wg.Wait()
+	return fold(parts)
+}
+
 func timeIt(name string, f func() int64) {
 	f()
 	start := time.Now()
@@ -115,4 +189,7 @@ func main() {
 	timeIt("fan_out_map_1m", func() int64 { return fanOutMap(1_000_000, 64) })
 	timeIt("pipeline_1m", func() int64 { return pipeline(1_000_000) })
 	timeIt("compute_64x4m", func() int64 { return compute(64, 4_000_000) })
+	timeIt("strings_pipeline_1m", func() int64 { return stringsPipeline(1_000_000) })
+	timeIt("fan_in_arrays_64x16k", func() int64 { return fanInArrays(64, 16_384) })
+	timeIt("par_map_objects_1m", func() int64 { return parMapObjects(1_000_000, 64) })
 }

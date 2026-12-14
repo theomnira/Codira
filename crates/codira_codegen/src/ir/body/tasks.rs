@@ -479,9 +479,9 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .params()
             .to_vec();
         let mut rooted = false;
-        for (value, param) in values.iter_mut().zip(&params) {
+        for ((value, param), arg) in values.iter_mut().zip(&params).zip(args.iter()) {
             rooted |= self.crossing(param).references;
-            *value = self.gen_crossing_copy(param, *value);
+            *value = self.gen_crossing_value(*arg, param, *value);
         }
 
         let scope = *self
@@ -733,15 +733,16 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         value: ExprId,
     ) -> Option<BasicValueEnum<'ink>> {
         let handle = self.gen_expr(channel)?;
+        let value_expr = value;
         let value_ty = self.infer[value].clone();
         let value = self.gen_expr(value)?;
         if self.is_endpoint(channel) {
-            let value = self.gen_crossing_copy(&value_ty, value);
+            let value = self.gen_crossing_value(value_expr, &value_ty, value);
             self.session_send(handle.into_int_value(), value);
             return Some(self.gen_empty());
         }
         let element = self.channel_element(channel);
-        let value = self.gen_crossing_copy(&element, value);
+        let value = self.gen_crossing_value(value_expr, &element, value);
         let element_ty = self.channel_element_type(channel);
         let slot = self
             .new_alloca_builder()
@@ -998,9 +999,10 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                 }
                 SelectOp::Send { channel, value } => {
                     let handle = self.gen_expr(channel)?.into_int_value();
+                    let value_expr = value;
                     let value = self.gen_expr(value)?;
                     let element = self.channel_element(channel);
-                    let value = self.gen_crossing_copy(&element, value);
+                    let value = self.gen_crossing_value(value_expr, &element, value);
                     let element_ty = self.channel_element_type(channel);
                     let slot = self
                         .new_alloca_builder()
