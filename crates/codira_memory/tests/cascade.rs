@@ -1125,7 +1125,11 @@ fn concurrent_stress_never_reclaims_a_held_object() {
 // Sustained allocation under a heap limit
 // ---------------------------------------------------------------------------
 
-fn sustained(max_cycle_pass: usize, threads: usize) -> codira_memory::gc::cascade::CascadeStats {
+fn sustained(
+    max_cycle_pass: usize,
+    threads: usize,
+    compaction: bool,
+) -> codira_memory::gc::cascade::CascadeStats {
     let limit = 4 << 20;
     let (gc, _) = paced_runtime(CascadeConfig {
         max_cycle_pass,
@@ -1133,6 +1137,7 @@ fn sustained(max_cycle_pass: usize, threads: usize) -> codira_memory::gc::cascad
         ..CascadeConfig::default()
     });
     gc.set_heap_limit(Some(limit));
+    gc.set_compaction(compaction);
     let t = types();
     let node_bytes = t.node.value_layout().size() + 32;
     // Allocate ~40x the limit in total.
@@ -1178,7 +1183,7 @@ fn sustained(max_cycle_pass: usize, threads: usize) -> codira_memory::gc::cascad
 
 #[test]
 fn sustained_allocation_under_a_heap_limit() {
-    let stats = sustained(1 << 16, 2);
+    let stats = sustained(1 << 16, 2, false);
     assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
     assert!(stats.cycle_reclaimed > 0, "{stats:?}");
 }
@@ -1187,9 +1192,335 @@ fn sustained_allocation_under_a_heap_limit() {
 fn sustained_allocation_with_cycle_passes_too_small_relies_on_tracing() {
     // Every published cycle pass is abandoned; the tracing backstop (heap
     // limit and pressure) must keep the program running.
-    let stats = sustained(1, 2);
+    let stats = sustained(1, 2, false);
     assert!(stats.abandoned_passes > 0, "{stats:?}");
     assert!(stats.resyncs > 0, "{stats:?}");
+}
+
+#[test]
+fn sustained_allocation_with_relocation_on() {
+    // Relocation and Cascade together: evacuation moves objects named by
+    // packets, queues and snapshots, which Cascade rewrites; what mutators
+    // hold is pinned. A missed address shows up as a reclamation of a free
+    // cell (debug assertion), a double free or a crash.
+    let stats = sustained(1 << 16, 2, true);
+    assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
+}
+
+#[test]
+fn relocation_moves_objects_while_cascade_is_attached() {
+    let (gc, _) = runtime(CascadeConfig::default());
+    gc.set_compaction(true);
+    let t = types();
+    let mut m = gc.cascade_mutator().unwrap();
+    // Sparse blocks: 40,000 nodes, every 400th kept in an element of a
+    // held array, so the survivors are reachable only through the heap and
+    // may move. Some are published, some not, so they sit in different
+    // Cascade structures.
+    let keep = m.alloc_array(&t.list, 100).unwrap();
+    let mut kept = Vec::new();
+    for i in 0..40_000i64 {
+        let object = m.alloc(&t.node).unwrap();
+        unsafe { write_canary(object, i) };
+        if i % 400 == 0 {
+            m.store_index(keep, kept.len(), Some(object));
+            kept.push(i);
+        }
+        m.drop_local(object);
+    }
+    m.safepoint();
+    gc.cascade_step(1 << 20).unwrap();
+    gc.collect_blocking().unwrap();
+    let report = gc.last_relocation();
+    assert!(report.moved > 0, "{report:?}");
+    // The held array did not move; its elements name the moved survivors,
+    // whose contents came along.
+    for (index, &canary) in kept.iter().enumerate() {
+        let child = m.load_index(keep, index).expect("kept");
+        assert_eq!(unsafe { read_canary(child) }, canary);
+        m.drop_local(child);
+    }
+    // Publishing and dropping half of them, then the rest, sends the moved
+    // objects through the collector's queues at their new addresses.
+    m.publish(keep);
+    for index in 0..kept.len() / 2 {
+        m.store_index(keep, index, None);
+    }
+    settle_with(&gc, &mut m);
+    gc.collect_blocking().unwrap();
+    for index in kept.len() / 2..kept.len() {
+        m.store_index(keep, index, None);
+    }
+    m.drop_local(keep);
+    settle_with(&gc, &mut m);
+    drop(m);
+    settle(&gc);
+    let stats = gc.cascade().unwrap().stats();
+    assert!(
+        stats.retired_reclaimed + stats.local_reclaimed >= kept.len() as u64,
+        "{stats:?}"
+    );
+    gc.collect_blocking().unwrap();
+    assert_eq!(gc.stats().allocated_memory, 0, "{stats:?}");
+}
+
+/// A moved object must stay in the Cascade queue it was in: here
+/// unpublished two-object cycles, each queued as a cycle candidate (its
+/// word flagged `BUFFERED`) and reachable only through a held array, are
+/// moved by a collection. When the array lets go of them, only the queued
+/// candidate entry -- at the object's new address -- leads Cascade to the
+/// garbage cycle, because the flag keeps the object from being queued
+/// again. Cascade alone must reclaim everything; no tracing collection
+/// runs after the move.
+#[test]
+fn relocated_cycle_candidates_are_still_reclaimed_by_cascade() {
+    let (gc, _) = runtime(CascadeConfig::default());
+    gc.set_compaction(true);
+    let t = types();
+    let mut m = gc.cascade_mutator().unwrap();
+    const PAIRS: usize = 40;
+    let keep = m.alloc_array(&t.list, 2 * PAIRS).unwrap();
+    for i in 0..PAIRS {
+        let x = m.alloc(&t.node).unwrap();
+        let y = m.alloc(&t.node).unwrap();
+        m.store(x, t.offsets[0], Some(y));
+        m.store(y, t.offsets[0], Some(x));
+        // Two references from the array, then one removed: a decrement
+        // that leaves a count makes `x` a cycle candidate.
+        m.store_index(keep, 2 * i, Some(x));
+        m.store_index(keep, 2 * i + 1, Some(x));
+        m.store_index(keep, 2 * i + 1, None);
+        m.drop_local(x);
+        m.drop_local(y);
+        // Garbage around them, so their blocks are sparse.
+        for _ in 0..400 {
+            let garbage = m.alloc(&t.node).unwrap();
+            m.drop_local(garbage);
+        }
+    }
+    // No handshake yet, so the owner's cycle pass has not run: the
+    // candidates are still queued. The tracing collection frees the
+    // garbage, which leaves the pairs' blocks sparse, and moves the pairs.
+    let before = gc.cascade().unwrap().stats().cycle_reclaimed;
+    gc.collect_blocking().unwrap();
+    let report = gc.last_relocation();
+    assert!(report.moved >= PAIRS, "{report:?}");
+    for i in 0..PAIRS {
+        m.store_index(keep, 2 * i, None);
+    }
+    m.drop_local(keep);
+    settle_with(&gc, &mut m);
+    drop(m);
+    settle(&gc);
+    let stats = gc.cascade().unwrap().stats();
+    assert_eq!(
+        stats.cycle_reclaimed - before,
+        2 * PAIRS as u64,
+        "moved cycles were not reclaimed by Cascade: {stats:?}"
+    );
+    assert_eq!(gc.stats().allocated_memory, 0, "{stats:?}");
+}
+
+/// The concurrent stress test with relocation on and tracing collections
+/// interleaved: objects are identified by their canaries (addresses change
+/// when objects move); a held object must keep the canary it had when it
+/// was taken, and no object may be reclaimed twice.
+#[test]
+fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
+    const FIRST: i64 = 1 << 32;
+    // Canaries of the objects not yet reclaimed by Cascade.
+    let live: Arc<Mutex<HashSet<i64>>> = Arc::default();
+    let hook = {
+        let live = live.clone();
+        Arc::new(move |object: GcPtr| {
+            let canary = unsafe { read_canary(object) };
+            // Nodes carry canaries of at least `FIRST`, hubs negative ones;
+            // the keep arrays (whose first word is their length) none.
+            if (0..FIRST).contains(&canary) {
+                return;
+            }
+            assert!(live.lock().remove(&canary), "reclaimed twice: {canary}");
+        })
+    };
+    let (gc, _) = runtime(CascadeConfig {
+        buffer_capacity: 128,
+        local_cycle_budget: 1 << 20,
+        on_reclaim: Some(hook),
+        ..CascadeConfig::default()
+    });
+    gc.set_compaction(true);
+    let t = types();
+    let next = AtomicU64::new(FIRST as u64);
+    let moved = AtomicU64::new(0);
+    let mut main = gc.cascade_mutator().unwrap();
+    let hubs: Vec<(usize, i64)> = (0..8)
+        .map(|i| {
+            let hub = main.alloc(&t.node).unwrap();
+            let canary = -1 - i;
+            unsafe { write_canary(hub, canary) };
+            main.publish(hub);
+            live.lock().insert(canary);
+            (key(hub), canary)
+        })
+        .collect();
+    let stop = AtomicBool::new(false);
+    let threads = 3;
+    std::thread::scope(|scope| {
+        let collector = scope.spawn(|| {
+            let mut round = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                gc.cascade_step(500).unwrap();
+                round += 1;
+                if round % 8 == 0 {
+                    gc.collect_blocking().unwrap();
+                    moved.fetch_add(gc.last_relocation().moved as u64, Ordering::Relaxed);
+                }
+            }
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..threads)
+            .map(|index| {
+                let (gc, t, live, next, hubs, ready_tx) =
+                    (&gc, &t, &live, &next, &hubs, ready_tx.clone());
+                scope.spawn(move || {
+                    let mut m = gc.cascade_mutator().unwrap();
+                    for &(hub, _) in hubs {
+                        m.hold(ptr(hub));
+                    }
+                    ready_tx.send(()).unwrap();
+                    let mut rng = Rng(0x1234_5671 * (index as u64 + 3));
+                    // (address, canary) of every held object: held objects
+                    // are pinned, so the address stays valid.
+                    let mut held: Vec<(usize, i64)> = hubs.clone();
+                    // Objects reachable only through this array's elements:
+                    // unpinned, so relocation may move them.
+                    const KEEP: usize = 256;
+                    let keep = m.alloc_array(&t.list, KEEP).unwrap();
+                    let mut kept: Vec<Option<i64>> = vec![None; KEEP];
+                    let check = |m: &mut Mutator, (object, canary): (usize, i64)| {
+                        assert_eq!(
+                            unsafe { read_canary(ptr(object)) },
+                            canary,
+                            "a held object was reclaimed or moved"
+                        );
+                        assert!(live.lock().contains(&canary), "a held object was reclaimed");
+                        assert!(m.holds(ptr(object)) > 0);
+                    };
+                    for step in 0..15_000 {
+                        let pick = held[rng.below(held.len())];
+                        match rng.below(11) {
+                            0 | 1 => {
+                                let object = m.alloc(&t.node).unwrap();
+                                let canary = next.fetch_add(1, Ordering::Relaxed) as i64;
+                                unsafe { write_canary(object, canary) };
+                                live.lock().insert(canary);
+                                held.push((key(object), canary));
+                            }
+                            2 if held.len() > hubs.len() => {
+                                let index = hubs.len() + rng.below(held.len() - hubs.len());
+                                let (object, _) = held.swap_remove(index);
+                                m.drop_local(ptr(object));
+                            }
+                            3 | 4 => {
+                                let (value, _) = held[rng.below(held.len())];
+                                let field = rng.below(FIELDS);
+                                m.store(ptr(pick.0), t.offsets[field], Some(ptr(value)));
+                            }
+                            5 => {
+                                let field = rng.below(FIELDS);
+                                m.store(ptr(pick.0), t.offsets[field], None);
+                            }
+                            6 | 7 => {
+                                let field = rng.below(FIELDS);
+                                if let Some(object) = m.load(ptr(pick.0), t.offsets[field]) {
+                                    let entry = (key(object), unsafe { read_canary(object) });
+                                    check(&mut m, entry);
+                                    held.push(entry);
+                                }
+                            }
+                            8 => check(&mut m, pick),
+                            9 => {
+                                // A burst of garbage, then one object kept in
+                                // the array: blocks become sparse, and the
+                                // kept objects move when a collection
+                                // evacuates them.
+                                for _ in 0..512 {
+                                    let garbage = m.alloc(&t.node).unwrap();
+                                    let canary = next.fetch_add(1, Ordering::Relaxed) as i64;
+                                    unsafe { write_canary(garbage, canary) };
+                                    live.lock().insert(canary);
+                                    m.drop_local(garbage);
+                                }
+                                let object = m.alloc(&t.node).unwrap();
+                                let canary = next.fetch_add(1, Ordering::Relaxed) as i64;
+                                unsafe { write_canary(object, canary) };
+                                live.lock().insert(canary);
+                                let slot = rng.below(KEEP);
+                                m.store_index(keep, slot, Some(object));
+                                kept[slot] = Some(canary);
+                                m.drop_local(object);
+                            }
+                            _ => m.safepoint(),
+                        }
+                        if held.len() > 64 {
+                            while held.len() > hubs.len() + 8 {
+                                let (object, _) = held.pop().unwrap();
+                                m.drop_local(ptr(object));
+                            }
+                        }
+                        if step % 500 == 499 {
+                            for &entry in &held {
+                                check(&mut m, entry);
+                            }
+                            // What the array keeps survived every move.
+                            for (slot, canary) in kept.iter().enumerate() {
+                                if let Some(canary) = canary {
+                                    let object = m.load_index(keep, slot).expect("kept");
+                                    assert_eq!(unsafe { read_canary(object) }, *canary);
+                                    assert!(live.lock().contains(canary));
+                                    m.drop_local(object);
+                                }
+                            }
+                            m.safepoint();
+                            m.quiescent(std::thread::yield_now);
+                        }
+                    }
+                    for (object, _) in held {
+                        m.drop_local(ptr(object));
+                    }
+                    m.drop_local(keep);
+                    m.safepoint();
+                })
+            })
+            .collect();
+        main.quiescent(|| {
+            for _ in 0..threads {
+                ready_rx.recv().unwrap();
+            }
+        });
+        for &(hub, _) in &hubs {
+            main.drop_local(ptr(hub));
+        }
+        main.quiescent(|| {
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        main.quiescent(|| collector.join().unwrap());
+    });
+    drop(main);
+    for _ in 0..200 {
+        gc.cascade_step(1 << 20).unwrap();
+    }
+    // Garbage the tracing collections freed is not reported to the hook;
+    // one more collection frees whatever Cascade left, and nothing may be
+    // left after it.
+    gc.collect_blocking().unwrap();
+    assert_eq!(gc.stats().allocated_memory, 0);
+    let moved = moved.load(Ordering::Relaxed);
+    assert!(moved > 0, "relocation never moved an object");
+    eprintln!("relocation moved {moved} objects");
 }
 
 // ---- the compiled-code entry points (`gc::cascade::compiled`) ----
