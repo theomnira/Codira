@@ -205,6 +205,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             Loc::Elems(ty) => format!("elems[{}]", ty.display(self.db)),
             Loc::Len(ty) => format!("len[{}]", ty.display(self.db)),
             Loc::Alloc => "alloc".to_string(),
+            Loc::Region => "region".to_string(),
         }
     }
 
@@ -234,7 +235,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
             Loc::Elems(ty) => over_refs(Sort::Array(Box::new(Sort::Bv(64)), Box::new(leaf(ty)))),
             Loc::Len(_) => over_refs(Sort::Bv(64)),
-            Loc::Alloc => over_refs(Sort::Bool),
+            Loc::Alloc | Loc::Region => over_refs(Sort::Bool),
         }
     }
 
@@ -280,7 +281,16 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     /// A new object of reference type `ty`: an identity not allocated
     /// before, which is allocated from now on.
-    pub(super) fn allocate(&self, state: &mut State<'ctx>, ty: &Ty, hint: &str) -> Sym<'ctx> {
+    /// `site` is the allocating expression: in a `@region(verified)`
+    /// function, an object the escape analysis placed in the frame or the
+    /// region joins the region's permission.
+    pub(super) fn allocate(
+        &self,
+        state: &mut State<'ctx>,
+        ty: &Ty,
+        hint: &str,
+        site: Option<ExprId>,
+    ) -> Sym<'ctx> {
         let idx = self.intern_ty(&super::unalias(self.db, ty));
         let r = self.ctx.bv_var(&self.fresh_name(hint), REF_WIDTH);
         if self.heap_relevant {
@@ -288,6 +298,11 @@ impl<'ctx> Exec<'_, 'ctx> {
             state.pc = state.pc.and(self.is_allocated(&state.heap, r).not());
             let grown = alloc.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
             self.heap.write(&mut state.heap, Loc::Alloc, grown);
+            if site.is_some_and(|site| self.in_region(site)) {
+                let region = self.read_loc(&state.heap, &Loc::Region);
+                let grown = region.store(Term::Bv(r), Term::Bool(self.ctx.bool_true()));
+                self.heap.write(&mut state.heap, Loc::Region, grown);
+            }
         }
         Sym::Ref(r, idx)
     }
@@ -771,7 +786,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let len = self.ctx.bv_var(&self.fresh_name("len"), 64);
                 self.write_len(&mut state.heap, obj, elem, len);
             }
-            Loc::Alloc => {}
+            Loc::Alloc | Loc::Region => {}
         }
     }
 
