@@ -8,8 +8,9 @@
 //!   - functions returning `never`: built and run, locally, as `extern "C"`
 //!     declarations and across modules, on the LLVM backend and on the
 //!     Cranelift `--jit` backend;
-//!   - in-place parameters (`inout`, `mut`, `out`, `mut T`, `&mut T`),
-//!     which compiled to a copy and are rejected;
+//!   - in-place parameters (`inout`, `mut`), which compiled to a copy and
+//!     now change the caller's variable under an aliasing rule, while
+//!     `out`, `mut T` and `&mut T` are rejected;
 //!   - module-level `let` and `var`, which were dropped and are rejected;
 //!   - assignment to a `let` binding, which is rejected, while what a `let`
 //!     refers to but does not hold (a class field, an array element) stays
@@ -202,37 +203,230 @@ public func main() {
 
 // ---- in-place parameters -------------------------------------------------
 
-/// `func bump(s: mut S)` used to compile and change only a copy. It is
-/// rejected, as are the `inout`, `mut` and `out` conventions, wherever the
-/// parameter is declared.
+/// `func bump(s: mut S)` used to compile and change only a copy. Mutable
+/// reference types and `out` parameters are still rejected; `inout` and
+/// `mut` parameters are in-place parameters (below).
 #[test]
-fn in_place_parameters_are_rejected() {
+fn mutable_reference_types_and_out_parameters_are_rejected() {
     for (program, what) in [
         (
             "struct S { v: i64 }\nfunc bump(s: mut S) { s.v = s.v + 1 }\npublic func main() {}\n",
-            "mutable references (`mut T`, `&mut T`) are not supported yet",
+            "mutable references (`mut T`, `&mut T`) are not supported",
         ),
         (
             "struct S { v: i64 }\nfunc bump(s: &mut S) {}\npublic func main() {}\n",
-            "mutable references (`mut T`, `&mut T`) are not supported yet",
-        ),
-        (
-            "struct S { v: i64 }\nfunc bump(inout s: S) {}\npublic func main() {}\n",
-            "`inout` parameters are not supported yet",
+            "mutable references (`mut T`, `&mut T`) are not supported",
         ),
         (
             "func set(out x: i64) {}\npublic func main() {}\n",
             "`out` parameters are not supported yet",
-        ),
-        (
-            "extern \"C\" { func fill(mut x: i64); }\npublic func main() {}\n",
-            "`mut` parameters are not supported yet",
         ),
     ] {
         let (ok, stderr) = check(&[("mod.code", program)]);
         assert!(!ok, "accepted:\n{program}");
         assert!(stderr.contains(what), "{program}\n{stderr}");
     }
+}
+
+/// `inout x: T` (or `mut x: T`) changes the caller's variable: a local, a
+/// field of a value struct held in one, passed on from one in-place
+/// parameter to another, of a number, a value struct, a `String` and a
+/// class reference (kept alive across collections). `--jit` falls back to
+/// LLVM, naming the construct.
+#[test]
+fn in_place_parameters_change_the_callers_variable() {
+    let program = r#"
+struct Point { x: i64, y: i64 }
+struct Line { from: Point, to: Point }
+class Node { value: i64, next: Node? }
+
+func bump(inout n: i64) { n += 1 }
+func twice(inout n: i64) { bump(n); bump(n) }
+func shift(mut p: Point, by: i64) { p.x += by; p.y = p.y * 2 }
+func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+func label(inout s: String, n: i64) { s = f"{s}-{n}" }
+func push(inout head: Node?, value: i64) { head = Node { value: value, next: head } }
+
+extend Point {
+    func add_to(self, inout total: i64) { total += self.x + self.y }
+}
+
+func sum(list: Node?) -> i64 {
+    var total: i64 = 0
+    var cursor = list
+    while let node = cursor {
+        total += node.value
+        cursor = node.next
+    }
+    total
+}
+
+public func main() {
+    var n: i64 = 1
+    bump(n)
+    twice(n)
+    println(n)
+
+    var line = Line { from: Point { x: 1, y: 2 }, to: Point { x: 10, y: 20 } }
+    shift(line.to, 5)
+    println(f"{line.to.x} {line.to.y} {line.from.x}")
+
+    var a: i64 = 3
+    var b: i64 = 4
+    swap(a, b)
+    println(f"{a} {b}")
+
+    var s: String = "run"
+    for i in 0..3 { label(s, i) }
+    println(s)
+
+    var head: Node? = nil
+    for i in 0..20000 {
+        push(head, i)
+        let garbage: [i64] = [i, i, i, i]
+    }
+    println(sum(head))
+
+    var total: i64 = 0
+    line.from.add_to(total)
+    println(total)
+}
+"#;
+    let expected = "4\n15 40 1\n4 3\nrun-0-1-2\n199990000\n3\n";
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, expected);
+
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &["--jit"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.contains("an in-place parameter"), "{stderr}");
+}
+
+/// The aliasing rule: an argument passed in place is a mutable place of the
+/// caller's own storage that no other argument mentions, and a function
+/// taking one is called only from its own module, directly.
+#[test]
+fn in_place_arguments_must_be_exclusive_mutable_places() {
+    let prelude = "struct P { x: i64 }\nclass C { v: i64 }\nfunc bump(inout n: i64) { n += 1 }\nfunc add(inout n: i64, m: i64) { n += m }\nfunc grow(inout s: String) { s = f\"{s}!\" }\n";
+    for (body, what) in [
+        ("let n: i64 = 1\n bump(n)", "bound with `let`; declare it with `var n`"),
+        ("bump(1)", "must be a local variable or a field of a value struct"),
+        ("var c = C { v: 1 }\n bump(c.v)", "must be a local variable or a field of a value struct"),
+        ("var xs: [i64] = [1]\n bump(xs[0])", "must be a local variable or a field of a value struct"),
+        ("var n: i64 = 1\n add(n, n)", "`n` is passed in place"),
+        ("var s = \"text\"\n grow(s)", "its type must be exactly the parameter's"),
+        ("var n: i64 = 1\n let f = bump", "cannot be used as a function value"),
+        ("var n: i64 = 1\n let g = func() { bump(n) }", "captured"),
+    ] {
+        let program = format!("{prelude}public func main() {{\n {body}\n}}\n");
+        let (ok, stderr) = check(&[("mod.code", &program)]);
+        assert!(!ok, "accepted:\n{program}");
+        assert!(stderr.contains(what), "{program}\n{stderr}");
+    }
+
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        "public func bump(inout n: i64) { n += 1 }\npublic func main() {}\n",
+    )]);
+    assert!(!ok);
+    assert!(stderr.contains("cannot be `public` yet"), "{stderr}");
+
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        "extern \"C\" { func fill(mut x: i64); }\npublic func main() {}\n",
+    )]);
+    assert!(!ok);
+    assert!(stderr.contains("cannot be `extern` or `@asm`"), "{stderr}");
+
+    let (ok, stderr) = check(&[
+        ("mod.code", "import helper.{bump}\npublic func main() {\n var n: i64 = 1\n bump(n)\n}\n"),
+        ("helper.code", "internal func bump(inout n: i64) { n += 1 }\n"),
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("can be called only from its own module"), "{stderr}");
+}
+
+/// Every analysis sees a call with in-place arguments as changing exactly
+/// the variables passed in place: the verifier assumes nothing about their
+/// new values (and keeps what it knows of every other variable), the
+/// information-flow checker carries a `secret` parameter's taint back to
+/// the caller and refuses a secret left in a non-`secret` one, and the
+/// escape analysis counts what is written into one as escaping.
+#[test]
+fn in_place_parameters_in_the_analyses() {
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        r"
+func bump(inout n: i64) { n += 1 }
+func unknown_after() -> i64
+    ensures result == 1
+{
+    var n: i64 = 0
+    bump(n)
+    n
+}
+func others_kept() -> i64
+    ensures result == 5
+{
+    var n: i64 = 0
+    var m: i64 = 5
+    bump(n)
+    m
+}
+func leak(inout out: u64, key: secret u64) { out = key }
+func leak_branch(inout out: u64, key: secret u64) { if key > 3 { out = 1 } }
+func keep(inout out: secret u64, key: secret u64) { out = key }
+func show(x: u64) { println(x) }
+public func main() {
+    var a: u64 = 0
+    keep(a, 7)
+    show(a)
+}
+",
+    )]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("postcondition might not hold: `result == 1`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("`result == 5`"), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("the in-place parameter `out` is not `secret`")
+            .count(),
+        2 * 2,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("secret value passed to a non-`secret` parameter of `show`"),
+        "{stderr}"
+    );
+
+    let dir = package_with(&[(
+        "mod.code",
+        r"
+class Box { v: i64 }
+func fill(inout b: Box?) { b = Box { v: 1 } }
+func caller() -> i64 {
+    var slot: Box? = nil
+    let mine = Box { v: 3 }
+    fill(slot)
+    mine.v
+}
+public func main() { println(caller()) }
+",
+    )]);
+    let output = codira(dir.path(), &["build", "--frame-alloc", "--explain-alloc"]);
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        stdout.contains(
+            "in `fill`: class `Box`: escapes: written to the in-place parameter `b`, which the caller keeps"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("in `caller`: class `Box`: moved to the stack"), "{stdout}");
 }
 
 /// What a copy implements is still accepted: a mutable receiver is a

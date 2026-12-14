@@ -148,6 +148,22 @@ pub(crate) fn secret_signature(db: &dyn HirDatabase, func: Function) -> SecretSi
     }
 }
 
+/// The indices of `func`'s value parameters that are both in place
+/// (`inout`/`mut`) and `secret`.
+fn secret_inout_params(db: &dyn HirDatabase, func: Function) -> Vec<usize> {
+    let data = func.data(db);
+    if !data.has_inout_params() {
+        return Vec::new();
+    }
+    let sig = secret_signature(db, func);
+    data.inout_params()
+        .iter()
+        .enumerate()
+        .filter(|&(i, &inout)| inout && sig.params.get(i).copied().unwrap_or(false))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 struct Checker<'a> {
     db: &'a dyn HirDatabase,
     frame: Frame,
@@ -191,6 +207,7 @@ pub(super) fn flow_diagnostics(
     }
     checker.propagate();
     checker.check();
+    checker.check_public_inout_params();
 
     let mut seen = FxHashSet::default();
     for (expr, message) in checker.errors {
@@ -243,9 +260,9 @@ impl Checker<'_> {
             }
         }
         let calls_secret = body.exprs().any(|(id, expr)| match expr {
-            Expr::Call { .. } | Expr::MethodCall { .. } => self
-                .callee(id)
-                .is_some_and(|f| secret_signature(self.db, f).result),
+            Expr::Call { .. } | Expr::MethodCall { .. } => self.callee(id).is_some_and(|f| {
+                secret_signature(self.db, f).result || !secret_inout_params(self.db, f).is_empty()
+            }),
             _ => false,
         });
         self.sig.constant_time || !self.tainted.is_empty() || calls_secret || self.sig.result
@@ -270,6 +287,55 @@ impl Checker<'_> {
             changed |= self.taint_pat(child);
         }
         changed
+    }
+
+    /// The local an in-place argument (`x` or `x.f.g`) is rooted at.
+    fn root_local(&self, mut place: ExprId) -> Option<PatId> {
+        while let Expr::Field { expr: base, .. } = &self.frame.body[place] {
+            place = *base;
+        }
+        match &self.frame.body[place] {
+            Expr::Path(path) => self.frame.resolve_local(self.db, place, path),
+            _ => None,
+        }
+    }
+
+    /// The in-place parameters of the function being checked that are not
+    /// `secret`: what is left in one when the call returns reaches the
+    /// caller's variable, so it may not depend on a secret, directly or
+    /// through a branch.
+    fn check_public_inout_params(&mut self) {
+        let data = self.frame.func.data(self.db);
+        let func_inout = data.inout_params();
+        let body = Arc::clone(&self.frame.body);
+        for (idx, (pat, _)) in body.params().iter().enumerate() {
+            let inout = func_inout.get(idx).copied().unwrap_or(false);
+            let secret = self.sig.params.get(idx).copied().unwrap_or(false);
+            if !inout || secret || !self.tainted.contains(pat) {
+                continue;
+            }
+            let site = body
+                .exprs()
+                .find_map(|(id, e)| match e {
+                    Expr::BinaryOp {
+                        lhs,
+                        op: Some(BinaryOp::Assignment { .. }),
+                        ..
+                    } if self.root_local(*lhs) == Some(*pat) => Some(id),
+                    _ => None,
+                })
+                .unwrap_or_else(|| body.body_expr());
+            self.error(
+                site,
+                format!(
+                    "the in-place parameter `{}` is not `secret`, but what it holds when the \
+                     call returns depends on a secret (declare it `inout {}: secret T`, or \
+                     declassify the value)",
+                    crate::escape::binding_name(&body, *pat),
+                    crate::escape::binding_name(&body, *pat),
+                ),
+            );
+        }
     }
 
     fn callee(&self, call: ExprId) -> Option<Function> {
@@ -429,6 +495,28 @@ impl Checker<'_> {
                 if let Expr::Path(path) = &body[*lhs] {
                     if let Some(pat) = self.frame.resolve_local(self.db, *lhs, path) {
                         if (under_secret || self.tainted(*rhs)) && self.tainted.insert(pat) {
+                            *changed = true;
+                        }
+                    }
+                }
+            }
+            // A `secret` in-place parameter may hand a secret back to the
+            // variable passed to it.
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. }
+                if self.callee(expr).is_some_and(|f| {
+                    !secret_inout_params(self.db, f).is_empty()
+                }) =>
+            {
+                let mut children = Vec::new();
+                body[expr].walk_child_exprs(|c| children.push(c));
+                for c in children {
+                    self.walk_propagate(c, under_secret, changed);
+                }
+                let callee = self.callee(expr).expect("checked by the guard");
+                for idx in secret_inout_params(self.db, callee) {
+                    let Some(&arg) = args.get(idx) else { continue };
+                    if let Some(pat) = self.root_local(arg) {
+                        if self.taint_pat(pat) {
                             *changed = true;
                         }
                     }
