@@ -166,6 +166,10 @@ fn declarations_without_modifiers(p: &mut Parser<'_>, m: Marker) -> Result<(), M
         T![supervisor] => {
             supervisor_def(p, m);
         }
+        // `table Name { .. }`. Contextual, like `session`.
+        IDENT if p.at_contextual_kw("table") && p.nth(1) == IDENT && p.nth_at(2, T!['{']) => {
+            table_def(p, m);
+        }
         // `session Name { .. }`. Contextual: only a name and `{` after it
         // make `session` a keyword.
         IDENT if p.at_contextual_kw("session") && p.nth(1) == IDENT && p.nth_at(2, T!['{']) => {
@@ -174,6 +178,63 @@ fn declarations_without_modifiers(p: &mut Parser<'_>, m: Marker) -> Result<(), M
         _ => return Err(m),
     };
     Ok(())
+}
+
+/// Parses `table Name { key id: i64, name: String, index by_name(name) }`: a
+/// typed relational table. Columns are `name: Type`, written `key name: Type`
+/// for the primary key; an index is `index name(column)`. Items are separated
+/// by commas (the last comma is optional). See `codira_hir`'s `table_derive`
+/// for what a declaration means.
+fn table_def(p: &mut Parser<'_>, m: Marker) {
+    assert!(p.at_contextual_kw("table"));
+    p.bump_remap(T![table]);
+    name_recovery(p, DECLARATION_RECOVERY_SET);
+    if p.at(T!['{']) {
+        table_item_list(p);
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, crate::SyntaxKind::TABLE_DEF);
+}
+
+fn table_item_list(p: &mut Parser<'_>) {
+    assert!(p.at(T!['{']));
+    let m = p.start();
+    p.bump(T!['{']);
+    while !p.at(EOF) && !p.at(T!['}']) {
+        let item = p.start();
+        if p.at_contextual_kw("index") && p.nth(1) == IDENT && p.nth_at(2, T!['(']) {
+            p.bump_remap(T![index]);
+            name(p);
+            p.bump(T!['(']);
+            if p.at(IDENT) {
+                let column = p.start();
+                p.bump(IDENT);
+                column.complete(p, crate::SyntaxKind::NAME_REF);
+            } else {
+                p.error("expected the name of the indexed column");
+            }
+            p.expect(T![')']);
+            item.complete(p, crate::SyntaxKind::TABLE_INDEX);
+        } else if p.at(IDENT) {
+            if p.at_contextual_kw("key") && p.nth(1) == IDENT && p.nth_at(2, T![:]) {
+                p.bump_remap(T![key]);
+            }
+            name(p);
+            p.expect(T![:]);
+            types::type_(p);
+            item.complete(p, crate::SyntaxKind::TABLE_COLUMN);
+        } else {
+            item.abandon(p);
+            p.error_and_bump("expected a column or an `index`");
+            continue;
+        }
+        if !p.at(T!['}']) {
+            p.expect(T![,]);
+        }
+    }
+    p.expect(T!['}']);
+    m.complete(p, crate::SyntaxKind::TABLE_ITEM_LIST);
 }
 
 /// Parses `supervisor Name { key: value, .. child Name { .. } }` (see

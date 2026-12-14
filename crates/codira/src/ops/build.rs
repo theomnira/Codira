@@ -58,6 +58,13 @@ pub struct Args {
     #[clap(long)]
     manifest_path: Option<PathBuf>,
 
+    /// Directory to write the library and its certificate to, instead of
+    /// the package's `target/`. Building for several targets into one
+    /// `target/` overwrites each library with the next, so give each its own
+    /// (`--target aarch64-apple-darwin --out-dir dist/darwin-arm64`).
+    #[clap(long)]
+    out_dir: Option<PathBuf>,
+
     /// Optimization level [0,3]
     #[clap(long, short = 'O', default_value_t = 2)]
     opt_level: u8,
@@ -129,6 +136,13 @@ pub struct Args {
     /// verification of every function with a contract.
     #[clap(long, conflicts_with_all = ["watch", "daemon", "emit_ir"])]
     certify: bool,
+
+    /// With `--certify`: infer loop invariants for the functions the checker
+    /// cannot prove (see `codira infer`) and certify the result. The
+    /// inferred clauses are proven like any other, marked `inferred` in the
+    /// certificate, and not written to the source.
+    #[clap(long, requires = "certify")]
+    infer: bool,
 
     /// Check the machine code of every `oblivious` / `@constant_time`
     /// function in the built library, and fail the build on a conditional
@@ -298,7 +312,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
         target,
         optimization_lvl,
         mode: args.mode.build_mode(),
-        out_dir: None,
+        out_dir: args.out_dir.clone(),
         emit_ir: args.emit_ir,
     };
 
@@ -321,6 +335,25 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
             driver.set_fuel_instrumentation(args.fuel);
             driver.set_no_hot_reload(args.no_hot_reload);
             driver.set_certify(args.certify);
+            if args.infer {
+                let outcomes = super::infer::infer_package(
+                    driver,
+                    &super::infer::Options {
+                        only: None,
+                        oracle: None,
+                        attempts: 0,
+                    },
+                );
+                for outcome in &outcomes {
+                    if let super::infer::Outcome::Accepted(p) = outcome {
+                        for (_, clauses) in &p.loops {
+                            for clause in clauses {
+                                driver.note_inferred_invariant(&p.name, clause);
+                            }
+                        }
+                    }
+                }
+            }
             driver.set_check_constant_time(args.check_constant_time);
             driver.set_superoptimize(args.superoptimize);
             driver.set_hardware_safety(safety);

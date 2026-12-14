@@ -262,10 +262,16 @@ fn parse_query(db: &dyn AstDatabase, file_id: FileId) -> Parse<SourceFile> {
     // see `data_derive`'s module doc for why. `synthesize` is a no-op
     // (`None`) unless `text` actually contains a `data` declaration, so
     // this is behavior-preserving for every other file.
-    if let Some(derived) = crate::data_derive::synthesize(&text) {
-        let mut combined = String::with_capacity(text.len() + derived.len());
-        combined.push_str(&text);
-        combined.push_str(&derived);
+    // `table` declarations expand the same way (`crate::table_derive`).
+    let derived = [
+        crate::data_derive::synthesize(&text),
+        crate::table_derive::synthesize(&text),
+    ];
+    if derived.iter().any(Option::is_some) {
+        let mut combined = String::from(&*text);
+        for part in derived.iter().flatten() {
+            combined.push_str(part);
+        }
         return SourceFile::parse(&combined);
     }
     SourceFile::parse(&text)

@@ -35,6 +35,9 @@ blake3 = { workspace = true }
 # Keyed and streaming services (`native_crypto`): HMAC and HKDF from RustCrypto.
 hmac = { workspace = true }
 hkdf = { workspace = true }
+# AEAD (`native_aead`): RustCrypto's ChaCha20-Poly1305 and AES-GCM.
+chacha20poly1305 = { workspace = true }
+aes-gcm = { workspace = true }
 # The entropy service (`native_random`): the operating system's generator.
 getrandom = { workspace = true }
 # Shortest round-trip float formatting for `std.json` (`native_json`).
@@ -44,6 +47,13 @@ memchr = { workspace = true }
 # The database services (`native_db`) and tensor services (`native_ai`).
 codira_db = { version = "0.6.0-dev", path = "../codira_db" }
 codira_ai = { version = "0.6.0-dev", path = "../codira_ai" }
+# The update-certificate checker (`UpdatePolicy::RequireCertificate`). It
+# links Z3, so it is a feature: a runtime without it refuses gated updates.
+codira_update = { version = "0.6.0-dev", path = "../codira_update", optional = true }
+
+[features]
+# Proof-gated live updates: the runtime re-checks update certificates.
+update-certificates = ["dep:codira_update"]
 
 [target.'cfg(unix)'.dependencies]
 # `close(2)` with its error and `F_FULLFSYNC` (`native_fs`).

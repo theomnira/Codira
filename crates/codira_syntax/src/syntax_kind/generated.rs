@@ -74,6 +74,8 @@ pub enum SyntaxKind {
     PIPEPIPE,
     SHL,
     SHR,
+    IMPLIES,
+    IFF,
     BREAK_KW,
     DO_KW,
     ELSE_KW,
@@ -139,6 +141,9 @@ pub enum SyntaxKind {
     SELECT_KW,
     DEFAULT_KW,
     SESSION_KW,
+    TABLE_KW,
+    KEY_KW,
+    INDEX_KW,
     SEND_KW,
     RECV_KW,
     OFFER_KW,
@@ -243,6 +248,10 @@ pub enum SyntaxKind {
     SELECT_EXPR,
     SELECT_ARM_LIST,
     SELECT_ARM,
+    TABLE_DEF,
+    TABLE_ITEM_LIST,
+    TABLE_COLUMN,
+    TABLE_INDEX,
     SESSION_DEF,
     SESSION_PROTOCOL,
     SESSION_STEP,
@@ -441,6 +450,12 @@ macro_rules! T {
     (>>) => {
         $crate::SyntaxKind::SHR
     };
+    (==>) => {
+        $crate::SyntaxKind::IMPLIES
+    };
+    (<==>) => {
+        $crate::SyntaxKind::IFF
+    };
     (break) => {
         $crate::SyntaxKind::BREAK_KW
     };
@@ -636,6 +651,15 @@ macro_rules! T {
     (session) => {
         $crate::SyntaxKind::SESSION_KW
     };
+    (table) => {
+        $crate::SyntaxKind::TABLE_KW
+    };
+    (key) => {
+        $crate::SyntaxKind::KEY_KW
+    };
+    (index) => {
+        $crate::SyntaxKind::INDEX_KW
+    };
     (send) => {
         $crate::SyntaxKind::SEND_KW
     };
@@ -744,6 +768,9 @@ impl SyntaxKind {
         | SELECT_KW
         | DEFAULT_KW
         | SESSION_KW
+        | TABLE_KW
+        | KEY_KW
+        | INDEX_KW
         | SEND_KW
         | RECV_KW
         | OFFER_KW
@@ -808,6 +835,8 @@ impl SyntaxKind {
         | PIPEPIPE
         | SHL
         | SHR
+        | IMPLIES
+        | IFF
         )
     }
 
@@ -873,6 +902,8 @@ impl SyntaxKind {
             PIPEPIPE => &SyntaxInfo { name: "PIPEPIPE" },
             SHL => &SyntaxInfo { name: "SHL" },
             SHR => &SyntaxInfo { name: "SHR" },
+            IMPLIES => &SyntaxInfo { name: "IMPLIES" },
+            IFF => &SyntaxInfo { name: "IFF" },
             BREAK_KW => &SyntaxInfo { name: "BREAK_KW" },
             DO_KW => &SyntaxInfo { name: "DO_KW" },
             ELSE_KW => &SyntaxInfo { name: "ELSE_KW" },
@@ -938,6 +969,9 @@ impl SyntaxKind {
             SELECT_KW => &SyntaxInfo { name: "SELECT_KW" },
             DEFAULT_KW => &SyntaxInfo { name: "DEFAULT_KW" },
             SESSION_KW => &SyntaxInfo { name: "SESSION_KW" },
+            TABLE_KW => &SyntaxInfo { name: "TABLE_KW" },
+            KEY_KW => &SyntaxInfo { name: "KEY_KW" },
+            INDEX_KW => &SyntaxInfo { name: "INDEX_KW" },
             SEND_KW => &SyntaxInfo { name: "SEND_KW" },
             RECV_KW => &SyntaxInfo { name: "RECV_KW" },
             OFFER_KW => &SyntaxInfo { name: "OFFER_KW" },
@@ -1042,6 +1076,10 @@ impl SyntaxKind {
             SELECT_EXPR => &SyntaxInfo { name: "SELECT_EXPR" },
             SELECT_ARM_LIST => &SyntaxInfo { name: "SELECT_ARM_LIST" },
             SELECT_ARM => &SyntaxInfo { name: "SELECT_ARM" },
+            TABLE_DEF => &SyntaxInfo { name: "TABLE_DEF" },
+            TABLE_ITEM_LIST => &SyntaxInfo { name: "TABLE_ITEM_LIST" },
+            TABLE_COLUMN => &SyntaxInfo { name: "TABLE_COLUMN" },
+            TABLE_INDEX => &SyntaxInfo { name: "TABLE_INDEX" },
             SESSION_DEF => &SyntaxInfo { name: "SESSION_DEF" },
             SESSION_PROTOCOL => &SyntaxInfo { name: "SESSION_PROTOCOL" },
             SESSION_STEP => &SyntaxInfo { name: "SESSION_STEP" },

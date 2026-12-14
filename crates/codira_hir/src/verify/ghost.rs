@@ -54,6 +54,17 @@ pub(super) fn ghost_diagnostics(
                     op: Some(BinaryOp::Assignment { .. }),
                     ..
                 } => "an assignment",
+                // `readable(..)`/`writable(..)` only name a region.
+                Expr::Call { callee, .. }
+                    if frame.callee(*callee).is_some_and(|f| {
+                        matches!(
+                            super::exec::memory_intrinsic(db, f),
+                            Some(super::exec::MemoryIntrinsic::Region { .. })
+                        )
+                    }) =>
+                {
+                    continue
+                }
                 Expr::Call { .. } | Expr::MethodCall { .. } => "a call",
                 Expr::Return { .. } => "a `return`",
                 Expr::Break { .. } => "a `break`",

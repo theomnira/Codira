@@ -135,6 +135,7 @@ use crate::{
     StructMemoryKind, TyKind,
 };
 
+pub mod budget;
 pub mod envelope;
 #[cfg(test)]
 mod tests;
@@ -452,6 +453,16 @@ pub fn declared_forbidden(db: &dyn HirDatabase, func: Function) -> EffectSet {
     Attributes::of(db, func).forbidden()
 }
 
+/// The effect attributes written on `func` (`@noalloc`, `@nopanic`,
+/// `@noblock`, `@realtime`), in source order, without the `@`.
+pub fn effect_attributes(db: &dyn HirDatabase, func: Function) -> Vec<&'static str> {
+    Attributes::of(db, func)
+        .effects
+        .iter()
+        .map(|(attr, _)| &attr.name()[1..])
+        .collect()
+}
+
 impl Attributes {
     fn of(db: &dyn HirDatabase, func: Function) -> Attributes {
         let mut attrs = Attributes {
@@ -673,7 +684,21 @@ impl Collector<'_> {
             // `@error_conversion` calls the conversion on the way out.
             Expr::Propagate { .. } => {
                 if let Some(conversion) = self.frame.infer.method_resolution(expr) {
-                    self.call(expr, Function::from(conversion));
+                    // A `From[E]` conversion is the trait's declaration until
+                    // the implementation is chosen.
+                    match crate::traits::concrete_target(
+                        self.db,
+                        Function::from(conversion),
+                        self.frame.infer.instantiation(expr),
+                    ) {
+                        Some(target) => self.call(expr, target),
+                        None => self.source(
+                            expr,
+                            EffectSet::ALL,
+                            "a `From` conversion of a generic error type, whose implementation \
+                             is chosen per instantiation",
+                        ),
+                    }
                 }
             }
             Expr::Path(_) if self.frame.infer.function_value(expr).is_some() => self.source(
@@ -776,6 +801,27 @@ impl Collector<'_> {
                                 "a trait method called on a generic type, whose implementation \
                                  is chosen per instantiation and is not known here",
                             );
+                        }
+                        // A trait method on a concrete type (`c.conv()` with
+                        // `Celsius: Conv[i64]`): the implementation for that
+                        // type at the trait's arguments is the code that runs.
+                        Some(f) if Function::from(f).trait_container(self.db).is_some() => {
+                            let resolved = self
+                                .frame
+                                .infer
+                                .instantiation(expr)
+                                .and_then(|args| {
+                                    crate::traits::resolve_method(self.db, Function::from(f), args)
+                                });
+                            match resolved {
+                                Some((target, _)) => self.call(expr, target),
+                                None => self.source(
+                                    expr,
+                                    EffectSet::ALL,
+                                    "a trait method whose implementation the analysis cannot \
+                                     find",
+                                ),
+                            }
                         }
                         Some(f) => self.call(expr, Function::from(f)),
                         None => self.source(
@@ -1124,6 +1170,30 @@ impl Collector<'_> {
             site: site.clone(),
             callee,
         });
+        // A `load_*`/`store_*` intrinsic is emitted inline and touches memory
+        // at an address the analysis does not know: it cannot fail only when
+        // the verifier proved it inside a region the function declares
+        // (`requires readable(..)`) and aligned for the access.
+        if let Some(
+            crate::verify::MemoryIntrinsic::Load { .. }
+            | crate::verify::MemoryIntrinsic::Store { .. },
+        ) = crate::verify::memory_intrinsic(self.db, callee)
+        {
+            if !self.proven(expr, &[ObligationKind::MemoryAccess]) {
+                self.source(
+                    expr,
+                    runtime(&[&rt::PANIC]),
+                    format!(
+                        "`{}` is a raw memory access that is not proven to lie inside a region \
+                         the function declares with `requires readable(..)`/`writable(..)` (and \
+                         to be aligned for the access); an access outside it is undefined \
+                         behaviour",
+                        callee.name(self.db)
+                    ),
+                );
+            }
+            return;
+        }
         // A call into another module goes through the dispatch table, whose
         // calling convention boxes value structs on the GC heap.
         if callee.is_extern(self.db) || callee.module(self.db) == self.frame.func.module(self.db) {
@@ -1158,9 +1228,6 @@ impl Collector<'_> {
     }
 
     fn report(&mut self) -> Option<Arc<VerificationReport>> {
-        if !crate::verify::is_participating(self.db, self.frame.func) {
-            return None;
-        }
         Some(Arc::clone(self.report.get_or_insert_with(|| {
             self.db.verify_function(self.frame.func)
         })))
@@ -1502,6 +1569,7 @@ pub(crate) fn realtime_diagnostics(
     func: Function,
     sink: &mut DiagnosticSink<'_>,
 ) {
+    budget::budget_diagnostics(db, func, sink);
     let attrs = Attributes::of(db, func);
     let file = func.source(db).file_id;
     for attr in &attrs.deadlines {

@@ -1,0 +1,28 @@
+import std.collections.map.{Map}
+
+public class Report {
+    total: i64,
+    keys: i64,
+    label: String,
+}
+
+public func build_report(n: i64) -> Report {
+    let m: Map[String, i64] = Map.new()
+    var i: i64 = 0
+    while i < n {
+        let key = "key-" + i.to_string()
+        m.insert(key, i * i)
+        i += 1
+    }
+    var total: i64 = 0
+    for (k, v) in m.iter() {
+        total += v
+    }
+    Report { total: total, keys: m.len() as i64, label: "n=" + n.to_string() }
+}
+
+public func report_total(r: Report) -> i64 { r.total }
+public func report_keys(r: Report) -> i64 { r.keys }
+public func report_label_len(r: Report) -> i64 { r.label.len() as i64 }
+public func add(a: i64, b: i64) -> i64 { a + b }
+public func version() -> i64 { 1 }

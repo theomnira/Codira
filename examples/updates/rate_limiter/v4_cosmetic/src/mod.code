@@ -1,0 +1,38 @@
+// A token-bucket rate limiter. Version 4: a cosmetic change to the clamp.
+
+// Refills `tokens` by `elapsed * rate`, capped at `cap`.
+public func refill(tokens: i32, elapsed: i32, rate: i32, cap: i32) -> i32
+    requires 0 <= tokens && tokens <= cap && 0 <= elapsed && 0 <= rate && 0 < cap
+    ensures 0 <= result && result <= cap
+{
+    // Compare against the headroom instead of computing a product that
+    // can wrap. The final clamp never fires (the product cannot exceed the
+    // headroom here); it keeps the contract proof linear.
+    if rate == 0 { return tokens; }
+    if elapsed > (cap - tokens) / rate { return cap; }
+    let sum = tokens + elapsed * rate;
+    if sum < 0 || sum >= cap { cap } else { sum }
+}
+
+// Whether a request of `cost` tokens may proceed after a refill.
+public func admits(tokens: i32, elapsed: i32, rate: i32, cap: i32, cost: i32) -> bool
+    requires 0 <= tokens && tokens <= cap && 0 <= elapsed && 0 <= rate && 0 < cap
+{
+    refill(tokens, elapsed, rate, cap) >= cost
+}
+
+// Tokens left after a request that was admitted.
+public func spend(balance: i32, cost: i32) -> i32 {
+    if cost > balance { balance } else { balance - cost }
+}
+
+// The number of whole requests of `cost` a balance covers.
+public func whole_requests(balance: i32, cost: i32) -> i32 {
+    var left = balance;
+    var n = 0;
+    while cost > 0 && cost <= left {
+        left -= cost;
+        n += 1;
+    }
+    return n;
+}

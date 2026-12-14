@@ -90,11 +90,17 @@ impl Printer<'_> {
                 let super::Trait {
                     name,
                     visibility,
+                    generic_params,
                     items,
                     ast_id: _,
                 } = &self.tree[it];
                 self.print_visibility(*visibility)?;
-                write!(self, "trait {name} {{")?;
+                write!(self, "trait {name}")?;
+                if !generic_params.is_empty() {
+                    let names: Vec<String> = generic_params.iter().map(|n| n.to_string()).collect();
+                    write!(self, "[{}]", names.join(", "))?;
+                }
+                write!(self, " {{")?;
                 self.indented(|this| {
                     for item in items.iter().copied() {
                         this.print_mod_item(item.into())?;

@@ -1,0 +1,165 @@
+---
+source: crates/codira_syntax/src/tests/parser.rs
+expression: "SourceFile::parse(r#\"\n        public table Users {\n            key id: i64,\n            name: String,\n            index by_name(name),\n            index: bool,\n            key: i64\n        }\n        func table(table: i64, key: i64, index: i64) -> i64 { table + key + index }\n        \"#,).debug_dump()"
+snapshot_kind: text
+---
+SOURCE_FILE@0..262
+  WHITESPACE@0..9 "\n        "
+  TABLE_DEF@9..169
+    VISIBILITY@9..15
+      PUBLIC_KW@9..15 "public"
+    WHITESPACE@15..16 " "
+    TABLE_KW@16..21 "table"
+    WHITESPACE@21..22 " "
+    NAME@22..27
+      IDENT@22..27 "Users"
+    WHITESPACE@27..28 " "
+    TABLE_ITEM_LIST@28..169
+      L_CURLY@28..29 "{"
+      WHITESPACE@29..42 "\n            "
+      TABLE_COLUMN@42..53
+        KEY_KW@42..45 "key"
+        WHITESPACE@45..46 " "
+        NAME@46..48
+          IDENT@46..48 "id"
+        COLON@48..49 ":"
+        WHITESPACE@49..50 " "
+        PATH_TYPE@50..53
+          PATH@50..53
+            PATH_SEGMENT@50..53
+              NAME_REF@50..53
+                IDENT@50..53 "i64"
+      COMMA@53..54 ","
+      WHITESPACE@54..67 "\n            "
+      TABLE_COLUMN@67..79
+        NAME@67..71
+          IDENT@67..71 "name"
+        COLON@71..72 ":"
+        WHITESPACE@72..73 " "
+        PATH_TYPE@73..79
+          PATH@73..79
+            PATH_SEGMENT@73..79
+              NAME_REF@73..79
+                IDENT@73..79 "String"
+      COMMA@79..80 ","
+      WHITESPACE@80..93 "\n            "
+      TABLE_INDEX@93..112
+        INDEX_KW@93..98 "index"
+        WHITESPACE@98..99 " "
+        NAME@99..106
+          IDENT@99..106 "by_name"
+        L_PAREN@106..107 "("
+        NAME_REF@107..111
+          IDENT@107..111 "name"
+        R_PAREN@111..112 ")"
+      COMMA@112..113 ","
+      WHITESPACE@113..126 "\n            "
+      TABLE_COLUMN@126..137
+        NAME@126..131
+          IDENT@126..131 "index"
+        COLON@131..132 ":"
+        WHITESPACE@132..133 " "
+        PATH_TYPE@133..137
+          PATH@133..137
+            PATH_SEGMENT@133..137
+              NAME_REF@133..137
+                IDENT@133..137 "bool"
+      COMMA@137..138 ","
+      WHITESPACE@138..151 "\n            "
+      TABLE_COLUMN@151..159
+        NAME@151..154
+          IDENT@151..154 "key"
+        COLON@154..155 ":"
+        WHITESPACE@155..156 " "
+        PATH_TYPE@156..159
+          PATH@156..159
+            PATH_SEGMENT@156..159
+              NAME_REF@156..159
+                IDENT@156..159 "i64"
+      WHITESPACE@159..168 "\n        "
+      R_CURLY@168..169 "}"
+  FUNCTION_DEF@169..253
+    WHITESPACE@169..178 "\n        "
+    FUNC_KW@178..182 "func"
+    WHITESPACE@182..183 " "
+    NAME@183..188
+      IDENT@183..188 "table"
+    PARAM_LIST@188..222
+      L_PAREN@188..189 "("
+      PARAM@189..199
+        BIND_PAT@189..194
+          NAME@189..194
+            IDENT@189..194 "table"
+        COLON@194..195 ":"
+        WHITESPACE@195..196 " "
+        PATH_TYPE@196..199
+          PATH@196..199
+            PATH_SEGMENT@196..199
+              NAME_REF@196..199
+                IDENT@196..199 "i64"
+      COMMA@199..200 ","
+      WHITESPACE@200..201 " "
+      PARAM@201..209
+        BIND_PAT@201..204
+          NAME@201..204
+            IDENT@201..204 "key"
+        COLON@204..205 ":"
+        WHITESPACE@205..206 " "
+        PATH_TYPE@206..209
+          PATH@206..209
+            PATH_SEGMENT@206..209
+              NAME_REF@206..209
+                IDENT@206..209 "i64"
+      COMMA@209..210 ","
+      WHITESPACE@210..211 " "
+      PARAM@211..221
+        BIND_PAT@211..216
+          NAME@211..216
+            IDENT@211..216 "index"
+        COLON@216..217 ":"
+        WHITESPACE@217..218 " "
+        PATH_TYPE@218..221
+          PATH@218..221
+            PATH_SEGMENT@218..221
+              NAME_REF@218..221
+                IDENT@218..221 "i64"
+      R_PAREN@221..222 ")"
+    WHITESPACE@222..223 " "
+    RET_TYPE@223..229
+      THIN_ARROW@223..225 "->"
+      WHITESPACE@225..226 " "
+      PATH_TYPE@226..229
+        PATH@226..229
+          PATH_SEGMENT@226..229
+            NAME_REF@226..229
+              IDENT@226..229 "i64"
+    WHITESPACE@229..230 " "
+    BLOCK_EXPR@230..253
+      L_CURLY@230..231 "{"
+      WHITESPACE@231..232 " "
+      BIN_EXPR@232..251
+        BIN_EXPR@232..243
+          PATH_EXPR@232..237
+            PATH@232..237
+              PATH_SEGMENT@232..237
+                NAME_REF@232..237
+                  IDENT@232..237 "table"
+          WHITESPACE@237..238 " "
+          PLUS@238..239 "+"
+          WHITESPACE@239..240 " "
+          PATH_EXPR@240..243
+            PATH@240..243
+              PATH_SEGMENT@240..243
+                NAME_REF@240..243
+                  IDENT@240..243 "key"
+        WHITESPACE@243..244 " "
+        PLUS@244..245 "+"
+        WHITESPACE@245..246 " "
+        PATH_EXPR@246..251
+          PATH@246..251
+            PATH_SEGMENT@246..251
+              NAME_REF@246..251
+                IDENT@246..251 "index"
+      WHITESPACE@251..252 " "
+      R_CURLY@252..253 "}"
+  WHITESPACE@253..262 "\n        "

@@ -2277,6 +2277,7 @@ impl AstNode for ModuleItem {
                 | EXTERN_BLOCK
                 | SUPERVISOR_DEF
                 | SESSION_DEF
+                | TABLE_DEF
         )
     }
     fn cast(syntax: SyntaxNode) -> Option<Self> {
@@ -2305,6 +2306,7 @@ pub enum ModuleItemKind {
     ExternBlock(ExternBlock),
     SupervisorDef(SupervisorDef),
     SessionDef(SessionDef),
+    TableDef(TableDef),
 }
 impl From<Use> for ModuleItem {
     fn from(n: Use) -> ModuleItem {
@@ -2371,6 +2373,11 @@ impl From<SessionDef> for ModuleItem {
         ModuleItem { syntax: n.syntax }
     }
 }
+impl From<TableDef> for ModuleItem {
+    fn from(n: TableDef) -> ModuleItem {
+        ModuleItem { syntax: n.syntax }
+    }
+}
 
 impl ModuleItem {
     pub fn kind(&self) -> ModuleItemKind {
@@ -2398,6 +2405,7 @@ impl ModuleItem {
             SESSION_DEF => {
                 ModuleItemKind::SessionDef(SessionDef::cast(self.syntax.clone()).unwrap())
             }
+            TABLE_DEF => ModuleItemKind::TableDef(TableDef::cast(self.syntax.clone()).unwrap()),
             _ => unreachable!(),
         }
     }
@@ -3914,6 +3922,175 @@ impl AstNode for SupervisorItemList {
 }
 impl SupervisorItemList {
     pub fn items(&self) -> impl Iterator<Item = SupervisorItem> {
+        super::children(self)
+    }
+}
+
+// TableColumn
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableColumn {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableColumn {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_COLUMN)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableColumn { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ast::NameOwner for TableColumn {}
+impl ast::TypeAscriptionOwner for TableColumn {}
+impl TableColumn {}
+
+// TableDef
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableDef {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableDef {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_DEF)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableDef { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ast::NameOwner for TableDef {}
+impl ast::VisibilityOwner for TableDef {}
+impl ast::DocCommentsOwner for TableDef {}
+impl ast::AttributeOwner for TableDef {}
+impl TableDef {
+    pub fn table_item_list(&self) -> Option<TableItemList> {
+        super::child_opt(self)
+    }
+}
+
+// TableIndex
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableIndex {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableIndex {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_INDEX)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableIndex { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ast::NameOwner for TableIndex {}
+impl TableIndex {
+    pub fn column(&self) -> Option<NameRef> {
+        super::child_opt(self)
+    }
+}
+
+// TableItem
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableItem {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableItem {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_COLUMN | TABLE_INDEX)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableItem { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableItemKind {
+    TableColumn(TableColumn),
+    TableIndex(TableIndex),
+}
+impl From<TableColumn> for TableItem {
+    fn from(n: TableColumn) -> TableItem {
+        TableItem { syntax: n.syntax }
+    }
+}
+impl From<TableIndex> for TableItem {
+    fn from(n: TableIndex) -> TableItem {
+        TableItem { syntax: n.syntax }
+    }
+}
+
+impl TableItem {
+    pub fn kind(&self) -> TableItemKind {
+        match self.syntax.kind() {
+            TABLE_COLUMN => {
+                TableItemKind::TableColumn(TableColumn::cast(self.syntax.clone()).unwrap())
+            }
+            TABLE_INDEX => {
+                TableItemKind::TableIndex(TableIndex::cast(self.syntax.clone()).unwrap())
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl TableItem {}
+
+// TableItemList
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableItemList {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableItemList {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_ITEM_LIST)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableItemList { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl TableItemList {
+    pub fn items(&self) -> impl Iterator<Item = TableItem> {
         super::children(self)
     }
 }

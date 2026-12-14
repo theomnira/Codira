@@ -1185,3 +1185,301 @@ fn runtime_function_effects_come_from_the_catalogue() {
         assert_eq!(effects(f), EffectSet::NONE, "`{}`", f.symbol);
     }
 }
+
+// ---- @budget --------------------------------------------------------------
+
+fn budget_cost(source: &str, name: &str) -> super::budget::Cost {
+    let (db, _) = MockDatabase::with_single_file(source);
+    let func = Package::all(&db)
+        .iter()
+        .flat_map(|pkg| pkg.modules(&db))
+        .flat_map(|module| module.declarations(&db))
+        .find_map(|def| match def {
+            ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no function `{name}` in fixture"));
+    super::budget::function_cost(&db, func)
+}
+
+fn finite(n: u64) -> super::budget::Bound {
+    super::budget::Bound::Finite(n)
+}
+
+#[test]
+fn budget_costs_are_upper_bounds_through_calls_loops_and_branches() {
+    let source = r#"
+    class P { x: i64 }
+    func leaf() -> i64 { 1 }
+    func mid() -> i64 { leaf() + leaf() }
+    func branch(c: bool) -> P { if c { P { x: 1 } } else { P { x: 2 } } }
+    func looped() -> i64 {
+        var s = 0
+        for i in 0..10 { s += mid() }
+        s
+    }
+    func alloc_in_loop() -> i64 {
+        var n = 0
+        for i in 0..=4 { let p = P { x: i }; n += p.x }
+        n
+    }
+    "#;
+    // entry (1) + two calls of `leaf` (1 each) + `mid`'s own entry.
+    let mid = budget_cost(source, "mid");
+    assert_eq!(mid.fuel, finite(3));
+    assert_eq!(mid.stack, finite(2));
+    assert_eq!(mid.alloc, finite(0));
+    // One of two branches allocates once: the bound is the worse branch.
+    assert_eq!(budget_cost(source, "branch").alloc, finite(1));
+    // 10 iterations of (1 + the call of `mid`, 3) + 1 for the entry.
+    let looped = budget_cost(source, "looped");
+    assert_eq!(looped.fuel, finite(1 + 10 * (1 + 3)));
+    assert_eq!(looped.stack, finite(3));
+    // `0..=4` is five iterations, each allocating once.
+    assert_eq!(budget_cost(source, "alloc_in_loop").alloc, finite(5));
+}
+
+#[test]
+fn budget_is_unknown_where_nothing_bounds_the_count() {
+    let source = r#"
+    func spin(n: i64) -> i64 { var i = 0; while i < n { i += 1 }; i }
+    func forever() { loop { } }
+    func over(xs: [i64]) -> i64 { var s = 0; for x in xs { s += x }; s }
+    func ranged(n: i64) -> i64 { var s = 0; for i in 0..n { s += i }; s }
+    func fact(n: i64) -> i64 { if n < 2 { 1 } else { n * fact(n - 1) } }
+    func ping(n: i64) -> i64 { if n < 1 { 0 } else { pong(n - 1) } }
+    func pong(n: i64) -> i64 { ping(n) }
+    func via_value(f: func(i64) -> i64) -> i64 { f(1) }
+    "#;
+    for name in ["spin", "forever", "over", "ranged", "fact", "ping", "via_value"] {
+        let cost = budget_cost(source, name);
+        assert!(
+            matches!(cost.fuel, super::budget::Bound::Unknown(_)),
+            "{name}: {cost:?}"
+        );
+    }
+    // Recursion leaves the allocation count alone when nothing allocates in
+    // the cycle's body, but not the stack depth.
+    assert!(matches!(
+        budget_cost(source, "fact").stack,
+        super::budget::Bound::Unknown(_)
+    ));
+}
+
+#[test]
+fn budget_accepts_what_it_proves_and_rejects_the_rest_with_reasons() {
+    let diags = diagnostics(
+        r#"
+    class P { x: i64 }
+    func leaf() -> i64 { 1 }
+    func make() -> P { P { x: 1 } }
+
+    @budget(alloc: 0, fuel: 3, stack: 2)
+    func fine() -> i64 { leaf() + 1 }
+
+    @budget(alloc: 1)
+    func allocates_once() -> P { make() }
+
+    @budget(alloc: 0)
+    func over_alloc() -> P { make() }
+
+    @budget(fuel: 2)
+    func over_fuel() -> i64 { leaf() + leaf() }
+
+    @budget(stack: 1)
+    func over_stack() -> i64 { leaf() }
+
+    @budget(fuel: 100)
+    func unbounded(n: i64) -> i64 { var i = 0; while i < n { i += 1 }; i }
+
+    @budget(stack: 8)
+    func recursive(n: i64) -> i64 { if n < 1 { 0 } else { recursive(n - 1) } }
+    "#,
+    );
+    let count = |needle: &str| diags.matches(needle).count();
+    assert_eq!(count("`fine`"), 0, "{diags}");
+    assert_eq!(count("`allocates_once`"), 0, "{diags}");
+    assert_eq!(
+        count("`over_alloc` is `@budget(alloc: 0)` but can use 1 allocating operation"),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        count("`over_fuel` is `@budget(fuel: 2)` but can use 3 fuel units"),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        count("`over_stack` is `@budget(stack: 1)` but can use 2 frames of stack"),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        count("`unbounded` is `@budget(fuel: 100)` but no bound on its fuel can be proved: `unbounded` (line"),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        count("`recursive` is `@budget(stack: 8)` but no bound on its stack depth can be proved: `recursive` is recursive"),
+        1,
+        "{diags}"
+    );
+}
+
+#[test]
+fn budget_misuse_is_diagnosed() {
+    let diags = diagnostics(
+        r#"
+    @budget
+    func bare() {}
+    @budget()
+    func empty() {}
+    @budget(time: 5)
+    func timed() {}
+    @budget(memory: 5)
+    func memory() {}
+    @budget(fuel: 1, fuel: 2)
+    func twice() {}
+    @budget(fuel: many)
+    func word() {}
+    @budget(speed: 3)
+    func unknown() {}
+    @budget(fuel: 10)
+    @budget(alloc: 1)
+    func two() {}
+    @budget(fuel: 10)
+    extern func c_thing(a: i64) -> i64;
+    "#,
+    );
+    let count = |needle: &str| diags.matches(needle).count();
+    assert_eq!(count("`@budget` needs limits"), 2, "{diags}");
+    assert_eq!(count("`@budget` key `time` cannot be checked"), 1, "{diags}");
+    assert_eq!(count("`@budget` key `memory` cannot be checked"), 1, "{diags}");
+    assert_eq!(count("key `fuel` is given more than once"), 1, "{diags}");
+    assert_eq!(count("takes a non-negative integer literal, not `many`"), 1, "{diags}");
+    assert_eq!(count("unknown `@budget` key `speed`"), 1, "{diags}");
+    assert_eq!(count("at most one `@budget`"), 1, "{diags}");
+    assert_eq!(count("`@budget` on `extern` function `c_thing`"), 1, "{diags}");
+}
+
+#[test]
+fn budget_of_an_extern_is_trusted_only_for_asserted_allocation() {
+    let source = r#"
+    @noalloc
+    extern func asserted(a: i64) -> i64;
+    extern func plain(a: i64) -> i64;
+    func uses_asserted() -> i64 { asserted(1) }
+    func uses_plain() -> i64 { plain(1) }
+    "#;
+    assert_eq!(budget_cost(source, "uses_asserted").alloc, finite(0));
+    assert!(matches!(
+        budget_cost(source, "uses_asserted").fuel,
+        super::budget::Bound::Unknown(_)
+    ));
+    assert!(matches!(
+        budget_cost(source, "uses_plain").alloc,
+        super::budget::Bound::Unknown(_)
+    ));
+}
+
+/// A raw `load_*` is a panic source unless the verifier proved it inside a
+/// region the function declares; it has no other effect (it is emitted
+/// inline: no allocation, no foreign call, no blocking).
+#[test]
+fn a_load_passes_nopanic_only_with_a_proven_region() {
+    let prelude = r#"
+    extern "codira-intrinsic" {
+        func load_u32(addr: usize) -> u32;
+        func readable(base: usize, len: usize) -> bool;
+    }
+    "#;
+    let diags = diagnostics(&format!(
+        "{prelude}{}",
+        r#"
+    @nopanic
+    func proven(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }
+    @nopanic
+    func unchecked_index(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        load_u32(buf + i * 4)
+    }
+    @nopanic
+    func no_contract(buf: usize) -> u32 { load_u32(buf) }
+    "#
+    ));
+    assert!(!diags.contains("`proven`"), "{diags}");
+    assert!(
+        diags.contains("`unchecked_index` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        "{diags}"
+    );
+    assert!(
+        diags.contains("`no_contract` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        "{diags}"
+    );
+
+    // Nothing but the panic: the same function's effects, proven or not.
+    let proven = effects_of(
+        &format!(
+            "{prelude}{}",
+            r#"
+    func proven(buf: usize, n: usize, i: usize) -> u32
+        requires readable(buf, n * 4)
+        requires buf % 4 == 0 && n <= 1 << 40
+    {
+        if i >= n { return 0; }
+        load_u32(buf + i * 4)
+    }"#
+        ),
+        "proven",
+    );
+    assert!(proven.is_empty(), "{proven:?}");
+}
+
+/// The memory a function allocates in its own frame is a region it may read
+/// and write: no contract is needed for `@nopanic`, but an access past the
+/// end of it is still not proven.
+#[test]
+fn a_load_from_the_functions_own_stack_memory_is_proven() {
+    let diags = diagnostics(
+        r#"
+    extern "codira-intrinsic" {
+        func stack_alloc(size: usize, align: usize) -> usize;
+        func load_u8(addr: usize) -> u8;
+        func store_u8(addr: usize, v: u8);
+    }
+    @nopanic
+    func inside() -> u8 {
+        let buf = stack_alloc(32, 8);
+        store_u8(buf + 31, 7);
+        load_u8(buf + 31)
+    }
+    @nopanic
+    func past_the_end() -> u8 {
+        let buf = stack_alloc(32, 8);
+        load_u8(buf + 32)
+    }
+    @nopanic
+    func indexed(i: usize) -> u8 {
+        let buf = stack_alloc(32, 8);
+        if i >= 32 { return 0; }
+        load_u8(buf + i)
+    }
+    "#,
+    );
+    assert!(!diags.contains("`inside`"), "{diags}");
+    assert!(!diags.contains("`indexed`"), "{diags}");
+    assert!(
+        diags.contains("`past_the_end` is `@nopanic` but may panic here: `load_u8` is a raw memory access"),
+        "{diags}"
+    );
+    // Not an error without a contract: only `@nopanic` was asked for.
+    assert!(!diags.contains("might touch memory outside"), "{diags}");
+}

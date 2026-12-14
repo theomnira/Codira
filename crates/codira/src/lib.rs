@@ -14,7 +14,8 @@ use clap::{Parser, Subcommand};
 pub use ops::exe;
 use ops::{
     api_diff, attest, audit, bench, bindgen, build, certify, check, daemon, doc, doctor, envelope,
-    fmt, import_c, init, language_server, lint, new, quantum, query, run, start, synth, test,
+    fmt, import_c, infer, init, language_server, lint, new, quantum, query, run, start, synth, test,
+    update,
 };
 
 #[derive(Parser)]
@@ -115,9 +116,19 @@ enum Command {
     /// for its functions
     ImportC(import_c::Args),
 
+    /// Proof-gated live updates: `prove` an update between two versions of a
+    /// package and write its certificate, or `check` a certificate against
+    /// its two libraries with Z3 alone
+    Update(update::Args),
+
     /// Fill `??` holes and `choose` expressions with expressions proven to
     /// meet the contract, by search or by asking an external `--oracle`
     Synth(synth::Args),
+
+    /// Propose loop invariants for loops that have none, from constrained
+    /// Horn clauses, so that obligations the checker could not prove are
+    /// proven; `--apply` writes them into the source
+    Infer(infer::Args),
 }
 
 #[derive(Copy, Debug, Clone, PartialEq, Eq)]
@@ -142,10 +153,11 @@ where
     T: Into<OsString> + Clone,
 {
     let args = Args::parse_from(args);
-    match args.command {
+    let result = match args.command {
         Command::Build(args) => build::build(args),
         Command::ApiDiff(args) => api_diff::api_diff(args),
         Command::Certify(args) => certify::certify(args),
+        Command::Update(args) => update::update(args),
         Command::Check(args) => check::check(args),
         Command::Daemon(args) => daemon::daemon(args),
         Command::Fmt(args) => fmt::fmt(args),
@@ -166,8 +178,19 @@ where
         Command::Query(args) => query::query(args),
         Command::Envelope(args) => envelope::envelope(args),
         Command::Synth(args) => synth::synth(args),
+        Command::Infer(args) => infer::infer(args),
         Command::ImportC(args) => import_c::import_c(args),
-    }
+    };
+    // Proofs the verifier queued for the proof cache are written by worker
+    // threads; the process must not end before they are.
+    codira_smt::cache::flush();
+    result
+}
+
+/// Whether the environment turns Cascade's ownership operations on for
+/// every build (`CODIRA_CASCADE=1`; see `codira build --cascade`).
+pub(crate) fn cascade_from_env() -> bool {
+    std::env::var("CODIRA_CASCADE").is_ok_and(|v| v == "1")
 }
 
 /// Whether the environment turns Cascade's ownership operations on for

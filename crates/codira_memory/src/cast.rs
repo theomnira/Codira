@@ -98,6 +98,33 @@ unsafe fn read(scalar: Scalar, ptr: NonNull<u8>) -> Value {
     }
 }
 
+/// An integer or `bool` read from an object, for a check of the live heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarValue {
+    Int(i128),
+    /// An unsigned value above `i128::MAX`.
+    Huge(u128),
+    Bool(bool),
+}
+
+/// Reads the integer or `bool` of type `ty` at `ptr`; `None` for any other
+/// type.
+///
+/// # Safety
+///
+/// `ptr` must point to a valid, readable value of type `ty`.
+pub unsafe fn read_scalar(ty: &Type, ptr: NonNull<u8>) -> Option<ScalarValue> {
+    Some(match read(Scalar::of(ty)?, ptr) {
+        Value::Signed(v) => ScalarValue::Int(v),
+        Value::Unsigned(v) => match i128::try_from(v) {
+            Ok(v) => ScalarValue::Int(v),
+            Err(_) => ScalarValue::Huge(v),
+        },
+        Value::Bool(b) => ScalarValue::Bool(b),
+        Value::Float(_) => return None,
+    })
+}
+
 /// Converts `value` to a signed integer in `[min, max]`.
 fn to_signed(value: Value, min: i128, max: i128) -> i128 {
     match value {

@@ -1,0 +1,191 @@
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - A decision kernel: pure functions over integers and caller-owned
+//   buffers, exported with the C ABI for a host such as Bun. Every function
+//   takes the ABI version as its first argument, never allocates, never
+//   blocks, never calls out, and terminates; each is proven against its
+//   contract and carries a proof certificate (`codira build --certify`).
+
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, v: u8);
+    func load_u32(addr: usize) -> u32;
+    func store_u32(addr: usize, v: u32);
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
+}
+
+/// The version of the integer ABI of this library. A host passes it as the
+/// first argument of every decision; a mismatch is 900.
+@export("C")
+public func kernel_abi_version() -> i32 { 1 }
+
+// ---- access_check ---------------------------------------------------------
+
+/// Whether the capabilities `has` include `needs`, and the clearances
+/// `cleared` include the markings `marked`. 0 allows; 20 and 21 name the
+/// first check that failed.
+@export("C")
+public func access_check(abi: i32, has: u64, needs: u64, cleared: u64, marked: u64) -> i32
+    ensures result == 0 ==> (has & needs) == needs
+    ensures result == 0 ==> (cleared & marked) == marked
+    ensures result == 0 || result == 20 || result == 21 || result == 900
+{
+    if abi != 1 { return 900; }
+    if (has & needs) != needs { return 20; }
+    if (cleared & marked) != marked { return 21; }
+    return 0;
+}
+
+// ---- mandate_check --------------------------------------------------------
+
+/// A running total of an amount of money in minor units: never negative and
+/// small enough that a sum of two stays far from the i64 limits (and is
+/// exactly representable as a JavaScript number).
+public type Counter = i64 { v | v >= 0 && v < 1 << 53 }
+
+/// The decision proper, on counters already known to be in range. A limit of
+/// -1 means "no limit". Every sum is guarded by the limit being set, and no
+/// sum can overflow: both operands are below 2^53.
+public func mandate_decide(
+    amount: Counter, in_hour: Counter, in_day: Counter, in_month: Counter, spent: Counter,
+    per_tx: i64, per_hour: i64, per_day: i64, per_month: i64, lifetime: i64
+) -> i32
+    requires per_tx >= -1 && per_hour >= -1 && per_day >= -1 && per_month >= -1 && lifetime >= -1
+    ensures result == 0 ==> (per_tx == -1 || amount <= per_tx)
+    ensures result == 0 ==> (per_hour == -1 || in_hour + amount <= per_hour)
+    ensures result == 0 ==> (per_day == -1 || in_day + amount <= per_day)
+    ensures result == 0 ==> (per_month == -1 || in_month + amount <= per_month)
+    ensures result == 0 ==> (lifetime == -1 || spent + amount <= lifetime)
+    ensures result == 0 || (result >= 30 && result <= 34)
+{
+    if per_tx != -1 && amount > per_tx { return 30; }
+    if per_hour != -1 && in_hour + amount > per_hour { return 31; }
+    if per_day != -1 && in_day + amount > per_day { return 32; }
+    if per_month != -1 && in_month + amount > per_month { return 33; }
+    if lifetime != -1 && spent + amount > lifetime { return 34; }
+    return 0;
+}
+
+/// Whether a spend of `amount` fits a mandate's five limits (-1: none) given
+/// what was already spent in the hour, day and month and in total. The host
+/// may pass any integers: a counter outside `[0, 2^53)` is 901, a limit below
+/// -1 is 902, and neither reaches the decision.
+@export("C")
+public func mandate_check(
+    abi: i32, amount: i64, in_hour: i64, in_day: i64, in_month: i64, spent: i64,
+    per_tx: i64, per_hour: i64, per_day: i64, per_month: i64, lifetime: i64
+) -> i32
+    ensures result == 0 ==> (per_tx == -1 || amount <= per_tx)
+    ensures result == 0 ==> (per_hour == -1 || in_hour + amount <= per_hour)
+    ensures result == 0 ==> (per_day == -1 || in_day + amount <= per_day)
+    ensures result == 0 ==> (per_month == -1 || in_month + amount <= per_month)
+    ensures result == 0 ==> (lifetime == -1 || spent + amount <= lifetime)
+{
+    if abi != 1 { return 900; }
+    if amount < 0 || amount >= 1 << 53 { return 901; }
+    if in_hour < 0 || in_hour >= 1 << 53 { return 901; }
+    if in_day < 0 || in_day >= 1 << 53 { return 901; }
+    if in_month < 0 || in_month >= 1 << 53 { return 901; }
+    if spent < 0 || spent >= 1 << 53 { return 901; }
+    if per_tx < -1 || per_hour < -1 || per_day < -1 || per_month < -1 || lifetime < -1 {
+        return 902;
+    }
+    return mandate_decide(
+        amount, in_hour, in_day, in_month, spent, per_tx, per_hour, per_day, per_month, lifetime
+    );
+}
+
+// ---- reach ----------------------------------------------------------------
+
+/// Breadth-first search over a graph in CSR form, entirely in buffers the
+/// caller owns:
+///
+/// - `row_ptr`: `nodes + 1` u32; node `u`'s edges are `col_idx[row_ptr[u] ..
+///   row_ptr[u + 1])`, so `row_ptr` is non-decreasing and ends at `edges`;
+/// - `col_idx`: `edges` u32 node ids;
+/// - `queue`: `nodes` u32 of scratch, written;
+/// - `seen`: `nodes` bytes of scratch, written (cleared here).
+///
+/// Returns the number of edges on a shortest path from `src` to `dst`, -1
+/// when there is none, or an error: 900 wrong ABI, 903 an argument out of
+/// range (`nodes` above 2^24, `edges` above 2^28, a node outside the graph),
+/// 904 a malformed graph (a row that is not within `[0, edges]` or runs
+/// backwards, a target outside the graph).
+///
+/// The caller promises each buffer is its stated size and aligned for its
+/// element type; nothing here reads or writes outside them.
+@export("C")
+public func reach(
+    abi: i32, row_ptr: usize, col_idx: usize, queue: usize, seen: usize,
+    nodes: u32, edges: u32, src: u32, dst: u32
+) -> i32
+    requires readable(row_ptr, (nodes as usize + 1) * 4)
+    requires readable(col_idx, edges as usize * 4)
+    requires writable(queue, nodes as usize * 4)
+    requires writable(seen, nodes as usize)
+    requires row_ptr % 4 == 0 && col_idx % 4 == 0 && queue % 4 == 0
+    requires nodes <= 1 << 24 && edges <= 1 << 28
+    ensures result >= -1
+    ensures result <= (1 << 24) || result >= 900
+{
+    if abi != 1 { return 900; }
+    if nodes > 1 << 24 || edges > 1 << 28 { return 903; }
+    if src >= nodes || dst >= nodes { return 903; }
+    if src == dst { return 0; }
+
+    let n = nodes as usize;
+    var i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        store_u8(seen + i, 0);
+        i += 1;
+    }
+
+    store_u8(seen + src as usize, 1);
+    store_u32(queue, src);
+    var head: usize = 0;
+    var tail: usize = 1;
+    var level: usize = 0;
+    var level_end: usize = 1;
+    while head < tail
+        invariant head <= tail && tail <= n
+        invariant level <= head && level_end <= tail
+        decreases n - head
+    {
+        if head == level_end {
+            level += 1;
+            level_end = tail;
+        }
+        let u = load_u32(queue + head * 4) as usize;
+        head += 1;
+        if u >= n { return 904; }
+        let first = load_u32(row_ptr + u * 4) as usize;
+        let last = load_u32(row_ptr + (u + 1) * 4) as usize;
+        if first > last || last > edges as usize { return 904; }
+        var k = first;
+        while k < last
+            invariant k <= last && last <= edges as usize
+            invariant head <= tail && tail <= n
+            invariant level <= head && level_end <= tail
+            decreases last - k
+        {
+            let v = load_u32(col_idx + k * 4);
+            k += 1;
+            if v >= nodes { return 904; }
+            if load_u8(seen + v as usize) == 0 {
+                if v == dst { return (level + 1) as i32; }
+                if tail >= n { return 904; }
+                store_u8(seen + v as usize, 1);
+                store_u32(queue + tail * 4, v);
+                tail += 1;
+            }
+        }
+    }
+    return -1;
+}

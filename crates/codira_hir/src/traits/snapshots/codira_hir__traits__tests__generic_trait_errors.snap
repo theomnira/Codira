@@ -1,0 +1,12 @@
+---
+source: crates/codira_hir/src/traits/tests.rs
+expression: "diagnostics(r#\"\n    trait Conv[T] {\n        func conv(self) -> T;\n    }\n    trait Plain {\n        func p(self) -> i64;\n    }\n    struct A { x: i64 }\n    extend A: Conv[i64] {\n        func conv(self) -> i64 { self.x }\n    }\n    extend A: Conv[i64] {\n        func conv(self) -> i64 { 0 }\n    }\n    extend A: Conv[bool] {\n        func conv(self) -> i64 { 0 }\n    }\n    extend A: Conv {\n        func conv(self) -> i64 { 0 }\n    }\n    extend A: Plain[i64] {\n        func p(self) -> i64 { 0 }\n    }\n    func as_f64[T: Conv[f64]](x: T) -> f64 { x.conv() }\n    func main() -> f64 {\n        let a = A { x: 1 };\n        let s: str = a.conv();\n        as_f64(a)\n    }\n    \"#)"
+snapshot_kind: text
+---
+298..331: the name `conv` is defined multiple times
+503..511: the type `A` does not implement `Conv[str]`, which this call of `conv` needs
+517..526: the type `A` does not implement the trait `Conv[f64]`, which `as_f64` requires of its parameter `T`
+177..186: `Conv[i64]` is already implemented for `A`; a type can implement a trait only once at the same arguments
+246..279: `conv` does not match its declaration in trait `Conv[bool]` (with `Self` = `A`): expected `func(self) -> bool`, found `func(self) -> i64`
+292..296: the trait `Conv` takes 1 type argument, and `Conv` gives 0
+344..354: the trait `Plain` takes no type arguments, and `Plain[i64]` gives some

@@ -78,6 +78,16 @@ export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 CARGO_INCREMENTAL=0 \
   thread, no collections from the program -- pacing must collect, and the
   peak heap must stay under 32 MiB (measured: a 5.4 MiB peak over 450 MB
   allocated in 3 s).
+- `fabric_crossing.rs`: values that hold references crossing between
+  tasks -- `String`s, arrays, frozen object chains and enums on channels
+  (8 producer/consumer pairs, each consumer keeping one packet in eight to
+  the end so that collections find sparse blocks) and as the arguments of
+  400 `group` tasks -- while a host thread collects back to back, with
+  relocation off and on. The sender changes its arrays and appends to its
+  strings after sending; every value is checked where it arrives, and kept
+  ones again at the end. Relocation must have moved objects. In GC stress
+  mode the rounds are smaller (2 pairs of 48) and nothing need move:
+  collections come so often that no block is sparse enough to evacuate.
 - Knobs: `CODIRA_STRESS_SECS` per test (default 3), `CODIRA_STRESS_SEED`
   (default 1). Hours: `CODIRA_STRESS_SECS=3600`.
 - Checked once by breaking the collector on purpose (not marking stack
@@ -92,7 +102,7 @@ from the live data).
 ### `gc-modes`: the same gates under every collector mode
 
 The runner runs `gc_stress`, `gc_threads`, `fault_injection`,
-`service_soak` and `string_fabric_threads` again with relocation on
+`service_soak`, `string_fabric_threads` and `fabric_crossing` again with relocation on
 (`CODIRA_GC_COMPACT=1`), with conservative stack roots only
 (`CODIRA_GC_ROOTS=conservative`) and in GC stress mode
 (`CODIRA_GC_STRESS=200`, a collection at every 200th safepoint). In stress
@@ -294,6 +304,24 @@ print the same and exit the same way. The runner uses the ignored
 Cannot catch: what the generator cannot write -- today Cranelift compiles
 the scalar core only, so heap-allocating programs are not compared until
 the Cranelift heap-parity work lands.
+
+### `proofs`: stable, cached, independently checkable proofs
+
+`python3 scripts/aurora_gates.py --only proofs` runs the `codira_smt` unit
+tests (proof cache, stability sweep, solver portfolio, independent checker),
+`crates/codira/tests/proof_cache.rs` (the real binary: a second run replays
+the first, a changed contract never reuses an old proof, a damaged cache
+entry costs time and never changes a verdict, a stable program passes
+`--stability-ci`), and then `scripts/proof_corpus.py --ci` over the whole
+corpus -- the standard library, the examples, `eval/workloads` and the
+contract programs embedded in the tests -- with a persistent cache in
+`target/proof-cache`. It fails on a brittle replay in the warm run (a stored
+unsat core that no longer proves its query) and on any query whose verdict
+or cost changes under `--stability N` reseeding and reordering. Extra solvers
+(`scripts/install_solvers.sh`: cvc5, Bitwuzla, Carcara) are optional; the
+gate times them when present and says so when they are not. Cannot catch:
+instability the seed sweep does not reach (it samples N reorderings, not all),
+and a solver bug that Z3, cvc5 and the checker all share.
 
 ## What no gate covers yet
 

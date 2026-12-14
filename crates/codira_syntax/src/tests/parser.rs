@@ -169,6 +169,21 @@ fn task_groups() {
 }
 
 #[test]
+fn a_receive_is_a_call_argument() {
+    // `<-` is two tokens and not in `EXPR_FIRST`: an argument list once
+    // refused a receive in any position.
+    let parse = SourceFile::parse("func f(a: Channel[i64]) { g(<-a, 1, <-a) }");
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let args = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .find_map(ast::ArgList::cast)
+        .expect("a call");
+    assert_eq!(args.args().count(), 3);
+}
+
+#[test]
 fn select_arms() {
     insta::assert_snapshot!(SourceFile::parse(
         r#"
@@ -1967,5 +1982,44 @@ fn a_brace_inside_an_import_list_is_an_error() {
     for text in ["import x.{{", "import a.b.{c, {d}, e}\nfunc f() {}"] {
         let parse = SourceFile::parse(text);
         assert!(!parse.errors().is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn table_declarations() {
+    // `table`, `key` and `index` are contextual: they are keywords only in
+    // these positions, and ordinary names everywhere else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        public table Users {
+            key id: i64,
+            name: String,
+            index by_name(name),
+            index: bool,
+            key: i64
+        }
+        func table(table: i64, key: i64, index: i64) -> i64 { table + key + index }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
+fn a_malformed_table_is_an_error_not_a_panic() {
+    for source in [
+        "table T",
+        "table T {",
+        "table T { key }",
+        "table T { key a: }",
+        "table T { index i( }",
+        "table T { index i(a }",
+        "table T { a: i64 b: i64 }",
+        "table T { , }",
+        "table T { 1 }",
+    ] {
+        let parse = SourceFile::parse(source);
+        assert!(!parse.errors().is_empty(), "{source}");
+        // The tree covers every byte of the text, errors or not.
+        assert_eq!(parse.tree().syntax().text().to_string(), source);
     }
 }

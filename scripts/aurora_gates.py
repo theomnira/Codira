@@ -38,9 +38,9 @@ HOST = "x86_64-unknown-linux-gnu"
 # differential gate and the scale of the JSON fuzzing. For `long` the
 # first four are shares of the --hours budget.
 PROFILES = {
-    "quick": {"stress": 20, "soak": 30, "fuzz": 30, "strings": 20, "diff": 150, "json": 2, "cascade_programs": 60},
-    "ci": {"stress": 120, "soak": 300, "fuzz": 300, "strings": 120, "diff": 1000, "json": 10, "cascade_programs": 300},
-    "long": {"stress": 0.30, "soak": 0.30, "fuzz": 0.25, "strings": 0.15, "diff": 20000, "json": 50, "cascade_programs": 3000},
+    "quick": {"stability": 4, "stress": 20, "soak": 30, "fuzz": 30, "strings": 20, "diff": 150, "json": 2, "cascade_programs": 60},
+    "ci": {"stability": 8, "stress": 120, "soak": 300, "fuzz": 300, "strings": 120, "diff": 1000, "json": 10, "cascade_programs": 300},
+    "long": {"stability": 32, "stress": 0.30, "soak": 0.30, "fuzz": 0.25, "strings": 0.15, "diff": 20000, "json": 50, "cascade_programs": 3000},
 }
 
 
@@ -89,9 +89,10 @@ def gates(budget, seed):
     soak = {"CODIRA_SOAK_SECS": str(budget["soak"])}
     asan = sanitizer_env("address")
     tsan = sanitizer_env("thread")
-    gc_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "strings_host_gc", "--test", "growable_arrays"]
+    gc_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "strings_host_gc", "--test", "growable_arrays",
+                "--test", "fabric_crossing"]
     mode_tests = ["--test", "gc_stress", "--test", "gc_threads", "--test", "fault_injection",
-                  "--test", "service_soak", "--test", "string_fabric_threads"]
+                  "--test", "service_soak", "--test", "string_fabric_threads", "--test", "fabric_crossing"]
     return [
         ("gc-stress",
          "seeded random graphs vs a shadow model; collections from Codira code, host threads and the heap limit",
@@ -157,6 +158,14 @@ def gates(budget, seed):
          [cargo_test(["-p", "codira", "--test", "json"],
                      {"CODIRA_JSON_FUZZ_SEED": str(seed), "CODIRA_JSON_FUZZ_SCALE": str(budget["json"])},
                      ["mutated_texts", "random_bytes"])]),
+        ("proofs",
+         "the proof cache and stability sweep: tests, then the corpus cold and warm (no brittle replay) and "
+         "re-decided under reseeded, reordered queries (no unstable query)",
+         [cargo_test(["-p", "codira_smt"]),
+          cargo_test(["-p", "codira", "--test", "proof_cache"]),
+          (["cargo", "build", "-p", "codira", "--bin", "codira"], {}),
+          (["python3", "scripts/proof_corpus.py", "--ci", "--stability", str(budget["stability"]),
+            "--cache-dir", str(ROOT / "target" / "proof-cache"), "--portfolio"], {})]),
         ("differential",
          "LLVM (-O 2, -O 0) and Cranelift agree on seeded random programs",
          [cargo_test(["-p", "codira", "--test", "differential"],
@@ -170,6 +179,7 @@ def scale(profile, hours):
     if profile == "long":
         total = hours * 3600
         tests = {"stress": 4, "soak": 2, "fuzz": 1, "strings": 1}
+        budget["stability"] = PROFILES["long"]["stability"]
         for key, count in tests.items():
             budget[key] = int(total * budget[key] / count)
     return budget

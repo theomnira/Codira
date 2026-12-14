@@ -62,6 +62,10 @@ Grammar(
         ["||", "PIPEPIPE"],
         ["<<", "SHL"],
         [">>", "SHR"],
+        // Logical implication and equivalence, for contracts: `a ==> b` is
+        // `!a || b`, `a <==> b` is `a == b` on booleans.
+        ["==>", "IMPLIES"],
+        ["<==>", "IFF"],
     ],
     keywords: [
         "break",
@@ -191,6 +195,13 @@ Grammar(
         // `recv`, `offer` and `or` inside a session declaration; `dual`
         // before a type; `offer ep { .. } or { .. }` as an expression.
         "session",
+        // Typed tables (see `codira_hir`'s `table_derive`): `table Name {
+        // key id: i64, .. index by_x(x) }`. `table` is promoted when a name
+        // and `{` follow it at the start of a declaration; `key` before a
+        // column (`key id:`), `index` before an index (`index name(`).
+        "table",
+        "key",
+        "index",
         "send",
         "recv",
         "offer",
@@ -323,6 +334,10 @@ Grammar(
         "SELECT_EXPR",
         "SELECT_ARM_LIST",
         "SELECT_ARM",
+        "TABLE_DEF",
+        "TABLE_ITEM_LIST",
+        "TABLE_COLUMN",
+        "TABLE_INDEX",
         "SESSION_DEF",
         "SESSION_PROTOCOL",
         "SESSION_STEP",
@@ -378,7 +393,7 @@ Grammar(
             traits: [ "ModuleItemOwner", "FunctionDefOwner" ],
         ),
         "ModuleItem": (
-            enum: ["Use", "FunctionDef", "StructDef", "TypeAliasDef", "ConstDef", "TraitDef", "EnumDef", "EffectDef", "MacroDef", "Extend", "ExternBlock", "SupervisorDef", "SessionDef"]
+            enum: ["Use", "FunctionDef", "StructDef", "TypeAliasDef", "ConstDef", "TraitDef", "EnumDef", "EffectDef", "MacroDef", "Extend", "ExternBlock", "SupervisorDef", "SessionDef", "TableDef"]
         ),
         "Visibility": (),
         "AttributeList": (collections: [("attributes", "Attribute")]),
@@ -804,6 +819,15 @@ Grammar(
             ]
         ),
 
+        // `table Users { key id: i64, name: String, index by_name(name) }`.
+        "TableDef": (
+            traits: ["NameOwner", "VisibilityOwner", "DocCommentsOwner", "AttributeOwner"],
+            options: ["TableItemList"],
+        ),
+        "TableItemList": (collections: [("items", "TableItem")]),
+        "TableItem": (enum: ["TableColumn", "TableIndex"]),
+        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"]),
+        "TableIndex": (traits: ["NameOwner"], options: [["column", "NameRef"]]),
         "SupervisorDef": (
             traits: ["NameOwner", "VisibilityOwner", "DocCommentsOwner", "AttributeOwner"],
             options: ["SupervisorItemList"],

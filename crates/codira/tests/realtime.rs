@@ -169,3 +169,87 @@ fn a_fuel_build_refuses_realtime_functions() {
     );
     assert_eq!(build(project.path(), &[]), codira::ExitStatus::Success);
 }
+
+const BUDGETED: &str = r#"
+class Cell {
+    x: i64
+}
+
+func step(i: i64) -> i64 { i * 2 }
+
+// entry (1) + 8 iterations of (1 + the call of `step`, 1) = 17 fuel units.
+@budget(alloc: 0, fuel: 17, stack: 2)
+public func sum_steps() -> i64 {
+    var total = 0
+    for i in 0..8 { total += step(i) }
+    total
+}
+
+@budget(alloc: 3, fuel: 100, stack: 1)
+public func three_cells() -> i64 {
+    let a = Cell { x: 1 }
+    let b = Cell { x: 2 }
+    let c = Cell { x: 3 }
+    a.x + b.x + c.x
+}
+"#;
+
+const OVER_BUDGET: &str = r#"
+class Cell {
+    x: i64
+}
+
+@budget(alloc: 2, stack: 1)
+public func three_cells() -> i64 {
+    let a = Cell { x: 1 }
+    let b = Cell { x: 2 }
+    let c = Cell { x: 3 }
+    a.x + b.x + c.x
+}
+
+@budget(fuel: 50)
+public func count_to(n: i64) -> i64 {
+    var i = 0
+    while i < n { i += 1 }
+    i
+}
+"#;
+
+#[test]
+fn a_proved_budget_builds_runs_and_holds_under_fuel() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(project.path(), BUDGETED);
+    assert_eq!(build(project.path(), &[]), codira::ExitStatus::Success);
+    let library = project.path().join("target/mod.codiralib");
+    // Safety: the library was compiled by this test.
+    let runtime = unsafe { Runtime::builder(&library).finish() }.unwrap();
+    let sum: i64 = runtime.invoke("sum_steps", ()).unwrap();
+    assert_eq!(sum, 56);
+    let cells: i64 = runtime.invoke("three_cells", ()).unwrap();
+    assert_eq!(cells, 6);
+
+    // The budget bounds what `--fuel` meters: a run with exactly the
+    // declared fuel finishes.
+    assert_eq!(build(project.path(), &["--fuel"]), codira::ExitStatus::Success);
+    // Safety: as above.
+    let metered = unsafe { Runtime::builder(&library).fuel(17).finish() }.unwrap();
+    let sum: i64 = metered.invoke("sum_steps", ()).unwrap();
+    assert_eq!(sum, 56);
+}
+
+#[test]
+fn check_reports_a_budget_that_is_exceeded_or_unprovable() {
+    let project = tempfile::tempdir().unwrap();
+    write_package(project.path(), OVER_BUDGET);
+    let (ok, out) = codira(project.path(), &["check"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("`three_cells` is `@budget(alloc: 2)` but can use 3 allocating operations"),
+        "{out}"
+    );
+    assert!(
+        out.contains("`count_to` is `@budget(fuel: 50)` but no bound on its fuel can be proved"),
+        "{out}"
+    );
+    assert_eq!(build(project.path(), &[]), codira::ExitStatus::Error);
+}
