@@ -597,6 +597,27 @@ bool instrumentFunction(Function &function, const DataLayout &layout, bool knows
         }
     }
 
+    // The record escapes to every callee: the collector reaches it through
+    // the chain head while any call of this function runs. A call marked
+    // `tail` (an earlier optimization of the file module marks calls whose
+    // callee cannot see this frame's allocas, which held before the record
+    // existed) promises the opposite, and the final optimization trusted it:
+    // dead store elimination dropped the record's `prev` store (and could
+    // drop spill stores) before such a call, leaving garbage in the chain the
+    // collector walks. Clear the marker, and forbid adding it back.
+    for (BasicBlock &block : function) {
+        for (Instruction &inst : block) {
+            if (auto *call = dyn_cast<CallInst>(&inst)) {
+                if (!call->isMustTailCall()) {
+                    call->setTailCallKind(call->getCalledFunction() != nullptr &&
+                                                  call->getCalledFunction()->isIntrinsic()
+                                              ? CallInst::TCK_None
+                                              : CallInst::TCK_NoTail);
+                }
+            }
+        }
+    }
+
     function.addFnAttr(FRAME_ATTR);
     stats.precise++;
     stats.spilled += slots.size();

@@ -2154,3 +2154,60 @@ fn a_region_function_allocates_in_its_region_and_closes_it_before_every_return()
         .count();
     assert_eq!(closes, returns, "{kept}");
 }
+
+/// Every function the frame-record pass gave a record (`gc.frame`) must
+/// still link it with its `prev` field written, and none of its calls may
+/// keep a `tail` marker: the record escapes to every callee (the collector
+/// reads it through the chain head), so a `tail` call -- marked by the file
+/// module's optimization, before the record existed -- let dead store
+/// elimination drop the `prev` store before it. The collector then walked
+/// a chain through stale stack words (GC stress on the JSON parser:
+/// `next_event` returning `step(...)`).
+#[test]
+fn frame_records_survive_optimization_before_a_call_in_tail_position() {
+    let text = r#"
+    class Reader { peeked: bool, n: i64 }
+    struct Event { kind: i64, value: i64, extra: i64 }
+    func step(r: Reader) -> Event {
+        if r.n > 100 {
+            Event { kind: 0, value: r.n, extra: 1 }
+        } else {
+            r.n += 1
+            step(r)
+        }
+    }
+    public func next_event(r: Reader) -> Event {
+        if r.peeked {
+            r.peeked = false
+            Event { kind: 1, value: 0, extra: 2 }
+        } else {
+            step(r)
+        }
+    }"#;
+    let (mut db, file_id) = MockDatabase::with_single_file(text);
+    db.set_optimization_level(OptimizationLevel::Default);
+    let group = db
+        .module_partition()
+        .group_for_file(file_id)
+        .expect("a group for the file");
+    let ir = std::fs::read_to_string(db.assembly_ir(group).path()).expect("the assembly IR");
+    let mut checked = 0;
+    for function in ir.split("\ndefine ").skip(1) {
+        let function = function.split("\n}\n").next().unwrap_or(function);
+        if !function.contains("%gc.frame = alloca") {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            function.contains("store ptr %gc.prev, ptr %gc.frame"),
+            "the record's prev store is gone:\ndefine {function}"
+        );
+        for line in function.lines() {
+            assert!(
+                !(line.contains(" tail call ") && !line.contains("@llvm.")),
+                "a call in a function with a record is still marked tail: {line}"
+            );
+        }
+    }
+    assert!(checked >= 2, "fewer records than expected:\n{ir}");
+}
