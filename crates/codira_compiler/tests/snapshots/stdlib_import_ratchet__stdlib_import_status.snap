@@ -3,10 +3,16 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-69 of 120 std modules are importable from a program
+77 of 120 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
+  std.ai.algorithm.reduction
+  std.ai.linalg.matmul
+  std.ai.linalg.vector
+  std.ai.nn.activation
+  std.ai.nn.layer
+  std.ai.quantize
   std.ai.runtime
   std.ai.tensor.buffer
   std.ai.tensor.raw
@@ -16,6 +22,7 @@ importable:
   std.base64.base64_string
   std.bit.bit
   std.bit.mask
+  std.builtin.string_literal
   std.builtin.type_aliases
   std.cap.cap
   std.cmp.cmp
@@ -61,6 +68,7 @@ importable:
   std.math.constants
   std.math.fast
   std.math.math
+  std.math.sequence
   std.memory.page
   std.memory.region
   std.net.net
@@ -77,18 +85,6 @@ importable:
   std.time.time
 
 blocked:
-std.ai.algorithm.reduction
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.linalg.matmul
-    check (16 diagnostics): std/ai/linalg/matmul.code:49: access of private type `a.shape`
-std.ai.linalg.vector
-    check (10 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.nn.activation
-    check (10 diagnostics): std/ai/nn/activation.code:298: access of private type `src.shape`
-std.ai.nn.layer
-    check (38 diagnostics): std/ai/nn/layer.code:42: access of private type `y.shape`
-std.ai.quantize
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
 std.builtin.bool
     check (10 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
 std.builtin.dtype
@@ -105,8 +101,6 @@ std.builtin.slice
     check (48 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
 std.builtin.sort
     check (91 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
-std.builtin.string_literal
-    check (7 diagnostics): std/builtin/types.code:81: undefined type `f16`
 std.builtin.swap
     check (36 diagnostics): std/builtin/swap.code:34: undefined type `Pointer[T]`
 std.builtin.traits
@@ -153,22 +147,19 @@ std.gpu.warp
 std.math.polynomial
     check (52 diagnostics): std/math/polynomial.code:19: undefined type `List[f64]`
     needs: `List` (std.collections.list)
-std.math.sequence
-    check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
-    needs: `List` (std.collections.list)
 std.memory.alloc
     check (51 diagnostics): std/memory/alloc.code:59: mismatched type `0`
 std.memory.arc_pointer
-    check (72 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
+    check (72 diagnostics): std/memory/arc_pointer.code:62: undefined value `__intrinsic_sizeof`
 std.memory.memory
     check (37 diagnostics): std/memory/memory.code:31: undefined value `__intrinsic_memcpy`
 std.memory.owned_pointer
     check (46 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
 std.memory.pointer
-    check (30 diagnostics): std/memory/pointer.code:143: undefined value `__panic`
+    check (30 diagnostics): std/memory/pointer.code:146: undefined value `__panic`
     needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)
 std.memory.unsafe_pointer
-    check (39 diagnostics): std/memory/unsafe_pointer.code:89: undefined type `Pointer[T]`
+    check (39 diagnostics): std/memory/unsafe_pointer.code:92: undefined type `Pointer[T]`
 std.os.os
     check (9 diagnostics): std/os/os.code:35: undefined value `default`
 std.os.path

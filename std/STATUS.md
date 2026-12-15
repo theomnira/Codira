@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 69 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 47 | The module's own file has diagnostics. |
+| importable | 77 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 2 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 41 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 69 importable modules, 63 are run end to end by a program against
+Of the 77 importable modules, 71 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -148,20 +148,20 @@ path is given.
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
 | `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
-| `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
-| `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
-| `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
-| `std.math.sequence` | checks-but-not-importable | — | `std.collections.list` (`Pointer[T]`); *needs: `List` (std.collections.list)* | — | — |
+| `std.ai.quantize` | importable | symmetric and asymmetric `i8` quantization, `dequantize`, `quantized_dot`, `quantization_error` (`std_ai_kernels.rs`: `quantization_round_trips_within_half_a_step`) | — | — | CI |
+| `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
+| `std.builtin.string_literal` | importable | `StringLiteral` (address and length of static bytes): `string_literal_from_raw`, `_len`, `_byte`, `_eq`, `_cmp` (`std_builtin_modules.rs`: `string_literal_describes_static_bytes_by_address_and_length`) | — | The compiler does not yet produce one from a `"..."` token; superseded by the planned `std.string`. | CI |
+| `std.math.sequence` | importable | `iota`, `arange`, `linspace`, returning the growable array `[i64]` / `[f64]` (`std_builtin_modules.rs`: `math_sequences_iota_arange_and_linspace`) | — | Returned `List` before; the growable array supersedes it. | CI |
 | `std.prelude` | checks-but-not-importable | — | imports all of `std/` (1051 diagnostics); programs have no prelude by design | — | — |
 
 ## Fails
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.ai.algorithm.reduction` | fails | — | access of private type `src.shape` (its module-level `let`s now check) | — | — |
-| `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
-| `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
-| `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
+| `std.ai.algorithm.reduction` | importable | sums, means, variance, min/max, arg-extremes and row-wise reductions of an `f32` view (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses. | CI |
+| `std.ai.linalg.matmul` | importable | `matmul`, `gemm`, `transpose`, `matvec`, `outer` on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses, caller-owned memory. | CI |
+| `std.ai.nn.activation` | importable | `relu`, `sigmoid`, `tanh`, `gelu`, `softmax`, `softmax_rows`, .. on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
+| `std.ai.nn.layer` | importable | `linear`, `layer_norm`, `rms_norm`, attention scores on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
 | `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |

@@ -3,15 +3,15 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-75 of 120 std files check clean
-0 syntax, 1691 semantic
+79 of 120 std files check clean
+0 syntax, 1653 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
-   0 syntax     8 semantic  ai/algorithm/reduction.code
-   0 syntax    16 semantic  ai/linalg/matmul.code
+   0 syntax     0 semantic  ai/algorithm/reduction.code
+   0 syntax     0 semantic  ai/linalg/matmul.code
    0 syntax     0 semantic  ai/linalg/vector.code
-   0 syntax     2 semantic  ai/nn/activation.code
-   0 syntax    12 semantic  ai/nn/layer.code
+   0 syntax     0 semantic  ai/nn/activation.code
+   0 syntax     0 semantic  ai/nn/layer.code
    0 syntax     0 semantic  ai/quantize.code
    0 syntax     0 semantic  ai/runtime.code
    0 syntax     0 semantic  ai/tensor/buffer.code
