@@ -6107,14 +6107,13 @@ anyway: its rejections record why, and no checker admits it.
     allocation inside a `while` loop, a heap call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
-  - Heap calls to changed callees (`replaces`, `added`): each side havocs
+  - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
     its own version's frame, using `verify::frame_infer`'s inferred frame
     (fields of objects named from the arguments, whole components
     elsewhere) or the type-level write set. Each side then assumes its own
     version's `ensures`, evaluated after the call with `old(e)` read before
     it. Two implementations of `ensures c.n == old(c.n) + 1` make their
-    callers equal. A `refines` heap callee is refused by its own contract
-    refinement, since frames are not compared.
+    callers equal.
   - Declared relations are assumed only at objects that certainly existed
     on entry: parameters, and objects reached before any call or loop
     summary that may allocate.
@@ -6128,9 +6127,17 @@ anyway: its rejections record why, and no checker admits it.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
-    A new version that may write the heap is not admitted by its contract,
-    because frames (`modifies`) are not compared across versions. Declare it
-    `equal`, or `replaces` with the callers' obligations.
+    A new version that may write the heap must keep within the old one's
+    frame (inferred by `verify::frame_infer`, else the type-level write set;
+    compared by parameter, field path, class and field). An extra write is
+    refused and named: `the new version may write `Account.id` of `a`, which
+    the old version's frame does not include`. A version with `modifies` is
+    not compared (refused). Clauses that read the heap (`a.balance`,
+    `old(a.balance)`) are compared over one heap before and one after the
+    call, shared by both versions, with no frame assumed between them. This
+    needs every class to keep its layout; with a layout change, declare the
+    function `replaces`. Example: `examples/updates/ledger/v6_audited` to
+    `v7_audited_wider` (admitted) and `v8_audited_leak` (refused).
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as

@@ -87,18 +87,17 @@
 //! names, so two versions of a callee that touch different components are
 //! not shared. A reference passed to such a call escapes.
 //!
-//! A call to a heap-touching callee the update declares changed (`replaces`,
-//! `added`; a `refines` one is refused by its own contract refinement) runs
-//! each side's own version, so nothing about it is shared. Each side havocs
-//! its version's frame -- the frame [`crate::verify::frame_infer`] infers
-//! from that body (fields of objects named from the arguments, and whole
-//! components), or its type-level write set where inference refuses; a
-//! callee that may write anything is unsupported -- with fresh values of its
-//! own, and assumes its version's `ensures`, evaluated over the heap after
-//! the call with `old(e)` read in the heap before it. A clause that cannot be
-//! encoded, or that would add an obligation, is not assumed. The query
-//! assumes `contract:<callee>:body`. A component such a call may write
-//! counts as written by a call for the declared relations.
+//! A call to a heap-touching callee the update declares changed (`refines`,
+//! `replaces`, `added`) runs each side's own version, so nothing about it is
+//! shared. Each side havocs its version's frame -- the frame
+//! [`crate::verify::frame_infer`] infers from that body (fields of objects
+//! named from the arguments, and whole components), or its type-level write set
+//! where inference refuses; a callee that may write anything is unsupported --
+//! with fresh values of its own, and assumes its version's `ensures`, evaluated
+//! over the heap after the call with `old(e)` read in the heap before it. A
+//! clause that cannot be encoded, or that would add an obligation, is not
+//! assumed. The query assumes `contract:<callee>:body`. A component such a call
+//! may write counts as written by a call for the declared relations.
 //!
 //! A `while` loop's summary is extended the same way: the loop's footprint
 //! (its condition and body, and everything they call) joins the locals it
