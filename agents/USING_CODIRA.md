@@ -2778,6 +2778,12 @@ let Shape.Circle(_) = s` needs a value too. In a `match` arm, `nil` and `_`
 match the optional itself (`match maybe { nil -> .., _ -> .. }`), and any
 other pattern its payload.
 
+Inside a tuple or a variant's payload a name binds the value whole, an
+optional included: `Result.Ok(found)` over a `Result[String?, E]` covers
+`Ok(nil)` too, and `found` is a `String?`. After an arm with `nil` at the
+same position, the name binds the present value instead (`Maybe(nil) ->
+.., Maybe(v) -> v + 1`).
+
 `T?` is a value -- a present flag plus the payload, no allocation. A `T` is
 accepted wherever a `T?` is expected. `nil` needs an optional type from
 context (`let x = nil` alone is an error: annotate it).

@@ -612,6 +612,12 @@ struct InferenceResultBuilder<'a> {
     /// Variant constructions and variant patterns (see `InferenceResult`).
     variant_exprs: FxHashMap<ExprId, EnumVariant>,
     pat_variants: FxHashMap<PatId, EnumVariant>,
+    /// Names nested in a pattern that bind an optional whole
+    /// (`infer_nested_pat`), for the hint on code that expected the payload.
+    nested_optional_binds: FxHashSet<PatId>,
+    /// Names nested in the arm being checked that come after a `nil` at the
+    /// same position in an earlier arm, and so bind the payload.
+    after_nil_binds: FxHashSet<PatId>,
     /// See [`InferenceResult::propagations`].
     propagations: FxHashMap<ExprId, Ty>,
     propagation_wraps: FxHashMap<ExprId, EnumVariant>,
@@ -666,6 +672,8 @@ impl<'a> InferenceResultBuilder<'a> {
             string_conversions: FxHashSet::default(),
             variant_exprs: FxHashMap::default(),
             pat_variants: FxHashMap::default(),
+            nested_optional_binds: FxHashSet::default(),
+            after_nil_binds: FxHashSet::default(),
             propagations: FxHashMap::default(),
             propagation_wraps: FxHashMap::default(),
             instantiations: FxHashMap::default(),
@@ -3143,7 +3151,74 @@ impl InferenceResultBuilder<'_> {
         }
     }
 
+    /// For each error on an expression that reads a name a nested pattern
+    /// bound to a whole optional (`Result.Ok(found)` over `String?`, used
+    /// as a `String`), names the change that fixes it.
+    fn explain_nested_optional_binds(&mut self) {
+        if self.nested_optional_binds.is_empty() {
+            return;
+        }
+        let mut exprs: Vec<ExprId> = Vec::new();
+        for diagnostic in &self.diagnostics {
+            match diagnostic {
+                InferenceDiagnostic::MismatchedTypes { id, .. }
+                | InferenceDiagnostic::CannotApplyUnaryOp { id, .. }
+                | InferenceDiagnostic::AccessUnknownField { id, .. }
+                | InferenceDiagnostic::NoFields { id, .. }
+                | InferenceDiagnostic::MethodNotFound { id, .. } => exprs.push(*id),
+                InferenceDiagnostic::CannotApplyBinaryOp { id, .. } => {
+                    if let Expr::BinaryOp { lhs, rhs, .. } = &self.body[*id] {
+                        exprs.push(*lhs);
+                        exprs.push(*rhs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut explained: FxHashSet<PatId> = FxHashSet::default();
+        for expr in exprs {
+            // The expression itself, or the receiver/operand it starts with.
+            let mut probe = expr;
+            loop {
+                match &self.body[probe] {
+                    Expr::Field { expr, .. } | Expr::UnaryOp { expr, .. } => probe = *expr,
+                    Expr::MethodCall { receiver, .. } => probe = *receiver,
+                    _ => break,
+                }
+            }
+            let Expr::Path(path) = &self.body[probe] else {
+                continue;
+            };
+            let resolver = resolver_for_expr(self.db, self.body.owner(), probe);
+            let Some((ValueNs::LocalBinding(pat), _)) =
+                resolver.resolve_path_as_value_fully(self.db, path)
+            else {
+                continue;
+            };
+            if !self.nested_optional_binds.contains(&pat) || !explained.insert(pat) {
+                continue;
+            }
+            let name = match &self.body[pat] {
+                Pat::Bind { name } => name.to_string(),
+                _ => continue,
+            };
+            let ty = self
+                .type_of_pat
+                .get(pat)
+                .map_or_else(String::new, |t| t.display(self.db).to_string());
+            self.diagnostics.push(InferenceDiagnostic::ExprError {
+                id: probe.into(),
+                message: format!(
+                    "`{name}` is a `{ty}` here: a name inside a pattern binds an optional \
+                     whole, `nil` included. Match the `nil` case in an earlier arm (then \
+                     `{name}` binds the present value), or unwrap it with `if let`"
+                ),
+            });
+        }
+    }
+
     fn resolve_all(mut self) -> InferenceResult {
+        self.explain_nested_optional_binds();
         self.improve_from_impls();
         // FIXME resolve obligations as well (use Guidance if necessary)
         //let mut tv_stack = Vec::new();
@@ -3642,6 +3717,11 @@ impl InferenceResultBuilder<'_> {
         let scrutinee_ty = self.infer_expr(scrutinee, &Expectation::none());
         let scrutinee_ty = self.normalize(&scrutinee_ty);
         for (index, arm) in arms.iter().enumerate() {
+            let mut after_nil = FxHashSet::default();
+            for earlier in &arms[..index] {
+                self.names_after_nil(arm.pat, earlier.pat, true, &mut after_nil);
+            }
+            self.after_nil_binds = after_nil;
             // `if let _ = maybe` (and `while let _`) asks whether a value is
             // present, as `if let x = maybe` does: the pattern written there
             // matches the payload. (A `match` arm `_` matches the optional
@@ -3659,6 +3739,7 @@ impl InferenceResultBuilder<'_> {
             }
             self.infer_match_pat(arm.pat, &scrutinee_ty);
         }
+        self.after_nil_binds.clear();
 
         let mut result: Option<Ty> = None;
         for arm in arms {
@@ -3719,11 +3800,39 @@ impl InferenceResultBuilder<'_> {
         let normalized = self.normalize(ty);
         if matches!(normalized.interned(), TyKind::Optional(_))
             && matches!(self.body[pat], Pat::Bind { .. })
+            && !self.after_nil_binds.contains(&pat)
         {
+            self.nested_optional_binds.insert(pat);
             self.set_pat_type(pat, normalized);
             return;
         }
         self.infer_match_pat(pat, ty);
+    }
+
+    /// The names nested in `pat` that an earlier arm's pattern has `nil` in
+    /// place of (`Maybe(v)` after `Maybe(nil)`): those see only a present
+    /// value, so they bind its payload. Positions are matched through
+    /// tuples and the same variant.
+    fn names_after_nil(&self, pat: PatId, earlier: PatId, top: bool, out: &mut FxHashSet<PatId>) {
+        match (&self.body[pat], &self.body[earlier]) {
+            (Pat::Bind { .. }, Pat::Literal(Literal::Nil)) if !top => {
+                out.insert(pat);
+            }
+            (Pat::Tuple(a), Pat::Tuple(b)) if a.len() == b.len() => {
+                for (&x, &y) in a.iter().zip(b) {
+                    self.names_after_nil(x, y, false, out);
+                }
+            }
+            (
+                Pat::TupleStruct { path: pa, args: a },
+                Pat::TupleStruct { path: pb, args: b },
+            ) if pa == pb && a.len() == b.len() => {
+                for (&x, &y) in a.iter().zip(b) {
+                    self.names_after_nil(x, y, false, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn infer_match_pat(&mut self, pat: PatId, ty: &Ty) {
