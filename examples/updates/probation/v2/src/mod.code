@@ -1,0 +1,17 @@
+// A small service. Version 2: `scale` rounds odd readings up -- and, by a
+// mistake, divides by the reading on the way, which faults on a zero one.
+
+// The scale of a reading.
+public func scale(x: i64) -> i64 {
+    let rounded = x + (x % 2);
+    rounded * 2 + 0 * (100 / x)
+}
+
+// The ratio of 100 to a reading; a zero reading is a fault (it panics).
+public func ratio(x: i64) -> i64 {
+    100 / x
+}
+
+public func version() -> i64 {
+    2
+}

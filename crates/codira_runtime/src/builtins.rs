@@ -159,17 +159,107 @@ extern "C" fn panic_index_out_of_bounds(
 ) {
     // Safety: the compiler passes a constant file name with its length.
     let file = unsafe { embedded_str(file, file_len) };
+    report_panic(
+        &index_message(index, index_is_signed, len),
+        &file,
+        line,
+        column,
+    )
+}
+
+/// The report of an index out of bounds.
+pub(crate) fn index_message(index: u64, index_is_signed: u8, len: u64) -> String {
     let index = if index_is_signed != 0 {
         (index as i64).to_string()
     } else {
         index.to_string()
     };
-    report_panic(
-        &format!("index out of bounds: the length is {len} but the index is {index}"),
-        &file,
-        line,
-        column,
-    )
+    format!("index out of bounds: the length is {len} but the index is {index}")
+}
+
+/// The panic report of the guarded entry points (`native/fault_guard.c`),
+/// for a panic that does not escape to a probation guard.
+#[cfg(unix)]
+#[no_mangle]
+extern "C" fn codira_report_panic(
+    message: *const u8,
+    message_len: usize,
+    file: *const u8,
+    file_len: usize,
+    line: u32,
+    column: u32,
+) {
+    panic(message, message_len, file, file_len, line, column)
+}
+
+#[cfg(unix)]
+#[no_mangle]
+extern "C" fn codira_report_index_panic(
+    index: u64,
+    index_is_signed: u8,
+    len: u64,
+    file: *const u8,
+    file_len: usize,
+    line: u32,
+    column: u32,
+) {
+    panic_index_out_of_bounds(index, index_is_signed, len, file, file_len, line, column)
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn codira_guarded_panic(
+        message: *const u8,
+        message_len: usize,
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+        column: u32,
+    );
+    fn codira_guarded_panic_index_out_of_bounds(
+        index: u64,
+        index_is_signed: u8,
+        len: u64,
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+        column: u32,
+    );
+}
+
+/// The panic entry points compiled code calls: on Unix the guarded ones
+/// (`native/fault_guard.c`), which a probation window can catch, and which
+/// report and exit like the plain ones otherwise.
+#[cfg(unix)]
+fn panic_entry() -> extern "C" fn(*const u8, usize, *const u8, usize, u32, u32) {
+    // Safety: the same C signature; calling it is as safe as `panic`.
+    unsafe {
+        std::mem::transmute::<
+            unsafe extern "C" fn(*const u8, usize, *const u8, usize, u32, u32),
+            extern "C" fn(*const u8, usize, *const u8, usize, u32, u32),
+        >(codira_guarded_panic)
+    }
+}
+
+#[cfg(not(unix))]
+fn panic_entry() -> extern "C" fn(*const u8, usize, *const u8, usize, u32, u32) {
+    panic
+}
+
+#[cfg(unix)]
+fn index_panic_entry() -> extern "C" fn(u64, u8, u64, *const u8, usize, u32, u32) {
+    // Safety: as for `panic_entry`.
+    unsafe {
+        std::mem::transmute::<
+            unsafe extern "C" fn(u64, u8, u64, *const u8, usize, u32, u32),
+            extern "C" fn(u64, u8, u64, *const u8, usize, u32, u32),
+        >(codira_guarded_panic_index_out_of_bounds)
+    }
+}
+
+#[cfg(not(unix))]
+fn index_panic_entry() -> extern "C" fn(u64, u8, u64, *const u8, usize, u32, u32) {
+    panic_index_out_of_bounds
 }
 
 extern "C" fn str_eq(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> u8 {
@@ -201,17 +291,11 @@ pub(crate) fn definitions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(print_f32 as extern "C" fn(f32), "codira.print_f32"),
         IntoFunctionDefinition::into(print_f64 as extern "C" fn(f64), "codira.print_f64"),
         IntoFunctionDefinition::into(print_bool as extern "C" fn(u8), "codira.print_bool"),
-        IntoFunctionDefinition::into(
-            panic as extern "C" fn(*const u8, usize, *const u8, usize, u32, u32),
-            "codira.panic",
-        ),
+        IntoFunctionDefinition::into(panic_entry(), "codira.panic"),
         IntoFunctionDefinition::into(
             str_eq as extern "C" fn(*const u8, usize, *const u8, usize) -> u8,
             "codira.str_eq",
         ),
-        IntoFunctionDefinition::into(
-            panic_index_out_of_bounds as extern "C" fn(u64, u8, u64, *const u8, usize, u32, u32),
-            "codira.panic_index_out_of_bounds",
-        ),
+        IntoFunctionDefinition::into(index_panic_entry(), "codira.panic_index_out_of_bounds"),
     ]
 }

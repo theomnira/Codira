@@ -764,6 +764,56 @@ struct CodiraErrorHandle codira_runtime_last_update_refusal(struct CodiraRuntime
                                                             const char **reasons);
 
 /**
+ * Puts every later swap on probation: for the first `calls` calls (when
+ * `calls` is not 0) or for `millis` milliseconds (when `millis` is not 0)
+ * after a swap, a panic in a function the update replaced fails that call
+ * instead of ending the process, and the update is rolled back at the next
+ * [`codira_runtime_update`]; a window that ends without one commits the
+ * swap there. Both 0 turns probation off. A window implies keeping swaps
+ * reversible. A gated update's replaced functions are those its
+ * certificate does not prove by identity; an ungated update replaces every
+ * function of the reloaded libraries. Only Unix targets guard calls;
+ * elsewhere a panic ends the process as always.
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_set_update_probation(struct CodiraRuntime runtime,
+                                                             uint64_t calls,
+                                                             uint64_t millis);
+
+/**
+ * How many updates a fault during their probation window rolled back (see
+ * [`codira_runtime_set_update_probation`]).
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_fault_rollbacks(struct CodiraRuntime runtime,
+                                                        uint64_t *rollbacks);
+
+/**
+ * The fault that last rolled an update back: the function it was in, a
+ * newline, then the panic report; null when none did.
+ *
+ * A non-null `fault` must be freed with [`codira_string_destroy`].
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_last_fault(struct CodiraRuntime runtime,
+                                                   const char **fault);
+
+/**
  * Registers the calling thread as running Codira code, until the matching
  * [`codira_thread_leave`]. Calls nest.
  */

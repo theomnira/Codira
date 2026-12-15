@@ -208,6 +208,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         fail_nth_allocation: None,
         update_policy: codira_runtime::UpdatePolicy::Unchecked,
         update_rollback: false,
+        update_probation: None,
     };
 
     let runtime = match codira_runtime::Runtime::new(runtime_options) {
@@ -465,6 +466,101 @@ pub unsafe extern "C" fn codira_runtime_last_update_refusal(
     ErrorHandle::default()
 }
 
+/// Puts every later swap on probation: for the first `calls` calls (when
+/// `calls` is not 0) or for `millis` milliseconds (when `millis` is not 0)
+/// after a swap, a panic in a function the update replaced fails that call
+/// instead of ending the process, and the update is rolled back at the next
+/// [`codira_runtime_update`]; a window that ends without one commits the
+/// swap there. Both 0 turns probation off. A window implies keeping swaps
+/// reversible. A gated update's replaced functions are those its
+/// certificate does not prove by identity; an ungated update replaces every
+/// function of the reloaded libraries. Only Unix targets guard calls;
+/// elsewhere a panic ends the process as always.
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_set_update_probation(
+    runtime: Runtime,
+    calls: u64,
+    millis: u64,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner_mut()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    let window = match (calls, millis) {
+        (0, 0) => None,
+        (0, ms) => Some(codira_runtime::Probation::Duration(
+            std::time::Duration::from_millis(ms),
+        )),
+        (n, 0) => Some(codira_runtime::Probation::Calls(n)),
+        _ => {
+            return ErrorHandle::new(
+                "invalid arguments: a probation window is a number of calls or a duration, \
+                 not both"
+                    .to_string(),
+            )
+        }
+    };
+    runtime.set_update_probation(window);
+    ErrorHandle::default()
+}
+
+/// How many updates a fault during their probation window rolled back (see
+/// [`codira_runtime_set_update_probation`]).
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_fault_rollbacks(
+    runtime: Runtime,
+    rollbacks: *mut u64,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    let rollbacks = try_deref_mut!(rollbacks);
+    *rollbacks = runtime.fault_rollbacks();
+    ErrorHandle::default()
+}
+
+/// The fault that last rolled an update back: the function it was in, a
+/// newline, then the panic report; null when none did.
+///
+/// A non-null `fault` must be freed with [`codira_string_destroy`].
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_last_fault(
+    runtime: Runtime,
+    fault: *mut *const c_char,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    let fault = try_deref_mut!(fault);
+    *fault = match runtime.last_fault() {
+        None => std::ptr::null(),
+        Some(f) => {
+            std::ffi::CString::new(format!("{}\n{}", f.function, f.report).replace('\0', " "))
+                .expect("NUL bytes were replaced")
+                .into_raw()
+                .cast_const()
+        }
+    };
+    ErrorHandle::default()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{ffi::CString, mem::MaybeUninit, ptr};
@@ -487,6 +583,60 @@ mod tests {
         runtime_update_decisions(ptr::null_mut()),
         runtime_last_update_refusal(ptr::null_mut())
     );
+
+    #[test]
+    fn probation_is_set_and_its_faults_are_read() {
+        use std::io::stderr;
+
+        use codira_compiler::{Config, DisplayColor, Driver, PathOrInline, RelativePathBuf};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            out_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let (mut driver, file_id) = Driver::with_file(
+            config,
+            PathOrInline::Inline {
+                rel_path: RelativePathBuf::from("mod.code"),
+                contents: "public func answer() -> i64 { 41 }".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(!driver
+            .emit_diagnostics(&mut stderr(), DisplayColor::Disable)
+            .unwrap());
+        let lib = driver.assembly_output_path_from_file(file_id);
+        driver.write_all_assemblies(false).unwrap();
+        let lib_path = CString::new(lib.to_str().unwrap()).unwrap();
+        let mut runtime = Runtime(ptr::null_mut());
+        let error = unsafe {
+            codira_runtime_create(lib_path.as_ptr(), RuntimeOptions::default(), &mut runtime)
+        };
+        assert_eq!(error.0, ptr::null());
+
+        // A number of calls, a duration, or off; not both.
+        for (calls, millis) in [(5, 0), (0, 250), (0, 0)] {
+            let error = unsafe { codira_runtime_set_update_probation(runtime, calls, millis) };
+            assert_eq!(error.0, ptr::null());
+        }
+        let error = unsafe { codira_runtime_set_update_probation(runtime, 5, 250) };
+        assert!(!error.0.is_null());
+        unsafe { codira_error_destroy(error) };
+
+        // No update has faulted.
+        let mut rollbacks = 7u64;
+        let error = unsafe { codira_runtime_fault_rollbacks(runtime, &mut rollbacks) };
+        assert_eq!(error.0, ptr::null());
+        assert_eq!(rollbacks, 0);
+        let mut fault: *const c_char = ptr::NonNull::dangling().as_ptr();
+        let error = unsafe { codira_runtime_last_fault(runtime, &mut fault) };
+        assert_eq!(error.0, ptr::null());
+        assert!(fault.is_null());
+
+        let error = codira_runtime_destroy(runtime);
+        assert_eq!(error.0, ptr::null());
+    }
 
     #[test]
     fn a_runtime_that_requires_certificates_refuses_an_uncertified_rebuild() {
