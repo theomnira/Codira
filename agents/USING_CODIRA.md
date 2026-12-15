@@ -1557,7 +1557,8 @@ of a table hashed with it can make them all collide.
   "text")` to pass as an argument, read with `as_str()`, and kept alive
   across calls with `root()` (`RootedString`). Unrooted, it is not
   protected from a collection.
-- Strings cannot be sent between tasks (only scalars and channels cross).
+- A `String` crosses between tasks like any shareable value (see "What
+  crosses between tasks").
 
 #### Back ends
 
@@ -3266,9 +3267,10 @@ may not hold an array (it would share a mutable array), so a class with
   ```
 - **The collector.** A value in flight -- a task's arguments from `spawn`
   until the task has finished, the elements queued in a channel or session
-  -- that holds references is kept in a root region
-  (`codira_memory::gc::root_region`), which the collector scans
-  conservatively, so what it refers to stays alive and is not moved while
+  -- that holds references is kept where the collector scans it
+  conservatively (a task's arguments in a root region,
+  `codira_memory::gc::root_region`; a channel's elements in its ring, whose
+  words are registered once as a root span), so what it refers to stays alive and is not moved while
   in flight; relocation moves it again once it is on the receiver's stack
   or in its heap. A transfer between a stack slot and a queue runs only on
   a running thread, never inside the blocking region a waiting task is in,
@@ -3279,9 +3281,13 @@ may not hold an array (it would share a mutable array), so a class with
   off and on (measured in the debug build: 73 rounds, 51 collections,
   3,912 objects moved, every value as sent); the gate also runs under
   `CODIRA_GC_STRESS=200` and `CODIRA_GC_ROOTS=conservative`.
-- A plain-scalar channel and a scalar task cost what they did; a channel
-  whose elements hold references, or a task whose arguments do, adds a
-  root-region slot (a lock and a copy of the words) per send or spawn.
+- A channel is a lock-free bounded ring (a multi-producer, multi-consumer
+  queue in the scheme of crossbeam's `ArrayQueue`); a send or receive takes
+  a lock only to sleep when the ring is full or empty. A channel whose
+  elements hold references costs the same per element as a scalar one: its
+  ring is registered with the collector once, when it is made. A task
+  whose arguments hold references adds a root-region slot (a lock and a
+  copy of the words) per spawn.
 
 **Measured** (same machine and method as "Measured" below: Intel Xeon @
 2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
@@ -3295,46 +3301,63 @@ all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 209.0 | 516.1 | 96.3 |
-| | 4 | 211.0 | 382.2 | 98.1 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 668.1 | |
-| | 4 | | 773.6 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.7 | 3.5 |
-| | 4 | 2.0 | 1.7 | 3.9 |
-| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.6 | 2.0 | 4.6 |
-| | 4 | 2.2 | 0.9 | 4.1 |
-| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 210.9 | 100.0 | 26.1 |
-| | 4 | 195.7 | 93.2 | 42.2 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 238.9 | 104.9 | 165.0 |
-| | 4 | 175.4 | 68.4 | 64.2 |
-| building the 1M objects alone | 1 | 39.5 | 50.3 | 35.0 |
-| | 4 | 38.4 | 48.5 | 20.6 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 298.3 | 511.8 | 96.5 |
+| | 4 | 268.8 | 378.0 | 89.7 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 650.4 | |
+| | 4 | | 834.8 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.6 | 3.6 |
+| | 4 | 1.8 | 1.6 | 3.7 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.5 | 1.7 | 4.2 |
+| | 4 | 1.7 | 0.9 | 3.6 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 141.0 | 88.8 | 26.3 |
+| | 4 | 89.6 | 77.6 | 44.0 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 201.1 | 87.1 | 155.6 |
+| | 4 | 140.2 | 62.9 | 55.4 |
+| building the 1M objects alone | 1 | 32.8 | 46.5 | 38.8 |
+| | 4 | 34.1 | 47.2 | 20.9 |
+
+The channels in these runs are the lock-free ring. Against the
+mutex-guarded queue it replaced, the three channel workloads, run
+alternately with the two runtimes on the same day (9 runs each, median,
+milliseconds, 1 / 4 workers; the spread on this shared VM is wide, so the
+minimum and maximum are given too):
+
+| workload | mutex-guarded queue | lock-free ring |
+|---|---:|---:|
+| `object_pipeline_200k` | 267.0 / 267.1 (min 185.0 / 183.6, max 315.1 / 328.3) | 144.6 / 123.6 (min 110.9 / 95.7, max 177.6 / 173.8) |
+| `pipeline_1m` (scalars) | 155.9 / 149.2 (min 123.8 / 134.4, max 177.2 / 184.3) | 137.1 / 147.1 (min 83.4 / 76.8, max 274.8 / 178.6) |
+| `strings_pipeline_1m` | 246.4 / 230.9 (min 179.1 / 179.2, max 367.6 / 368.4) | 270.8 / 302.8 (min 195.2 / 33.8, max 399.8 / 388.9) |
 
 What the numbers say, losses first:
 
-- **A pipeline of mutable objects: 2.1x Rust, 4.6-8.1x Go.** Every job is
-  moved, never copied; the cost is the channel. Three channels carry
-  600,000 hand-overs, each a mutex-guarded queue operation plus, because a
-  `Job` holds references, a root-region slot (a second lock and a copy of
-  the word); the scalar `pipeline` row in "Measured" shows the channel
-  alone is 2.4-6.2x Rust and 3.4x Go here. A lock-free channel is not done.
-- **Parallel map over objects: 2.3-2.6x Rust, 1.4-2.7x Go.** The crossing
+- **Strings through a channel are slower with the ring: 1.1-1.3x the
+  mutex-guarded queue** (medians above; in the table's run 298.3 / 268.8
+  ms against 209.0 / 211.0 measured on December 14). Not explained: each
+  string is still one 24-byte element, the ring takes no lock and no
+  root-region slot per element, and the scalar and object pipelines got
+  faster. Not profiled; the next candidates are the producer and consumer
+  now running at once on two workers (each allocating or reading strings
+  from its own plan buffers) where the queue's lock used to serialise them.
+  Against the other languages: 3.0-3.1x Go, 0.58-0.71x crossbeam and
+  0.32-0.46x tokio.
+- **A pipeline of mutable objects: 1.2-1.6x Rust, 2.0-5.4x Go.** Every job
+  is moved, never copied; the cost is the channel. The ring halved it (267
+  to 145 / 124 ms, medians above): a send no longer takes a lock, and an
+  element no longer takes a root-region slot (a second lock and a copy of
+  its words). The rest is the channel against Go's: the scalar pipeline
+  in the same run took 167.0 / 191.8 ms, 2.8-8.6x crossbeam and 4.2-4.6x
+  Go.
+- **The scalar pipeline barely moved** (156 / 149 to 137 / 147 ms, inside
+  the spread). Where its time goes is not profiled; Rust's crossbeam is
+  60 / 22 ms on the same machine.
+- **Parallel map over objects: 2.2-2.3x Rust, 1.3-2.5x Go.** The crossing
   is not the cost (the objects are shared, each slice is made once and,
   fresh, not copied again). Measured earlier with one worker on the
   collector before main's December 15 changes: 3 paced collections per
   call, each marking the million live objects, were about 190 of 340 ms.
-  The first measurement of this table, before those changes and without
-  the collection before the clock, gave 384 / 321 ms; both changed at
-  once, so how much of the difference is the collector is not separated.
   Go paces on the live heap (`GOGC`).
-- **Strings through a channel: 2.2x Go**, and faster than Rust here
-  (0.41-0.55x of crossbeam, 0.27-0.31x of tokio). Where Rust's time goes
-  is not profiled; it allocates a `String` per message (glibc's allocator)
-  and frees it on the other thread, where Codira's strings come from its
-  plan buffers and cross as a 24-byte element plus a root-region slot,
-  with no copy.
-- **Arrays moved into tasks: 0.8x Rust with one worker, 2.6x with four;
-  0.36-0.53x Go.** The move is what makes it cheap: the same program with
+- **Arrays moved into tasks: 0.9x Rust with one worker, 1.8x with four;
+  0.4-0.5x Go.** The move is what makes it cheap: the same program with
   each array read again after its `spawn` (so it is copied, not moved)
   took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
   5, measured separately). With four workers Codira does not get faster:
@@ -3343,12 +3366,10 @@ What the numbers say, losses first:
 - **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
-- **Tasks and channels of scalars cost what they did.** Against `main`
-  just before this work, on the same machine, the same day: the scalar
-  `pipeline_1m` took 189.7 / 184.5 ms there and 183.5 / 180.3 ms here (1 /
-  4 workers); `spawn_join_100k`, 9 alternating runs each, medians 88.5 /
-  114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
-  88 to 140 ms on both).
+- **Tasks of scalars cost what they did** before this work. Against `main`
+  just before it, on the same machine, the same day: `spawn_join_100k`, 9
+  alternating runs each, medians 88.5 / 114.4 ms there and 86.5 / 106.8 ms
+  here (the 4-worker runs spread from 88 to 140 ms on both).
 
 **Generic code: `Send` and `Share`.** `std.task.send` declares two marker
 traits that name the judgement above, so generic code can cross:
@@ -3509,11 +3530,13 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   into one fresh 1M-element array -- one copy per chunk, on one thread,
   first-touching 8 MB -- takes about 5.7 ms. rayon writes its result in
   place, in parallel.
-- **Channels** are 2.6-5.2x slower than crossbeam's and 3.7x Go's: a
-  channel is a mutex-guarded queue with condition variables (the `select`
-  and GC protocols are built on it); a lock-free channel is not done. A
-  send or receive tries for a few microseconds before it sleeps (before
-  that change the pipeline took 534 ms and 400,000 futex calls; now 68).
+- **Channels** were 2.6-5.2x slower than crossbeam's and 3.7x Go's in
+  this table, measured with a mutex-guarded queue; a channel is now a
+  lock-free ring ("What crosses between tasks" has the measurements:
+  2.8-8.6x crossbeam and 4.2-4.6x Go on December 15, the spread on this VM
+  being wide). A send or receive tries for a few microseconds before it
+  sleeps (before that change the pipeline took 534 ms and 400,000 futex
+  calls; then 68).
 
 #### `select`: wait on several channel operations
 
@@ -5823,11 +5846,22 @@ anyway: its rejections record why, and no checker admits it.
     result mentions is garbage and is not compared, so a temporary only one
     version makes is no difference. After branches that allocate different
     numbers of a type, a further allocation of it is unsupported.
+  - Calls over the heap: a call to an unchanged (or `equal`) function that
+    takes references or touches the heap is one shared uninterpreted
+    function of its arguments and of every component it may touch, and it
+    gives each component it may write an unknown new value. The callee must
+    be in the heap fragment and must not trap: no division by a non-constant,
+    and no indexing, unless its own verified contract proves them safe.
+  - Loops over the heap: a `while` loop's summary also takes the components
+    the loop may touch and gives those it may write their exit values. The
+    two loops must touch the same components. The coupling query has no
+    invariant, so the loop condition must imply every index's bounds:
+    `while i >= 0 && i < a.len() as i64 { ... a[i] ... }`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, a `while`
-    loop that touches the heap, and a reference passed to a call (callees
-    must be pure and heap-free). These are reported as unsupported and the
-    update is refused.
+    `match`, methods, closures, `for`, builtins other than `len`, an
+    allocation inside a `while` loop, and a heap call to a callee declared
+    `refines`/`replaces` or `equal` only under `when`. These are reported as
+    unsupported and the update is refused.
   - A counterexample is printed when the query used no call or loop
     abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
@@ -5907,7 +5941,7 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-touching loops and calls in the relational proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
