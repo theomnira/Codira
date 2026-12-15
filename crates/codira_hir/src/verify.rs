@@ -226,6 +226,9 @@ pub enum ObligationKind {
     /// A return from a `@region(verified)` function: no region object is
     /// returned or held by an object that existed on entry.
     RegionEscape,
+    /// A clause of a struct's `@invariant` method, where a value of the
+    /// struct is built or changed.
+    StructInvariant { strukt: String },
 }
 
 /// What Z3 said.
@@ -460,6 +463,10 @@ impl Obligation {
             ),
             ObligationKind::Termination { callee } => format!(
                 "the call to `{callee}` might not decrease the termination measure `{}`",
+                self.clause
+            ),
+            ObligationKind::StructInvariant { strukt } => format!(
+                "this `{strukt}` might not satisfy its invariant `{}`",
                 self.clause
             ),
         };

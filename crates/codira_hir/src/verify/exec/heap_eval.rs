@@ -185,7 +185,10 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        self.construct(state, site, ty, s, given)
+        let value = self.construct(state, site, ty, s, given);
+        self.check_invariant(state, site, value);
+        self.assume_invariant(state, value);
+        value
     }
 
     /// A builtin method call (`xs.len()`, `xs.push(v)`, ...), its operands
@@ -435,8 +438,15 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let old = state.vars.get(&pat).copied().unwrap_or(Sym::Opaque);
                 let new = self.replace_in(old, &path, value);
                 state.vars.insert(pat, new);
+                // The changed value: its invariant, and those of the structs
+                // inside it, hold again after the write.
+                if !path.is_empty() {
+                    self.check_invariant(state, expr, new);
+                    self.assume_invariant(state, new);
+                }
             }
             Place::Field(obj, class, path) => {
+                self.heap_write_into_invariant(state, expr);
                 let loc = Loc::Field {
                     class: class.clone(),
                     path: vec![path[0]].into(),
@@ -447,10 +457,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             Place::Elem(arr, elem, idx, path) => {
+                self.heap_write_into_invariant(state, expr);
                 self.oblige_frame(state, expr, &Loc::Elems(elem.clone()), arr);
                 self.write_elem_path(&mut state.heap, arr, &elem, idx, path, value);
             }
-            Place::Unmodelled => {}
+            Place::Unmodelled => self.heap_write_into_invariant(state, expr),
         }
     }
 

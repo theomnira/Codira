@@ -3892,6 +3892,56 @@ func sum_to(n: i64) -> i64
   `stack_alloc(bytes.len() + 1, 8)` is not a zero-byte buffer. A count an
   `extern` function returns is not known to fit any buffer: bound it before
   reading that many bytes (`let got = if n > cap { cap } else { n }`).
+- **Struct invariants.** A value struct whose fields are all private to its
+  module may mark one method `@invariant`; it takes `self` alone, and its
+  `requires` clauses are the invariant:
+
+  ```codira
+  public struct View { data: usize, n: usize }
+
+  extend View {
+      @invariant
+      func holds(self)
+          requires writable(self.data, self.n)
+      {}
+
+      public func len(self) -> usize { self.n }
+
+      public func get(self, i: usize) -> u8
+          requires i < self.len()
+      {
+          load_u8(self.data + i)                // proven from the invariant
+      }
+  }
+
+  public func view(data: usize, n: usize) -> View
+      requires writable(data, n)              // the builder's promise
+  {
+      View { data: data, n: n }               // proves the invariant
+  }
+  ```
+
+  The verifier proves the invariant at every record literal of the struct and
+  after every write to one of its fields in a local (`w.n = k`), in every
+  function, with a contract or without; a field write into such a struct held
+  in an object or an array is reported unproven. It assumes the invariant of
+  every parameter, `self` and call result of the struct (and of every struct
+  value among their fields). Only the struct's module (and its sub-modules)
+  can build or change a value -- a record literal needs every field visible
+  -- so that is where every value comes from. A struct with a public field
+  has no invariant: `@invariant` on it is ignored. A region clause in an
+  invariant is the promise of whoever built the value (above, `view`'s
+  caller); the verifier trusts it for as long as the value exists and does
+  **not** check that the memory stays allocated: freeing it while a value
+  still points into it is not caught.
+- **Calls in contract clauses.** A clause may call a function whose whole
+  body is one expression (`self.n`, `self.shape.element_count()`, an
+  `if`/`else` expression, a record literal), not generic and not `extern`;
+  the clause reads that expression with the arguments in place (nested up to
+  four deep). A call of such a function in code has that expression's value
+  too, so `if i < v.len() { v.get(i) }` proves `get`'s `requires i <
+  self.len()`. A function with statements, a `return` or a loop cannot be
+  called in a clause (the clause is reported uncheckable).
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
