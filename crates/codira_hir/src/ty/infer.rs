@@ -1004,7 +1004,8 @@ impl InferenceResultBuilder<'_> {
     }
 
     /// The implicit `T` to `T?` conversion: a value used where an optional
-    /// is expected becomes a present optional. Records `expr` for code
+    /// is expected becomes a present optional (a `str` where a `String?`
+    /// is expected is first converted to a `String`). Records `expr` for code
     /// generation and returns the optional type, or `None` when no wrapping
     /// applies (the value is already optional, still unknown, or diverges).
     fn try_wrap_optional(&mut self, expr: ExprId, ty: &Ty, expected: &Ty) -> Option<Ty> {
@@ -1020,7 +1021,13 @@ impl InferenceResultBuilder<'_> {
             | TyKind::Unknown => return None,
             _ => {}
         }
-        if !self.unify(&actual, inner) {
+        // A `str` where a `String?` is expected is converted, then wrapped
+        // (code generation applies the two in that order).
+        let converted = matches!(actual.interned(), TyKind::Str)
+            && self.normalize(inner).is_string();
+        if converted {
+            self.string_conversions.insert(expr);
+        } else if !self.unify(&actual, inner) {
             return None;
         }
         let expected = self.resolve_ty_as_far_as_possible(expected.clone());
