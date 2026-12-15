@@ -1105,3 +1105,34 @@ public func main() {
         assert_eq!(stdout, expected, "{args:?}");
     }
 }
+
+/// `check = check ^ <-c` is xor with a received value (it parsed as the
+/// transfer `check^` and a send), and a `<-a` that begins the line after a
+/// `spawn f(a, n)` is its own receive (it parsed as a send continuing the
+/// `spawn`).
+#[test]
+fn xor_with_a_receive_and_a_receive_on_its_own_line() {
+    let program = r#"
+func produce(ch: Channel[i64], n: i64) { for i in 0..n { ch <- i + 1 } }
+public func main() {
+    scope {
+        let c = channel(4)
+        spawn produce(c, 3)
+        var check: i64 = 0
+        check = check ^ <-c
+        check = check ^ <-c
+        check = check ^ <-c
+        println(check)
+    }
+    scope {
+        let a = channel(1)
+        spawn produce(a, 1)
+        <-a
+    }
+    println("done")
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "0\ndone\n");
+}
