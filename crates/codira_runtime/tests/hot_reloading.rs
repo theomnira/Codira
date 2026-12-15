@@ -479,3 +479,46 @@ fn a_reload_through_nested_modules_terminates() {
     );
     assert_invoke_eq!(i32, 7, driver, "main");
 }
+
+/// A function of another module taking a parameter in place is called
+/// through the dispatch table with the address of the caller's variable,
+/// and a reload of that module changes what it does to the variable.
+#[test]
+fn in_place_parameters_across_a_reloaded_module() {
+    let mut driver = CompileAndRunTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    import root.foo.{bump, Pair, grow}
+    public func main() -> i64 {
+        var n: i64 = 1
+        bump(n)
+        var p = Pair { a: 1, b: 2 }
+        grow(p)
+        n * 100 + p.a + p.b
+    }
+
+    //- /src/foo.code
+    public struct Pair { public a: i64, public b: i64 }
+    public func bump(inout n: i64) { n += 1 }
+    public func grow(mut p: Pair) { p.a += 1 }
+    "#,
+        |builder| builder,
+    )
+    .expect("Failed to build test driver");
+    assert_invoke_eq!(i64, 204, driver, "main");
+
+    driver.update_file(
+        "foo.code",
+        r#"
+    public struct Pair { public a: i64, public b: i64 }
+    public func bump(inout n: i64) { n += 10 }
+    public func grow(mut p: Pair) { p.a += 5; p.b += 5 }
+    "#,
+    );
+    assert_invoke_eq!(i64, 1113, driver, "main");
+}

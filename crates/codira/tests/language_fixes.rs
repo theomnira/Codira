@@ -327,24 +327,61 @@ fn in_place_arguments_must_be_exclusive_mutable_places() {
 
     let (ok, stderr) = check(&[(
         "mod.code",
-        "public func bump(inout n: i64) { n += 1 }\npublic func main() {}\n",
-    )]);
-    assert!(!ok);
-    assert!(stderr.contains("cannot be `public` yet"), "{stderr}");
-
-    let (ok, stderr) = check(&[(
-        "mod.code",
         "extern \"C\" { func fill(mut x: i64); }\npublic func main() {}\n",
     )]);
     assert!(!ok);
     assert!(stderr.contains("cannot be `extern` or `@asm`"), "{stderr}");
 
+    // The aliasing rule holds across modules too.
     let (ok, stderr) = check(&[
-        ("mod.code", "import helper.{bump}\npublic func main() {\n var n: i64 = 1\n bump(n)\n}\n"),
-        ("helper.code", "internal func bump(inout n: i64) { n += 1 }\n"),
+        ("mod.code", "import helper.{add}\npublic func main() {\n var n: i64 = 1\n add(n, n)\n}\n"),
+        ("helper.code", "public func add(inout n: i64, m: i64) { n += m }\n"),
     ]);
     assert!(!ok);
-    assert!(stderr.contains("can be called only from its own module"), "{stderr}");
+    assert!(stderr.contains("`n` is passed in place"), "{stderr}");
+}
+
+/// A `public` function may take a parameter in place, and another module
+/// may call it: the exported convention passes the address of the caller's
+/// storage, with the signature recording the parameter as a mutable
+/// pointer to its type. A number, a value struct, two in-place arguments,
+/// and a `String` the other module writes into the caller's variable
+/// (kept alive across collections).
+#[test]
+fn in_place_parameters_cross_modules() {
+    let helper = r#"
+public struct Point { public x: i64, public y: i64 }
+public func bump(inout n: i64) { n += 1 }
+public func shift(mut p: Point, by: i64) { p.x += by; p.y += by }
+public func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+public func label(inout s: String, n: i64) { s = f"{s}-{n}" }
+"#;
+    let main = r#"
+import helper.{bump, Point, shift, swap, label}
+public func main() {
+    var n: i64 = 1
+    bump(n)
+    bump(n)
+    println(n)
+    var p = Point { x: 1, y: 2 }
+    shift(p, 10)
+    println(p.x + p.y)
+    var a: i64 = 3
+    var b: i64 = 4
+    swap(a, b)
+    println(a * 10 + b)
+    var s: String = "a"
+    for i in 0..2000 {
+        label(s, i % 3)
+        if s.len() > 40 { s = "a" }
+        let garbage: [i64] = [i, i]
+    }
+    println(s.len() > 0)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("helper.code", helper)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "3\n23\n43\ntrue\n");
 }
 
 /// Every analysis sees a call with in-place arguments as changing exactly

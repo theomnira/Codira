@@ -360,9 +360,15 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
         if let Some(report) = codira_hir::main_result(self.db, func.function()) {
             ty = codira_hir::FnSig::from_params_and_return(ty.params().to_vec(), report.ok_ty);
         }
+        let inout = self.inout_slots(func);
         let param_tys: Vec<_> = self
             .receiver_and_param_tys(func, &ty)
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
+                if inout.get(i).copied().unwrap_or(false) {
+                    // Passed in place: the caller's storage, never boxed.
+                    return self.context.ptr_type(AddressSpace::default()).into();
+                }
                 self.get_public_basic_type(&p)
                     .expect("could not convert function argument to public basic type")
                     .into()
@@ -579,6 +585,35 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
     }
 
     /// Returns a `TypeInfo` for the specified `ty`
+    /// The type ids of `function`'s value parameters as its exported
+    /// signature has them: a parameter passed in place (`inout`) is a
+    /// mutable pointer to its type, so a reload that changes whether one
+    /// is in place changes the signature.
+    pub fn param_type_ids(&self, function: codira_hir::Function) -> Vec<Arc<TypeId>> {
+        let sig = function.ty(self.db).callable_sig(self.db).unwrap();
+        let data = function.data(self.db);
+        sig.params()
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let id = self.type_id(ty);
+                if data.inout_params().get(i).copied().unwrap_or(false) {
+                    Arc::new(TypeId {
+                        name: format!("inout {}", id.name),
+                        data: crate::type_info::TypeIdData::Pointer(
+                            crate::type_info::PointerTypeId {
+                                pointee: id,
+                                mutable: true,
+                            },
+                        ),
+                    })
+                } else {
+                    id
+                }
+            })
+            .collect()
+    }
+
     pub fn type_id(&self, ty: &Ty) -> Arc<TypeId> {
         match ty.interned() {
             &TyKind::Float(ty) => {

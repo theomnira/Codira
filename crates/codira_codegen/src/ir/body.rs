@@ -442,11 +442,18 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             .into_iter()
             .chain(fn_sig.params().iter().cloned())
             .collect();
+        let inout = self
+            .hir_types
+            .inout_slots(&Instance::of(self.hir_function));
         let args: Vec<BasicMetadataValueEnum<'_>> = param_tys
             .iter()
             .enumerate()
             .map(|(idx, ty)| {
                 let param = self.fn_value.get_nth_param(idx as u32).unwrap();
+                if inout.get(idx).copied().unwrap_or(false) {
+                    // In place: the caller's address, passed on as it is.
+                    return param.into();
+                }
                 if let Some(s) = ty.as_struct() {
                     if s.data(self.db).memory_kind == abi::StructMemoryKind::Value {
                         deref_heap_value(&self.builder, param, self.hir_types.get_struct_type(ty))
@@ -3111,10 +3118,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .into_iter()
                 .chain(sig.params().iter().cloned())
                 .collect();
+            let inout = self.hir_types.inout_slots(&instance);
             let boxed_args: Vec<BasicMetadataValueEnum<'ink>> = args
                 .iter()
                 .zip(param_tys.iter())
-                .map(|(arg, param_ty)| {
+                .enumerate()
+                .map(|(idx, (arg, param_ty))| {
+                    if inout.get(idx).copied().unwrap_or(false) {
+                        // In place: already the address of the caller's
+                        // storage, never boxed.
+                        return *arg;
+                    }
                     if let Some(hir_struct) = param_ty.as_struct() {
                         if hir_struct.data(self.db).memory_kind
                             == codira_hir::StructMemoryKind::Value

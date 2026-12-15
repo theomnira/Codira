@@ -505,11 +505,7 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
             let ir_type = self
                 .hir_types
                 .get_public_function_type(&codira_hir::mono::Instance::of(function));
-            let arg_types = sig
-                .params()
-                .iter()
-                .map(|arg| self.hir_types.type_id(arg))
-                .collect();
+            let arg_types = self.hir_types.param_type_ids(function);
             let ret_type = self.hir_types.ret_type_id(sig.ret());
 
             let prototype = FunctionPrototype {

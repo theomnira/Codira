@@ -56,10 +56,10 @@ fn gen_prototype_from_function<'ink>(
 
     // Construct an array of pointers to `ir::TypeInfo`s for the arguments of the
     // prototype
-    let arg_types = fn_sig
-        .params()
+    let arg_types = hir_types
+        .param_type_ids(function)
         .iter()
-        .map(|ty| ir_type_builder.construct_from_type_id(&hir_types.type_id(ty)))
+        .map(|id| ir_type_builder.construct_from_type_id(id))
         .into_const_private_pointer_or_null(format!("fn_sig::<{name}>::arg_types"), context);
 
     ir::FunctionPrototype {

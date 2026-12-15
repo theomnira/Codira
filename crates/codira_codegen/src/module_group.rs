@@ -122,12 +122,6 @@ impl ModuleGroup {
         if !self.modules.contains(&function.module(db)) {
             return false;
         }
-        // A function with an in-place parameter is called only from its own
-        // module (`codira_hir::ty::infer::inout`): the exported convention
-        // has no form for a place.
-        if function.data(db).has_inout_params() {
-            return false;
-        }
 
         let vis = function.visibility(db);
         match vis {
