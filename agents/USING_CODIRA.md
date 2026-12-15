@@ -3872,15 +3872,28 @@ func zero(a: [i64])
   Every write in the body -- assignments, `push`/`pop`/`clear`/`insert`/...,
   and the writes of the functions it calls -- must be to a named object or
   to one the function allocated itself (obligation *write within
-  `modifies`*). A call to a function without `modifies` is accepted there
-  only if that function writes no heap at all.
+  `modifies`*). A call to a function without `modifies` is checked there
+  against the frame inferred for it (below): the objects it names must be
+  in this function's frame, and the components it cannot name must be
+  empty.
 - **Calls.** A call to a function with `modifies` keeps every fact about
-  objects it does not name. A call to one without `modifies` makes unknown
-  every field, element array and length of the *types* it may write,
-  transitively through the functions it calls (its inferred write set); a
-  call the verifier cannot follow -- through a function value, to an
-  `extern` function, or a builtin that takes a function -- makes the whole
-  heap unknown. Every call may allocate.
+  objects it does not name. For one without `modifies` the verifier infers
+  the frame from its body: the objects it writes, named from its
+  parameters -- a parameter, or one reached from it through up to three
+  fields nothing the function reaches writes (`p.a.items`) -- and, for
+  writes it cannot name that way (an element of an array of objects, an
+  object read from a field that is written), the field, element array or
+  length of the *type*. The call makes unknown exactly those. Writes into
+  objects the function allocated itself are not in it, nor are the writes
+  of the functions it calls into objects it allocated; a callee's frame
+  moves onto the arguments it is given. Recursion, mutual included, is
+  handled (the frame is a least fixpoint). An array's length is in the
+  frame only if something may change it (`push`, `pop`, `clear`, ...), not
+  for `a[i] = ..`. A call the verifier cannot follow -- through a function
+  value or a trait object, to an `extern` function, into code with a
+  closure, an effect or a `spawn` -- gets no inferred frame: every field,
+  element array and length of the types it may write becomes unknown, or
+  the whole heap. Every call may allocate.
 - **Loops** make unknown, at their head, what their body may write: per
   object when it is written through a local the loop does not reassign
   (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an

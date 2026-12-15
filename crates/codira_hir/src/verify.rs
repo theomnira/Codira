@@ -89,6 +89,7 @@ mod corpus_timing;
 pub(crate) mod exec;
 pub(crate) mod flow;
 mod ghost;
+pub(crate) mod frame_infer;
 pub(crate) mod heap;
 #[cfg(test)]
 mod heap_tests;
