@@ -45,6 +45,7 @@ mod native_process;
 mod probation;
 pub mod native_random;
 pub mod native_time;
+pub mod native_tls;
 pub mod native_zone;
 mod reflection;
 pub mod string;
@@ -594,6 +595,8 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_zone::functions());
     // TCP and UDP for `std/net/net.code`
     functions.extend(native_net::functions());
+    // TLS over those connections for `std/net/tls.code`
+    functions.extend(native_tls::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());
