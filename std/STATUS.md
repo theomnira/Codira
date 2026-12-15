@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (109 files, the prelude included)
+its way. One row per module that exists (110 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 56 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 57 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 47 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 56 importable modules, 50 are run end to end by a program against
+Of the 57 importable modules, 51 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -81,6 +81,7 @@ path is given.
 | `std.bit.bit` | importable | counts, reversal, byte swap, rotations, widths, floor/ceil powers of two on `u64`/`u32` (`std_bit_operations_are_exact`) | — | `bit_ceil` above 2^63 returns 1. | L+CI |
 | `std.bit.mask` | importable | masks, field extract/insert, bit select, single-bit ops (`std_bit_operations_are_exact`) | — | A bit position >= 64 is taken modulo 64 (shifts are masked). | L+CI |
 | `std.builtin.type_aliases` | importable | `Never` = `never` | — | — | L+CI (imported) |
+| `std.cap.cap` | importable | The six `@capability` types of `[capabilities] mode = "enforce"`: `Fs`, `Clock`, `Process`, `Env`, `Net`, `Ffi`. In enforce mode the standard library is trusted and a call of a standard-library function needs the capability of every service it reaches, worked out by the compiler, so no library function is annotated (`crates/codira/tests/capability_std.rs`; `codira_hir::capability` unit tests) | — | Matched by type name, not identity. A call through a function value or a trait object is not followed. Not enforced at run time. | L+CI |
 | `std.cmp.cmp` | importable | traits `Eq` and `Ord` for every integer and float type, `bool` and `str`, `Eq` for `String` (bytes compared inline, eight at a time); `min_of`, `max_of`, `str_equal`, `str_compare` (`std_collections_map_set_deque_heap_and_counter`; `std_collections_map_matches_rust_hash_map`) | — | IEEE floats: a NaN is not equal to itself, so a NaN key is never found again. | L+CI |
 | `std.core.prelude` | importable | the program prelude: `Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`, `Into`, `Iterator` in scope in every program without an import, after the program's own names (`crates/codira/tests/std_imports.rs`: `the_program_prelude_needs_no_import_and_yields_to_the_program`) | — | Loaded only when a program mentions one of its names. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |

@@ -4589,8 +4589,39 @@ uses the file system, but holds no `Fs` capability"), and a build that has any
 writes no library. The capability types are the package's own (or a library's:
 the match is by name, and only the host or a `@mints` function can make a
 value), so a program with `fn main(fs: Fs)` is one whose host decided what it
-may touch. The standard library's modules are not gated yet; gating
-`std.fs` is a change of its surface that belongs with its owner.
+may touch. `std.cap.cap` defines the six, `Fs`, `Clock`, `Process`, `Env`,
+`Net` and `Ffi`, for programs and libraries to share.
+
+**The standard library in enforce mode.** The standard library is trusted: its
+own functions are not checked, because they are what the capabilities guard
+(it is the library root the compiler found, `Package::is_std`; a program that
+defines a module called `std` of its own gets no standard library, and its
+functions are checked like any other). A call of a standard-library function
+is checked instead, at the caller: it needs every capability of every service
+the function reaches, directly or through the standard-library functions it
+calls (worked out by the compiler from the `extern` services, so nothing in
+the library is annotated and a function that begins to use a service later is
+gated at once). So with `import std.net.socket.*`:
+
+```codira
+import std.cap.cap.{Net}
+func fetch(net: Net) -> Result[TcpStream, NetError] { tcp_connect("a.example", 80) }  // fine
+func sneaky()        -> Result[TcpStream, NetError] { tcp_connect("a.example", 80) }
+// error: `sneaky` calls the standard-library function `tcp_connect`, which uses
+//        the network, but holds no `Net` capability
+```
+
+The two modes have the same signatures. `tcp_connect(host, port)` takes the
+same arguments in a package that is not in enforce mode, which holds no
+capability and is not checked; in enforce mode the capability is not an extra
+argument of the library function but a parameter of the *calling* function,
+which holds it because its own caller passed it, down from the entry point the
+host started. A function that calls two services (`fetch_to_file`) holds two.
+The check follows direct calls and method calls; a call through a function
+value or a trait object is not followed, because the callee is not known there.
+`@gated(C)` on a standard-library function is honoured the same way, in enforce
+mode only; outside it the standard library's gates are not checked, where a
+program's own `@gated` functions are always checked.
 
 **Limits.** The check is by *type*: two capabilities of one type are
 interchangeable, so a program that must tell `/tmp` from `/` gives them
@@ -4600,8 +4631,8 @@ declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
 `foreign: none` does). A capability captured by a closure is passed by
 capturing it. Nothing is enforced at run time, and a host calling in through the
 runtime is trusted to pass only the capabilities the program should have.
-The standard library's modules are not gated yet; the package mode above gates
-the runtime's services in the packages that ask for it.
+The package mode above gates the runtime's services, and the standard library's
+reach to them, in the packages that ask for it.
 
 **Design notes.** A capability is an ordinary nominal type, so passing, storing
 and attenuating it use no new machinery; only construction and gated calls are
