@@ -3,7 +3,7 @@ source: crates/codira_syntax/tests/stdlib_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-117 of 117 std files parse
+118 of 118 std files parse
 
 ok    std/ai/algorithm/functional.code
 ok    std/ai/algorithm/reduction.code
@@ -43,6 +43,7 @@ ok    std/collections/bitset.code
 ok    std/collections/counter.code
 ok    std/collections/deque.code
 ok    std/collections/dict.code
+ok    std/collections/frozen.code
 ok    std/collections/linked_list.code
 ok    std/collections/list.code
 ok    std/collections/map.code

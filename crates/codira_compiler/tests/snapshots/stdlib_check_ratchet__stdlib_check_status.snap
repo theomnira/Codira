@@ -3,8 +3,8 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-69 of 116 std files check clean
-0 syntax, 1771 semantic
+71 of 118 std files check clean
+0 syntax, 1738 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
    0 syntax     8 semantic  ai/algorithm/reduction.code
@@ -25,7 +25,7 @@ snapshot_kind: text
    0 syntax     2 semantic  builtin/bool.code
    0 syntax   213 semantic  builtin/dtype.code
    0 syntax    11 semantic  builtin/error.code
-   0 syntax    37 semantic  builtin/int.code
+   0 syntax    34 semantic  builtin/int.code
    0 syntax    23 semantic  builtin/range.code
    0 syntax    61 semantic  builtin/simd.code
    0 syntax    11 semantic  builtin/slice.code
@@ -44,6 +44,7 @@ snapshot_kind: text
    0 syntax     0 semantic  collections/counter.code
    0 syntax     0 semantic  collections/deque.code
    0 syntax    80 semantic  collections/dict.code
+   0 syntax     0 semantic  collections/frozen.code
    0 syntax   101 semantic  collections/linked_list.code
    0 syntax    42 semantic  collections/list.code
    0 syntax     0 semantic  collections/map.code
@@ -78,7 +79,7 @@ snapshot_kind: text
    0 syntax   145 semantic  gpu/id.code
    0 syntax   151 semantic  gpu/intrinsics.code
    0 syntax     9 semantic  gpu/profiler.code
-   0 syntax    78 semantic  gpu/warp.code
+   0 syntax    76 semantic  gpu/warp.code
    0 syntax     0 semantic  hashlib/hash.code
    0 syntax    33 semantic  hashlib/hasher.code
    0 syntax     0 semantic  hashlib/string_hash.code
@@ -103,6 +104,7 @@ snapshot_kind: text
    0 syntax    19 semantic  memory/unsafe_pointer.code
    0 syntax     0 semantic  net/net.code
    0 syntax     0 semantic  net/socket.code
+   0 syntax     0 semantic  net/tls.code
    0 syntax     9 semantic  os/os.code
    0 syntax    18 semantic  os/path.code
    0 syntax    31 semantic  pathlib/path.code
@@ -113,7 +115,7 @@ snapshot_kind: text
    0 syntax     0 semantic  result/result.code
    0 syntax     0 semantic  sys/arg.code
    0 syntax     0 semantic  sys/assert_compare.code
-   0 syntax    82 semantic  sys/info.code
+   0 syntax    54 semantic  sys/info.code
    0 syntax    67 semantic  sys/intrinsics.code
    0 syntax     0 semantic  sys/terminate.code
    0 syntax     0 semantic  task/send.code
