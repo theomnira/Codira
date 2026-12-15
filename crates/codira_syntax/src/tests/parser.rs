@@ -2268,6 +2268,39 @@ fn send_function_types_parse() {
 }
 
 #[test]
+fn convention_words_name_parameters() {
+    use crate::ast::AstNode;
+    let source = "func f(inout: i64, read: bool, out: i64, mut: i64, consuming: i64, borrowing: i64) -> i64 { inout + out }\nfunc g(inout x: i64, mut y: i64, read z: i64) {}\n";
+    let parse = crate::SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let params: Vec<(String, bool)> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(crate::ast::Param::cast)
+        .map(|p| (p.pat().unwrap().syntax().text().to_string(), p.is_inout()))
+        .collect();
+    let expected = [
+        ("inout", false),
+        ("read", false),
+        ("out", false),
+        ("mut", false),
+        ("consuming", false),
+        ("borrowing", false),
+        ("x", true),
+        ("y", true),
+        ("z", false),
+    ];
+    assert_eq!(
+        params,
+        expected
+            .iter()
+            .map(|(n, i)| ((*n).to_owned(), *i))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn in_place_receivers_parse() {
     use crate::ast::AstNode;
     let source = "extend S {\n    func a(inout self, k: i64) {}\n    func b(mut self) {}\n    func c(self) {}\n}\n";
