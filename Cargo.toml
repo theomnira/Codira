@@ -108,6 +108,7 @@ chacha20poly1305 = "0.11"
 aes-gcm = "0.11"
 ed25519-dalek = "3.0.0"
 x25519-dalek = "3.0.0"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
 uuid = { version = "1.27", default-features = false, features = ["v4"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zlib-rs = { version = "0.6.8", default-features = false }

@@ -594,6 +594,188 @@ pub enum Migration {
     AddColumn(Column),
 }
 
+/// What [`Table::evolve`] changed about a stored table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evolution {
+    /// The stored schema version before, and after (equal when nothing
+    /// changed).
+    pub from_version: u32,
+    pub to_version: u32,
+    /// Columns appended (rows written before them read their default).
+    pub added_columns: Vec<String>,
+    /// Indexes built from the existing rows.
+    pub added_indexes: Vec<String>,
+    /// Indexes whose entries were deleted.
+    pub dropped_indexes: Vec<String>,
+}
+
+impl Evolution {
+    /// Whether the stored table already was the declared one.
+    pub fn is_empty(&self) -> bool {
+        self.from_version == self.to_version
+    }
+}
+
+/// A column's type as the language writes it: `i64`, `f64`, `bool`,
+/// `String`, with `?` when it may be NULL.
+fn ty_name(c: &Column) -> String {
+    let base = match c.ty {
+        ColumnType::I64 => "i64",
+        ColumnType::F64 => "f64",
+        ColumnType::Bool => "bool",
+        ColumnType::Text => "String",
+        ColumnType::Bytes => "bytes",
+    };
+    format!("{base}{}", if c.nullable { "?" } else { "" })
+}
+
+/// One step of a table's `migrate` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The stored column `from` is the declared column `to`.
+    Rename { from: String, to: String },
+    /// The stored column is no longer declared; its values are discarded.
+    Drop { column: String },
+    /// The declared column `column` has another type than the stored one:
+    /// the caller converts every row's value (see [`Rewrite`]).
+    Retype { column: String },
+}
+
+/// Where a column of the migrated table gets its value.
+#[derive(Clone, Debug)]
+enum Source {
+    /// The stored column at this index, unchanged.
+    Stored(usize),
+    /// Converted by the caller: the `k`-th retype step.
+    Converted(usize),
+    /// A column the stored table lacks: its default.
+    Added(Value),
+}
+
+/// A planned migration that rewrites every row: built by
+/// [`Table::plan_rewrite`], given the converted values of its retyped
+/// columns, and applied by [`Rewrite::commit`].
+///
+/// The plan holds a copy of the rows (the database is in memory anyway), so
+/// nothing is written until `commit`, and a plan that is dropped, or a
+/// process that ends before `commit`, leaves the table as it was.
+#[derive(Debug)]
+pub struct Rewrite {
+    stored: Schema,
+    next: Schema,
+    sources: Vec<Source>,
+    /// Row key and stored values of every row.
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Per `Step::Retype` in step order: `None` when nothing needs converting
+    /// (the types already agree), else the stored column, the declared
+    /// column, and the converted value of every row once set.
+    active: Vec<Option<(usize, usize, Vec<Option<Value>>)>>,
+    added: Vec<String>,
+}
+
+impl Rewrite {
+    /// How many rows are rewritten.
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether the `k`-th `Retype` step (in step order) converts anything.
+    pub fn is_active(&self, k: usize) -> bool {
+        matches!(self.active.get(k), Some(Some(_)))
+    }
+
+    /// The stored value the `k`-th `Retype` step converts in row `row`.
+    pub fn old_cell(&self, row: usize, k: usize) -> Option<&Value> {
+        let (old, _, _) = self.active.get(k)?.as_ref()?;
+        self.rows.get(row).map(|(_, values)| &values[*old])
+    }
+
+    /// Sets the converted value of the `k`-th `Retype` step in row `row`.
+    pub fn set_cell(&mut self, row: usize, k: usize, value: Value) -> Result<()> {
+        let Some(Some((_, new, cells))) = self.active.get_mut(k) else {
+            return Err(Error::Schema(format!("no conversion {k} to set")));
+        };
+        let column = &self.next.columns[*new];
+        if !column.fits(&value) {
+            return Err(Error::Schema(format!(
+                "the conversion of column `{}` of table `{}` returned {}, but the column is {}",
+                column.name,
+                self.next.name,
+                value.describe(),
+                ty_name(column)
+            )));
+        }
+        match cells.get_mut(row) {
+            Some(cell) => {
+                *cell = Some(value);
+                Ok(())
+            }
+            None => Err(Error::Schema(format!("no row {row} to set"))),
+        }
+    }
+
+    /// Applies the migration in `txn`: every row is rewritten in the new
+    /// layout, every old index entry is deleted and every declared index is
+    /// built, and the catalog moves to the next schema version. Fails, writing
+    /// nothing, when a conversion was not given for every row.
+    pub fn commit(self, txn: &mut Txn<'_>) -> Result<(Table, Evolution)> {
+        let name = self.next.name.clone();
+        for slot in self.active.iter().flatten() {
+            if slot.2.iter().any(Option::is_none) {
+                return Err(Error::Schema(format!(
+                    "table `{name}`: a retype conversion did not give a value for every row"
+                )));
+            }
+        }
+        let table = Table::from_schema(self.next.clone());
+        // Encode everything first: an error leaves the transaction untouched.
+        let mut written = Vec::with_capacity(self.rows.len());
+        for (at, (row_key, old)) in self.rows.iter().enumerate() {
+            let values: Vec<Value> = self
+                .sources
+                .iter()
+                .map(|source| match source {
+                    Source::Stored(i) => old[*i].clone(),
+                    Source::Converted(k) => self.active[*k]
+                        .as_ref()
+                        .and_then(|(_, _, cells)| cells[at].clone())
+                        .expect("checked above"),
+                    Source::Added(default) => default.clone(),
+                })
+                .collect();
+            let (key, data) = table.encode_row(&values)?;
+            if key != *row_key {
+                return Err(Error::Schema(format!(
+                    "table `{name}`: a migration changed the key of a row"
+                )));
+            }
+            written.push((values, key, data));
+        }
+        for index in &self.stored.indexes {
+            let prefix = index_prefix(&name, &index.name);
+            let entries: Vec<Vec<u8>> = txn.scan_prefix(&prefix).into_iter().map(|(k, _)| k).collect();
+            for entry in entries {
+                txn.delete(&entry)?;
+            }
+        }
+        for (values, key, data) in &written {
+            txn.put(key, data)?;
+            for entry in table.index_keys(values, key) {
+                txn.put(&entry, key)?;
+            }
+        }
+        txn.put(&catalog_key(&name), &self.next.encode())?;
+        let evolution = Evolution {
+            from_version: self.stored.version,
+            to_version: self.next.version,
+            added_columns: self.added,
+            added_indexes: self.next.indexes.iter().map(|i| i.name.clone()).collect(),
+            dropped_indexes: self.stored.indexes.iter().map(|i| i.name.clone()).collect(),
+        };
+        Ok((table, evolution))
+    }
+}
+
 const CATALOG_PREFIX: &[u8] = b"\xFFcodira_db/catalog/";
 const ROW_PREFIX: &[u8] = b"\xFFcodira_db/rows/";
 const INDEX_PREFIX: &[u8] = b"\xFFcodira_db/idx/";
@@ -618,6 +800,47 @@ fn index_prefix(table: &str, index: &str) -> Vec<u8> {
     k.extend_from_slice(&(index.len() as u16).to_be_bytes());
     k.extend_from_slice(index.as_bytes());
     k
+}
+
+/// The order a scan returns rows in, and how many: ascending key (or
+/// index) order and no limit by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOrder {
+    /// Descending instead of ascending.
+    pub reverse: bool,
+    /// At most this many rows; the scan stops reading there.
+    pub limit: usize,
+}
+
+impl Default for ScanOrder {
+    fn default() -> Self {
+        Self { reverse: false, limit: usize::MAX }
+    }
+}
+
+/// What an [`Aggregate`] computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agg {
+    /// The number of rows (`value` is that count).
+    Count,
+    /// The sum of the column over the rows whose value is not NULL (`0` when
+    /// there are none).
+    Sum,
+    /// The least value of the column among the rows that are not NULL
+    /// (`Null` when there are none).
+    Min,
+    /// The greatest such value.
+    Max,
+}
+
+/// The result of an aggregate over a range of a table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate {
+    /// The rows in the range, whatever was aggregated.
+    pub rows: u64,
+    /// The aggregate: an `I64` or `F64` for sum, min and max of such a column
+    /// (`Null` for min and max of nothing), the row count for count.
+    pub value: Value,
 }
 
 /// A handle on a table, valid for transactions that see the same schema
@@ -705,6 +928,327 @@ impl Table {
         }
         txn.put(&catalog_key(name), &schema.encode())?;
         Ok(Table::from_schema(schema))
+    }
+
+    /// Plans the migration of the stored table `declared.name()` to the
+    /// declared schema under the `steps` of a `migrate` block, when that
+    /// needs rows rewritten: a column renamed, dropped or retyped (or the
+    /// columns reordered). `Ok(None)` when it does not (the stored table
+    /// already is the migrated one, which is how a migration is idempotent,
+    /// or only columns and indexes were added: [`Table::evolve`] does that).
+    ///
+    /// Steps that have nothing to do are skipped: a rename whose old name is
+    /// gone, a drop of a column that is gone, a retype of a column whose type
+    /// already is the declared one. Anything else the declaration changes is
+    /// refused as [`Table::evolve`] refuses it, with the same pointer at
+    /// the `migrate` syntax.
+    pub fn plan_rewrite(txn: &Txn<'_>, declared: &Schema, steps: &[Step]) -> Result<Option<Rewrite>> {
+        let name = declared.name.as_str();
+        let table = Table::open(txn, name)?;
+        let stored = table.schema.clone();
+        let refuse = |why: String| Error::Schema(format!("table `{name}`: {why}"));
+
+        // The name each stored column has after the renames.
+        let mapped: Vec<String> = stored
+            .columns
+            .iter()
+            .map(|c| {
+                let mut now = c.name.clone();
+                for step in steps {
+                    if let Step::Rename { from, to } = step {
+                        if *from == now {
+                            now = to.clone();
+                        }
+                    }
+                }
+                now
+            })
+            .collect();
+        for (i, a) in mapped.iter().enumerate() {
+            if mapped[..i].contains(a) {
+                return Err(refuse(format!(
+                    "after the renames of the `migrate` block two columns are called `{a}`"
+                )));
+            }
+        }
+        let dropped = |column: &str| steps.iter().any(|s| matches!(s, Step::Drop { column: c } if c == column));
+        let mut sources: Vec<Option<Source>> = vec![None; declared.columns.len()];
+        let mut active: Vec<Option<(usize, usize, Vec<Option<Value>>)>> = Vec::new();
+        let mut retype_of: Vec<Option<usize>> = vec![None; declared.columns.len()];
+        let mut rewrite = false;
+        for step in steps {
+            if let Step::Retype { column } = step {
+                let k = active.len();
+                active.push(None);
+                if let Some(j) = declared.column_index(column) {
+                    retype_of[j] = Some(k);
+                } else {
+                    return Err(refuse(format!("`retype {column}`: the declaration has no such column")));
+                }
+            }
+        }
+        for (i, old) in stored.columns.iter().enumerate() {
+            if mapped[i] != old.name {
+                rewrite = true;
+            }
+            let Some(j) = declared.column_index(&mapped[i]) else {
+                if dropped(&old.name) || dropped(&mapped[i]) {
+                    if stored.primary_key.contains(&i) {
+                        return Err(refuse(format!("the key column `{}` cannot be dropped", old.name)));
+                    }
+                    rewrite = true;
+                    continue;
+                }
+                return Err(refuse(format!(
+                    "column `{}` is in the database but not in the declaration; removing a \
+                     column needs a migration: add `migrate {{ drop {} }}` to the table (or, \
+                     if it was renamed, `migrate {{ rename {} -> <new name> }}`)",
+                    old.name, old.name, old.name
+                )));
+            };
+            let new = &declared.columns[j];
+            if new.ty == old.ty && new.nullable == old.nullable {
+                sources[j] = Some(Source::Stored(i));
+                if j != i {
+                    rewrite = true;
+                }
+                continue;
+            }
+            let Some(k) = retype_of[j] else {
+                return Err(refuse(format!(
+                    "column `{}` is {} in the database and {} in the declaration; changing a \
+                     column's type needs a migration: add `migrate {{ retype {}: {} via \
+                     <function> }}` to the table, where the function takes the old value and \
+                     returns the new one",
+                    old.name,
+                    ty_name(old),
+                    ty_name(new),
+                    new.name,
+                    ty_name(old)
+                )));
+            };
+            if stored.primary_key.contains(&i) {
+                return Err(refuse(format!(
+                    "the key column `{}` cannot be retyped: keys are stored in their type's order",
+                    old.name
+                )));
+            }
+            active[k] = Some((i, j, vec![None; 0]));
+            sources[j] = Some(Source::Converted(k));
+            rewrite = true;
+        }
+        let keys = |s: &Schema, names: &dyn Fn(usize) -> String| -> Vec<String> {
+            s.primary_key.iter().map(|&k| names(k)).collect()
+        };
+        let stored_keys = keys(&stored, &|k| mapped[k].clone());
+        let declared_keys = keys(declared, &|k| declared.columns[k].name.clone());
+        if stored_keys != declared_keys {
+            return Err(refuse(format!(
+                "the primary key is ({}) in the database and ({}) in the declaration; a key \
+                 cannot be changed without rewriting every row",
+                stored_keys.join(", "),
+                declared_keys.join(", ")
+            )));
+        }
+        if !rewrite {
+            return Ok(None);
+        }
+        let next_version = stored.version + 1;
+        let mut added = Vec::new();
+        let mut columns = Vec::with_capacity(declared.columns.len());
+        let mut final_sources = Vec::with_capacity(declared.columns.len());
+        for (j, new) in declared.columns.iter().enumerate() {
+            let mut column = new.clone();
+            // Every row is rewritten, so every column is in every row.
+            column.added_in = 1;
+            match sources[j].take() {
+                Some(source) => {
+                    if let Source::Stored(i) = &source {
+                        if column.default.is_none() {
+                            column.default = stored.columns[*i].default.clone();
+                        }
+                    }
+                    final_sources.push(source);
+                }
+                None => {
+                    let default = match (&new.default, new.nullable) {
+                        (Some(d), _) => d.clone(),
+                        (None, true) => Value::Null,
+                        (None, false) => {
+                            return Err(refuse(format!(
+                                "new column `{}` has no default: rows already stored need a value \
+                                 for it (write `default <value>`, or make the column nullable)",
+                                new.name
+                            )))
+                        }
+                    };
+                    column.default = Some(default.clone());
+                    check_default(&column)?;
+                    added.push(column.name.clone());
+                    final_sources.push(Source::Added(default));
+                }
+            }
+            columns.push(column);
+        }
+        let next = Schema {
+            name: stored.name.clone(),
+            version: next_version,
+            columns,
+            primary_key: declared.primary_key.clone(),
+            indexes: declared.indexes.clone(),
+        };
+        let mut rows = Vec::new();
+        for (row_key, data) in txn.scan_prefix(&table.prefix) {
+            rows.push((row_key, table.decode_row(&data)?));
+        }
+        for slot in active.iter_mut().flatten() {
+            slot.2 = vec![None; rows.len()];
+        }
+        Ok(Some(Rewrite {
+            stored,
+            next,
+            sources: final_sources,
+            rows,
+            active,
+            added,
+        }))
+    }
+
+    /// Brings the stored table `declared.name()` to the declared schema, in
+    /// `txn`, and returns it with what changed.
+    ///
+    /// Done automatically: new columns (declared after every stored column,
+    /// each nullable or with a default, which rows written earlier read as),
+    /// indexes added (built from the existing rows) and indexes dropped or
+    /// redefined (their entries deleted, then rebuilt). Each change bumps the
+    /// table's schema version once, so handles opened before it go stale.
+    ///
+    /// Refused, with an error naming the column: a column removed from the
+    /// declaration, moved, or whose type or nullability changed, a new column
+    /// with no default, and a different primary key. None of those can be
+    /// done without rewriting rows, which needs a migration the caller
+    /// supplies.
+    ///
+    /// Everything happens in `txn`, so it is applied by its commit or not at
+    /// all, a crash included: a reopened database has the old schema and old
+    /// indexes, or the new ones, never a mixture.
+    pub fn evolve(txn: &mut Txn<'_>, declared: &Schema) -> Result<(Table, Evolution)> {
+        let name = declared.name.as_str();
+        let stored = Table::open(txn, name)?.schema;
+        let refuse = |why: String| Error::Schema(format!("table `{name}`: {why}"));
+
+        let keys = |s: &Schema| -> Vec<String> {
+            s.primary_key.iter().map(|&k| s.columns[k].name.clone()).collect()
+        };
+        if keys(&stored) != keys(declared) {
+            return Err(refuse(format!(
+                "the primary key is ({}) in the database and ({}) in the declaration; a key \
+                 cannot be changed without rewriting every row",
+                keys(&stored).join(", "),
+                keys(declared).join(", ")
+            )));
+        }
+        for (at, old) in stored.columns.iter().enumerate() {
+            let Some(new_at) = declared.column_index(&old.name) else {
+                return Err(refuse(format!(
+                    "column `{}` is in the database but not in the declaration; removing a \
+                     column needs a migration: add `migrate {{ drop {} }}` to the table (or, \
+                     if it was renamed, `migrate {{ rename {} -> <new name> }}`)",
+                    old.name, old.name, old.name
+                )));
+            };
+            if new_at != at {
+                return Err(refuse(format!(
+                    "column `{}` is declared at position {} but stored at {}; keep the existing \
+                     columns in their original order and declare new ones after them",
+                    old.name,
+                    new_at + 1,
+                    at + 1
+                )));
+            }
+            let new = &declared.columns[new_at];
+            if new.ty != old.ty || new.nullable != old.nullable {
+                return Err(refuse(format!(
+                    "column `{}` is {} in the database and {} in the declaration; changing a \
+                     column's type needs a migration: add `migrate {{ retype {}: {} via \
+                     <function> }}` to the table, where the function takes the old value and \
+                     returns the new one",
+                    old.name,
+                    ty_name(old),
+                    ty_name(new),
+                    old.name,
+                    ty_name(old)
+                )));
+            }
+        }
+        let next = stored.version + 1;
+        let mut schema = stored.clone();
+        let mut evolution = Evolution {
+            from_version: stored.version,
+            to_version: stored.version,
+            ..Evolution::default()
+        };
+        for new in &declared.columns[stored.columns.len()..] {
+            let default = match (&new.default, new.nullable) {
+                (Some(d), _) => d.clone(),
+                (None, true) => Value::Null,
+                (None, false) => {
+                    return Err(refuse(format!(
+                        "new column `{}` has no default: rows already stored need a value for \
+                         it (write `default <value>`, or make the column nullable)",
+                        new.name
+                    )))
+                }
+            };
+            let mut added = new.clone();
+            added.default = Some(default);
+            added.added_in = next;
+            check_default(&added)?;
+            if schema.columns.len() >= u16::MAX as usize {
+                return Err(refuse("too many columns".into()));
+            }
+            evolution.added_columns.push(added.name.clone());
+            schema.columns.push(added);
+        }
+        let same = |a: &Index, b: &Index| a.name == b.name && a.columns == b.columns;
+        let dropped: Vec<&Index> = stored
+            .indexes
+            .iter()
+            .filter(|i| !declared.indexes.iter().any(|d| same(i, d)))
+            .collect();
+        let added: Vec<&Index> = declared
+            .indexes
+            .iter()
+            .filter(|d| !stored.indexes.iter().any(|i| same(i, d)))
+            .collect();
+        if evolution.added_columns.is_empty() && dropped.is_empty() && added.is_empty() {
+            return Ok((Table::from_schema(stored), evolution));
+        }
+        schema.indexes = declared.indexes.clone();
+        schema.version = next;
+        evolution.to_version = next;
+        evolution.dropped_indexes = dropped.iter().map(|i| i.name.clone()).collect();
+        evolution.added_indexes = added.iter().map(|i| i.name.clone()).collect();
+
+        for index in &dropped {
+            let prefix = index_prefix(name, &index.name);
+            let entries: Vec<Vec<u8>> = txn.scan_prefix(&prefix).into_iter().map(|(k, _)| k).collect();
+            for entry in entries {
+                txn.delete(&entry)?;
+            }
+        }
+        let table = Table::from_schema(schema);
+        if !added.is_empty() {
+            let rows = txn.scan_prefix(&table.prefix);
+            for (row_key, data) in rows {
+                let row = table.decode_row(&data)?;
+                for index in &added {
+                    txn.put(&table.index_key(index, &row, &row_key), &row_key)?;
+                }
+            }
+        }
+        txn.put(&catalog_key(name), &table.schema.encode())?;
+        Ok((table, evolution))
     }
 
     /// The schema this handle was opened with.
@@ -843,15 +1387,18 @@ impl Table {
         self.schema
             .indexes
             .iter()
-            .map(|index| {
-                let mut k = index_prefix(&self.schema.name, &index.name);
-                for &column in &index.columns {
-                    k.extend(self.indexed(column, &row[column]));
-                }
-                k.extend_from_slice(row_key);
-                k
-            })
+            .map(|index| self.index_key(index, row, row_key))
             .collect()
+    }
+
+    /// The entry of `row`, whose key is `row_key`, in `index`.
+    fn index_key(&self, index: &Index, row: &[Value], row_key: &[u8]) -> Vec<u8> {
+        let mut k = index_prefix(&self.schema.name, &index.name);
+        for &column in &index.columns {
+            k.extend(self.indexed(column, &row[column]));
+        }
+        k.extend_from_slice(row_key);
+        k
     }
 
     /// The index encoding of `value` in column `column`. A nullable column's
@@ -977,7 +1524,49 @@ impl Table {
         start: Bound<&[Value]>,
         end: Bound<&[Value]>,
     ) -> Result<Vec<Vec<Value>>> {
+        self.index_scan_ordered(txn, index, start, end, ScanOrder::default())
+    }
+
+    /// [`Table::index_scan_prefix`] in the given order, stopping after
+    /// `order.limit` rows (the scan reads that many entries, not the range).
+    pub fn index_scan_ordered(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        start: Bound<&[Value]>,
+        end: Bound<&[Value]>,
+        order: ScanOrder,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
+        let Some((lo, hi)) = self.index_bounds(index, start, end)? else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for (_, row_key) in txn.scan_ordered(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            order.reverse,
+            order.limit,
+        ) {
+            let data = txn.get(&row_key).ok_or_else(|| {
+                Error::Schema(format!(
+                    "index `{index}` of `{}` has an entry without a row",
+                    self.schema.name
+                ))
+            })?;
+            rows.push(self.decode_row(&data)?);
+        }
+        Ok(rows)
+    }
+
+    /// The key range an index scan between `start` and `end` covers, as for
+    /// [`Table::index_scan_prefix`]; `None` when it is empty.
+    fn index_bounds(
+        &self,
+        index: &str,
+        start: Bound<&[Value]>,
+        end: Bound<&[Value]>,
+    ) -> Result<Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>> {
         let def = self
             .schema
             .index(index)
@@ -1011,7 +1600,7 @@ impl Table {
             Bound::Included(v) => Bound::Included(at(v)?),
             Bound::Excluded(v) => match prefix_end(&at(v)?) {
                 Some(next) => Bound::Included(next),
-                None => return Ok(Vec::new()),
+                None => return Ok(None),
             },
             Bound::Unbounded => Bound::Included(base.clone()),
         };
@@ -1026,17 +1615,7 @@ impl Table {
                 None => Bound::Unbounded,
             },
         };
-        let mut rows = Vec::new();
-        for (_, row_key) in txn.scan(lo.as_ref().map(Vec::as_slice), hi.as_ref().map(Vec::as_slice)) {
-            let data = txn.get(&row_key).ok_or_else(|| {
-                Error::Schema(format!(
-                    "index `{index}` of `{}` has an entry without a row",
-                    self.schema.name
-                ))
-            })?;
-            rows.push(self.decode_row(&data)?);
-        }
-        Ok(rows)
+        Ok(Some((lo, hi)))
     }
 
     /// The rows whose value in the column of index `index` is `value`, in
@@ -1059,7 +1638,31 @@ impl Table {
     /// The rows of a composite key whose first `prefix.len()` key columns are
     /// `prefix`, in key order (all of them when `prefix` is empty).
     pub fn scan_prefix(&self, txn: &Txn<'_>, prefix: &[Value]) -> Result<Vec<Vec<Value>>> {
+        self.scan_prefix_ordered(txn, prefix, ScanOrder::default())
+    }
+
+    /// [`Table::scan_prefix`] in the given order, at most `order.limit` rows.
+    pub fn scan_prefix_ordered(
+        &self,
+        txn: &Txn<'_>,
+        prefix: &[Value],
+        order: ScanOrder,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
+        let (lo, hi) = self.prefix_bounds(prefix)?;
+        txn.scan_ordered(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            order.reverse,
+            order.limit,
+        )
+        .into_iter()
+        .map(|(_, v)| self.decode_row(&v))
+        .collect()
+    }
+
+    /// The key range of the rows whose first key columns are `prefix`.
+    fn prefix_bounds(&self, prefix: &[Value]) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
         let columns = &self.schema.primary_key;
         if prefix.len() > columns.len() {
             return Err(Error::Schema(format!(
@@ -1079,13 +1682,187 @@ impl Table {
             });
         }
         let end = prefix_end(&start);
-        txn.scan(
-            Bound::Included(start.as_slice()),
-            end.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-        )
-        .into_iter()
-        .map(|(_, v)| self.decode_row(&v))
-        .collect()
+        Ok((
+            Bound::Included(start),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        ))
+    }
+
+    /// Aggregates over the rows whose first key columns are `prefix` (all of
+    /// them when it is empty), in the order of the key. See [`Table::aggregate`].
+    pub fn aggregate_prefix(
+        &self,
+        txn: &Txn<'_>,
+        prefix: &[Value],
+        agg: Agg,
+        column: Option<usize>,
+    ) -> Result<Aggregate> {
+        self.check_current(txn)?;
+        let (lo, hi) = self.prefix_bounds(prefix)?;
+        self.aggregate(txn, lo, hi, false, agg, column)
+    }
+
+    /// Aggregates over the rows whose primary key is within the bounds.
+    pub fn aggregate_scan(
+        &self,
+        txn: &Txn<'_>,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        agg: Agg,
+        column: Option<usize>,
+    ) -> Result<Aggregate> {
+        self.check_current(txn)?;
+        let (lo, hi) = self.key_bounds(start, end)?;
+        self.aggregate(txn, lo, hi, false, agg, column)
+    }
+
+    /// Aggregates over the rows an index scan between `start` and `end`
+    /// covers (see [`Table::index_scan_prefix`]).
+    pub fn aggregate_index(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        start: Bound<&[Value]>,
+        end: Bound<&[Value]>,
+        agg: Agg,
+        column: Option<usize>,
+    ) -> Result<Aggregate> {
+        self.check_current(txn)?;
+        let Some((lo, hi)) = self.index_bounds(index, start, end)? else {
+            return self.aggregate_nothing(agg, column);
+        };
+        self.aggregate(txn, lo, hi, true, agg, column)
+    }
+
+    /// The aggregate of an empty range.
+    fn aggregate_nothing(&self, agg: Agg, column: Option<usize>) -> Result<Aggregate> {
+        self.check_aggregate(agg, column)?;
+        Ok(Aggregate {
+            rows: 0,
+            value: match (agg, column.map(|c| self.schema.columns[c].ty)) {
+                (Agg::Count, _) => Value::I64(0),
+                (Agg::Sum, Some(ColumnType::F64)) => Value::F64(0.0),
+                (Agg::Sum, _) => Value::I64(0),
+                _ => Value::Null,
+            },
+        })
+    }
+
+    /// Whether `agg` can be computed over `column`: count over none, sum, min
+    /// and max over an `I64` or `F64` column.
+    fn check_aggregate(&self, agg: Agg, column: Option<usize>) -> Result<()> {
+        match (agg, column) {
+            (Agg::Count, None) => Ok(()),
+            (Agg::Count, Some(_)) => Err(Error::Schema("count takes no column".into())),
+            (_, None) => Err(Error::Schema(format!("{agg:?} needs a column"))),
+            (_, Some(c)) => match self.schema.columns.get(c) {
+                Some(Column { ty: ColumnType::I64 | ColumnType::F64, .. }) => Ok(()),
+                Some(column) => Err(Error::Schema(format!(
+                    "{agg:?} is over `i64` and `f64` columns; `{}` is {}",
+                    column.name,
+                    ty_name(column)
+                ))),
+                None => Err(Error::Schema(format!("table `{}` has no column {c}", self.schema.name))),
+            },
+        }
+    }
+
+    /// Folds the rows of a key range into an aggregate, one at a time and
+    /// without collecting them: the entries are visited in place, a count
+    /// reads no row at all, and a sum, min or max decodes one row after
+    /// another. `via_index` says the entries are index entries (their value is
+    /// a row key) and not rows. NULLs are skipped by sum, min and max; an
+    /// `I64` sum that would overflow is an error ([`Error::TooLarge`]), never
+    /// a wrapped number. `F64` values compare in `f64::total_cmp` order, like
+    /// an index of them, and sum in key order.
+    fn aggregate(
+        &self,
+        txn: &Txn<'_>,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        via_index: bool,
+        agg: Agg,
+        column: Option<usize>,
+    ) -> Result<Aggregate> {
+        self.check_aggregate(agg, column)?;
+        let ty = column.map(|c| self.schema.columns[c].ty);
+        let mut rows: u64 = 0;
+        let mut failure: Option<Error> = None;
+        let mut int_acc: Option<i64> = None;
+        let mut float_acc: Option<f64> = None;
+        let mut sum_i: i64 = 0;
+        let mut sum_f: f64 = 0.0;
+        txn.visit(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            false,
+            |_, entry, get| {
+                rows += 1;
+                let Some(column) = column else { return true };
+                let data = if via_index {
+                    match get(entry) {
+                        Some(data) => data,
+                        None => {
+                            failure = Some(Error::Schema(format!(
+                                "an index of `{}` has an entry without a row",
+                                self.schema.name
+                            )));
+                            return false;
+                        }
+                    }
+                } else {
+                    entry.to_vec()
+                };
+                let row = match self.decode_row(&data) {
+                    Ok(row) => row,
+                    Err(error) => {
+                        failure = Some(error);
+                        return false;
+                    }
+                };
+                match (&row[column], ty) {
+                    (Value::Null, _) => {}
+                    (Value::I64(v), _) => match agg {
+                        Agg::Sum => match sum_i.checked_add(*v) {
+                            Some(total) => sum_i = total,
+                            None => {
+                                failure = Some(Error::TooLarge(format!(
+                                    "the sum of `{}` overflows `i64`",
+                                    self.schema.columns[column].name
+                                )));
+                                return false;
+                            }
+                        },
+                        Agg::Min => int_acc = Some(int_acc.map_or(*v, |a| a.min(*v))),
+                        Agg::Max => int_acc = Some(int_acc.map_or(*v, |a| a.max(*v))),
+                        Agg::Count => {}
+                    },
+                    (Value::F64(v), _) => match agg {
+                        Agg::Sum => sum_f += *v,
+                        Agg::Min => {
+                            float_acc = Some(float_acc.map_or(*v, |a| if v.total_cmp(&a).is_lt() { *v } else { a }))
+                        }
+                        Agg::Max => {
+                            float_acc = Some(float_acc.map_or(*v, |a| if v.total_cmp(&a).is_gt() { *v } else { a }))
+                        }
+                        Agg::Count => {}
+                    },
+                    _ => {}
+                }
+                true
+            },
+        );
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let value = match (agg, ty) {
+            (Agg::Count, _) => Value::I64(i64::try_from(rows).unwrap_or(i64::MAX)),
+            (Agg::Sum, Some(ColumnType::F64)) => Value::F64(sum_f),
+            (Agg::Sum, _) => Value::I64(sum_i),
+            (_, Some(ColumnType::F64)) => float_acc.map_or(Value::Null, Value::F64),
+            _ => int_acc.map_or(Value::Null, Value::I64),
+        };
+        Ok(Aggregate { rows, value })
     }
 
     /// The rows whose primary key is within the bounds, in key order.
@@ -1095,7 +1872,36 @@ impl Table {
         start: Bound<&Value>,
         end: Bound<&Value>,
     ) -> Result<Vec<Vec<Value>>> {
+        self.scan_ordered(txn, start, end, ScanOrder::default())
+    }
+
+    /// [`Table::scan`] in the given order, at most `order.limit` rows.
+    pub fn scan_ordered(
+        &self,
+        txn: &Txn<'_>,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        order: ScanOrder,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
+        let (start, end) = self.key_bounds(start, end)?;
+        txn.scan_ordered(
+            start.as_ref().map(Vec::as_slice),
+            end.as_ref().map(Vec::as_slice),
+            order.reverse,
+            order.limit,
+        )
+        .into_iter()
+        .map(|(_, v)| self.decode_row(&v))
+        .collect()
+    }
+
+    /// The key range of the rows whose primary key is within the bounds.
+    fn key_bounds(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+    ) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
         let map = |b: Bound<&Value>| -> Result<Bound<Vec<u8>>> {
             Ok(match b {
                 Bound::Included(v) => Bound::Included(self.row_key(v)?),
@@ -1114,12 +1920,7 @@ impl Table {
             },
             b => b,
         };
-        txn.scan(
-            start.as_ref().map(Vec::as_slice),
-            end.as_ref().map(Vec::as_slice),
-        )
-        .into_iter()
-        .map(|(_, v)| self.decode_row(&v))
-        .collect()
+        Ok((start, end))
     }
+
 }

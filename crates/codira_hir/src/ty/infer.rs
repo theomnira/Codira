@@ -823,10 +823,51 @@ impl InferenceResultBuilder<'_> {
         }
     }
 
+    /// The ghost `index` of a `for` loop over an array or an iterator is
+    /// named in its invariants; a local called `index` in scope there would
+    /// quietly lose that name to it, so an invariant that uses the name then
+    /// has to say which it means: the program has to rename the local.
+    fn report_shadowed_index(&mut self, loop_expr: ExprId) {
+        let Some(contract) = self.body.contracts().loops.get(&loop_expr) else {
+            return;
+        };
+        let name = crate::Name::new("index");
+        let resolver = resolver_for_expr(self.db, self.body.owner(), loop_expr);
+        let local = matches!(
+            resolver.resolve_path_as_value_fully(self.db, &crate::Path::from(name.clone())),
+            Some((ValueNs::LocalBinding(_), _))
+        );
+        if !local {
+            return;
+        }
+        for &clause in &contract.invariants {
+            let mut stack = vec![clause];
+            while let Some(expr) = stack.pop() {
+                if let Expr::Path(path) = &self.body[expr] {
+                    if path.as_ident() == Some(&name) {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: clause.into(),
+                            message: "in an invariant of a `for` loop over an array or an \
+                                      iterator, `index` is the number of iterations done, but \
+                                      a local of that name is in scope: rename the local"
+                                .to_string(),
+                        });
+                        return;
+                    }
+                }
+                self.body[expr].walk_child_exprs(|child| stack.push(child));
+            }
+        }
+    }
+
     /// Type-checks a loop's `invariant` clauses (each a `bool`) and its
     /// `decreases` measure (any type here; the verifier reports a measure
     /// that is not an integer).
     fn infer_loop_contract(&mut self, loop_expr: ExprId) {
+        if let Some(&index) = self.body.contracts().for_index.get(&loop_expr) {
+            self.set_pat_type(index, TyKind::Int(IntTy::usize()).intern());
+            self.report_shadowed_index(loop_expr);
+        }
         let Some(contract) = self.body.contracts().loops.get(&loop_expr) else {
             return;
         };
@@ -907,7 +948,30 @@ impl InferenceResultBuilder<'_> {
         let TyKind::Dyn(trait_, args) = target.interned() else {
             return None;
         };
-        let actual = self.normalize(ty);
+        let mut actual = self.normalize(ty);
+        // An unsuffixed number literal (`repr(42)`, `[1, 2.5]`) takes its
+        // default type, `i64` or `f64`, and is converted as that.
+        let default = match actual.interned() {
+            TyKind::InferenceVar(InferTy::Int(_)) => Some(
+                TyKind::Int(IntTy {
+                    signedness: crate::Signedness::Signed,
+                    bitness: crate::IntBitness::X64,
+                })
+                .intern(),
+            ),
+            TyKind::InferenceVar(InferTy::Float(_)) => Some(
+                TyKind::Float(FloatTy {
+                    bitness: crate::FloatBitness::X64,
+                })
+                .intern(),
+            ),
+            _ => None,
+        };
+        if let Some(default) = default {
+            if self.unify(&actual, &default) {
+                actual = default;
+            }
+        }
         match actual.interned() {
             TyKind::Dyn(..)
             | TyKind::InferenceVar(_)
@@ -1471,8 +1535,16 @@ impl InferenceResultBuilder<'_> {
     /// legality matrix lives in [`crate::ty::cast`] and an illegal cast is a
     /// type error here, never a silent reinterpretation.
     fn infer_cast(&mut self, tgt_expr: ExprId, operand: ExprId, type_ref: LocalTypeRefId) -> Ty {
-        let source_ty = self.infer_expr(operand, &Expectation::none());
         let target_ty = self.resolve_type(type_ref);
+        // `-9000000000 as i64`, `300 as u8`, `1e40 as f32`: a number
+        // literal is typed at the target when it is of the same kind, so it
+        // is range-checked there instead of wrapping as the default type.
+        let literal_expectation = match (self.number_literal(operand), self.normalize(&target_ty).interned()) {
+            (Some(NumberLiteral::Int), TyKind::Int(_))
+            | (Some(NumberLiteral::Float), TyKind::Float(_)) => Expectation::has_type(target_ty.clone()),
+            _ => Expectation::none(),
+        };
+        let source_ty = self.infer_expr(operand, &literal_expectation);
 
         let source = self.normalize(&source_ty);
         let target = self.normalize(&target_ty);
@@ -1488,6 +1560,25 @@ impl InferenceResultBuilder<'_> {
         }
 
         target_ty
+    }
+
+    /// Whether `expr` is an unsuffixed number literal, possibly negated.
+    fn number_literal(&self, expr: ExprId) -> Option<NumberLiteral> {
+        match &self.body[expr] {
+            Expr::Literal(Literal::Int(LiteralInt {
+                kind: LiteralIntKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Int),
+            Expr::Literal(Literal::Float(LiteralFloat {
+                kind: LiteralFloatKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Float),
+            Expr::UnaryOp {
+                expr,
+                op: crate::expr::UnaryOp::Neg,
+            } => self.number_literal(*expr),
+            _ => None,
+        }
     }
 
     /// Whether `ty` is the never type, seeing through aliases.
@@ -1857,6 +1948,23 @@ impl InferenceResultBuilder<'_> {
                     Some(AssociationMode::WithoutSelf),
                 )
                 .map_or_else(identity, Some);
+
+                // `Users.age(..)` or `Users.age_ordered(..)` where `age` is a
+                // column of a `table` but not an index: say that, and what to
+                // write.
+                if let (TyKind::Struct(s, _), Some(name)) =
+                    (receiver_ty.interned(), method_name.as_str())
+                {
+                    if let Some(message) =
+                        crate::table_derive::unindexed_column_message(self.db, *s, name)
+                    {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: ExprOrPatId::ExprId(tgt_expr),
+                            message,
+                        });
+                        return error_type();
+                    }
+                }
 
                 // Method could not be resolved, emit an error.
                 self.diagnostics.push(InferenceDiagnostic::MethodNotFound {
@@ -4670,7 +4778,7 @@ mod diagnostics {
                         });
                     sink.push(LiteralOutOfRange {
                         literal,
-                        int_ty: *literal_ty,
+                        ty: literal_ty.as_str(),
                     });
                 }
                 InferenceDiagnostic::MethodNotInScope { id, receiver_ty } => {
@@ -4835,4 +4943,11 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
             ArithOp::BitXor => "^=",
         },
     }
+}
+
+/// The kind of an unsuffixed number literal (see `number_literal`).
+#[derive(Clone, Copy)]
+enum NumberLiteral {
+    Int,
+    Float,
 }

@@ -4153,6 +4153,10 @@ impl TableColumn {
     pub fn table_reference(&self) -> Option<TableReference> {
         super::child_opt(self)
     }
+
+    pub fn table_default(&self) -> Option<TableDefault> {
+        super::child_opt(self)
+    }
 }
 
 // TableDef
@@ -4183,6 +4187,34 @@ impl ast::DocCommentsOwner for TableDef {}
 impl ast::AttributeOwner for TableDef {}
 impl TableDef {
     pub fn table_item_list(&self) -> Option<TableItemList> {
+        super::child_opt(self)
+    }
+}
+
+// TableDefault
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableDefault {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableDefault {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_DEFAULT)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableDefault { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl TableDefault {
+    pub fn literal(&self) -> Option<Literal> {
         super::child_opt(self)
     }
 }
@@ -4225,7 +4257,7 @@ pub struct TableItem {
 
 impl AstNode for TableItem {
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, TABLE_COLUMN | TABLE_INDEX)
+        matches!(kind, TABLE_COLUMN | TABLE_INDEX | TABLE_MIGRATE)
     }
     fn cast(syntax: SyntaxNode) -> Option<Self> {
         if Self::can_cast(syntax.kind()) {
@@ -4242,6 +4274,7 @@ impl AstNode for TableItem {
 pub enum TableItemKind {
     TableColumn(TableColumn),
     TableIndex(TableIndex),
+    TableMigrate(TableMigrate),
 }
 impl From<TableColumn> for TableItem {
     fn from(n: TableColumn) -> TableItem {
@@ -4250,6 +4283,11 @@ impl From<TableColumn> for TableItem {
 }
 impl From<TableIndex> for TableItem {
     fn from(n: TableIndex) -> TableItem {
+        TableItem { syntax: n.syntax }
+    }
+}
+impl From<TableMigrate> for TableItem {
+    fn from(n: TableMigrate) -> TableItem {
         TableItem { syntax: n.syntax }
     }
 }
@@ -4262,6 +4300,9 @@ impl TableItem {
             }
             TABLE_INDEX => {
                 TableItemKind::TableIndex(TableIndex::cast(self.syntax.clone()).unwrap())
+            }
+            TABLE_MIGRATE => {
+                TableItemKind::TableMigrate(TableMigrate::cast(self.syntax.clone()).unwrap())
             }
             _ => unreachable!(),
         }
@@ -4298,6 +4339,34 @@ impl TableItemList {
     }
 }
 
+// TableMigrate
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableMigrate {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableMigrate {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_MIGRATE)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableMigrate { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl TableMigrate {
+    pub fn steps(&self) -> impl Iterator<Item = TableStep> {
+        super::children(self)
+    }
+}
+
 // TableReference
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4322,6 +4391,35 @@ impl AstNode for TableReference {
 }
 impl TableReference {
     pub fn parts(&self) -> impl Iterator<Item = NameRef> {
+        super::children(self)
+    }
+}
+
+// TableStep
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableStep {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableStep {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_STEP)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableStep { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl ast::TypeAscriptionOwner for TableStep {}
+impl TableStep {
+    pub fn names(&self) -> impl Iterator<Item = NameRef> {
         super::children(self)
     }
 }

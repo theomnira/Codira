@@ -663,6 +663,105 @@ impl<'db> Txn<'db> {
         out.into_iter().collect()
     }
 
+    /// [`Txn::scan`] with an order and a limit: the first `limit` pairs of the
+    /// range in key order, or in reverse key order when `reverse`. It merges
+    /// the committed versions with this transaction's writes lazily, so the
+    /// cost is that of `limit` entries, not of the whole range.
+    pub fn scan_ordered(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        self.visit(start, end, reverse, |k, v, _| {
+            out.push((k.to_vec(), v.to_vec()));
+            out.len() < limit
+        });
+        out
+    }
+
+    /// Calls `visit` with every key-value pair of the range, in key order or
+    /// in reverse, until it returns `false`. It merges the committed versions
+    /// with this transaction's writes lazily and copies nothing, so a count or
+    /// a sum over a range costs no memory for the range. The third argument
+    /// reads any key as [`Txn::get`] does, from the state the visit already
+    /// holds (calling `get` itself from inside the visit would lock it again).
+    pub fn visit(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        mut visit: impl FnMut(&[u8], &[u8], &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> bool,
+    ) {
+        if !valid_range(start, end) {
+            return;
+        }
+        let st = read(&self.db.state);
+        let get = |key: &[u8]| -> Option<Vec<u8>> {
+            if let Some(w) = self.writes.get(key) {
+                return w.clone();
+            }
+            st.versions
+                .get(key)
+                .and_then(|chain| visible(chain, self.snapshot))
+                .and_then(|v| v.value.clone())
+        };
+        let committed = st.versions.range::<[u8], _>((start, end)).filter_map(|(k, chain)| {
+            visible(chain, self.snapshot)
+                .and_then(|v| v.value.as_ref())
+                .map(|v| (k, v))
+        });
+        let written = self.writes.range::<[u8], _>((start, end));
+        let (mut a, mut b): (
+            Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)> + '_>,
+            Box<dyn Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> + '_>,
+        ) = if reverse {
+            (Box::new(committed.rev()), Box::new(written.rev()))
+        } else {
+            (Box::new(committed), Box::new(written))
+        };
+        let (mut x, mut y) = (a.next(), b.next());
+        loop {
+            // Which side holds the next key in the requested order.
+            let take_written = match (x, y) {
+                (None, None) => break,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some((kx, _)), Some((ky, _))) => {
+                    if reverse {
+                        ky >= kx
+                    } else {
+                        ky <= kx
+                    }
+                }
+            };
+            if take_written {
+                let (ky, w) = y.unwrap();
+                // A write replaces a committed value of the same key.
+                if matches!(x, Some((kx, _)) if kx == ky) {
+                    x = a.next();
+                }
+                if let Some(v) = w {
+                    if !visit(ky, v, &get) {
+                        return;
+                    }
+                }
+                y = b.next();
+            } else {
+                let (kx, v) = x.unwrap();
+                if !visit(kx, v, &get) {
+                    return;
+                }
+                x = a.next();
+            }
+        }
+    }
+
     /// Every key-value pair with `from <= key < to`, in key order.
     pub fn range(&self, from: &[u8], to: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.scan(Bound::Included(from), Bound::Excluded(to))

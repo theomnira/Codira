@@ -447,6 +447,9 @@ struct Exec<'a, 'ctx> {
     /// The heap slots the region's invariant ranges over (computed once,
     /// see `region_slots`).
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
+    /// While inferring: the lower and upper bounds to put in place of the
+    /// next quantifier's own (see `quantifier_templates`).
+    quant_bounds: Cell<(Option<BvExpr<'ctx>>, Option<BvExpr<'ctx>>)>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -456,6 +459,22 @@ struct Exec<'a, 'ctx> {
     regions: Vec<Region<'ctx>>,
 }
 
+/// The index of a `for` loop as its invariants see it: the number of the
+/// next iteration.
+#[derive(Clone, Copy)]
+struct ForIndex<'ctx> {
+    /// The binding the clauses name it by.
+    pat: PatId,
+    ty: IntTy,
+    start: BvExpr<'ctx>,
+    /// Where the loop ends, when that is known.
+    end: Option<BvExpr<'ctx>>,
+    inclusive: bool,
+    /// Whether the loop variable is the index (a range), as opposed to a
+    /// ghost one beside an element.
+    is_loop_var: bool,
+}
+
 /// Where a column of a loop predicate gets its value from.
 #[derive(Clone)]
 enum ColumnSource {
@@ -463,6 +482,12 @@ enum ColumnSource {
     Var(PatId),
     /// The parameter's value on entry to the function.
     Entry(PatId),
+    /// A local read as the signed integer of its width (`x as i64`).
+    AsSigned(PatId),
+    /// The identity of the array a local holds.
+    RefOf(PatId),
+    /// The element store of every array of this element type.
+    Elems(Ty),
     /// The length of the array a local holds, in the state's heap.
     Len {
         pat: PatId,
@@ -916,6 +941,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             receiver: None,
             infer: None,
+            quant_bounds: Cell::new((None, None)),
             regions: Vec::new(),
             region_escapes,
             region_slots: RefCell::default(),
@@ -1442,6 +1468,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
+        let (override_lo, override_hi) = self.quant_bounds.take();
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
@@ -1477,10 +1504,15 @@ impl<'ctx> Exec<'_, 'ctx> {
             || {
                 let mut guard = self.ctx.bool_true();
                 for (pos, (_, start, end, inclusive)) in binders.iter().enumerate() {
-                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (
-                        self.pure(frame, inner, *start)?,
-                        self.pure(frame, inner, *end)?,
-                    ) else {
+                    let upper = match (pos, override_hi) {
+                        (0, Some(hi)) => Sym::Int(hi, ints[0]),
+                        _ => self.pure(frame, inner, *end)?,
+                    };
+                    let lower = match (pos, override_lo) {
+                        (0, Some(lo)) => Sym::Int(lo, ints[0]),
+                        _ => self.pure(frame, inner, *start)?,
+                    };
+                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (lower, upper) else {
                         return Err(format!(
                             "`{}`: a quantifier's range must be integers",
                             frame.text(self.db, expr)
@@ -2459,6 +2491,28 @@ impl<'ctx> Exec<'_, 'ctx> {
         })
     }
 
+    /// Whether `ty` is `usize` or `isize`: a source type of its own, though
+    /// it has the width of one fixed-width type.
+    fn is_pointer_sized(&self, ty: &Ty) -> bool {
+        match unalias(self.db, ty).interned() {
+            TyKind::Int(int) => int.bitness == crate::IntBitness::Xsize,
+            _ => false,
+        }
+    }
+
+    /// `ty` of a column read from the local `pat`, with its source type's
+    /// pointer-sizedness.
+    fn tagged(&self, ty: ColumnTy, source_ty: &Ty) -> ColumnTy {
+        match ty {
+            ColumnTy::Int { signed, width, .. } => ColumnTy::Int {
+                signed,
+                width,
+                tag: self.is_pointer_sized(source_ty),
+            },
+            other => other,
+        }
+    }
+
     /// Whether a `break` occurs anywhere below `root`.
     fn contains_break(&self, root: ExprId) -> bool {
         let mut stack = vec![root];
@@ -2487,6 +2541,18 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     /// The value of a column of an inferred loop in `state`.
     fn column_term(&self, source: &ColumnSource, state: &State<'ctx>) -> Option<Term<'ctx>> {
+        match source {
+            ColumnSource::RefOf(pat) => {
+                return match state.vars.get(pat)? {
+                    Sym::Ref(r, _) => Some(Term::Bv(*r)),
+                    _ => None,
+                };
+            }
+            ColumnSource::Elems(ty) => {
+                return Some(Term::Array(self.read_loc(&state.heap, &Loc::Elems(ty.clone()))));
+            }
+            _ => {}
+        }
         match self.column_sym(source, state)? {
             Sym::Int(bv, _) => Some(Term::Bv(bv)),
             Sym::Bool(b) => Some(Term::Bool(b)),
@@ -2498,6 +2564,17 @@ impl<'ctx> Exec<'_, 'ctx> {
         let sym = match source {
             ColumnSource::Var(pat) => *state.vars.get(pat)?,
             ColumnSource::Entry(pat) => *self.entry_vars.get(pat)?,
+            ColumnSource::RefOf(_) | ColumnSource::Elems(_) => return None,
+            ColumnSource::AsSigned(pat) => match *state.vars.get(pat)? {
+                Sym::Int(bv, int) => Sym::Int(
+                    bv,
+                    IntTy {
+                        signedness: crate::primitive_type::Signedness::Signed,
+                        ..int
+                    },
+                ),
+                _ => return None,
+            },
             ColumnSource::Len {
                 pat,
                 elem,
@@ -2542,6 +2619,170 @@ impl<'ctx> Exec<'_, 'ctx> {
             .collect()
     }
 
+    /// The `forall` quantifiers of the contract that range over one integer
+    /// from a lower to an upper bound: what a loop's invariant over a prefix
+    /// of the range looks like once its upper bound is a counter.
+    fn quantifier_templates(&self) -> Vec<ExprId> {
+        let contracts = self.frame.body.contracts();
+        let mut out = Vec::new();
+        let mut stack: Vec<ExprId> = contracts
+            .requires
+            .iter()
+            .chain(contracts.ensures.iter())
+            .copied()
+            .collect();
+        while let Some(expr) = stack.pop() {
+            let node = &self.frame.body[expr];
+            if let Expr::Quantifier {
+                kind: crate::expr::QuantifierKind::Forall,
+                body,
+                ..
+            } = node
+            {
+                if !matches!(self.frame.body[*body], Expr::Quantifier { .. }) {
+                    out.push(expr);
+                }
+            }
+            node.walk_child_exprs(|child| stack.push(child));
+        }
+        out.sort_by_key(|e| u32::from(e.into_raw()));
+        out
+    }
+
+    /// Each template with the upper bound of its range replaced by each
+    /// named integer column of the right type, as a formula over the
+    /// columns and the source text it is written as.
+    fn instantiate_templates(
+        &self,
+        state: &State<'ctx>,
+        templates: &[ExprId],
+        columns: &[Column<'ctx>],
+        sources: &[ColumnSource],
+    ) -> Vec<infer::Templated<'ctx>> {
+        let mut out = Vec::new();
+        if templates.is_empty() {
+            return out;
+        }
+        // The state the clauses are read in: the columns' own constants.
+        let mut vars = state.vars.clone();
+        let mut heap = HeapState::entry();
+        for (column, source) in columns.iter().zip(sources) {
+            match (source, column.arg) {
+                (ColumnSource::Var(pat), Term::Bv(b)) => {
+                    if let Some(Sym::Int(_, int)) = state.vars.get(pat) {
+                        vars.insert(*pat, Sym::Int(b, *int));
+                    }
+                }
+                (ColumnSource::Var(pat), Term::Bool(b)) => {
+                    vars.insert(*pat, Sym::Bool(b));
+                }
+                (ColumnSource::RefOf(pat), Term::Bv(b)) => {
+                    if let Some(Sym::Ref(_, ty)) = state.vars.get(pat) {
+                        vars.insert(*pat, Sym::Ref(b, *ty));
+                    }
+                }
+                (ColumnSource::Elems(ty), Term::Array(a)) => {
+                    self.heap.write(&mut heap, Loc::Elems(ty.clone()), a);
+                }
+                _ => {}
+            }
+        }
+        let env = Env {
+            vars: &vars,
+            heap: Some(&heap),
+            old: None,
+        };
+        for &template in templates {
+            let Expr::Quantifier {
+                binder,
+                start,
+                end: end_expr,
+                inclusive,
+                body,
+                ..
+            } = &self.frame.body[template]
+            else {
+                continue;
+            };
+            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[*binder]) else {
+                continue;
+            };
+            let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
+                continue;
+            };
+            let binder_is_size = self.is_pointer_sized(&self.frame.infer[*binder]);
+            // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
+            // the stretch `c..d`, for named integer columns `c`, `d` of the
+            // binder's type.
+            let usable: Vec<(&str, BvExpr<'ctx>)> = columns
+                .iter()
+                .filter_map(|column| match (&column.name, column.ty, column.arg) {
+                    (Some(name), ColumnTy::Int { signed, width, tag }, Term::Bv(bound))
+                        if signed == int.signedness.is_signed()
+                            && width == int_width(int)
+                            && tag == binder_is_size =>
+                    {
+                        Some((name.as_str(), bound))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let hi_text = self.frame.text(self.db, *end_expr);
+            let mut shapes: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+            for c in 0..usable.len() {
+                shapes.push((None, Some(c)));
+                shapes.push((Some(c), None));
+                for d in 0..usable.len() {
+                    if c != d && usable.len() <= 4 {
+                        shapes.push((Some(c), Some(d)));
+                    }
+                }
+            }
+            for (low, high) in shapes {
+                let (defs_before, named_before) = (
+                    self.defs.borrow().len(),
+                    self.named_arrays.borrow().len(),
+                );
+                self.quant_bounds
+                    .set((low.map(|c| usable[c].1), high.map(|d| usable[d].1)));
+                let formula = self.pure(&self.frame, env, template);
+                self.quant_bounds.set((None, None));
+                // The element arrays the quantifier named belong to the
+                // candidate, not to every premise after it.
+                let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
+                    .named_arrays
+                    .borrow()
+                    .iter()
+                    .skip(named_before)
+                    .map(|(inner, name)| (Term::Array(*name), Term::Array(*inner)))
+                    .collect();
+                self.defs.borrow_mut().truncate(defs_before);
+                self.named_arrays.borrow_mut().truncate(named_before);
+                if let Ok(Sym::Bool(formula)) = formula {
+                    let lo_text = match low {
+                        Some(c) => usable[c].0.to_string(),
+                        None => self.frame.text(self.db, *start),
+                    };
+                    let hi_name = match high {
+                        Some(d) => usable[d].0.to_string(),
+                        None => hi_text.clone(),
+                    };
+                    let text = format!(
+                        "forall {binder_name} in {lo_text}..{}{hi_name}: {}",
+                        if *inclusive { "=" } else { "" },
+                        self.frame.text(self.db, *body),
+                    );
+                    out.push(infer::Templated {
+                        formula,
+                        text,
+                        named,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Declares the predicate of a loop that has no invariant and records
     /// its entry clause. `None` when not inferring.
     fn begin_inferred_loop(
@@ -2563,6 +2804,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Some(ty) = ColumnTy::of(&sym) else {
                 continue;
             };
+            let ty = self.tagged(ty, &self.frame.infer[pat]);
             let mut add = |source, name, ty: ColumnTy| {
                 let arg = self
                     .ctx
@@ -2581,7 +2823,22 @@ impl<'ctx> Exec<'_, 'ctx> {
             } else {
                 self.expressible_name(loop_expr, pat)
             };
-            add(ColumnSource::Var(pat), name, ty);
+            add(ColumnSource::Var(pat), name.clone(), ty);
+            // An unsigned loop index is also offered as a signed number, so
+            // it can be compared with the signed locals it counts.
+            if let (Some(name), ColumnTy::Int { signed: false, width, .. }, true) =
+                (name, ty, loop_var == Some(pat))
+            {
+                add(
+                    ColumnSource::AsSigned(pat),
+                    Some(format!("({name} as i{width})")),
+                    ColumnTy::Int {
+                        signed: true,
+                        width,
+                        tag: false,
+                    },
+                );
+            }
             if let Some(entry) = self.entry_vars.get(&pat) {
                 let same = match (sym, *entry) {
                     (Sym::Int(a, _), Sym::Int(b, _)) => a.is_identical(b),
@@ -2590,7 +2847,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 };
                 if let (false, Some(entry_ty)) = (same && !assigned.contains(&pat), ColumnTy::of(entry))
                 {
-                    add(ColumnSource::Entry(pat), None, entry_ty);
+                    add(
+                        ColumnSource::Entry(pat),
+                        None,
+                        self.tagged(entry_ty, &self.frame.infer[pat]),
+                    );
                 }
             }
         }
@@ -2678,6 +2939,23 @@ impl<'ctx> Exec<'_, 'ctx> {
                     else {
                         continue;
                     };
+                    let ty = match (&source, ty) {
+                        // `a.len()` is a `usize`; its signed twin is spelt `as iN`.
+                        (ColumnSource::Len { signed, .. }, ColumnTy::Int { signed: s, width, .. }) => {
+                            ColumnTy::Int {
+                                signed: s,
+                                width,
+                                tag: !*signed,
+                            }
+                        }
+                        (ColumnSource::Field { class, field, .. } | ColumnSource::OldField { class, field, .. }, ty) => {
+                            match class.strukt.fields(self.db).into_iter().nth(*field as usize) {
+                                Some(f) => self.tagged(ty, &f.ty(self.db)),
+                                None => ty,
+                            }
+                        }
+                        (_, ty) => ty,
+                    };
                     let arg = self
                         .ctx
                         .var(&format!("col!{index}!{}", columns.len()), &ty.sort());
@@ -2691,6 +2969,54 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
+        // Quantified facts about the elements of arrays: the arrays' element
+        // stores and identities are columns too, and each `forall` in the
+        // contract is a template whose upper bound is a counter.
+        let templates = if self.heap_on {
+            self.quantifier_templates()
+        } else {
+            Vec::new()
+        };
+        if !templates.is_empty() {
+            let mut stores: Vec<Ty> = Vec::new();
+            let mut refs: Vec<(PatId, u32)> = state
+                .vars
+                .iter()
+                .filter_map(|(pat, sym)| match sym {
+                    Sym::Ref(_, ty) => Some((*pat, *ty)),
+                    _ => None,
+                })
+                .collect();
+            refs.sort_by_key(|(pat, _)| u32::from(pat.into_raw()));
+            for (pat, ty_idx) in refs {
+                let Some(elem) = self.array_elem(ty_idx) else {
+                    continue;
+                };
+                let leaf_width = match self.shape(&elem) {
+                    heap_ops::Shape::Int(int) => int_width(int),
+                    heap_ops::Shape::Bool => 0,
+                    _ => continue,
+                };
+                let mut push = |source: ColumnSource, ty: ColumnTy| {
+                    let arg = self
+                        .ctx
+                        .var(&format!("col!{index}!{}", columns.len()), &ty.sort());
+                    sorts.push(ty.sort());
+                    columns.push(Column {
+                        name: None,
+                        ty,
+                        arg,
+                    });
+                    sources.push(source);
+                };
+                push(ColumnSource::RefOf(pat), ColumnTy::Ref);
+                if !stores.contains(&elem) {
+                    stores.push(elem.clone());
+                    push(ColumnSource::Elems(elem), ColumnTy::Elems { leaf_width });
+                }
+            }
+        }
+        let templated = self.instantiate_templates(state, &templates, &columns, &sources);
         let rel = self.ctx.func(&format!("inv!{index}"), &sorts, &Sort::Bool);
         let terms: Vec<Term<'ctx>> = sources
             .iter()
@@ -2704,6 +3030,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             columns,
             head: Vec::new(),
             cond: None,
+            templated,
         });
         infer.sources.push(sources);
         infer.sites.push(site);
@@ -2753,6 +3080,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         loop_body: ExprId,
     ) -> Option<Sym<'ctx>> {
         let body = Arc::clone(&self.frame.body);
+        let mut iterated: Option<Sym<'ctx>> = None;
         let range = if let Expr::Range {
             start,
             end,
@@ -2763,7 +3091,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let end = self.eval(state, *end)?;
             Some((start, end, *inclusive))
         } else {
-            self.eval(state, iterable)?;
+            iterated = Some(self.eval(state, iterable)?);
             None
         };
 
@@ -2775,36 +3103,66 @@ impl<'ctx> Exec<'_, 'ctx> {
             .get(&for_expr)
             .cloned()
             .unwrap_or_default();
-        // What the invariants say the loop variable is: the index of the
-        // next iteration (see the doc of this function). Only a range of
-        // integers has one.
-        let counter = match range {
-            Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive))
+        // What the invariants say the index is: the number of the next
+        // iteration. Over a range of integers it is the loop variable itself;
+        // over anything else it is the ghost `index` (see `BodyContracts::
+        // for_index`), counting from zero, bounded by an array's length.
+        let index_pat = self.frame.body.contracts().for_index.get(&for_expr).copied();
+        let counter = match (range, index_pat) {
+            (Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive)), _)
                 if start.width() == end.width() =>
             {
-                Some((start, end, inclusive, ty))
+                Some(ForIndex {
+                    pat,
+                    ty,
+                    start,
+                    end: Some(end),
+                    inclusive,
+                    is_loop_var: true,
+                })
+            }
+            (None, Some(ip)) => {
+                let ty = IntTy::usize().resolve(&self.db.target_data_layout());
+                let width = int_width(ty);
+                let end = match iterated {
+                    Some(Sym::Ref(arr, ty_idx)) if self.heap_on => {
+                        self.array_elem(ty_idx).map(|elem| {
+                            self.read_len(&state.heap, arr, &elem).resize(width, false)
+                        })
+                    }
+                    _ => None,
+                };
+                Some(ForIndex {
+                    pat: ip,
+                    ty,
+                    start: self.ctx.bv_lit(0, width),
+                    end,
+                    inclusive: false,
+                    is_loop_var: false,
+                })
             }
             _ => None,
         };
+        let idx_pat = counter.map_or(pat, |c| c.pat);
         let entry_state = state.clone();
         let mut inferred: Option<usize> = None;
         if self.infer.is_some()
             && contract.invariants.is_empty()
             && !self.contains_break(for_expr)
         {
-            if let Some((start, _, _, ty)) = counter {
+            if let Some(ForIndex { start, ty, .. }) = counter {
                 let mut at_start = entry_state.clone();
-                self.bind(&mut at_start, pat, Sym::Int(start, ty));
+                self.bind(&mut at_start, idx_pat, Sym::Int(start, ty));
                 let mut assigned: Vec<PatId> =
                     self.assigned_locals(for_expr).into_iter().collect();
                 assigned.sort_by_key(|p| u32::from(p.into_raw()));
-                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(pat));
+                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(idx_pat));
             }
         }
         if self.check_own {
             for &inv in &contract.invariants {
-                let value = counter.map(|(start, _, _, ty)| Sym::Int(start, ty));
-                let goal = self.for_invariant(state, pat, value, inv);
+                let value = counter.map(|c| Sym::Int(c.start, c.ty));
+                let goal = self.for_invariant(state, idx_pat, value, inv);
                 let text = self.frame.text(self.db, inv);
                 self.oblige(
                     state,
@@ -2834,47 +3192,72 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         let mut body_state = state.clone();
         let element = self.fresh_for_ty(&self.frame.infer[pat].clone(), "for");
-        if let (Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive)), Sym::Int(i, _)) =
-            (range, element)
-        {
-            if start.width() == i.width() && end.width() == i.width() {
-                let signed = ty.signedness.is_signed();
-                let from = if signed { start.sle(i) } else { start.ule(i) };
-                let to = match (inclusive, signed) {
+        // The index at the head of an arbitrary iteration, with what is known
+        // of it: not before the start, before the end where there is one.
+        let head_index: Option<Sym<'ctx>> = counter.and_then(|c| {
+            if c.is_loop_var {
+                return Some(element);
+            }
+            let name = self.fresh_name("index");
+            Some(Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty))
+        });
+        let head_facts = match (counter, head_index) {
+            (Some(c), Some(Sym::Int(i, _))) if c.start.width() == i.width() => {
+                let signed = c.ty.signedness.is_signed();
+                let from = if signed { c.start.sle(i) } else { c.start.ule(i) };
+                let to = c.end.map(|end| match (c.inclusive, signed) {
                     (false, true) => i.slt(end),
                     (false, false) => i.ult(end),
                     (true, true) => i.sle(end),
                     (true, false) => i.ule(end),
-                };
-                body_state.pc = body_state.pc.and(from).and(to);
+                });
+                Some(match to {
+                    Some(to) => from.and(to),
+                    None => from,
+                })
+            }
+            _ => None,
+        };
+        if let Some(facts) = head_facts {
+            body_state.pc = body_state.pc.and(facts);
+        }
+        // Over an array the loop writes no element of, the loop variable is
+        // the element at the index: `x == a[index]`.
+        if let (Some(c), Some(Sym::Int(i, _)), Some(Sym::Ref(arr, ty_idx))) =
+            (counter, head_index, iterated)
+        {
+            if !c.is_loop_var && self.heap_on && !self.loop_writes_elements(for_expr, &assigned_set_again)
+            {
+                if let Some(elem_ty) = self.array_elem(ty_idx) {
+                    let at = self.read_elem(&body_state.heap, arr, &elem_ty, i.resize(64, false));
+                    let same = match (element, at) {
+                        (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => {
+                            Some(x.eq(y))
+                        }
+                        (Sym::Bool(x), Sym::Bool(y)) => Some(x.iff(y)),
+                        _ => None,
+                    };
+                    if let Some(same) = same {
+                        body_state.pc = body_state.pc.and(same);
+                    }
+                }
             }
         }
         for &inv in &contract.invariants {
-            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, pat, counter.and(Some(element)), inv)
-            {
+            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, idx_pat, head_index, inv) {
                 body_state.pc = body_state.pc.and(b);
             }
         }
-        if let (Some(k), Some((start, end, inclusive, ty)), Sym::Int(i, _)) =
-            (inferred, counter, element)
-        {
-            let signed = ty.signedness.is_signed();
-            let from = if signed { start.sle(i) } else { start.ule(i) };
-            let to = match (inclusive, signed) {
-                (false, true) => i.slt(end),
-                (false, false) => i.ult(end),
-                (true, true) => i.sle(end),
-                (true, false) => i.ule(end),
-            };
+        if let (Some(k), Some(index), Some(facts)) = (inferred, head_index, head_facts) {
             let mut at_head = body_state.clone();
-            self.bind(&mut at_head, pat, element);
+            self.bind(&mut at_head, idx_pat, index);
             if let (Some(atom), Some(terms)) =
                 (self.inferred_atom(k, &at_head), self.inferred_terms(k, &at_head))
             {
                 body_state.pc = body_state.pc.and(atom);
                 if let Some(infer) = self.infer.as_mut() {
                     infer.loops[k].head = terms;
-                    infer.loops[k].cond = Some(from.and(to));
+                    infer.loops[k].cond = Some(facts);
                 }
             }
         }
@@ -2903,23 +3286,23 @@ impl<'ctx> Exec<'_, 'ctx> {
         if (self.check_own && !contract.invariants.is_empty()) || inferred.is_some() {
             let back_edges = end_of_body.map(|_| body_state).into_iter().chain(continues);
             for edge in back_edges {
-                let next = match (counter, element) {
-                    (Some((_, _, _, ty)), Sym::Int(i, _)) => {
+                let next = match (counter, head_index) {
+                    (Some(c), Some(Sym::Int(i, _))) => {
                         let one = self.ctx.bv_lit(1, i.width());
-                        Some(Sym::Int(i.add(one), ty))
+                        Some(Sym::Int(i.add(one), c.ty))
                     }
                     _ => None,
                 };
                 if let (Some(k), Some(next)) = (inferred, next) {
                     let mut at_next = edge.clone();
-                    self.bind(&mut at_next, pat, next);
+                    self.bind(&mut at_next, idx_pat, next);
                     self.inferred_step(k, &at_next);
                 }
                 if !self.check_own {
                     continue;
                 }
                 for &inv in &contract.invariants {
-                    let goal = self.for_invariant(&edge, pat, next, inv);
+                    let goal = self.for_invariant(&edge, idx_pat, next, inv);
                     let text = self.frame.text(self.db, inv);
                     self.oblige(
                         &edge,
@@ -2949,29 +3332,39 @@ impl<'ctx> Exec<'_, 'ctx> {
                     exit.vars.insert(local, fresh);
                 }
             }
-            let last = counter.map(|(start, end, inclusive, ty)| {
-                let signed = ty.signedness.is_signed();
-                let ran = match (inclusive, signed) {
-                    (false, true) => start.slt(end),
-                    (false, false) => start.ult(end),
-                    (true, true) => start.sle(end),
-                    (true, false) => start.ule(end),
-                };
-                let past = if inclusive {
-                    end.add(self.ctx.bv_lit(1, end.width()))
-                } else {
-                    end
-                };
-                Sym::Int(ran.ite_bv(past, start), ty)
+            let last = counter.map(|c| {
+                let (start, ty) = (c.start, c.ty);
+                match c.end {
+                    Some(end) => {
+                        let signed = ty.signedness.is_signed();
+                        let ran = match (c.inclusive, signed) {
+                            (false, true) => start.slt(end),
+                            (false, false) => start.ult(end),
+                            (true, true) => start.sle(end),
+                            (true, false) => start.ule(end),
+                        };
+                        let past = if c.inclusive {
+                            end.add(self.ctx.bv_lit(1, end.width()))
+                        } else {
+                            end
+                        };
+                        Sym::Int(ran.ite_bv(past, start), ty)
+                    }
+                    // No known length: some count of iterations ran.
+                    None => {
+                        let name = self.fresh_name("index_exit");
+                        Sym::Int(self.ctx.bv_var(&name, start.width()), ty)
+                    }
+                }
             });
             for &inv in &contract.invariants {
-                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, pat, last, inv) {
+                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, idx_pat, last, inv) {
                     exit.pc = exit.pc.and(b);
                 }
             }
             if let (Some(k), Some(last)) = (inferred, last) {
                 let mut at_exit = exit.clone();
-                self.bind(&mut at_exit, pat, last);
+                self.bind(&mut at_exit, idx_pat, last);
                 if let Some(atom) = self.inferred_atom(k, &at_exit) {
                     exit.pc = exit.pc.and(atom);
                 }
@@ -2979,6 +3372,16 @@ impl<'ctx> Exec<'_, 'ctx> {
             *state = exit;
         }
         Some(Sym::Unit)
+    }
+
+    /// Whether anything in the loop `root` may write an array element.
+    fn loop_writes_elements(&self, root: ExprId, assigned: &FxHashSet<PatId>) -> bool {
+        let (objects, whole) = self.loop_writes(root, assigned);
+        whole.all
+            || !whole.elems.is_empty()
+            || objects
+                .iter()
+                .any(|(_, loc)| matches!(loc, Loc::Elems(_) | Loc::ElemField { .. }))
     }
 
     /// An invariant of a `for` loop evaluated in `state`, with the loop
@@ -3615,6 +4018,18 @@ pub(crate) fn infer_loops(
             None => String::new(),
         })
         .collect();
+    let mut constants: Vec<u128> = exec
+        .frame
+        .body
+        .exprs()
+        .filter_map(|(_, e)| match e {
+            Expr::Literal(Literal::Int(int)) => Some(int.value),
+            _ => None,
+        })
+        .collect();
+    constants.sort_unstable();
+    constants.dedup();
+    constants.truncate(24);
     let problem = infer::Problem {
         ctx: &ctx,
         loops,
@@ -3623,6 +4038,10 @@ pub(crate) fn infer_loops(
         goal_text: clauses.clone(),
         loop_text,
         function_text: super::synth::function_text(db, func),
+        defs: exec.defs.borrow().clone(),
+        constants,
+        fresh: std::cell::Cell::new(0),
+        pending: std::cell::RefCell::default(),
     };
     let answer = problem.solve(oracle);
     infer::InferOutcome {

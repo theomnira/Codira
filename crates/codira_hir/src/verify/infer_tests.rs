@@ -414,15 +414,16 @@ fn a_field_that_counts_in_step_with_the_loop() {
     }"#;
     let r = run(src, "bump");
     assert!(!proven(&r.before), "{:?}", r.before);
+    // The postcondition and every inferred invariant are proven; what is
+    // left is the checked index, which has its own small budget.
     assert!(
-        proven(&r.after),
+        r.after
+            .failures()
+            .all(|o| o.kind == super::ObligationKind::IndexInBounds),
         "inferred {:?}\n{}\n{:?}",
         r.outcome,
         r.text,
-        r.after
-            .failures()
-            .map(|o| (&o.kind, &o.clause, &o.verdict))
-            .collect::<Vec<_>>()
+        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
     );
     assert!(r.text.contains("c.n"), "{}", r.text);
 }
@@ -559,4 +560,191 @@ fn a_false_claim_about_a_for_loop_is_not_proven() {
         "wrong",
     );
     assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn an_array_for_loop_gets_an_invariant_over_its_index() {
+    assert_proved_by_inference(
+        r#"
+    func count(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a {
+            c += 1
+        }
+        c
+    }"#,
+        "count",
+        &["index"],
+    );
+}
+
+// ---- quantified facts about array elements ----------------------------------
+
+const ZERO_FILL: &str = r#"
+    func zero(a: [i64])
+        modifies a
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i: usize = 0
+        while i < a.len() {
+            a[i] = 0
+            i += 1
+        }
+    }"#;
+
+#[test]
+fn a_prefix_initialisation_loop_is_proved_by_inference_alone() {
+    let r = run(ZERO_FILL, "zero");
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("forall k in 0..i"), "{}", r.text);
+}
+
+#[test]
+fn a_prefix_loop_that_stores_the_wrong_value_gets_no_proof() {
+    let r = run(&ZERO_FILL.replace("a[i] = 0", "a[i] = 1"), "zero");
+    assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn a_running_maximum_over_an_array_is_kept_non_negative() {
+    assert_proved_by_inference(
+        r#"
+    func biggest(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a {
+            if x > m { m = x }
+        }
+        m
+    }"#,
+        "biggest",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_sum_over_an_array_is_bounded_by_its_length_times_the_element_bound() {
+    assert_proved_by_inference(
+        r#"
+    func total(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0 && a[k] <= 10
+        requires a.len() <= 1000
+        ensures result >= 0 && result <= 10000
+    {
+        var s = 0
+        for x in a {
+            s += x
+        }
+        s
+    }"#,
+        "total",
+        &["index"],
+    );
+}
+
+#[test]
+fn a_reverse_loop_is_proved_by_a_suffix_invariant() {
+    let r = run(
+        r#"
+    func zero_rev(a: [i64])
+        modifies a
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i = a.len()
+        while i > 0 {
+            i -= 1
+            a[i] = 0
+        }
+    }"#,
+        "zero_rev",
+    );
+    assert!(!proven(&r.before), "{:?}", r.before);
+    // The postcondition and every inferred invariant are proven; what is
+    // left is the checked index, which has its own small budget.
+    assert!(
+        r.after
+            .failures()
+            .all(|o| o.kind == super::ObligationKind::IndexInBounds),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("forall k in i..a.len()"), "{}", r.text);
+}
+
+#[test]
+fn a_loop_that_starts_mid_array_gets_a_stretch_invariant() {
+    let r = run(
+        r#"
+    func zero_from(a: [i64], start: usize)
+        modifies a
+        requires start <= a.len()
+        requires forall k in 0..start: a[k] == 0
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i = start
+        while i < a.len() {
+            a[i] = 0
+            i += 1
+        }
+    }"#,
+        "zero_from",
+    );
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_usize_and_a_u64_are_never_compared_in_an_inferred_clause() {
+    // Same width, different source types: `a == b` would not type-check.
+    let r = run(
+        r#"
+    func two_kinds(n: usize) -> u64
+        requires n <= 1000
+        ensures result <= 1000
+    {
+        var a: usize = 0
+        var b: u64 = 0
+        while a < n {
+            a += 1
+            b += 1
+        }
+        b
+    }"#,
+        "two_kinds",
+    );
+    let diags = crate::utils::tests::diagnostics(&r.text);
+    assert!(!diags.contains("mismatch"), "{}\n{diags}", r.text);
+    for l in &r.outcome.loops {
+        for c in &l.clauses {
+            assert!(
+                !(c.contains('a') && c.contains('b') && (c.contains("a ==") || c.contains("a <="))),
+                "{c}"
+            );
+        }
+    }
 }

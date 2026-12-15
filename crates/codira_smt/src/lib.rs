@@ -1331,6 +1331,16 @@ impl<'ctx> Solver<'ctx> {
         }
     }
 
+    /// The model of the last `sat` answer as text, for debugging.
+    pub fn model_string(&self) -> Option<String> {
+        let model = self.model()?;
+        // Safety: the model is live for the call and the string is copied.
+        unsafe {
+            let s = ffi::Z3_model_to_string(self.ctx.raw, model.raw);
+            (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy().into_owned())
+        }
+    }
+
     /// Pushes a backtracking point: assertions added after this call are
     /// retracted by the matching [`Solver::pop`]. Makes counterexample
     /// probing incremental instead of solver-per-probe.
