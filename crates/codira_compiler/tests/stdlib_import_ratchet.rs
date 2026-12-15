@@ -95,10 +95,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     ("math.sequence", "`List` (std.collections.list)"),
     ("math.polynomial", "`List` (std.collections.list)"),
     (
-        "format.repr",
-        "trait objects: `repr` takes a `Representable` value, which needs dynamic dispatch",
-    ),
-    (
         "atomic.atomic",
         "module-level `let` (its orderings), `String`, and in-place parameters (`mut`), \
          none of which the compiler has: it rejects the first and the last",

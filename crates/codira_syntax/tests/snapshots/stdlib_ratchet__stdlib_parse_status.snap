@@ -3,7 +3,7 @@ source: crates/codira_syntax/tests/stdlib_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-108 of 108 std files parse
+109 of 109 std files parse
 
 ok    std/ai/algorithm/functional.code
 ok    std/ai/algorithm/reduction.code
@@ -112,4 +112,5 @@ ok    std/task/send.code
 ok    std/testing/suite.code
 ok    std/testing/testing.code
 ok    std/text/ascii.code
+ok    std/time/date.code
 ok    std/time/time.code

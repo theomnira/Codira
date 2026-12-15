@@ -3,8 +3,7 @@ name = "64-bit balances, frozen accounts"
 
 # Both touch `Account`, whose layout changes. The heap level compares a
 # field only with the field of the same name and type, and `balance` became
-# `cents` (and `open` allocates, which is not modelled), so they cannot be
-# compared with their old versions: they are declared replaced (they have
+# `cents`, so they cannot be compared with their old versions: they are declared replaced (they have
 # no contract: the certificate makes no claim about them).
 [[function]]
 name = "open"

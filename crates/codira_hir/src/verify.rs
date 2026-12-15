@@ -88,6 +88,7 @@ pub mod api;
 mod corpus_timing;
 pub(crate) mod exec;
 pub(crate) mod flow;
+pub(crate) mod side_effects;
 mod ghost;
 pub(crate) mod heap;
 #[cfg(test)]

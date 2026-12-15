@@ -17,10 +17,11 @@
 //! assignment, unary/binary operators, casts, `if`, blocks, `return`, `while`
 //! loops without `break`/`continue`/`return` inside, calls to named
 //! functions, and -- the heap level -- reads and writes of class fields and
-//! array elements and `a.len()`. Anything else -- allocation, a string, a
-//! `match`, a closure, a method call, another builtin, a function value, a
-//! `while` loop that touches the heap, a reference passed to a call -- is
-//! *unsupported*, with the construct named, and the update is refused.
+//! array elements, `a.len()`, and class and array literals (allocation).
+//! Anything else -- a value-struct literal, a spread, a string, a `match`, a
+//! closure, a method call, another builtin, a function value, a `while` loop
+//! that touches the heap, a reference passed to a call -- is *unsupported*,
+//! with the construct named, and the update is refused.
 //!
 //! # The heap level
 //!
@@ -50,6 +51,23 @@
 //! call or a loop summary never has to havoc the heap. A function that may
 //! write the heap is never admitted by its contract: the update does not
 //! compare frames (`modifies`) across versions.
+//!
+//! # Allocation
+//!
+//! The objects the two versions create are related by allocation order: the
+//! `k`-th object of a type one side allocates on a path is named by the same
+//! constant `fresh!<type>!<k>` as the `k`-th the other allocates. That is one
+//! bijection between the new objects, and final heaps equal under it are
+//! isomorphic, which is all a program can observe (reference equality is
+//! outside the fragment). New objects are distinct from each other and from
+//! every reference parameter. An object that no stored reference and no
+//! result mentions is garbage at return; its components are reset to their
+//! entry values on both sides before the heaps are compared, so a temporary
+//! that only one version makes is no difference. Two branches that allocate
+//! different numbers of a type stop any later allocation of it (the order no
+//! longer pairs them). A query that allocates is not exact: a model may
+//! differ only in an object that is garbage after all (mentioning is
+//! syntactic).
 //!
 //! # The product
 //!
@@ -237,7 +255,11 @@ fn touches_heap(frame: &Frame, root: ExprId) -> bool {
         let node = &frame.body[e];
         if matches!(
             node,
-            Expr::Field { .. } | Expr::Index { .. } | Expr::MethodCall { .. }
+            Expr::Field { .. }
+                | Expr::Index { .. }
+                | Expr::MethodCall { .. }
+                | Expr::RecordLit { .. }
+                | Expr::Array(_)
         ) {
             return true;
         }
@@ -342,10 +364,23 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             }
             Expr::Index { .. } => Some("indexing".to_string()),
             Expr::Field { .. } => Some("a field access".to_string()),
-            Expr::RecordLit { .. } => {
-                Some("a struct literal (allocation is not modelled)".to_string())
+            Expr::RecordLit { spread: None, .. }
+                if heap
+                    && heap_ref(db, &frame.infer[id])
+                    && matches!(kind_of(db, &frame.infer[id]), Kind::Class) =>
+            {
+                None
             }
-            Expr::Array(_) => Some("an array literal (allocation is not modelled)".to_string()),
+            Expr::Array(_) if heap && heap_ref(db, &frame.infer[id]) => None,
+            Expr::RecordLit {
+                spread: Some(_), ..
+            } => Some("a struct literal with `..` (a spread)".to_string()),
+            Expr::RecordLit { .. } => {
+                Some("a value-struct literal (value structs are not modelled)".to_string())
+            }
+            Expr::Array(_) => {
+                Some("an array literal of elements that are not integers or `bool`s".to_string())
+            }
             Expr::Match { .. } => Some("a `match` (or `if let`)".to_string()),
             Expr::Loop { .. } => Some("a `loop` (only `while` is paired)".to_string()),
             Expr::For { .. } => Some("a `for` loop (only `while` is paired)".to_string()),
@@ -505,6 +540,10 @@ struct St<'ctx> {
     pc: BoolExpr<'ctx>,
     vars: FxHashMap<PatId, Sym<'ctx>>,
     heap: HeapState<'ctx>,
+    /// How many objects of each type (by [`ty_key`]) this path has
+    /// allocated; `None` after a merge of paths that allocated different
+    /// numbers.
+    allocs: BTreeMap<String, Option<u32>>,
 }
 
 impl<'ctx> St<'ctx> {
@@ -513,6 +552,7 @@ impl<'ctx> St<'ctx> {
             pc: ctx.bool_true(),
             vars: FxHashMap::default(),
             heap: HeapState::entry(),
+            allocs: BTreeMap::new(),
         }
     }
 }
@@ -639,6 +679,10 @@ struct Side<'a, 'ctx> {
     tys: Vec<crate::Ty>,
     /// Every heap component this side reads or writes.
     comps: FxHashMap<Loc, Comp>,
+    /// The identities of the objects this side allocates, by name.
+    fresh_objects: BTreeMap<String, BvExpr<'ctx>>,
+    /// Every reference this side stores into the heap.
+    stored_refs: Vec<BvExpr<'ctx>>,
 }
 
 type Ev<'ctx> = Result<Option<Sym<'ctx>>, String>;
@@ -671,7 +715,91 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             heap: HeapModel::with_shared_entry(ctx),
             tys: Vec::new(),
             comps: FxHashMap::default(),
+            fresh_objects: BTreeMap::new(),
+            stored_refs: Vec::new(),
         }
+    }
+
+    /// A new object of type `ty`. The `k`-th object of a type one side
+    /// allocates on a path is the `k`-th the other allocates: one constant
+    /// `fresh!<type>!<k>` names both. That is a bijection between the
+    /// objects the two versions create, and proving the final heaps equal
+    /// under it proves them isomorphic, which is all a program can observe
+    /// (reference equality is outside the fragment). Unreachable objects
+    /// the versions allocate differently still count, so a model of such a
+    /// query is not reported as a counterexample.
+    fn allocate(&mut self, st: &mut St<'ctx>, ty: &crate::Ty) -> Result<Sym<'ctx>, String> {
+        let key = ty_key(self.db, ty);
+        let count = st
+            .allocs
+            .get(&key)
+            .copied()
+            .unwrap_or(Some(0))
+            .ok_or_else(|| {
+                format!(
+                    "an allocation of `{key}` after branches that allocate different numbers of it"
+                )
+            })?;
+        st.allocs.insert(key.clone(), Some(count + 1));
+        self.abstracted = true;
+        let name = format!("fresh!{key}!{count}");
+        let obj = self.ctx.bv_var(&name, REF_WIDTH);
+        self.fresh_objects.insert(name, obj);
+        Ok(Sym::Ref(obj, self.intern(ty)))
+    }
+
+    /// `C { f: e, ... }` for a class `C`: a new object, its fields written
+    /// in the literal's order.
+    fn record_literal(
+        &mut self,
+        st: &mut St<'ctx>,
+        expr: ExprId,
+        fields: &[crate::expr::RecordLitField],
+    ) -> Ev<'ctx> {
+        let ty = self.frame.infer[expr].clone();
+        let mut values = Vec::with_capacity(fields.len());
+        for field in fields {
+            match self.eval(st, field.expr)? {
+                Some(v) => values.push((field.name.clone(), v)),
+                None => return Ok(None),
+            }
+        }
+        let object = self.allocate(st, &ty)?;
+        let (obj, class) = self.object(object)?;
+        for (name, value) in values {
+            let (comp, _) = self.field_comp(class, &name)?;
+            self.write_place(st, Place::Field(comp, obj), value)?;
+        }
+        Ok(Some(object))
+    }
+
+    /// `[e0, e1, ...]`: a new array of that length and those elements.
+    fn array_literal(&mut self, st: &mut St<'ctx>, expr: ExprId, elems: &[ExprId]) -> Ev<'ctx> {
+        let ty = self.frame.infer[expr].clone();
+        let elem = elem_of(&ty).ok_or("an array literal whose type is not an array")?;
+        let mut values = Vec::with_capacity(elems.len());
+        for e in elems {
+            match self.eval(st, *e)? {
+                Some(v) => values.push(v),
+                None => return Ok(None),
+            }
+        }
+        let array = self.allocate(st, &ty)?;
+        let Sym::Ref(arr, _) = array else {
+            unreachable!("an allocation is a reference")
+        };
+        let len = self.len_comp(&elem);
+        let lens = self.read_comp(&st.heap, &len).store(
+            Term::Bv(arr),
+            Term::Bv(self.ctx.bv_lit(values.len() as u128, 64)),
+        );
+        self.heap.write(&mut st.heap, len.loc, lens);
+        let comp = self.elems_comp(&elem)?;
+        for (pos, value) in values.into_iter().enumerate() {
+            let pos = self.ctx.bv_lit(pos as u128, 64);
+            self.write_place(st, Place::Elem(comp.clone(), arr, pos), value)?;
+        }
+        Ok(Some(array))
     }
 
     // ---- the heap level -----------------------------------------------------
@@ -891,6 +1019,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         place: Place<'ctx>,
         value: Sym<'ctx>,
     ) -> Result<(), String> {
+        if let Sym::Ref(r, _) = value {
+            self.stored_refs.push(r);
+        }
         let value = Self::heap_term(value)?;
         match place {
             Place::Field(comp, obj) => {
@@ -962,10 +1093,24 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             let comp = &self.comps[loc];
             (comp.name.clone(), comp.sort.clone())
         };
+        let mut allocs = a.allocs.clone();
+        for (key, count) in &b.allocs {
+            let merged = match a.allocs.get(key) {
+                Some(c) if c == count => *c,
+                _ => None,
+            };
+            allocs.insert(key.clone(), merged);
+        }
+        for (key, count) in allocs.iter_mut() {
+            if !b.allocs.contains_key(key) {
+                *count = None;
+            }
+        }
         St {
             pc: a.pc.or(b.pc),
             vars,
             heap: self.heap.merge(sel, a.heap, b.heap, &describe),
+            allocs,
         }
     }
 
@@ -1166,6 +1311,18 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 };
                 let len = self.length(st, arr, &elem);
                 Ok(Some(Sym::Int(len.resize(exec::int_width(int), false), int)))
+            }
+            Expr::RecordLit {
+                fields,
+                spread: None,
+                ..
+            } => {
+                let fields = fields.clone();
+                self.record_literal(st, expr, &fields)
+            }
+            Expr::Array(elems) => {
+                let elems = elems.clone();
+                self.array_literal(st, expr, &elems)
             }
             Expr::Missing => Err("a missing expression".to_string()),
             _ => Err("an expression outside the integer fragment".to_string()),
@@ -1724,16 +1881,72 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
     Ok(())
 }
 
+/// What holds of the objects either side allocates: they are distinct from
+/// each other and from every reference the function was given, since each
+/// is new when it is made. (A reference read from the entry heap may still
+/// be equal to one in a model; that only adds behaviours, so it is sound.)
+fn freshness<'ctx>(
+    ctx: &'ctx Context,
+    old: &Side<'_, 'ctx>,
+    new: &Side<'_, 'ctx>,
+    inputs: &[Sym<'ctx>],
+) -> BoolExpr<'ctx> {
+    let mut fresh: BTreeMap<&String, BvExpr<'ctx>> = BTreeMap::new();
+    for (name, obj) in old.fresh_objects.iter().chain(&new.fresh_objects) {
+        fresh.insert(name, *obj);
+    }
+    let fresh: Vec<BvExpr<'ctx>> = fresh.into_values().collect();
+    let mut facts = Vec::new();
+    for (i, a) in fresh.iter().enumerate() {
+        for b in &fresh[i + 1..] {
+            facts.push(a.eq(*b).not());
+        }
+        for input in inputs {
+            if let Sym::Ref(r, _) = input {
+                facts.push(a.eq(*r).not());
+            }
+        }
+    }
+    BoolExpr::conjunction(ctx, &facts)
+}
+
 /// The goal that both versions leave the same heap: every component either
 /// side touched holds the same array in both final states. A component a
 /// side never touched is its entry array there.
+///
+/// An allocated object that no stored reference and neither result can
+/// mention is garbage at return on both sides: nothing points to it (only a
+/// store or the result could make anything point to it, and locals die).
+/// Its components are reset to their entry values on both sides before the
+/// comparison, so a temporary one version allocates and the other does not
+/// is not a difference. Mentioning is syntactic, so an `ite` that may yield
+/// the object keeps it.
 fn same_heap<'ctx>(
     ctx: &'ctx Context,
     old: &Side<'_, 'ctx>,
     old_heap: &HeapState<'ctx>,
+    old_result: Sym<'ctx>,
     new: &Side<'_, 'ctx>,
     new_heap: &HeapState<'ctx>,
+    new_result: Sym<'ctx>,
 ) -> Result<Vec<(String, BoolExpr<'ctx>)>, String> {
+    let mut roots: Vec<BvExpr<'ctx>> = old.stored_refs.clone();
+    roots.extend(new.stored_refs.iter().copied());
+    for result in [old_result, new_result] {
+        if let Sym::Ref(r, _) = result {
+            roots.push(r);
+        }
+    }
+    let mut garbage: Vec<BvExpr<'ctx>> = Vec::new();
+    for obj in old.fresh_objects.values().chain(new.fresh_objects.values()) {
+        let seen = garbage
+            .iter()
+            .any(|g| Term::Bv(*g).is_identical(Term::Bv(*obj)));
+        let escapes = roots.iter().any(|r| Term::Bv(*r).mentions(Term::Bv(*obj)));
+        if !seen && !escapes {
+            garbage.push(*obj);
+        }
+    }
     let mut by_name: BTreeMap<String, (Option<&Comp>, Option<&Comp>)> = BTreeMap::new();
     for comp in old.comps.values() {
         by_name.entry(comp.name.clone()).or_default().0 = Some(comp);
@@ -1760,6 +1973,15 @@ fn same_heap<'ctx>(
             (None, Some(n)) => (entry(n), new.read_comp(new_heap, n)),
             (None, None) => continue,
         };
+        let (mut a, mut b) = (a, b);
+        if !garbage.is_empty() {
+            let at_entry = entry(o.or(n).expect("one side has the component"));
+            for g in &garbage {
+                let initial = at_entry.select(Term::Bv(*g));
+                a = a.store(Term::Bv(*g), initial);
+                b = b.store(Term::Bv(*g), initial);
+            }
+        }
         out.push((name, a.eq(b)));
     }
     Ok(out)
@@ -1799,8 +2021,8 @@ fn decide<'ctx>(
             } else {
                 Ok(Decided {
                     outcome: Err(format!(
-                        "not proven: under the abstraction of calls, loops and array lengths the \
-                         versions may differ ({described}); the model may be spurious"
+                        "not proven: under the abstraction of calls, loops, array lengths and \
+                         allocation the versions may differ ({described}); the model may be spurious"
                     )),
                     smtlib2,
                 })
@@ -1937,7 +2159,7 @@ pub fn prove_equivalence(
             if let Some(eq) = sym_eq(*a, *b) {
                 goal = goal.and(eq);
             }
-            match same_heap(&ctx, &old, old_heap, &new, new_heap) {
+            match same_heap(&ctx, &old, old_heap, *a, &new, new_heap, *b) {
                 Ok(eqs) => heap_goals = eqs,
                 Err(construct) => return Equivalence::Unsupported { construct },
             }
@@ -1952,6 +2174,7 @@ pub fn prove_equivalence(
     for assumption in old.assumptions.iter().chain(&new.assumptions) {
         premise = premise.and(*assumption);
     }
+    premise = premise.and(freshness(&ctx, &old, &new, &inputs));
     let exact = !old.abstracted && !new.abstracted;
     let func_name = new_fn.full_name(new_db);
     let explain = |model: &codira_smt::Model<'_>| {
