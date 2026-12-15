@@ -56,11 +56,12 @@
 // =============================================================================
 
 import root.result.result.{Result};
-import root.net.socket.{TcpStream, TcpListener, accept, close_stream, set_stream_timeout, shutdown_write,
-                        read_bytes};
+import root.net.socket.{TcpStream, TcpListener, accept, close_stream, set_stream_timeout,
+                        };
 import root.http.message.{HttpError, Request, Response, Headers, headers_new, parse_request_head,
                           request_framing, serialize_response, text_response, Framing};
-import root.http.wire.{HttpConn, http_conn};
+import root.http.wire.{HttpConn, http_conn, http_conn_tls};
+import root.net.tls.{TlsConfig, tls_accept};
 import root.time.time.{instant_now, instant_elapsed, duration_as_millis};
 
 // Limits and timeouts of a server.
@@ -134,12 +135,10 @@ func write_error(conn: HttpConn, status: i64) {
 // the practice RFC 9112 section 9.6 recommends, and it costs the connection up
 // to a second when the client keeps its end open.)
 func linger(conn: HttpConn) {
-    let stream = conn.stream()
-    match shutdown_write(stream) {
-        Result.Ok(_) -> {},
-        Result.Err(_) -> { return },
+    if !conn.shutdown_write() {
+        return
     }
-    match set_stream_timeout(stream, 1000, 1000) {
+    match set_stream_timeout(conn.stream(), 1000, 1000) {
         Result.Ok(_) -> {},
         Result.Err(_) -> { return },
     }
@@ -148,7 +147,7 @@ func linger(conn: HttpConn) {
     // At most 1 MiB and at most 2 seconds in all: a client that trickles bytes to
     // keep the connection open does not hold it open through this either.
     while drained < 1048576 && duration_as_millis(instant_elapsed(began)) < 2000 {
-        match read_bytes(stream, 65536) {
+        match conn.read_some(65536) {
             Result.Ok(bytes) -> {
                 if bytes.len() == 0 {
                     return
@@ -279,7 +278,32 @@ func read_request(conn: HttpConn, config: ServerConfig) -> Step {
 // connection ends or must be closed, then closes it. Returns how many requests it
 // answered. Never fails: what goes wrong on one connection ends that connection.
 public func serve_connection(stream: TcpStream, handler: func(Request) -> Response, config: ServerConfig) -> i64 {
-    let conn = http_conn(stream)
+    serve_on(http_conn(stream), handler, config)
+}
+
+// Like `serve_connection` for HTTPS: runs the TLS handshake as a server on the
+// accepted connection with `tls` (a `server_config`), then serves it. A client
+// whose handshake fails (it does not speak TLS, or distrusts the certificate) has
+// its connection closed and counts as 0 requests.
+public func serve_tls_connection(stream: TcpStream, tls: TlsConfig, handler: func(Request) -> Response, config: ServerConfig) -> i64 {
+    // The handshake is bounded by the same timeouts as a request.
+    match set_stream_timeout(stream, config.read_timeout_ms, config.write_timeout_ms) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> {},
+    }
+    match tls_accept(stream, tls) {
+        Result.Ok(session) -> serve_on(http_conn_tls(session), handler, config),
+        Result.Err(_) -> {
+            match close_stream(stream) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> {},
+            }
+            0
+        },
+    }
+}
+
+func serve_on(conn: HttpConn, handler: func(Request) -> Response, config: ServerConfig) -> i64 {
     conn.set_limits(config.read_timeout_ms, config.request_timeout_ms, config.write_timeout_ms)
     var served: i64 = 0
     var open = true
@@ -304,10 +328,9 @@ public func serve_connection(stream: TcpStream, handler: func(Request) -> Respon
             },
         }
     }
-    match close_stream(stream) {
-        Result.Ok(_) -> {},
-        Result.Err(_) -> {},
-    }
+    // Say goodbye to the peer (TLS `close_notify`), then close.
+    conn.shutdown_write()
+    conn.close()
     served
 }
 

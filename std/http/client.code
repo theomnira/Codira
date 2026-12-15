@@ -7,7 +7,7 @@
 // Date: December 15, 2026
 //
 // Functionality:
-// - `get`, `post` and `fetch` for a URL ("http://host[:port]/path?query"),
+// - `get`, `post` and `fetch` for a URL ("http://" or "https://host[:port]/path?query"),
 //   which connect, send one request with "Connection: close", read the whole
 //   response and close; and `send_request` for a connection kept open
 //   (`connect`, `send_request`, `close_conn`), which carries as many requests
@@ -17,6 +17,13 @@
 //     let reply = get("http://127.0.0.1:8080/hello")?
 //     // reply.status, reply.headers, reply.body
 //
+// HTTPS is HTTP over std/net/tls.code: the server's certificate is always
+// checked, against the platform's certificate authorities (or those in the
+// `TlsConfig` passed to `fetch_tls`/`connect_tls`, for a service with its own
+// authority: see `tls_client_config`); a refused certificate is
+// `HttpError.Network(-104)`, and `last_error()` of std.net.tls says why. There is
+// no option to skip the check.
+//
 // What it does: sets `Host` (and `Connection: close` for the one-shot calls),
 // skips interim 1xx responses, reads a body by its Content-Length, as chunks or
 // until the connection closes, and refuses a body longer than `max_body`
@@ -24,17 +31,16 @@
 // bounded by a timeout (DEFAULT_TIMEOUT_MS, 30 seconds) on the socket.
 //
 // What it does not: follow redirects (the 3xx response is returned for the
-// caller to act on), speak TLS (an "https://" URL is refused: see
-// `HttpError`/`parse_url`; TLS belongs to std.net.tls when it exists), use
-// proxies, decode gzip (it never asks for it), store cookies, or use HTTP/2.
+// caller to act on), use proxies, decode gzip (it never asks for it), store cookies, or use HTTP/2.
 // =============================================================================
 
 import root.error.error.{Error};
 import root.result.result.{Result};
 import root.net.socket.{TcpStream, tcp_connect_timeout, set_stream_timeout, close_stream};
+import root.net.tls.{TlsConfig, TlsError, tls_client_config, tls_free_config, tls_connect};
 import root.http.message.{HttpError, Headers, Request, Response, headers_new, parse_response_head,
                           response_framing, serialize_request, request};
-import root.http.wire.{HttpConn, http_conn};
+import root.http.wire.{HttpConn, http_conn, http_conn_tls, tls_network_error};
 
 // The longest body a client reads unless told another length: 16 MiB.
 public func DEFAULT_MAX_BODY() -> usize { return 16777216; }
@@ -48,16 +54,23 @@ public struct Url {
     public port: u32,
     // The request target: "/path?query", at least "/".
     public target: String,
+    // Whether the scheme is "https".
+    public secure: bool,
 }
 
-// Splits "http://host[:port][/path][?query]" (an IPv6 host in brackets). nil for
-// anything else, including "https://": this client does not speak TLS, and
-// quietly sending a request in the clear to an https URL would be wrong.
+// Splits "http://host[:port][/path][?query]" or the same with "https://" (an
+// IPv6 host in brackets); the port is 80 or 443 unless given. nil for anything
+// else.
 public func parse_url(text: String) -> Url? {
-    if !text.starts_with("http://") {
+    var secure = false
+    var skip: usize = 7
+    if text.starts_with("https://") {
+        secure = true
+        skip = 8
+    } else if !text.starts_with("http://") {
         return nil
     }
-    var rest = text.slice(7, text.len())
+    var rest = text.slice(skip, text.len())
     // Drop a fragment: it never goes on the wire.
     if let h = rest.find("#") {
         rest = rest.slice(0, h)
@@ -86,7 +99,7 @@ public func parse_url(text: String) -> Url? {
         return nil
     }
     var host = authority
-    var port: u32 = 80
+    var port: u32 = if secure { 443 } else { 80 }
     if authority.starts_with("[") {
         // [::1] or [::1]:8080
         let close = if let c = authority.find("]") { c } else { return nil }
@@ -113,7 +126,7 @@ public func parse_url(text: String) -> Url? {
     if host.len() == 0 {
         return nil
     }
-    Url { host: host, port: port, target: target }
+    Url { host: host, port: port, target: target, secure: secure }
 }
 
 // A port number in digits, 1 to 65535, or -1.
@@ -137,13 +150,14 @@ func parse_port(text: String) -> i64 {
     -1
 }
 
-// The `Host` header value for a URL: the host, and the port unless it is 80.
+// The `Host` header value for a URL: the host, and the port unless it is the
+// scheme's own (80, or 443 for https).
 func host_header(url: Url) -> String {
     var host = url.host
     if host.contains(":") {
         host = "[".to_string() + host + "]"
     }
-    if url.port == 80 {
+    if (url.port == 80 && !url.secure) || (url.port == 443 && url.secure) {
         host
     } else {
         let p = url.port
@@ -164,13 +178,46 @@ public func connect(host: String, port: u32) -> Result[HttpConn, HttpError] {
     }
 }
 
-// Closes a connection.
-public func close_conn(conn: HttpConn) {
-    // A close that fails has nothing to tell the caller: the connection is gone.
-    match close_stream(conn.stream()) {
+// A TLS connection to `host`, which must present a certificate valid for that
+// name (a DNS name or an IP address), checked against `config`.
+public func connect_tls(host: String, port: u32, config: TlsConfig) -> Result[HttpConn, HttpError] {
+    match tcp_connect_timeout(host, port, DEFAULT_TIMEOUT_MS()) {
+        Result.Ok(stream) -> {
+            match set_stream_timeout(stream, DEFAULT_TIMEOUT_MS(), DEFAULT_TIMEOUT_MS()) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> {
+                    close_stream_quietly(stream)
+                    return Result.Err(HttpError.Network(-14))
+                },
+            }
+            match tls_connect(stream, config, host) {
+                Result.Ok(session) -> Result.Ok(http_conn_tls(session)),
+                Result.Err(e) -> {
+                    close_stream_quietly(stream)
+                    Result.Err(tls_failure(e))
+                },
+            }
+        },
+        Result.Err(e) -> Result.Err(net_failure(e)),
+    }
+}
+
+func close_stream_quietly(stream: TcpStream) {
+    match close_stream(stream) {
         Result.Ok(_) -> {},
         Result.Err(_) -> {},
     }
+}
+
+// The `HttpError` for a failed handshake (see `tls_network_error` in wire.code).
+func tls_failure(e: TlsError) -> HttpError {
+    tls_network_error(e)
+}
+
+// Closes a connection (sending `close_notify` first on TLS).
+public func close_conn(conn: HttpConn) {
+    conn.shutdown_write()
+    conn.close()
 }
 
 // The `HttpError` for a connection failure.
@@ -247,7 +294,41 @@ public func fetch(method: String, url: String, headers: Headers, body: [u8], max
     } else {
         return Result.Err(HttpError.BadStartLine)
     }
-    let conn = connect(parsed.host, parsed.port)?
+    if parsed.secure {
+        // The platform's certificate authorities.
+        let config = match tls_client_config("".to_string()) {
+            Result.Ok(c) -> c,
+            Result.Err(e) -> { return Result.Err(tls_failure(e)) },
+        }
+        let result = fetch_parsed(method, parsed, headers, body, max_body, Result.Ok(config))
+        tls_free_config(config)
+        return result
+    }
+    fetch_parsed(method, parsed, headers, body, max_body, Result.Err(HttpError.BadStartLine))
+}
+
+// Like `fetch` for an "https://" URL, trusting the authorities in `config`.
+public func fetch_tls(method: String, url: String, headers: Headers, body: [u8], max_body: usize, config: TlsConfig) -> Result[Response, HttpError] {
+    let parsed = if let u = parse_url(url) {
+        u
+    } else {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    if !parsed.secure {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    fetch_parsed(method, parsed, headers, body, max_body, Result.Ok(config))
+}
+
+func fetch_parsed(method: String, parsed: Url, headers: Headers, body: [u8], max_body: usize, config: Result[TlsConfig, HttpError]) -> Result[Response, HttpError] {
+    let conn = if parsed.secure {
+        match config {
+            Result.Ok(c) -> connect_tls(parsed.host, parsed.port, c)?,
+            Result.Err(e) -> { return Result.Err(e) },
+        }
+    } else {
+        connect(parsed.host, parsed.port)?
+    }
     let req = request(method, parsed.target)
     var i: usize = 0
     while i < headers.count() {

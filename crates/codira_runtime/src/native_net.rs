@@ -517,6 +517,18 @@ pub extern "C" fn codira_net_udp_recv_from(
     }
 }
 
+/// A second handle on the TCP stream of the connection `handle`, for the TLS
+/// layer (`native_tls`): both refer to the same socket, so a timeout set on
+/// one applies to the other, and closing the connection ends both. A negative
+/// `NET_ERR_*` code when `handle` is not a connection.
+pub(crate) fn clone_stream(handle: i64) -> Result<TcpStream, i32> {
+    let socket = socket_for(handle)?;
+    let Socket::Stream(stream) = &*socket else {
+        return Err(refuse(NET_ERR_WRONG_KIND));
+    };
+    stream.try_clone().map_err(|error| error_code(&error))
+}
+
 /// Closes a socket of any kind. A call blocked on it in another task returns
 /// (the socket is shut down first). Returns `0` or `NET_ERR_BAD_HANDLE`.
 pub extern "C" fn codira_net_close(handle: i64) -> i32 {

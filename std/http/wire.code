@@ -34,7 +34,8 @@
 // =============================================================================
 
 import root.result.result.{Result};
-import root.net.socket.{TcpStream, NetError, read_bytes, write_all_bytes, set_stream_timeout};
+import root.net.socket.{TcpStream, NetError, read_bytes, write_all_bytes, set_stream_timeout, shutdown_write, close_stream};
+import root.net.tls.{TlsStream, TlsError, tls_read_bytes, tls_write_all_bytes, tls_shutdown, tls_close};
 import root.time.time.{Instant, instant_now, instant_elapsed, duration_as_millis};
 import root.http.message.{HttpError, Framing, MAX_HEAD_BYTES, parse_chunk_size};
 
@@ -44,6 +45,8 @@ public func READ_CHUNK() -> usize { return 16384; }
 // A connection and what has been read from it and not used yet.
 public class HttpConn {
     stream: TcpStream,
+    // The TLS session over `stream`, for an https connection; nil for plain HTTP.
+    tls: TlsStream?,
     // Bytes read; `pos..` is what is not used yet.
     buf: [u8],
     pos: usize,
@@ -60,7 +63,32 @@ public class HttpConn {
 }
 
 public func http_conn(stream: TcpStream) -> HttpConn {
-    HttpConn { stream: stream, buf: [], pos: 0, eof: false, budget_ms: 0, idle_ms: 0, write_ms: 0, started: nil }
+    HttpConn { stream: stream, tls: nil, buf: [], pos: 0, eof: false, budget_ms: 0, idle_ms: 0, write_ms: 0, started: nil }
+}
+
+// A connection that speaks TLS: `tls` is a handshaken session over `stream`.
+public func http_conn_tls(tls: TlsStream) -> HttpConn {
+    HttpConn { stream: tls.tcp, tls: tls, buf: [], pos: 0, eof: false, budget_ms: 0, idle_ms: 0, write_ms: 0, started: nil }
+}
+
+// The `HttpError` for a TLS error: `Network(-100 + code)` for the TLS_ERR_*
+// code of std/net/tls.code (-104 is a refused certificate, -106 a connection
+// cut without close_notify), except that a timeout is the same -4 as for TCP.
+public func tls_network_error(e: TlsError) -> HttpError {
+    match e {
+        TlsError.TimedOut -> HttpError.Network(-4),
+        TlsError.InvalidArgument -> HttpError.Network(-101),
+        TlsError.BadHandle -> HttpError.Network(-102),
+        TlsError.Config -> HttpError.Network(-103),
+        TlsError.Certificate -> HttpError.Network(-104),
+        TlsError.Handshake -> HttpError.Network(-105),
+        TlsError.Truncated -> HttpError.Network(-106),
+        TlsError.Io -> HttpError.Network(-108),
+        TlsError.Closed -> HttpError.Network(-109),
+        TlsError.Limit -> HttpError.Network(-110),
+        TlsError.Protocol -> HttpError.Network(-111),
+        TlsError.Other(code) -> HttpError.Network(-100 + code),
+    }
 }
 
 // The `HttpError` for a network error.
@@ -162,7 +190,7 @@ extend HttpConn {
                 Result.Err(_) -> {},
             }
         }
-        match read_bytes(self.stream, READ_CHUNK()) {
+        match self.read_some(READ_CHUNK()) {
             Result.Ok(bytes) -> {
                 if bytes.len() == 0 {
                     self.eof = true
@@ -175,7 +203,50 @@ extend HttpConn {
                 }
                 Result.Ok(true)
             },
-            Result.Err(e) -> Result.Err(network_error(e)),
+            Result.Err(e) -> Result.Err(e),
+        }
+    }
+
+    // Reads up to `max` bytes from the network (decrypted, on a TLS connection);
+    // an empty array is the end of the peer's writing.
+    public func read_some(self, max: usize) -> Result[[u8], HttpError] {
+        if let t = self.tls {
+            match tls_read_bytes(t, max) {
+                Result.Ok(bytes) -> Result.Ok(bytes),
+                Result.Err(e) -> Result.Err(tls_network_error(e)),
+            }
+        } else {
+            match read_bytes(self.stream, max) {
+                Result.Ok(bytes) -> Result.Ok(bytes),
+                Result.Err(e) -> Result.Err(network_error(e)),
+            }
+        }
+    }
+
+    // Tells the peer this side writes no more (TCP shutdown; `close_notify` on TLS).
+    public func shutdown_write(self) -> bool {
+        if let t = self.tls {
+            match tls_shutdown(t) {
+                Result.Ok(_) -> true,
+                Result.Err(_) -> false,
+            }
+        } else {
+            match shutdown_write(self.stream) {
+                Result.Ok(_) -> true,
+                Result.Err(_) -> false,
+            }
+        }
+    }
+
+    // Closes the connection (and the TLS session, if any).
+    public func close(self) {
+        if let t = self.tls {
+            tls_close(t)
+        } else {
+            match close_stream(self.stream) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> {},
+            }
         }
     }
 
@@ -381,9 +452,16 @@ extend HttpConn {
 
     // Writes all the bytes to the peer.
     public func write_bytes(self, bytes: [u8]) -> Result[i64, HttpError] {
-        match write_all_bytes(self.stream, bytes) {
-            Result.Ok(n) -> Result.Ok(n),
-            Result.Err(e) -> Result.Err(network_error(e)),
+        if let t = self.tls {
+            match tls_write_all_bytes(t, bytes) {
+                Result.Ok(n) -> Result.Ok(n),
+                Result.Err(e) -> Result.Err(tls_network_error(e)),
+            }
+        } else {
+            match write_all_bytes(self.stream, bytes) {
+                Result.Ok(n) -> Result.Ok(n),
+                Result.Err(e) -> Result.Err(network_error(e)),
+            }
         }
     }
 }

@@ -4674,7 +4674,7 @@ Every call of a service must be in a function that holds, as a parameter, a
 | `codira_time_*` | `Clock` |
 | `codira_process_*`, `codira_exit`, `codira_abort` | `Process` |
 | `codira_env_*` | `Env` |
-| `codira_net_*` | `Net` |
+| `codira_net_*`, `codira_tls_*` | `Net` |
 | any other `extern` function that is not a `codira_*` runtime service (C, libm, ..) | `Ffi` |
 
 The runtime's computation, memory, hashing, tensor and in-memory database

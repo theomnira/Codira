@@ -752,7 +752,7 @@ fn rust_server(limit: usize) -> (u16, std::thread::JoinHandle<Vec<Vec<Seen>>>) {
 #[test]
 fn a_codira_client_reads_every_kind_of_response_and_refuses_bad_ones() {
     // 13 connections: one per request that connects (twelve), and one carrying a pair.
-    // (The https URL, the refused port and the unknown host never connect.)
+    // (The https URL, to a port nothing listens on, the refused port and the unknown host never reach a server.)
     let (port, server) = rust_server(13);
     let program = format!(
         r#"
@@ -800,7 +800,7 @@ public func main() {{
     show("silent", get(at("/silent")))
     show("too big", get(at("/big")))
     show("post", post(at("/anything"), "text/plain", "twelve bytes".bytes()))
-    show("https", get("https://127.0.0.1/"))
+    show("https", get("https://127.0.0.1:1/"))
     show("nothing listening", get("http://127.0.0.1:1/"))
     show("unknown host", get("http://no-such-host.invalid/"))
     match connect("127.0.0.1", {port}) {{
@@ -849,7 +849,7 @@ truncated: error connection closed inside a message
 silent: error connection closed inside a message
 too big: error message body too large
 post: 200 [12] got 12 bytes
-https: error malformed start line
+https: error network error -3
 nothing listening: error network error -3
 unknown host: error network error -2
 kept 1: 200 [5] hello

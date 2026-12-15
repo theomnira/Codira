@@ -308,6 +308,9 @@ pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> 
         ("codira_abort", "Process", "the process (it ends it)"),
         ("codira_env_", "Env", "the environment"),
         ("codira_net_", "Net", "the network"),
+        // TLS runs over a network connection and does its own network
+        // reads and writes (the handshake, the records).
+        ("codira_tls_", "Net", "the network (TLS)"),
     ];
     for (prefix, capability, what) in SERVICES {
         if symbol.starts_with(prefix) {
@@ -885,6 +888,8 @@ mod tests {
         assert_eq!(service_capability("codira_db_get"), None);
         assert_eq!(service_capability("codira_time_now").map(|s| s.0), Some("Clock"));
         assert_eq!(service_capability("codira_env_count").map(|s| s.0), Some("Env"));
+        assert_eq!(service_capability("codira_net_tcp_connect").map(|s| s.0), Some("Net"));
+        assert_eq!(service_capability("codira_tls_connect").map(|s| s.0), Some("Net"));
         assert_eq!(service_capability("codira_abort").map(|s| s.0), Some("Process"));
         assert_eq!(service_capability("codira_ai_matmul"), None);
         assert_eq!(service_capability("puts").map(|s| s.0), Some("Ffi"));
