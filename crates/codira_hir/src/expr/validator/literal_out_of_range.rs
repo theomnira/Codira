@@ -5,7 +5,8 @@
 //! Functionality:
 //! - Reports a number literal that does not fit its type: an integer above
 //!   the type's maximum (or, directly under unary minus, below its
-//!   minimum), and a finite float literal beyond `f32`'s range typed `f32`.
+//!   minimum), and a finite float literal typed `f32` that rounds to
+//!   infinity there.
 //!   Every literal of the body is checked, wherever it is nested.
 use rustc_hash::FxHashSet;
 
@@ -55,8 +56,12 @@ impl ExprValidator<'_> {
                 (Literal::Float(lit), TyKind::Float(float_ty))
                     if float_ty.bitness == FloatBitness::X32 =>
                 {
-                    (lit.value.is_finite() && lit.value.abs() > f64::from(f32::MAX))
-                        .then(|| float_ty.as_str())
+                    // Beyond the range is what rounds to infinity: a
+                    // literal a little above `f32::MAX` written with fewer
+                    // digits (`3.40282347e+38`) rounds to it.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let rounded = lit.value as f32;
+                    (lit.value.is_finite() && rounded.is_infinite()).then(|| float_ty.as_str())
                 }
                 _ => None,
             };
