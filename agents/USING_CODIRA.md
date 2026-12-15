@@ -2476,6 +2476,39 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   does not (a call through the trait checks only the declaration's
   bounds); fewer bounds are fine. A trait with a generic method cannot be
   a trait object.
+- **Associated types.** A trait declares `type Item;` and names it
+  `Self.Item`; each implementation gives it, `type Item = i64` (and may
+  write `Self.Item` for it). A generic function bounded by the trait
+  names it `S.Item`, may bound it (`where S.Item: Show`), and each call
+  infers it from the argument's one implementation:
+
+  ```codira
+  trait Source {
+      type Item;
+      func next(self) -> Self.Item?;
+  }
+  extend Counter: Source {
+      type Item = i64;
+      func next(self) -> i64? { .. }
+  }
+  func collect[S: Source](s: S) -> [S.Item] {
+      var out: [S.Item] = []
+      while let x = s.next() { out.push(x) }
+      out
+  }
+  func shown[S: Source](s: S) -> String where S.Item: Show { .. }
+  ```
+
+  It works like a type parameter of the trait that the implementation
+  fixes: `S.Item` is a hidden parameter of `collect`, so each
+  instantiation is static. A trait may have parameters and associated
+  types both (`trait Convert[T] { type Output; .. }`). Each implementation
+  gives every associated type exactly once; there are no defaults (`type
+  Item = T` in the trait). Not yet: a trait with associated types as a
+  trait object, as a supertrait, or bounding an `extend` block's
+  parameters (bound a function's own parameter instead), and naming one
+  by its value (`[S: Source[Item = i64]]`: write `where` bounds on
+  `S.Item`, or a generic trait `Source[T]`, instead).
 - Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
@@ -2484,8 +2517,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
   bare trait used as a type (`x: Shape`: write `dyn Shape` for a trait
   object, see "Trait objects"); operators on a type parameter other than the comparisons
-  (which go through `eq` and `lt`). There are no associated types
-  or constants, no blanket implementations (`extend T: Shape`), no
+  (which go through `eq` and `lt`). There are no associated
+  constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
   two traits that declare a method of the same name (a type's methods
   share one namespace).

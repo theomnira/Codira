@@ -56,8 +56,19 @@
 //! bound them by nothing the declaration does not (`signature_mismatch`).
 //! A trait object cannot call such a method.
 //!
+//! An associated type (`type Item;`) is a parameter of the trait that each
+//! implementation fixes: it follows the trait's own parameters in its
+//! environment, so a `TraitRef`'s arguments are its own then its associated
+//! types, and `find_impl` matches them like any argument. An `extend` block
+//! gives them with `type Item = T` (`impl_assoc_types`); a bound on a
+//! function's own parameter takes the function's hidden parameter for each
+//! (`I.Item`, `code_model::function::AssocParam`; `fill_assoc_args`), which a
+//! call infers from the one implementation of the argument's type
+//! (`ty::infer::improve_call_from_impls`). Such a trait cannot yet be a trait
+//! object, a supertrait, or a bound on an `extend` block's parameters.
+//!
 //! Each reported where it is written: contracts on trait methods, bounds on a struct's or a trait's own parameters, and a
-//! `where` clause on a trait. There are no associated types. Trait objects
+//! `where` clause on a trait. Trait objects
 //! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
 //! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
 //! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
