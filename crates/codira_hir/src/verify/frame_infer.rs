@@ -42,6 +42,34 @@
 //! a function value or a trait object, a closure, an effect, a write the
 //! type-level analysis cannot place -- and the caller falls back to the
 //! type-level write set, as before.
+//!
+//! # `spawn`
+//!
+//! `spawn f(args)` counts as the call `f(args)` at the point of the spawn,
+//! here and in the type-level write set, although the task runs
+//! concurrently. That is sound for what a *caller* of the spawning function
+//! can see, by the rules tasks are checked against (`expr/validator/tasks.rs`,
+//! `send.rs`, `moves.rs`):
+//!
+//! - a `spawn` is a direct call of a named, non-`extern` function of the same
+//!   module, inside a `scope` or `group` of the spawning function itself, so
+//!   the task has finished before that function returns;
+//! - it is given nothing mutable that the spawner or its caller can still
+//!   reach: arrays are deep-copied; a class crosses only if it is frozen (`let`
+//!   fields of shareable types), or by a move -- a fresh object the spawner
+//!   allocated, never copied, last used at the spawn -- of a class whose fields
+//!   are all shareable; channels carry values under the same rules; there are
+//!   no mutable globals and no closures cross;
+//! - the one way around that is a raw address (`Pointer[T]`, a `usize` handed
+//!   to the memory intrinsics), and every dereference of one is an `extern`
+//!   intrinsic, so any function that makes one writes everything.
+//!
+//! So whatever the task writes that a caller could observe is within the
+//! callee's frame moved onto the spawn's arguments: an argument the spawner
+//! allocated drops out, as for any call; an array argument is counted
+//! although the task writes a copy. The spawning function's own body is
+//! verified without the heap model (`Exec::heap_on`), so nothing there relies
+//! on heap facts a running task could change.
 
 use std::rc::Rc;
 
@@ -507,12 +535,10 @@ impl Facts {
                         self.call(db, &resolve, lookup, write_sets, f, &arg, &mut frame)?;
                     }
                 }
-                // Handler code, code a closure is passed to, and a task that
-                // may run on after the call returns.
-                Expr::Perform { .. }
-                | Expr::Resume { .. }
-                | Expr::Closure { .. }
-                | Expr::Spawn { .. } => {
+                // Handler code, and code a closure is passed to. (`spawn
+                // f(args)` is its call, `f(args)`, which this loop meets on
+                // its own: see the module docs.)
+                Expr::Perform { .. } | Expr::Resume { .. } | Expr::Closure { .. } => {
                     return None;
                 }
                 _ => {}
