@@ -2044,6 +2044,22 @@ fn composite_indexes_and_references() {
 }
 
 #[test]
+fn table_column_defaults() {
+    // `default` is contextual: a default after a column type, a name elsewhere.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        table Items {
+            key id: i64,
+            qty: i64 default -1,
+            label: String default "none",
+            default: bool
+        }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
 fn a_malformed_table_is_an_error_not_a_panic() {
     for source in [
         "table T",
