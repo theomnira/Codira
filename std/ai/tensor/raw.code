@@ -62,6 +62,11 @@ extern "codira-intrinsic" {
     public func cttz_u64(value: u64) -> u64;
     public func popcount_u32(value: u32) -> u32;
     public func popcount_u64(value: u64) -> u64;
+
+    // Region predicates: they exist only inside `requires`, where they name
+    // the memory a caller promises to own (see `get_f32`).
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
 }
 
 // =============================================================================
@@ -114,22 +119,32 @@ public func set_i8(base: usize, index: usize, value: i8) {
 }
 
 // Read the `index`-th i32 in the array starting at `base`.
-public func get_i32(base: usize, index: usize) -> i32 {
+public func get_i32(base: usize, index: usize) -> i32
+    requires readable(base + index * 4, 4)
+    requires (base + index * 4) % 4 == 0
+{
     load_i32(base + index * SIZE_I32)
 }
 
 // Write the `index`-th i32 in the array starting at `base`.
-public func set_i32(base: usize, index: usize, value: i32) {
+public func set_i32(base: usize, index: usize, value: i32)
+    requires writable(base + index * 4, 4)
+    requires (base + index * 4) % 4 == 0
+{
     store_i32(base + index * SIZE_I32, value);
 }
 
 // Read the `index`-th u8 in the array starting at `base`.
-public func get_u8(base: usize, index: usize) -> u8 {
+public func get_u8(base: usize, index: usize) -> u8
+    requires readable(base + index * 1, 1)
+{
     load_u8(base + index * SIZE_U8)
 }
 
 // Write the `index`-th u8 in the array starting at `base`.
-public func set_u8(base: usize, index: usize, value: u8) {
+public func set_u8(base: usize, index: usize, value: u8)
+    requires writable(base + index * 1, 1)
+{
     store_u8(base + index * SIZE_U8, value);
 }
 
