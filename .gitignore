@@ -69,6 +69,8 @@ cmake-build-*/
 # removing one and rerunning it. Fixed here, not worked around, because a
 # gitignored ratchet is not a ratchet.
 *.snap.new
+# Inline-snapshot pending files are the same kind of thing.
+*.pending-snap
 
 # Built artifacts from the interop example's C caller.
 examples/interop/c/main
