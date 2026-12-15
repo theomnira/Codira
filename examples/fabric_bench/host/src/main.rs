@@ -25,6 +25,9 @@ fn main() {
         }
         // One untimed call first: starts the workers, warms the caches.
         f();
+        // The garbage of earlier workloads is collected before the clock
+        // starts, so that no workload pays for another's.
+        runtime.collect_blocking().unwrap();
         let start = Instant::now();
         let check = f();
         println!("{name} {} {check}", start.elapsed().as_nanos());
@@ -58,5 +61,11 @@ fn main() {
         runtime
             .invoke("par_map_objects", (1_000_000i64, 64i64, 0i64))
             .unwrap()
+    });
+    time("object_pipeline_200k", &|| {
+        runtime.invoke("object_pipeline", (200_000i64,)).unwrap()
+    });
+    time("move_arrays_64x16k", &|| {
+        runtime.invoke("move_arrays", (64i64, 16_384i64)).unwrap()
     });
 }

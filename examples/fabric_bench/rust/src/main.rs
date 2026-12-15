@@ -154,6 +154,60 @@ fn par_map_objects(n: i64, chunks: i64, rounds: i64) -> i64 {
     total
 }
 
+/// A job, boxed as a Codira object is, moved through two stages over
+/// crossbeam bounded channels of capacity 64 (one thread per stage).
+struct Job {
+    id: i64,
+    acc: i64,
+}
+
+fn object_pipeline(n: i64) -> i64 {
+    let (tx_a, rx_a) = crossbeam_channel::bounded::<Box<Job>>(64);
+    let (tx_b, rx_b) = crossbeam_channel::bounded::<Box<Job>>(64);
+    let (tx_c, rx_c) = crossbeam_channel::bounded::<Box<Job>>(64);
+    let source = std::thread::spawn(move || {
+        for i in 0..n {
+            tx_a.send(Box::new(Job { id: i, acc: 0 })).unwrap();
+        }
+    });
+    let stage = |from: crossbeam_channel::Receiver<Box<Job>>,
+                 to: crossbeam_channel::Sender<Box<Job>>,
+                 factor: i64| {
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let mut j = from.recv().unwrap();
+                j.acc = j.acc.wrapping_mul(factor).wrapping_add(mix(j.id));
+                to.send(j).unwrap();
+            }
+        })
+    };
+    let s1 = stage(rx_a, tx_b, 3);
+    let s2 = stage(rx_b, tx_c, 5);
+    let mut check = 0i64;
+    for _ in 0..n {
+        let j = rx_c.recv().unwrap();
+        check ^= j.acc.wrapping_add(j.id);
+    }
+    source.join().unwrap();
+    s1.join().unwrap();
+    s2.join().unwrap();
+    check
+}
+
+/// Arrays built by the spawner and moved into rayon tasks that sum them.
+fn move_arrays(tasks: i64, per_task: i64) -> i64 {
+    let mut sums = vec![0i64; tasks as usize];
+    rayon::scope(|s| {
+        for (t, slot) in sums.iter_mut().enumerate() {
+            let t = t as i64;
+            let xs: Vec<i64> = (0..per_task).map(|k| mix(t * per_task + k)).collect();
+            s.spawn(move |_| *slot = xs.iter().fold(0i64, |a, x| a.wrapping_add(*x)));
+        }
+    });
+    sums.iter()
+        .fold(0i64, |c, s| c.wrapping_mul(31).wrapping_add(*s))
+}
+
 fn main() {
     let time = |name: &str, f: &dyn Fn() -> i64| {
         f();
@@ -171,6 +225,8 @@ fn main() {
         par_map_objects(1_000_000, 64, 10)
     });
     time("build_objects_1m", &|| par_map_objects(1_000_000, 64, 0));
+    time("object_pipeline_200k", &|| object_pipeline(200_000));
+    time("move_arrays_64x16k", &|| move_arrays(64, 16_384));
     let workers = std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|w| w.parse().ok())
