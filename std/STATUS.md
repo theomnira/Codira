@@ -198,7 +198,7 @@ path is given.
 | `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
 | `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
-| `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
+| `std.os.path` | importable | `join`, `join3`, `split`, `splitext`, `basename`, `dirname`, `normpath`, `abspath`, and the queries `isdir`, `isfile`, `islink`, `exists` through the runtime's `codira_fs_stat` (`std_paths.rs`: `os_path_splits_joins_normalises_and_asks_the_file_system`) | — | `/` only: wrong on Windows. | CI |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
