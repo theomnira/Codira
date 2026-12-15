@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 53 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 54 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 48 | The module's own file has diagnostics. |
+| fails | 47 | The module's own file has diagnostics. |
 | planned | 49 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 53 importable modules, 47 are run end to end by a program against
+Of the 54 importable modules, 48 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -84,6 +84,7 @@ path is given.
 | `std.cmp.cmp` | importable | traits `Eq` and `Ord` for every integer and float type, `bool` and `str`, `Eq` for `String` (bytes compared inline, eight at a time); `min_of`, `max_of`, `str_equal`, `str_compare` (`std_collections_map_set_deque_heap_and_counter`; `std_collections_map_matches_rust_hash_map`) | — | IEEE floats: a NaN is not equal to itself, so a NaN key is never found again. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |
 | `std.env.env` | importable | `get_var`, `var_or`, `has_var`, `set_var`, `remove_var`, `vars` (live environment), `current_dir`, `set_current_dir`, `current_exe`, `temp_dir`, `process_id`, `args`, `program_name`, errors as `EnvError` (implements `Error`) (runtime: `variables_round_trip`, `directories_and_identity`; `std_env_reads_and_changes_the_process_environment`, `crates/codira/tests/env_services.rs`, in a process of its own) | — | `set_var`, `remove_var` and `set_current_dir` change the whole process: a C library reading the environment or directory at the same moment races (documented; do it at start-up). Values and paths that are not UTF-8 are errors. Linux tested. | L+CI |
+| `std.format.repr` | importable | `Representable` and `repr(dyn Representable)`: `bool`, every integer width, `f32`, `f64` and `String` implement it; `repr_string` (quotes, escapes `\" \\ \n \r \t \0`, `\xNN`), `repr_array([dyn Representable])` over mixed types, `repr_optional`; rewritten from a module that did not check (`repr_describes_values_of_different_types`, `crates/codira/tests/std_repr.rs`) | — | Making a `dyn` value allocates. A bare number literal is not converted to a `dyn` (`repr(42)` is an error; write `repr(42 as i64)`). Conflicts in name, not in use, with the `Representable` of `std.builtin.traits` (which does not check). | L+CI |
 | `std.iter.iter` | importable | the generic trait `Iterator[T]` and adapter classes (`Counter`, `Mapped`, `Filtered`, `Taken`, `Elements`): lazy sequences that can be passed and returned, and pipeline and `for` sources through a bound (`crates/codira/tests/pipelines.rs`: `iterator_trait_sources_and_returned_adapters`) | — | An adapter pulls through a function value per element; a loop through a bound counts as every effect. | L+CI |
 | `std.collections.binary_heap` | importable | `BinaryHeap[T: Ord]`, a max-heap: `push`, `pop`, `peek`, `to_sorted_array` (`std_collections_map_set_deque_heap_and_counter`) | — | A class: copies share the heap. | L+CI |
 | `std.collections.counter` | importable | `Counter[T]` on `Map`: `add`, `subtract`, `count`, `total`, `most_common`; `unkeyed` (`std_collections_map_set_deque_heap_and_counter`; `custom_key_types_bring_their_own_hash`) | — | Keyed like `Map` (SipHash-1-3, a key per counter): DoS-resistant; `unkeyed()` is not. | L+CI |
@@ -169,7 +170,6 @@ path is given.
 | `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
 | `std.ffi.cstring` | fails | — | undefined type `Array[u8]` | — | — |
 | `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
-| `std.format.repr` | fails | — | *needs: `String`* | — | — |
 | `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
 | `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
