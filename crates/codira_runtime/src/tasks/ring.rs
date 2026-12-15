@@ -5,9 +5,9 @@
 //! Functionality:
 //! - The storage of a channel: a bounded multi-producer, multi-consumer ring of
 //!   fixed-size elements with no lock (Dmitry Vyukov's bounded MPMC queue, with
-//!   crossbeam's lap-stamped positions so that any capacity works).
-//!   Waiting for room or for an element is the channel's business (`tasks`);
-//!   the ring only tries.
+//!   crossbeam's lap-stamped positions so that any capacity works). Waiting for
+//!   room or for an element is the channel's business (`tasks`); the ring only
+//!   tries.
 //!
 //! # The algorithm
 //!
@@ -29,6 +29,18 @@
 //! published it, so the element's bytes -- and everything the sender wrote
 //! before -- are visible to the one thread that claimed it.
 //!
+//! # Layout
+//!
+//! A slot is its stamp followed by the element's words, so a hand-over
+//! touches one stretch of memory, not a stamp array and a data array. Slots
+//! are a power of two of words (16 bytes for an 8-byte element, 32 for 16 or
+//! 24 bytes) in memory aligned to 128 bytes, so no slot straddles a cache
+//! line. Measured on 1,000,000 elements between two threads: slots of 24
+//! bytes from an 8-byte-aligned buffer took 75-105 ms, padded and aligned
+//! 31-37 ms; with stamps in an array of their own, strings through a
+//! channel were 1.1-1.3x slower than with the mutex-guarded queue this ring
+//! replaced, and with stamps in the slots they were not.
+//!
 //! # The collector
 //!
 //! For a channel whose elements hold references the slots' words are a
@@ -39,10 +51,7 @@
 //! safepoint inside), so the collector never sees a half-written element. A
 //! receiver zeroes the words it took, so a slot that is free holds no stale
 //! reference.
-use std::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codira_memory::gc::root_region::RootSpan;
 
@@ -50,6 +59,44 @@ use codira_memory::gc::root_region::RootSpan;
 /// share one.
 #[repr(align(128))]
 struct Padded(AtomicUsize);
+
+/// Zeroed words on a 128-byte boundary (two cache lines, the unit the
+/// adjacent-line prefetcher fetches).
+struct Slots {
+    start: std::ptr::NonNull<usize>,
+    layout: std::alloc::Layout,
+}
+
+impl Slots {
+    fn new(words: usize) -> Slots {
+        let layout =
+            std::alloc::Layout::from_size_align(words.max(1) * std::mem::size_of::<usize>(), 128)
+                .expect("a channel's ring fits in memory");
+        // SAFETY: the layout has a non-zero size.
+        let start = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<usize>();
+        let start =
+            std::ptr::NonNull::new(start).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Slots { start, layout }
+    }
+
+    /// The address of word `index`; in bounds by the callers' arithmetic.
+    fn word(&self, index: usize) -> *mut usize {
+        debug_assert!(index * std::mem::size_of::<usize>() < self.layout.size());
+        // SAFETY: within the allocation (above).
+        unsafe { self.start.as_ptr().add(index) }
+    }
+
+    fn bytes(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { std::alloc::dealloc(self.start.as_ptr().cast(), self.layout) };
+    }
+}
 
 pub(super) struct Ring {
     /// Registered first so that it is unregistered (dropped) before the
@@ -60,8 +107,11 @@ pub(super) struct Ring {
     one_lap: usize,
     /// Words per element.
     stride: usize,
-    stamps: Box<[AtomicUsize]>,
-    words: Box<[UnsafeCell<usize>]>,
+    /// Words per slot: a stamp word followed by `stride` element words,
+    /// rounded up to a power of two so that no slot straddles a cache line.
+    slot_words: usize,
+    /// The slots, on cache-line boundaries.
+    words: Slots,
     head: Padded,
     tail: Padded,
 }
@@ -77,33 +127,40 @@ impl Ring {
     /// A ring of `capacity` elements of `stride` words; with `rooted`, the
     /// words are scanned by the collector.
     pub(super) fn new(capacity: usize, stride: usize, rooted: bool) -> Ring {
-        let words: Box<[UnsafeCell<usize>]> =
-            (0..capacity * stride).map(|_| UnsafeCell::new(0)).collect();
+        let slot_words = (stride + 1).next_power_of_two();
+        let words = Slots::new(capacity * slot_words);
+        // Every slot's stamp starts as its index.
+        for index in 0..capacity {
+            // SAFETY: in bounds; nothing else sees the words yet.
+            unsafe { *words.word(index * slot_words) = index };
+        }
         let span = rooted.then(|| {
             // SAFETY: the words stay allocated (they are never resized) until
             // the ring is dropped, which drops the span first; they are
-            // word-aligned.
-            unsafe {
-                RootSpan::register(
-                    words.as_ptr().cast::<u8>(),
-                    words.len() * std::mem::size_of::<usize>(),
-                )
-            }
+            // word-aligned. The stamps among them are small integers, which
+            // a conservative scan ignores.
+            unsafe { RootSpan::register(words.word(0).cast::<u8>(), words.bytes()) }
         });
         Ring {
             _span: span,
             capacity,
             one_lap: (capacity + 1).next_power_of_two(),
             stride,
-            stamps: (0..capacity).map(AtomicUsize::new).collect(),
+            slot_words,
             words,
             head: Padded(AtomicUsize::new(0)),
             tail: Padded(AtomicUsize::new(0)),
         }
     }
 
+    fn stamp(&self, index: usize) -> &AtomicUsize {
+        // SAFETY: the word is aligned, lives as long as `self`, and is only
+        // ever accessed atomically.
+        unsafe { AtomicUsize::from_ptr(self.words.word(index * self.slot_words)) }
+    }
+
     fn slot(&self, index: usize) -> *mut usize {
-        self.words[index * self.stride].get()
+        self.words.word(index * self.slot_words + 1)
     }
 
     /// The stamp after `stamp`: the next index, or index 0 of the next lap.
@@ -125,7 +182,7 @@ impl Ring {
         let mut tail = self.tail.0.load(Ordering::Relaxed);
         loop {
             let index = tail & (self.one_lap - 1);
-            let stamp = self.stamps[index].load(Ordering::Acquire);
+            let stamp = self.stamp(index).load(Ordering::Acquire);
             if stamp == tail {
                 match self.tail.0.compare_exchange_weak(
                     tail,
@@ -141,7 +198,7 @@ impl Ring {
                             std::ptr::write_bytes(slot, 0, self.stride);
                             std::ptr::copy_nonoverlapping(value, slot.cast::<u8>(), size);
                         }
-                        self.stamps[index].store(tail + 1, Ordering::Release);
+                        self.stamp(index).store(tail + 1, Ordering::Release);
                         return true;
                     }
                     Err(current) => tail = current,
@@ -172,7 +229,7 @@ impl Ring {
         let mut head = self.head.0.load(Ordering::Relaxed);
         loop {
             let index = head & (self.one_lap - 1);
-            let stamp = self.stamps[index].load(Ordering::Acquire);
+            let stamp = self.stamp(index).load(Ordering::Acquire);
             if head + 1 == stamp {
                 match self.head.0.compare_exchange_weak(
                     head,
@@ -188,7 +245,7 @@ impl Ring {
                             std::ptr::copy_nonoverlapping(slot.cast::<u8>(), out, size);
                             std::ptr::write_bytes(slot, 0, self.stride);
                         }
-                        self.stamps[index]
+                        self.stamp(index)
                             .store(head.wrapping_add(self.one_lap), Ordering::Release);
                         return true;
                     }
@@ -231,6 +288,22 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// Every slot starts on a boundary of its own (power-of-two) size, in
+    /// memory aligned to 128 bytes: none straddles a cache line.
+    #[test]
+    fn slots_do_not_straddle_cache_lines() {
+        for stride in 1usize..=9 {
+            let ring = Ring::new(5, stride, false);
+            let bytes = ring.slot_words * std::mem::size_of::<usize>();
+            assert!(ring.slot_words.is_power_of_two() && ring.slot_words > stride);
+            for index in 0..5 {
+                let start = ring.stamp(index).as_ptr() as usize;
+                assert_eq!(start % bytes.min(128), 0, "stride {stride}, slot {index}");
+                assert_eq!(ring.slot(index) as usize, start + 8);
+            }
+        }
+    }
 
     #[test]
     fn a_ring_of_any_capacity_is_first_in_first_out() {
