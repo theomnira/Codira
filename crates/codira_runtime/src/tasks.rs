@@ -96,6 +96,7 @@
 //! sides agree on every step (`codira_hir::expr::session`).
 mod group;
 mod in_flight;
+mod ring;
 mod scheduler;
 
 use std::{
@@ -106,7 +107,7 @@ use std::{
     },
 };
 
-use codira_memory::gc::{root_region::RootRegion, safepoint::blocking};
+use codira_memory::gc::safepoint::blocking;
 use parking_lot::{Condvar, Mutex};
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
@@ -471,39 +472,20 @@ struct Endpoint {
 }
 
 struct Channel {
-    state: Mutex<ChannelState>,
-    not_empty: Condvar,
-    not_full: Condvar,
-    capacity: usize,
+    /// The elements: a lock-free bounded ring (`ring`).
+    ring: ring::Ring,
     /// Bytes of one element.
     element_size: usize,
-    /// Words of one element in the queue.
-    stride: usize,
-    /// For a channel whose elements hold references: the queue's words,
-    /// scanned by the collector (see `in_flight`). `None`: they are in
-    /// `ChannelState::queue`.
-    rooted: Option<Arc<RootRegion>>,
-}
-
-struct ChannelState {
-    /// The queue of a channel of plain values (its storage is unused when
-    /// the channel is rooted; the front is used either way).
-    queue: in_flight::WordQueue,
-    /// Elements queued.
-    len: usize,
-    /// The `select`s sleeping until this channel changes.
-    selects: Vec<Arc<SelectWaiter>>,
-}
-
-impl ChannelState {
-    /// Wakes every `select` waiting on the channel; called on each change
-    /// to the queue, with the channel locked.
-    fn wake_selects(&self) {
-        for waiter in &self.selects {
-            *waiter.woken.lock() = true;
-            waiter.wake.notify_one();
-        }
-    }
+    /// The lock a waiting send or receive sleeps under, and the `select`s
+    /// registered on the channel. Taken only to sleep and to wake sleepers,
+    /// never to move an element.
+    sleepers: Mutex<Vec<Arc<SelectWaiter>>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    /// Sends, receives and `select`s that are (about to be) asleep on this
+    /// channel; an operation that changes the ring wakes them only if there
+    /// are any.
+    waiters: AtomicUsize,
 }
 
 /// One sleeping `select`, registered on every channel it waits on.
@@ -513,55 +495,68 @@ struct SelectWaiter {
 }
 
 impl Channel {
-    fn is_full(&self, state: &ChannelState) -> bool {
-        state.len >= self.capacity
+    /// Wakes one thread sleeping on `condvar`, and every registered
+    /// `select`, after a change to the ring.
+    ///
+    /// No wake-up is lost: a sleeper raises `waiters` and then looks at the
+    /// ring (with a sequentially consistent fence between), all under
+    /// `sleepers`; this side changes the ring and then reads `waiters` (with
+    /// a fence between) and takes `sleepers` to notify. Either the sleeper's
+    /// look sees the change, or this side sees the sleeper and notifies it
+    /// once it waits.
+    fn wake(&self, condvar: &Condvar) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let selects = self.sleepers.lock();
+        condvar.notify_one();
+        for waiter in selects.iter() {
+            *waiter.woken.lock() = true;
+            waiter.wake.notify_one();
+        }
     }
 
-    /// Copies the element at `value`, `size` bytes (at most the element
-    /// size; a session's payloads differ in size), into the queue, which has
-    /// room. The caller is a running mutator (see `in_flight`).
+    /// Sends the `size` bytes at `value` if there is room. The caller is a
+    /// running mutator (see `in_flight`).
     ///
     /// # Safety
     /// `value` points to `size` readable bytes, and `size <= element_size`.
-    unsafe fn push(&self, state: &mut ChannelState, value: usize, size: usize) {
-        let stride = self.stride;
-        match &self.rooted {
-            // SAFETY: guaranteed by the caller; `size <= stride * 8`.
-            Some(region) => region.with(|words| unsafe {
-                in_flight::WordQueue::push(words, stride, value, size);
-            }),
-            None => {
-                let (words, _) = state.queue.parts();
-                // SAFETY: as above.
-                unsafe { in_flight::WordQueue::push(words, stride, value, size) };
-            }
+    unsafe fn try_send(&self, value: usize, size: usize) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let sent = unsafe { self.ring.try_push(value as *const u8, size) };
+        if sent {
+            self.wake(&self.not_empty);
         }
-        state.len += 1;
-        self.not_empty.notify_one();
-        state.wake_selects();
+        sent
     }
 
-    /// Moves the first `size` bytes of the first element of the queue,
-    /// which is not empty, to `out`. The caller is a running mutator (see
-    /// `in_flight`).
+    /// Receives the first `size` bytes of the oldest element into `out`, if
+    /// there is one. The caller is a running mutator (see `in_flight`).
     ///
     /// # Safety
     /// `out` points to `size` writable bytes, and `size <= element_size`.
-    unsafe fn pop(&self, state: &mut ChannelState, out: usize, size: usize) {
-        let stride = self.stride;
-        let (words, head) = state.queue.parts();
-        match &self.rooted {
-            // SAFETY: the queue is not empty (checked by the caller), `out`
-            // has `size` bytes.
-            Some(region) => region.with(|words| unsafe {
-                in_flight::WordQueue::pop(words, head, stride, out, size);
-            }),
-            // SAFETY: as above.
-            None => unsafe { in_flight::WordQueue::pop(words, head, stride, out, size) },
+    unsafe fn try_receive(&self, out: usize, size: usize) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let received = unsafe { self.ring.try_pop(out as *mut u8, size) };
+        if received {
+            self.wake(&self.not_full);
         }
-        state.len -= 1;
-        self.not_full.notify_one();
-        state.wake_selects();
+        received
+    }
+
+    /// Sleeps on `condvar` while `blocked` says the ring is still full (or
+    /// empty). Called inside a blocking region; moves no element.
+    fn sleep_while(&self, condvar: &Condvar, blocked: impl Fn(&ring::Ring) -> bool) {
+        let mut guard = self.sleepers.lock();
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        while blocked(&self.ring) {
+            scheduler().block_begin();
+            condvar.wait(&mut guard);
+            scheduler().block_end();
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -653,18 +648,14 @@ fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool)
     if capacity == 0 {
         fatal("a channel needs a capacity of at least 1");
     }
+    let stride = element_size.div_ceil(std::mem::size_of::<usize>()).max(1);
     let channel = Box::new(Channel {
-        state: Mutex::new(ChannelState {
-            queue: in_flight::WordQueue::new(),
-            len: 0,
-            selects: Vec::new(),
-        }),
+        ring: ring::Ring::new(capacity, stride, rooted),
+        element_size,
+        sleepers: Mutex::new(Vec::new()),
         not_empty: Condvar::new(),
         not_full: Condvar::new(),
-        capacity,
-        element_size,
-        stride: element_size.div_ceil(std::mem::size_of::<usize>()).max(1),
-        rooted: rooted.then(RootRegion::new),
+        waiters: AtomicUsize::new(0),
     });
     let handle = std::ptr::from_ref::<Channel>(&channel) as usize;
     // SAFETY: the compiler creates channels only inside an open scope.
@@ -704,45 +695,27 @@ fn with_backoff(mut attempt: impl FnMut() -> bool) -> bool {
     attempt()
 }
 
-/// Runs `attempt` (with the channel locked) until it succeeds: first as a
-/// running thread with a short backoff, then -- between attempts -- waiting
-/// on `condvar` inside a blocking region while `blocked` holds. The attempt
-/// itself always runs on a running thread, never inside the blocking
-/// region: it moves an element, which may hold references, between a stack
-/// slot and the queue (see `in_flight`), and a collection must not be able
-/// to look at either while that happens.
-///
-/// The lock is only ever held for a few instructions -- never across a
-/// wait, an allocation or a safepoint -- so a running thread may take it.
+/// Runs `attempt` until it succeeds: first as a running thread with a short
+/// backoff, then -- between attempts -- sleeping on `condvar` inside a
+/// blocking region while `blocked` says the ring is still full (or empty).
+/// The attempt itself always runs on a running thread, never inside the
+/// blocking region: it moves an element, which may hold references, between
+/// a stack slot and the ring (see `in_flight`), and a collection must not be
+/// able to look at either while that happens.
 fn transfer(
     channel: &Channel,
     condvar: &Condvar,
-    blocked: impl Fn(&Channel, &ChannelState) -> bool,
-    mut attempt: impl FnMut(&mut ChannelState),
+    blocked: impl Fn(&ring::Ring) -> bool,
+    mut attempt: impl FnMut() -> bool,
 ) {
-    let mut try_locked = |state: &mut ChannelState| {
-        if blocked(channel, state) {
-            return false;
-        }
-        attempt(state);
-        true
-    };
-    if with_backoff(|| {
-        channel
-            .state
-            .try_lock()
-            .is_some_and(|mut state| try_locked(&mut state))
-    }) {
+    if with_backoff(&mut attempt) {
         return;
     }
     loop {
-        blocking(|| {
-            let mut state = channel.state.lock();
-            wait_while(condvar, &mut state, |state| blocked(channel, state));
-        });
+        blocking(|| channel.sleep_while(condvar, &blocked));
         // Running again: another thread may have taken the room (or the
-        // element) since the wait ended, in which case wait again.
-        if try_locked(&mut channel.state.lock()) {
+        // element) since the sleep ended, in which case sleep again.
+        if attempt() {
             return;
         }
     }
@@ -767,9 +740,9 @@ extern "C" fn channel_receive(channel: usize, out: usize) {
 /// # Safety
 /// `value` points to `size` readable bytes, and `size <= element_size`.
 unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
-    transfer(channel, &channel.not_full, Channel::is_full, |state| {
+    transfer(channel, &channel.not_full, ring::Ring::looks_full, || {
         // SAFETY: guaranteed by the caller.
-        unsafe { channel.push(state, value, size) };
+        unsafe { channel.try_send(value, size) }
     });
 }
 
@@ -778,15 +751,10 @@ unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
 /// # Safety
 /// `out` points to `size` writable bytes, and `size <= element_size`.
 unsafe fn receive_sized(channel: &Channel, out: usize, size: usize) {
-    transfer(
-        channel,
-        &channel.not_empty,
-        |_, state| state.len == 0,
-        |state| {
-            // SAFETY: guaranteed by the caller.
-            unsafe { channel.pop(state, out, size) };
-        },
-    );
+    transfer(channel, &channel.not_empty, ring::Ring::looks_empty, || {
+        // SAFETY: guaranteed by the caller.
+        unsafe { channel.try_receive(out, size) }
+    });
 }
 
 /// Creates the two endpoints of a session in `scope` and writes their
@@ -917,17 +885,10 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     // SAFETY: the compiler only names a channel inside the scope that owns
     // it, and the select runs inside that scope.
     let channel_of = |case: &SelectCase| unsafe { channel_ref(case.channel) };
-    // The distinct channels, in the order they are locked.
+    // The distinct channels, each registered on once while the select sleeps.
     let mut channels: Vec<&Channel> = cases.iter().map(channel_of).collect();
     channels.sort_by_key(|channel| std::ptr::from_ref::<Channel>(channel) as usize);
     channels.dedup_by_key(|channel| std::ptr::from_ref::<Channel>(channel) as usize);
-    let lock_index = |channel: &Channel| {
-        channels
-            .iter()
-            .position(|c| std::ptr::eq(*c, channel))
-            .expect("every case's channel is in the list")
-    };
-
     if channels.is_empty() && has_default == 0 {
         fatal("a `select` with no arms waits forever");
     }
@@ -937,53 +898,59 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     });
     // The attempts run on a running thread, the sleeps inside a blocking
     // region: an operation moves an element, which may hold references,
-    // between a stack slot and a queue (see `transfer`).
-    loop {
-        let mut states: Vec<_> = channels.iter().map(|c| c.state.lock()).collect();
-        // After a sleep, cancel the registration on every channel, including
-        // the ones that did not wake this select. (Nothing to remove the
-        // first time round.)
-        for state in &mut states {
-            state.selects.retain(|w| !Arc::ptr_eq(w, &waiter));
+    // between a stack slot and a ring (see `transfer`).
+    let mut registered = false;
+    let deregister = |registered: bool| {
+        if registered {
+            for channel in &channels {
+                channel
+                    .sleepers
+                    .lock()
+                    .retain(|w| !Arc::ptr_eq(w, &waiter));
+                channel.waiters.fetch_sub(1, Ordering::SeqCst);
+            }
         }
-        let ready: Vec<usize> = (0..count)
-            .filter(|&i| {
-                let channel = channel_of(&cases[i]);
-                let state = &states[lock_index(channel)];
-                if cases[i].kind == SELECT_SEND {
-                    !channel.is_full(state)
-                } else {
-                    state.len > 0
-                }
-            })
-            .collect();
-        if !ready.is_empty() {
-            let chosen = ready[random_below(ready.len())];
+    };
+    loop {
+        if registered {
+            // Any change after this point wakes the sleep below.
+            *waiter.woken.lock() = false;
+        }
+        // Every operation, from a random one on: a select that keeps finding
+        // several ready arms serves each of them, and none starves.
+        let start = random_below(count.max(1));
+        for k in 0..count {
+            let chosen = (start + k) % count;
             let case = cases[chosen];
             let channel = channel_of(&case);
-            let state = &mut states[lock_index(channel)];
             // SAFETY: `data` is the address of a stack slot of the element
             // type, as the compiler lays a case out.
-            unsafe {
+            let done = unsafe {
                 match case.kind {
-                    SELECT_SEND => channel.push(state, case.data, channel.element_size),
-                    SELECT_RECEIVE => channel.pop(state, case.data, channel.element_size),
+                    SELECT_SEND => channel.try_send(case.data, channel.element_size),
+                    SELECT_RECEIVE => channel.try_receive(case.data, channel.element_size),
                     _ => fatal("a `select` case of an unknown kind"),
                 }
+            };
+            if done {
+                deregister(registered);
+                return chosen;
             }
-            return chosen;
         }
         if has_default != 0 {
             return count;
         }
-        // Nothing is ready: sleep until one of the channels changes. The
-        // flag is cleared and the waiter registered under every lock, so no
-        // change after this point can be missed.
-        *waiter.woken.lock() = false;
-        for state in &mut states {
-            state.selects.push(Arc::clone(&waiter));
+        if !registered {
+            // Register on every channel, then try once more before sleeping
+            // (see `Channel::wake` for why no wake-up is lost).
+            for channel in &channels {
+                channel.sleepers.lock().push(Arc::clone(&waiter));
+                channel.waiters.fetch_add(1, Ordering::SeqCst);
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            registered = true;
+            continue;
         }
-        drop(states);
         blocking(|| {
             let mut woken = waiter.woken.lock();
             wait_while(&waiter.wake, &mut woken, |woken| !*woken);
@@ -1228,8 +1195,9 @@ mod tests {
             );
             assert_eq!((chosen, b), (1, 7));
             // SAFETY: the scope, and with it the channel, is still open.
-            let leftover = unsafe { channel_ref(quiet) }.state.lock().selects.len();
-            assert_eq!(leftover, 0, "the cancelled registration was removed");
+            let quiet = unsafe { channel_ref(quiet) };
+            assert_eq!(quiet.sleepers.lock().len(), 0, "the cancelled registration was removed");
+            assert_eq!(quiet.waiters.load(Ordering::SeqCst), 0);
             scope_end(scope);
         });
     }
