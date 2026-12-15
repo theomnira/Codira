@@ -1939,3 +1939,30 @@ fn a_spawned_tasks_writes_count_for_the_spawners_caller() {
     }";
     assert_ne!(post(source, "lost"), Verdict::Proven);
 }
+
+/// A function value a function spawns runs as a task, not as a call the
+/// function makes: the parameter is not one it only calls, so what a
+/// caller passes there stays unknown code. (Spawning a function value is
+/// also an error of the task checker.)
+#[test]
+fn a_spawned_function_value_is_not_a_call() {
+    let source = "
+    class Cell { v: i64 }
+    func later(c: Cell, f: func(Cell) -> i64) {
+        scope { spawn f(c) }
+    }
+    func keep(c: Cell) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        later(c, func(x) { k.v = 1; 1 })
+        k.v
+    }";
+    let r = report(source, "keep");
+    let verdict = r
+        .obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::Postcondition)
+        .map(|o| o.verdict.clone());
+    assert_ne!(verdict, Some(Verdict::Proven), "{r:#?}");
+    let diags = diagnostics(source);
+    assert!(diags.contains("spawn"), "{diags}");
+}
