@@ -3777,6 +3777,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let body = self.body.clone();
         if let TyKind::Optional(payload) = ty.interned() {
             return match &body[pat] {
+                // `if let _ = maybe` is typed at the payload: it asks whether
+                // a value is present (`codira_hir::ty::infer::infer_match`).
+                Pat::Wild if !matches!(self.infer[pat].interned(), TyKind::Optional(_)) => {
+                    Some(self.optional_present(value))
+                }
                 Pat::Wild | Pat::Missing => None,
                 Pat::Literal(Literal::Nil) => {
                     let present = self.optional_present(value);
