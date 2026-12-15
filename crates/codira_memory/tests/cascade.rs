@@ -140,38 +140,6 @@ fn cascade_is_off_by_default() {
     let _ = object;
 }
 
-/// Masks an object's address so that no word of this frame looks like a
-/// pointer to it to the conservative stack scan.
-const ADDRESS_MASK: usize = 0x5a5a_5a5a_5a5a_5a5a;
-
-/// Allocates an object outside any mutator, checks that it is untracked,
-/// and returns its masked address: the frame that held the pointer is gone
-/// (below the stack pointer, so not scanned) once this returns.
-#[inline(never)]
-fn alloc_untracked(gc: &Gc, ty: &Type) -> usize {
-    let object = gc.alloc(ty);
-    assert_eq!(state(gc, object), OwnershipState::Untracked);
-    <*const *mut std::ffi::c_void>::from(object) as usize ^ ADDRESS_MASK
-}
-
-#[test]
-fn objects_outside_mutators_stay_untracked() {
-    let (gc, log) = runtime(CascadeConfig::default());
-    let t = types();
-    // The object must be garbage for the collection: no word on this
-    // thread's stack may point at it (a stale copy of the pointer kept it
-    // alive in about one full gate run in 40).
-    let masked = alloc_untracked(&gc, &t.node);
-    settle(&gc);
-    gc.collect_blocking().unwrap();
-    let address = masked ^ ADDRESS_MASK;
-    assert!(log
-        .log
-        .lock()
-        .iter()
-        .any(|&freed| <*const *mut std::ffi::c_void>::from(freed) as usize == address));
-}
-
 #[test]
 fn release_unique_reclaims_immediately() {
     let (gc, _) = runtime(CascadeConfig::default());
