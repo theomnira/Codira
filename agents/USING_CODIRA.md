@@ -5652,13 +5652,20 @@ anyway: its rejections record why, and no checker admits it.
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: allocation (struct and array literals), value-struct
-    fields, strings, `match`, methods, closures, `for`, builtins other than
-    `len`, a `while` loop that touches the heap, and a reference passed to a
-    call (callees must be pure and heap-free). These are reported as
-    unsupported and the update is refused.
+  - Allocation: class and array literals. The `k`-th object of a type that
+    each version allocates is paired with the other's `k`-th, and the final
+    heaps must be equal under that pairing. New objects differ from each
+    other and from the parameters. An object that no stored reference and no
+    result mentions is garbage and is not compared, so a temporary only one
+    version makes is no difference. After branches that allocate different
+    numbers of a type, a further allocation of it is unsupported.
+  - Not supported: value-struct fields and literals, `..` spreads, strings,
+    `match`, methods, closures, `for`, builtins other than `len`, a `while`
+    loop that touches the heap, and a reference passed to a call (callees
+    must be pure and heap-free). These are reported as unsupported and the
+    update is refused.
   - A counterexample is printed when the query used no call or loop
-    abstraction and read no array length. It is then a real input on which
+    abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
     different: `deposit(a: object #0, amount: 134217732): both return (), but
     they leave different values in `Account.balance:i32``.
@@ -5736,8 +5743,7 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** allocation and heap-touching loops in the relational
-  proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** heap-touching loops and calls in the relational proofs, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
