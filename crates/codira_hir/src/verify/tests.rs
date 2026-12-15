@@ -2352,3 +2352,87 @@ fn the_loop_variable_is_the_element_at_the_index_when_nothing_is_written() {
     );
     assert!(!all_proven(&r), "{r:#?}");
 }
+
+// ---- the regions of `str` and `String` values -------------------------------
+
+const TEXT_PRELUDE: &str = r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func readable(base: usize, len: usize) -> bool;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+    func string_data(s: String) -> usize;
+}
+
+func first_byte(data: usize, len: usize) -> u8
+    requires readable(data, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
+    if len == 0 { return 0; }
+    load_u8(data)
+}
+"#;
+
+fn text_report(body: &str, name: &str) -> VerificationReport {
+    report(&format!("{TEXT_PRELUDE}\n{body}"), name)
+}
+
+#[test]
+fn a_text_value_owns_the_bytes_between_its_address_and_its_length() {
+    let r = text_report(
+        "func head(s: str) -> u8 { first_byte(str_data(s), str_len(s)) }",
+        "head",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // `String` has the same layout, and its `len()` is the same count.
+    let r = text_report(
+        "func head_owned(s: String) -> u8 { first_byte(string_data(s), s.len()) }",
+        "head_owned",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_text_region_is_not_longer_than_the_text_or_another_texts() {
+    // One byte more than the text has.
+    let past = text_report(
+        "func head(s: str) -> u8 { first_byte(str_data(s), str_len(s) + 1) }",
+        "head",
+    );
+    assert!(
+        refuted(&past, &ObligationKind::Precondition {
+            callee: "first_byte".to_string(),
+        }).is_some(),
+        "{past:#?}"
+    );
+    // The bytes of one text with the length of another.
+    let mixed = text_report(
+        "func head(s: str, t: str) -> u8 { first_byte(str_data(s), str_len(t)) }",
+        "head",
+    );
+    assert!(
+        refuted(&mixed, &ObligationKind::Precondition {
+            callee: "first_byte".to_string(),
+        }).is_some(),
+        "{mixed:#?}"
+    );
+}
+
+#[test]
+fn a_text_that_is_reassigned_is_a_different_text() {
+    let r = text_report(
+        "func head(s: str, t: str) -> u8 {
+            var u = s
+            let n = str_len(u)
+            u = t
+            first_byte(str_data(u), n)
+        }",
+        "head",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::Precondition {
+            callee: "first_byte".to_string(),
+        }).is_some(),
+        "{r:#?}"
+    );
+}
