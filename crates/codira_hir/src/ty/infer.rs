@@ -948,7 +948,30 @@ impl InferenceResultBuilder<'_> {
         let TyKind::Dyn(trait_, args) = target.interned() else {
             return None;
         };
-        let actual = self.normalize(ty);
+        let mut actual = self.normalize(ty);
+        // An unsuffixed number literal (`repr(42)`, `[1, 2.5]`) takes its
+        // default type, `i64` or `f64`, and is converted as that.
+        let default = match actual.interned() {
+            TyKind::InferenceVar(InferTy::Int(_)) => Some(
+                TyKind::Int(IntTy {
+                    signedness: crate::Signedness::Signed,
+                    bitness: crate::IntBitness::X64,
+                })
+                .intern(),
+            ),
+            TyKind::InferenceVar(InferTy::Float(_)) => Some(
+                TyKind::Float(FloatTy {
+                    bitness: crate::FloatBitness::X64,
+                })
+                .intern(),
+            ),
+            _ => None,
+        };
+        if let Some(default) = default {
+            if self.unify(&actual, &default) {
+                actual = default;
+            }
+        }
         match actual.interned() {
             TyKind::Dyn(..)
             | TyKind::InferenceVar(_)
@@ -1512,8 +1535,16 @@ impl InferenceResultBuilder<'_> {
     /// legality matrix lives in [`crate::ty::cast`] and an illegal cast is a
     /// type error here, never a silent reinterpretation.
     fn infer_cast(&mut self, tgt_expr: ExprId, operand: ExprId, type_ref: LocalTypeRefId) -> Ty {
-        let source_ty = self.infer_expr(operand, &Expectation::none());
         let target_ty = self.resolve_type(type_ref);
+        // `-9000000000 as i64`, `300 as u8`, `1e40 as f32`: a number
+        // literal is typed at the target when it is of the same kind, so it
+        // is range-checked there instead of wrapping as the default type.
+        let literal_expectation = match (self.number_literal(operand), self.normalize(&target_ty).interned()) {
+            (Some(NumberLiteral::Int), TyKind::Int(_))
+            | (Some(NumberLiteral::Float), TyKind::Float(_)) => Expectation::has_type(target_ty.clone()),
+            _ => Expectation::none(),
+        };
+        let source_ty = self.infer_expr(operand, &literal_expectation);
 
         let source = self.normalize(&source_ty);
         let target = self.normalize(&target_ty);
@@ -1529,6 +1560,25 @@ impl InferenceResultBuilder<'_> {
         }
 
         target_ty
+    }
+
+    /// Whether `expr` is an unsuffixed number literal, possibly negated.
+    fn number_literal(&self, expr: ExprId) -> Option<NumberLiteral> {
+        match &self.body[expr] {
+            Expr::Literal(Literal::Int(LiteralInt {
+                kind: LiteralIntKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Int),
+            Expr::Literal(Literal::Float(LiteralFloat {
+                kind: LiteralFloatKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Float),
+            Expr::UnaryOp {
+                expr,
+                op: crate::expr::UnaryOp::Neg,
+            } => self.number_literal(*expr),
+            _ => None,
+        }
     }
 
     /// Whether `ty` is the never type, seeing through aliases.
@@ -4728,7 +4778,7 @@ mod diagnostics {
                         });
                     sink.push(LiteralOutOfRange {
                         literal,
-                        int_ty: *literal_ty,
+                        ty: literal_ty.as_str(),
                     });
                 }
                 InferenceDiagnostic::MethodNotInScope { id, receiver_ty } => {
@@ -4893,4 +4943,11 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
             ArithOp::BitXor => "^=",
         },
     }
+}
+
+/// The kind of an unsuffixed number literal (see `number_literal`).
+#[derive(Clone, Copy)]
+enum NumberLiteral {
+    Int,
+    Float,
 }

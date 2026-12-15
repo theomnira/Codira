@@ -207,3 +207,26 @@ public func main() {
     println(sum_all(mapped(Counter.range(0, 3), func(x) { x * 100 })))
 }
 "#;
+
+/// An unsuffixed number literal where a trait object is expected (an
+/// argument, a `dyn Trait?`, an element of a `[dyn Trait]`) takes its
+/// default type, `i64` or `f64`, and is converted as that.
+#[test]
+fn number_literals_convert_to_trait_objects() {
+    let source = r#"
+trait Representable { func repr(self) -> String; }
+extend i64: Representable { func repr(self) -> String { let v = self; f"int {v}" } }
+extend f64: Representable { func repr(self) -> String { let v = self; f"float {v}" } }
+func repr(x: dyn Representable) -> String { x.repr() }
+public func main() {
+    println(repr(42))
+    let x: dyn Representable? = 9
+    if let v = x { println(v.repr()) }
+    let xs: [dyn Representable] = [1, 2.5]
+    for v in xs { println(v.repr()) }
+    println(repr(-7))
+}
+"#;
+    let (stdout, _) = run_ok(&[("mod.code", source)], &[]);
+    assert_eq!(stdout, "int 42\nint 9\nint 1\nfloat 2.5\nint -7\n");
+}
