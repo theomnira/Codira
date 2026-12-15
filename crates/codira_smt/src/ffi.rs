@@ -386,6 +386,23 @@ pub const Z3_BV_SORT: c_int = 4;
 /// `Z3_ARRAY_SORT` of the C `Z3_sort_kind` enum.
 pub const Z3_ARRAY_SORT: c_int = 5;
 
+/// Bit-vector operators of the C `Z3_decl_kind` enum (`Z3_OP_BNUM` is
+/// 0x400; the rest follow it in order). Checked by `nonlinear_terms_are_found`.
+pub const Z3_OP_BMUL: std::ffi::c_uint = 0x406;
+/// `Z3_OP_BSDIV` .. `Z3_OP_BSMOD`: signed and unsigned division, remainder
+/// and modulus, contiguous.
+pub const Z3_OP_BSDIV: std::ffi::c_uint = 0x407;
+pub const Z3_OP_BSMOD: std::ffi::c_uint = 0x40b;
+/// The same with division by zero left uninterpreted.
+pub const Z3_OP_BSDIV0: std::ffi::c_uint = 0x40c;
+pub const Z3_OP_BSMOD0: std::ffi::c_uint = 0x410;
+/// Overflow checks of a product: signed overflow, unsigned overflow, signed
+/// underflow.
+pub const Z3_OP_BSMUL_NO_OVFL: std::ffi::c_uint = 0x434;
+pub const Z3_OP_BSMUL_NO_UDFL: std::ffi::c_uint = 0x436;
+/// Division and the rest by a divisor known not to be zero.
+pub const Z3_OP_BSDIV_I: std::ffi::c_uint = 0x437;
+pub const Z3_OP_BSMOD_I: std::ffi::c_uint = 0x43b;
 /// `Z3_NUMERAL_AST` of the C `Z3_ast_kind` enum.
 pub const Z3_NUMERAL_AST: c_int = 0;
 /// `Z3_APP_AST`.

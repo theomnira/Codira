@@ -197,6 +197,56 @@ fn table_def(p: &mut Parser<'_>, m: Marker) {
     m.complete(p, crate::SyntaxKind::TABLE_DEF);
 }
 
+/// `migrate { rename a -> b, retype c: i64 via f, drop d }`: the steps that
+/// turn a stored table into the declared one (the `migrate` and `{` are
+/// already known to be here).
+fn table_migrate(p: &mut Parser<'_>) {
+    p.bump_remap(T![migrate]);
+    p.bump(T!['{']);
+    let name_ref = |p: &mut Parser<'_>, what: &str| {
+        if p.at(IDENT) {
+            let n = p.start();
+            p.bump(IDENT);
+            n.complete(p, crate::SyntaxKind::NAME_REF);
+        } else {
+            p.error(what);
+        }
+    };
+    while !p.at(EOF) && !p.at(T!['}']) {
+        let step = p.start();
+        if p.at_contextual_kw("rename") {
+            p.bump(IDENT);
+            name_ref(p, "expected the old column name");
+            p.expect(T![->]);
+            name_ref(p, "expected the new column name");
+        } else if p.at_contextual_kw("drop") {
+            p.bump(IDENT);
+            name_ref(p, "expected the column to drop");
+        } else if p.at_contextual_kw("retype") {
+            p.bump(IDENT);
+            name_ref(p, "expected the column to retype");
+            p.expect(T![:]);
+            types::type_(p);
+            if p.at(IDENT) && p.at_contextual_kw("via") {
+                p.bump(IDENT);
+            } else {
+                p.error("expected `via` and the conversion function");
+            }
+            name_ref(p, "expected the conversion function");
+        } else {
+            step.abandon(p);
+            p.error_and_bump("expected `rename`, `retype` or `drop`");
+            continue;
+        }
+        step.complete(p, crate::SyntaxKind::TABLE_STEP);
+        if !p.at(T!['}']) && !p.eat(T![,]) {
+            p.error("expected `,`");
+            break;
+        }
+    }
+    p.expect(T!['}']);
+}
+
 fn table_item_list(p: &mut Parser<'_>) {
     assert!(p.at(T!['{']));
     let m = p.start();
@@ -222,6 +272,11 @@ fn table_item_list(p: &mut Parser<'_>) {
             }
             p.expect(T![')']);
             item.complete(p, crate::SyntaxKind::TABLE_INDEX);
+        } else if p.at_contextual_kw("migrate") && p.nth(1) == T!['{'] {
+            table_migrate(p);
+            item.complete(p, crate::SyntaxKind::TABLE_MIGRATE);
+            p.eat(T![,]);
+            continue;
         } else if p.at(IDENT) {
             if p.at_contextual_kw("key") && p.nth(1) == IDENT && p.nth_at(2, T![:]) {
                 p.bump_remap(T![key]);

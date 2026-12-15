@@ -1,0 +1,116 @@
+---
+source: crates/codira_syntax/src/tests/parser.rs
+expression: "SourceFile::parse(r#\"\n        table People {\n            key id: i64,\n            name: String,\n            age: String?,\n            migrate: bool,\n            migrate {\n                rename fullname -> name,\n                retype age: i64? via age_text,\n                drop nick\n            }\n        }\n        \"#,).debug_dump()"
+snapshot_kind: text
+---
+SOURCE_FILE@0..296
+  WHITESPACE@0..9 "\n        "
+  TABLE_DEF@9..287
+    TABLE_KW@9..14 "table"
+    WHITESPACE@14..15 " "
+    NAME@15..21
+      IDENT@15..21 "People"
+    WHITESPACE@21..22 " "
+    TABLE_ITEM_LIST@22..287
+      L_CURLY@22..23 "{"
+      WHITESPACE@23..36 "\n            "
+      TABLE_COLUMN@36..47
+        KEY_KW@36..39 "key"
+        WHITESPACE@39..40 " "
+        NAME@40..42
+          IDENT@40..42 "id"
+        COLON@42..43 ":"
+        WHITESPACE@43..44 " "
+        PATH_TYPE@44..47
+          PATH@44..47
+            PATH_SEGMENT@44..47
+              NAME_REF@44..47
+                IDENT@44..47 "i64"
+      COMMA@47..48 ","
+      WHITESPACE@48..61 "\n            "
+      TABLE_COLUMN@61..73
+        NAME@61..65
+          IDENT@61..65 "name"
+        COLON@65..66 ":"
+        WHITESPACE@66..67 " "
+        PATH_TYPE@67..73
+          PATH@67..73
+            PATH_SEGMENT@67..73
+              NAME_REF@67..73
+                IDENT@67..73 "String"
+      COMMA@73..74 ","
+      WHITESPACE@74..87 "\n            "
+      TABLE_COLUMN@87..99
+        NAME@87..90
+          IDENT@87..90 "age"
+        COLON@90..91 ":"
+        WHITESPACE@91..92 " "
+        OPTIONAL_TYPE@92..99
+          PATH_TYPE@92..98
+            PATH@92..98
+              PATH_SEGMENT@92..98
+                NAME_REF@92..98
+                  IDENT@92..98 "String"
+          QUESTION@98..99 "?"
+      COMMA@99..100 ","
+      WHITESPACE@100..113 "\n            "
+      TABLE_COLUMN@113..126
+        NAME@113..120
+          IDENT@113..120 "migrate"
+        COLON@120..121 ":"
+        WHITESPACE@121..122 " "
+        PATH_TYPE@122..126
+          PATH@122..126
+            PATH_SEGMENT@122..126
+              NAME_REF@122..126
+                IDENT@122..126 "bool"
+      COMMA@126..127 ","
+      WHITESPACE@127..140 "\n            "
+      TABLE_MIGRATE@140..277
+        MIGRATE_KW@140..147 "migrate"
+        WHITESPACE@147..148 " "
+        L_CURLY@148..149 "{"
+        WHITESPACE@149..166 "\n                "
+        TABLE_STEP@166..189
+          IDENT@166..172 "rename"
+          WHITESPACE@172..173 " "
+          NAME_REF@173..181
+            IDENT@173..181 "fullname"
+          WHITESPACE@181..182 " "
+          THIN_ARROW@182..184 "->"
+          WHITESPACE@184..185 " "
+          NAME_REF@185..189
+            IDENT@185..189 "name"
+        COMMA@189..190 ","
+        WHITESPACE@190..207 "\n                "
+        TABLE_STEP@207..236
+          IDENT@207..213 "retype"
+          WHITESPACE@213..214 " "
+          NAME_REF@214..217
+            IDENT@214..217 "age"
+          COLON@217..218 ":"
+          WHITESPACE@218..219 " "
+          OPTIONAL_TYPE@219..223
+            PATH_TYPE@219..222
+              PATH@219..222
+                PATH_SEGMENT@219..222
+                  NAME_REF@219..222
+                    IDENT@219..222 "i64"
+            QUESTION@222..223 "?"
+          WHITESPACE@223..224 " "
+          IDENT@224..227 "via"
+          WHITESPACE@227..228 " "
+          NAME_REF@228..236
+            IDENT@228..236 "age_text"
+        COMMA@236..237 ","
+        WHITESPACE@237..254 "\n                "
+        TABLE_STEP@254..263
+          IDENT@254..258 "drop"
+          WHITESPACE@258..259 " "
+          NAME_REF@259..263
+            IDENT@259..263 "nick"
+        WHITESPACE@263..276 "\n            "
+        R_CURLY@276..277 "}"
+      WHITESPACE@277..286 "\n        "
+      R_CURLY@286..287 "}"
+  WHITESPACE@287..296 "\n        "
