@@ -111,7 +111,10 @@ use std::{fmt, sync::Arc};
 
 use codira_syntax::SyntaxNodePtr;
 
-pub use self::exec::{is_participating, memory_intrinsic, MemoryIntrinsic};
+pub use self::{
+    exec::{is_participating, memory_intrinsic, MemoryIntrinsic},
+    shapes::shape_strict_violations,
+};
 use crate::{
     code_model::Function,
     diagnostics::{ContractViolation, DiagnosticSink},

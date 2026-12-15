@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Tensor shape checking: static shapes and dimension variables on any
-//!   type, `T shape(d1, d2, ..)`, checked in the front end at every call and
-//!   binding that mentions one -- matmul, broadcasting and reshape included
-//!   -- with errors that name the dimensions that disagree.
+//! - Tensor shape checking: static shapes and dimension variables on any type,
+//!   `T shape(d1, d2, ..)`, checked in the front end at every call and binding
+//!   that mentions one -- matmul, broadcasting and reshape included -- with
+//!   errors that name the dimensions that disagree.
 //!
 //! A shape is a list of dimensions. A dimension is an integer literal, a
 //! name, or a sum or product of those: `shape(N, K * 2)`. A name that is not
@@ -42,9 +42,20 @@
 //!   dimensions agree if they are equal or one is `1`;
 //! * `same`: the result has the shape of the first argument (`relu`);
 //! * `softmax`: as `same`, and a literal axis must be within the rank;
-//! * `reshape`: the result has the shape given by the literal integer
-//!   arguments after the first, whose product must equal the first argument's
-//!   element count.
+//! * `reshape`: the result has the shape given by the literal integer arguments
+//!   after the first, whose product must equal the first argument's element
+//!   count;
+//! * `transpose`: `(tensor, a, b)` swaps the dimensions at literal axes `a` and
+//!   `b`, which must be within the rank.
+//!
+//! # Unknown is not a mismatch
+//!
+//! A mismatch is reported only between two *known* dimensions (a constant,
+//! or a variable the function declares). A value whose shape cannot be
+//! established (no declaration, a non-literal dimension, a rank hidden behind
+//! `..S`) never unifies into a mismatch: it is recorded as *unknown*, and
+//! reported only under `[shapes] strict = true`
+//! ([`shape_strict_violations`]).
 //!
 //! Like an `extern` function's `@noalloc`, an `@shape_op` is trusted: it is
 //! the declaration of what the service does, which the runtime's tests check.
@@ -57,10 +68,10 @@
 //! Every function that writes a shape itself -- on a parameter, its result or
 //! a `let` -- and no other: calling a shaped function does not make a caller
 //! opt in, so a library can give its functions shapes without breaking the
-//! programs that use them without. A shape is *required* where a shaped parameter, a
-//! shaped `let` or a shaped result takes a value: a value whose shape the
-//! checker cannot establish (read from a field or an array, returned by an
-//! unshaped function, produced by an unrecognised expression) is an error
+//! programs that use them without. A shape is *required* where a shaped
+//! parameter, a shaped `let` or a shaped result takes a value: a value whose
+//! shape the checker cannot establish (read from a field or an array, returned
+//! by an unshaped function, produced by an unrecognised expression) is an error
 //! there, not a pass. A dimension the checker cannot prove equal to what is
 //! required -- `N` where `4` is -- is a mismatch. Shapes are claims about
 //! values: a host that calls a Codira function through the runtime is trusted
@@ -336,6 +347,7 @@ enum Op {
     Same,
     Softmax,
     Reshape,
+    Transpose,
 }
 
 impl Op {
@@ -346,6 +358,7 @@ impl Op {
             "same" => Op::Same,
             "softmax" => Op::Softmax,
             "reshape" => Op::Reshape,
+            "transpose" => Op::Transpose,
             _ => return None,
         })
     }
@@ -353,6 +366,7 @@ impl Op {
     fn arity_ok(self, args: usize) -> bool {
         match self {
             Op::Matmul | Op::Broadcast | Op::Softmax => args == 2,
+            Op::Transpose => args == 3,
             Op::Same => args == 1,
             Op::Reshape => args >= 2,
         }
@@ -411,7 +425,7 @@ fn signature(db: &dyn HirDatabase, func: Function) -> Signature {
                         Some(op) => sig.op = Some(op),
                         None => sig.problems.push(format!(
                             "unknown `@shape_op({arg})`; the operations are `matmul`, `broadcast`, \
-                             `same`, `softmax` and `reshape`"
+                             `same`, `softmax`, `reshape` and `transpose`"
                         )),
                     }
                 }
@@ -469,7 +483,12 @@ fn signature(db: &dyn HirDatabase, func: Function) -> Signature {
 
 /// Matches the dimension `pattern` of a signature against the dimension
 /// `value` of an argument, binding a variable `pattern` is exactly.
-fn unify_dim(pattern: &Dim, value: &Dim, env: &mut Env, bindable: &FxHashSet<String>) -> Result<(), String> {
+fn unify_dim(
+    pattern: &Dim,
+    value: &Dim,
+    env: &mut Env,
+    bindable: &FxHashSet<String>,
+) -> Result<(), String> {
     let expected = pattern.substitute(env);
     if let Some(name) = expected.as_var() {
         if bindable.contains(name) && !env.dims.contains_key(name) {
@@ -477,7 +496,11 @@ fn unify_dim(pattern: &Dim, value: &Dim, env: &mut Env, bindable: &FxHashSet<Str
             return Ok(());
         }
     }
-    if expected.variables().iter().any(|v| bindable.contains(v) && !env.dims.contains_key(v)) {
+    if expected
+        .variables()
+        .iter()
+        .any(|v| bindable.contains(v) && !env.dims.contains_key(v))
+    {
         return Err(format!(
             "the dimension `{pattern}` cannot be worked out from `{value}`: only a lone name is \
              bound by an argument"
@@ -492,7 +515,12 @@ fn unify_dim(pattern: &Dim, value: &Dim, env: &mut Env, bindable: &FxHashSet<Str
 
 /// Matches the shape `pattern` of a signature against the shape `value` of
 /// an argument.
-fn unify_shape(pattern: &Shape, value: &Shape, env: &mut Env, bindable: &FxHashSet<String>) -> Result<(), String> {
+fn unify_shape(
+    pattern: &Shape,
+    value: &Shape,
+    env: &mut Env,
+    bindable: &FxHashSet<String>,
+) -> Result<(), String> {
     let k = pattern.dims.len();
     match &pattern.rest {
         None => {
@@ -562,7 +590,11 @@ fn broadcast_dim(a: &Dim, b: &Dim) -> Result<Dim, String> {
 
 /// Broadcasts two shapes, aligned from the right.
 fn broadcast(a: &Shape, b: &Shape) -> Result<Shape, String> {
-    let (long, short) = if a.dims.len() >= b.dims.len() { (a, b) } else { (b, a) };
+    let (long, short) = if a.dims.len() >= b.dims.len() {
+        (a, b)
+    } else {
+        (b, a)
+    };
     let offset = long.dims.len() - short.dims.len();
     // Leading dimensions only one side has.
     if let Some(rest) = &short.rest {
@@ -591,22 +623,70 @@ struct Checker<'a> {
     locals: FxHashMap<PatId, S>,
     result: Option<Shape>,
     errors: Vec<(ExprId, String)>,
+    /// What the checker could not establish (a value of no known shape where
+    /// one is required): not a mismatch, and reported only under
+    /// `[shapes] strict = true`.
+    unknowns: Vec<(ExprId, String)>,
 }
 
-pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut DiagnosticSink<'_>) {
+/// What the shape checker found in one function.
+#[derive(Default)]
+struct Report {
+    /// Shape mismatches (and malformed shape annotations): always errors.
+    errors: Vec<(crate::InFile<codira_syntax::SyntaxNodePtr>, String)>,
+    /// Places where a required shape could not be established. Not mismatches:
+    /// reported only under `[shapes] strict = true`.
+    unknowns: Vec<(crate::InFile<codira_syntax::SyntaxNodePtr>, String)>,
+}
+
+pub(super) fn shape_diagnostics(
+    db: &dyn HirDatabase,
+    func: Function,
+    sink: &mut DiagnosticSink<'_>,
+) {
+    for (site, message) in analyze(db, func).errors {
+        sink.push(ShapeMismatch {
+            file: site.file_id,
+            site: site.value,
+            message,
+        });
+    }
+}
+
+/// Every place in a program's own (non-standard-library) functions where a
+/// shape the checker needs is not known, as one line per place. The default
+/// mode ignores these; `[shapes] strict = true` turns them into errors.
+pub fn shape_strict_violations(db: &dyn HirDatabase) -> Vec<String> {
+    let mut out = Vec::new();
+    for package in crate::Package::all(db) {
+        if package.is_std(db) {
+            continue;
+        }
+        for module in package.modules(db) {
+            for func in module.all_functions(db) {
+                for (site, message) in analyze(db, func).unknowns {
+                    let at = crate::realtime::location(db, site.file_id, &site);
+                    out.push(format!("{message} ({at})"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn analyze(db: &dyn HirDatabase, func: Function) -> Report {
+    let mut report = Report::default();
     let sig = signature(db, func);
     let file = func.source(db).file_id;
     for problem in &sig.problems {
         if let Some(site) = name_site(db, func) {
-            sink.push(ShapeMismatch {
-                file,
-                site,
-                message: problem.clone(),
-            });
+            report
+                .errors
+                .push((crate::InFile::new(file, site), problem.clone()));
         }
     }
     if func.is_extern(db) || sig.trusted {
-        return;
+        return report;
     }
     let frame = Frame::new(db, func);
     let mut checker = Checker {
@@ -615,6 +695,7 @@ pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut
         locals: FxHashMap::default(),
         result: sig.result.clone(),
         errors: Vec::new(),
+        unknowns: Vec::new(),
     };
     let body = Arc::clone(&checker.frame.body);
     // Opt-in: only a function that writes a shape itself (a parameter, a
@@ -627,7 +708,7 @@ pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut
         || !sig.problems.is_empty()
         || body.pats().any(|(pat, _)| checker.let_shape(pat).is_some());
     if !mentions {
-        return;
+        return report;
     }
     for (idx, (pat, _)) in body.params().iter().enumerate() {
         let s = sig
@@ -646,18 +727,22 @@ pub(super) fn shape_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut
         }
     }
     let mut seen = FxHashSet::default();
-    for (expr, message) in checker.errors {
-        if !seen.insert((expr, message.clone())) {
-            continue;
-        }
-        if let Some(site) = checker.frame.site(expr) {
-            sink.push(ShapeMismatch {
-                file: site.file_id,
-                site: site.value,
-                message,
-            });
+    for (list, errors) in [(&checker.errors, true), (&checker.unknowns, false)] {
+        for (expr, message) in list {
+            if !seen.insert((*expr, message.clone(), errors)) {
+                continue;
+            }
+            if let Some(site) = checker.frame.site(*expr) {
+                let entry = (site, message.clone());
+                if errors {
+                    report.errors.push(entry);
+                } else {
+                    report.unknowns.push(entry);
+                }
+            }
         }
     }
+    report
 }
 
 fn name_site(db: &dyn HirDatabase, func: Function) -> Option<codira_syntax::SyntaxNodePtr> {
@@ -703,6 +788,11 @@ impl Checker<'_> {
         self.errors.push((at, message));
     }
 
+    /// A shape the checker cannot establish: tracked, never a mismatch.
+    fn unknown(&mut self, at: ExprId, message: String) {
+        self.unknowns.push((at, message));
+    }
+
     /// `value` must have exactly the shape `expected` (rigid variables of
     /// this function).
     fn require(&mut self, at: ExprId, expected: &Shape, value: &S, what: &str) {
@@ -715,10 +805,10 @@ impl Checker<'_> {
                     .unwrap_or_else(|| format!("`{actual}` where `{expected}` is required"));
                 self.error(at, format!("shape mismatch: {what}: {why}"));
             }
-            S::Unknown => self.error(
+            S::Unknown => self.unknown(
                 at,
                 format!(
-                    "shape mismatch: {what} must have shape `{expected}`, but the shape of this \
+                    "unknown shape: {what} must have shape `{expected}`, but the shape of this \
                      value is not known here (a value gets a shape from a parameter or a \
                      `let` that declares one, or from a call of a function that returns one)"
                 ),
@@ -887,11 +977,11 @@ impl Checker<'_> {
                 }
                 None => {
                     if let Some(a) = args.get(i) {
-                        self.error(
+                        self.unknown(
                             *a,
                             format!(
-                                "shape mismatch: argument `{pname}` of `{name}` is a dimension \
-                                 of its shape, so it must be an integer literal"
+                                "unknown shape: argument `{pname}` of `{name}` is a dimension \
+                                 of its shape, so it must be an integer literal to be checked"
                             ),
                         );
                     }
@@ -901,8 +991,7 @@ impl Checker<'_> {
         }
         let mut ok = true;
         for (i, expected) in sig.params.iter().enumerate() {
-            let (Some(expected), Some(arg), Some(value)) =
-                (expected, args.get(i), values.get(i))
+            let (Some(expected), Some(arg), Some(value)) = (expected, args.get(i), values.get(i))
             else {
                 continue;
             };
@@ -919,10 +1008,10 @@ impl Checker<'_> {
                 }
                 S::Unknown => {
                     let pname = sig.param_names.get(i).cloned().unwrap_or_default();
-                    self.error(
+                    self.unknown(
                         *arg,
                         format!(
-                            "shape mismatch: argument `{pname}` of `{name}` must have shape \
+                            "unknown shape: argument `{pname}` of `{name}` must have shape \
                              `{expected}`, but the shape of this value is not known here"
                         ),
                     );
@@ -959,7 +1048,10 @@ impl Checker<'_> {
                     }
                 }
                 Err(why) => {
-                    self.error(expr, format!("shape mismatch: the result of `{name}`: {why}"));
+                    self.error(
+                        expr,
+                        format!("shape mismatch: the result of `{name}`: {why}"),
+                    );
                     S::Unknown
                 }
             },
@@ -971,7 +1063,10 @@ impl Checker<'_> {
         if !op.arity_ok(args.len()) {
             self.error(
                 expr,
-                format!("`@shape_op` of `{name}` does not fit its {} parameters", args.len()),
+                format!(
+                    "`@shape_op` of `{name}` does not fit its {} parameters",
+                    args.len()
+                ),
             );
             return S::Unknown;
         }
@@ -985,10 +1080,10 @@ impl Checker<'_> {
             match value {
                 S::Known(s) => shapes.push(s.clone()),
                 S::Unknown => {
-                    self.error(
+                    self.unknown(
                         args[i],
                         format!(
-                            "shape mismatch: argument {} of `{name}` has no known shape, so the \
+                            "unknown shape: argument {} of `{name}` has no known shape, so the \
                              result of the operation cannot be checked",
                             i + 1
                         ),
@@ -1014,11 +1109,11 @@ impl Checker<'_> {
                         return S::Unknown;
                     }
                 } else {
-                    self.error(
+                    self.unknown(
                         args[1],
                         format!(
-                            "shape mismatch: the axis of `{name}` must be an integer literal, so \
-                             that it can be checked against the rank"
+                            "unknown shape: the axis of `{name}` must be an integer literal to \
+                             be checked against the rank"
                         ),
                     );
                     return S::Unknown;
@@ -1040,6 +1135,18 @@ impl Checker<'_> {
             },
             Op::Matmul => {
                 let (a, b) = (&shapes[0], &shapes[1]);
+                if (a.dims.len() < 2 && !a.rank_known()) || (b.dims.len() < 2 && !b.rank_known()) {
+                    // A leading `..S` may stand for the missing axes: not
+                    // known to be a mismatch.
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: `{name}` of shapes `{a}` and `{b}`: the trailing \
+                             two dimensions are not known"
+                        ),
+                    );
+                    return S::Unknown;
+                }
                 if a.dims.len() < 2 || b.dims.len() < 2 {
                     self.error(
                         expr,
@@ -1088,6 +1195,45 @@ impl Checker<'_> {
                     }
                 }
             }
+            Op::Transpose => {
+                let mut shape = shapes.remove(0);
+                let (Some(a), Some(b)) = (self.int_literal(args[1]), self.int_literal(args[2]))
+                else {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the axes of `{name}` must be integer literals to be \
+                             checked"
+                        ),
+                    );
+                    return S::Unknown;
+                };
+                if !shape.rank_known() {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the rank of `{shape}` is not known, so axes {a} and \
+                             {b} of `{name}` cannot be placed"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                let rank = shape.dims.len() as i128;
+                for axis in [a, b] {
+                    if axis < 0 || axis >= rank {
+                        self.error(
+                            expr,
+                            format!(
+                                "shape mismatch: `{name}` axis {axis} is out of range for shape \
+                                 `{shape}` of rank {rank}"
+                            ),
+                        );
+                        return S::Unknown;
+                    }
+                }
+                shape.dims.swap(a as usize, b as usize);
+                S::Known(shape)
+            }
             Op::Reshape => {
                 let from = shapes.remove(0);
                 let mut dims = Vec::new();
@@ -1095,11 +1241,11 @@ impl Checker<'_> {
                     match self.int_literal(*arg) {
                         Some(n) => dims.push(Dim::int(n)),
                         None => {
-                            self.error(
+                            self.unknown(
                                 *arg,
                                 format!(
-                                    "shape mismatch: the dimensions given to `{name}` must be \
-                                     integer literals"
+                                    "unknown shape: the dimensions given to `{name}` must be \
+                                     integer literals to be checked"
                                 ),
                             );
                             return S::Unknown;
@@ -1108,10 +1254,10 @@ impl Checker<'_> {
                 }
                 let to = Shape { rest: None, dims };
                 let (Some(before), Some(after)) = (from.elements(), to.elements()) else {
-                    self.error(
+                    self.unknown(
                         expr,
                         format!(
-                            "shape mismatch: `{name}` cannot check that `{from}` and `{to}` have \
+                            "unknown shape: `{name}` cannot check that `{from}` and `{to}` have \
                              the same number of elements: the leading dimensions of `{from}` are \
                              not known"
                         ),
@@ -1142,6 +1288,15 @@ mod tests {
         diagnostics(source)
     }
 
+    /// What strict mode would add: the places a shape is not known.
+    fn strict(source: &str) -> String {
+        use codira_hir_input::WithFixture;
+
+        use crate::mock::MockDatabase;
+        let (db, _) = MockDatabase::with_single_file(source);
+        super::shape_strict_violations(&db).join("\n")
+    }
+
     const PRELUDE: &str = "
     @shape_op(matmul)
     extern func matmul(a: i64, b: i64) -> i64;
@@ -1153,6 +1308,8 @@ mod tests {
     extern func softmax(a: i64, axis: usize) -> i64;
     @shape_op(reshape)
     extern func reshape(a: i64, d0: usize, d1: usize) -> i64;
+    @shape_op(transpose)
+    extern func transpose(a: i64, x: usize, y: usize) -> i64;
     ";
 
     #[test]
@@ -1205,6 +1362,38 @@ mod tests {
     }
 
     #[test]
+    fn transpose_swaps_known_dimensions() {
+        let src = format!(
+            "{PRELUDE}
+        func good(a: i64 shape(2, 3)) -> i64 shape(3, 2) {{ transpose(a, 0, 1) }}
+        func batch(a: i64 shape(5, 2, 3)) -> i64 shape(5, 3, 2) {{ transpose(a, 1, 2) }}
+        func same(a: i64 shape(5, 2, 3)) -> i64 shape(5, 2, 3) {{ transpose(a, 1, 1) }}
+        func gram(a: i64 shape(N, K)) -> i64 shape(N, N) {{ matmul(a, transpose(a, 0, 1)) }}
+        func wrong(a: i64 shape(2, 3)) -> i64 shape(2, 3) {{ transpose(a, 0, 1) }}
+        func range(a: i64 shape(2, 3)) -> i64 {{ transpose(a, 0, 2) }}
+        func hidden(a: i64 shape(..S, 3)) -> i64 {{ transpose(a, 0, 1) }}
+        "
+        );
+        let d = check(&src);
+        assert!(
+            d.contains("the result: shape `(3, 2)` does not fit `(2, 3)`"),
+            "{d}"
+        );
+        assert!(
+            d.contains("`transpose` axis 2 is out of range for shape `(2, 3)` of rank 2"),
+            "{d}"
+        );
+        for ok in ["`good`", "`batch`", "`same`", "`gram`", "`hidden`"] {
+            assert!(!d.contains(ok), "{ok} in {d}");
+        }
+        assert!(
+            strict(&src).contains("rank of `(..S, 3)` is not known"),
+            "{}",
+            strict(&src)
+        );
+    }
+
+    #[test]
     fn shape_errors_are_reported_where_they_are() {
         let src = format!(
             "{PRELUDE}
@@ -1228,11 +1417,40 @@ mod tests {
             "from `(2, 3)` (6 elements) to `(4, 2)` (8 elements)",
             "softmax axis 2 is out of range for shape `(2, 3)` of rank 2",
             "the result: shape `(2, 3)` does not fit `(3, 2)`",
-            "the shape of this value is not known here",
             "the result: shape `(N, K)` does not fit `(K, N)`",
         ] {
             assert!(d.contains(needle), "wanted `{needle}` in:\n{d}");
         }
+        // A value of no known shape is not a mismatch: default mode is silent
+        // about it, strict mode lists it.
+        assert!(!d.contains("not known here"), "{d}");
+        assert!(!d.contains("`unknown`"), "{d}");
+        let s = strict(&src);
+        assert!(
+            s.contains("unknown shape") && s.contains("not known here"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_dimension_never_becomes_a_mismatch() {
+        let src = format!(
+            "{PRELUDE}
+        func opaque(n: i64) -> i64 {{ n }}
+        func through(a: i64 shape(2, 3)) -> i64 shape(3, 4) {{ matmul(opaque(1), a) }}
+        func lost(a: i64 shape(2, 3), x: i64) -> i64 shape(2, 3) {{ add(a, x) }}
+        func flat(x: i64) -> i64 shape(3, 4) {{ reshape(x, 3, 4) }}
+        func known_wrong(a: i64 shape(2, 3), b: i64 shape(4, 5)) -> i64 {{ matmul(a, b) }}
+        "
+        );
+        let d = check(&src);
+        assert!(
+            !d.contains("`through`") && !d.contains("`lost`") && !d.contains("`flat`"),
+            "{d}"
+        );
+        assert!(d.contains("the inner dimensions are `3` and `4`"), "{d}");
+        let s = strict(&src);
+        assert!(s.contains("unknown shape"), "{s}");
     }
 
     #[test]
@@ -1258,8 +1476,13 @@ mod tests {
         ";
         let d = check(src);
         assert!(d.contains("shape `(2, 3)` does not fit `(3, 2)`"), "{d}");
-        assert!(d.contains("argument `rows` of `zeros` is a dimension of its shape"), "{d}");
+        assert!(!d.contains("is a dimension of its shape"), "{d}");
         assert!(!d.contains("`caller`"), "{d}");
+        let s = strict(src);
+        assert!(
+            s.contains("argument `rows` of `zeros` is a dimension of its shape"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -1275,4 +1498,3 @@ mod tests {
         assert!(d.contains("is not a dimension"), "{d}");
     }
 }
-

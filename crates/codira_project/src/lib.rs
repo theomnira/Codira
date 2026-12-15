@@ -6,7 +6,7 @@
 //! - Part of the Codira compiler and runtime toolchain.
 pub use manifest::{
     EidosSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
-    CapabilitySettings, RuntimeSettings,
+    CapabilitySettings, RuntimeSettings, ShapeSettings,
 };
 pub use package::Package;
 pub use project_manifest::ProjectManifest;

@@ -64,6 +64,15 @@ pub(crate) fn ambient_authority_errors(manifest: &Manifest, db: &dyn HirDatabase
     codira_hir::capability::ambient_authority_violations(db)
 }
 
+/// The places a tensor shape could not be established, for a package that
+/// asks for `[shapes] strict = true`; empty without that setting.
+pub(crate) fn strict_shape_errors(manifest: &Manifest, db: &dyn HirDatabase) -> Vec<String> {
+    if !manifest.shapes().strict {
+        return Vec::new();
+    }
+    codira_hir::verify::shape_strict_violations(db)
+}
+
 /// Checks the package envelope of the package at `manifest_path` on its own
 /// front end, before anything is compiled, and prints each problem. Returns
 /// whether the package fits (trivially, when it has no `[envelope]`).
@@ -75,12 +84,16 @@ pub(crate) fn ambient_authority_errors(manifest: &Manifest, db: &dyn HirDatabase
 /// package that declares an envelope.
 pub(crate) fn check_package_envelope_before_build(manifest_path: &Path) -> anyhow::Result<bool> {
     let package = codira_project::Package::from_file(manifest_path)?;
-    if package.manifest().envelope().is_none() && !package.manifest().capabilities().enforce {
+    if package.manifest().envelope().is_none()
+        && !package.manifest().capabilities().enforce
+        && !package.manifest().shapes().strict
+    {
         return Ok(true);
     }
     let driver = Driver::with_source_directory(package.source_directory(), check_config())?;
     let mut errors = package_envelope_errors(package.manifest(), driver.db());
     errors.extend(ambient_authority_errors(package.manifest(), driver.db()));
+    errors.extend(strict_shape_errors(package.manifest(), driver.db()));
     for error in &errors {
         eprintln!("error: {error}");
     }

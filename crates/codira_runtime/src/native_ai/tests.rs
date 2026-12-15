@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - Unit tests of the runtime's tensor services: creation and read-back,
-//!   matmul, broadcasting add, relu and softmax against hand-computed
-//!   values, the training step fitting `y = 2x + 1`, and an error path for
-//!   every service (bad, freed and wrong-kind handles, shapes, broadcasts,
-//!   inner dimensions, axes, buffer sizes, ranks, sizes and learning rates).
+//!   matmul, broadcasting add, relu and softmax against hand-computed values,
+//!   the training step fitting `y = 2x + 1`, and an error path for every
+//!   service (bad, freed and wrong-kind handles, shapes, broadcasts, inner
+//!   dimensions, axes, buffer sizes, ranks, sizes and learning rates).
 
 use super::*;
 
@@ -372,6 +372,7 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_matmul",
             "codira_ai_add",
             "codira_ai_reshape",
+            "codira_ai_transpose",
             "codira_ai_relu",
             "codira_ai_softmax",
             "codira_ai_linear_new",
@@ -394,10 +395,19 @@ fn reshape_keeps_the_elements_and_refuses_a_different_count() {
         assert_eq!(read(r), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
     let bad = [4usize, 2];
-    assert_eq!(codira_ai_reshape(a, bad.as_ptr() as usize, 2), i64::from(AI_ERR_SHAPE));
-    assert_eq!(codira_ai_reshape(a, 0, 1), i64::from(AI_ERR_INVALID_ARGUMENT));
+    assert_eq!(
+        codira_ai_reshape(a, bad.as_ptr() as usize, 2),
+        i64::from(AI_ERR_SHAPE)
+    );
+    assert_eq!(
+        codira_ai_reshape(a, 0, 1),
+        i64::from(AI_ERR_INVALID_ARGUMENT)
+    );
     let ok = [6usize];
-    assert_eq!(codira_ai_reshape(0, ok.as_ptr() as usize, 1), i64::from(AI_ERR_BAD_HANDLE));
+    assert_eq!(
+        codira_ai_reshape(0, ok.as_ptr() as usize, 1),
+        i64::from(AI_ERR_BAD_HANDLE)
+    );
 }
 
 /// The compiler's static rules (`codira_hir::verify::shapes`) say what shape
@@ -446,4 +456,115 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     // softmax: the axis must be in range.
     assert!(codira_ai_softmax(t(&[2, 3]), 1) > 0);
     assert!(codira_ai_softmax(t(&[2, 3]), 2) < 0);
+
+    // The codes the rules promise, not just "an error".
+    assert_eq!(
+        codira_ai_matmul(t(&[2, 3]), t(&[4, 5])),
+        i64::from(AI_ERR_MATMUL_INNER)
+    );
+    assert_eq!(
+        codira_ai_matmul(t(&[5, 2, 3]), t(&[6, 3, 4])),
+        i64::from(AI_ERR_BROADCAST)
+    );
+    assert_eq!(
+        codira_ai_add(t(&[2, 3]), t(&[4, 3])),
+        i64::from(AI_ERR_BROADCAST)
+    );
+    assert_eq!(
+        codira_ai_softmax(t(&[2, 3]), 2),
+        i64::from(AI_ERR_OUT_OF_RANGE)
+    );
+
+    // reshape: the element count must not change (also after a transpose).
+    for (from, to, ok) in [
+        (&[2usize, 6][..], &[3usize, 4][..], true),
+        (&[2, 6], &[12], true),
+        (&[2, 3, 4], &[6, 4], true),
+        (&[2, 6], &[5, 3], false),
+        (&[2, 6], &[2, 2, 2], false),
+    ] {
+        let r = codira_ai_reshape(t(from), to.as_ptr() as usize, to.len());
+        if ok {
+            assert!(r > 0, "{from:?} -> {to:?}");
+            assert_eq!(&shape(r)[..], to);
+        } else {
+            assert_eq!(r, i64::from(AI_ERR_SHAPE), "{from:?} -> {to:?}");
+        }
+    }
+
+    // transpose: swaps the dimensions at two axes that must be in range.
+    for (from, a, b, want) in [
+        (&[2usize, 3][..], 0usize, 1usize, Some(&[3usize, 2][..])),
+        (&[5, 2, 3], 1, 2, Some(&[5, 3, 2])),
+        (&[5, 2, 3], 0, 2, Some(&[3, 2, 5])),
+        (&[5, 2, 3], 1, 1, Some(&[5, 2, 3])),
+        (&[2, 3], 0, 2, None),
+        (&[2, 3], 2, 0, None),
+        (&[3], 0, 1, None),
+    ] {
+        let r = codira_ai_transpose(t(from), a, b);
+        match want {
+            Some(want) => {
+                assert!(r > 0, "transpose {from:?} {a} {b}");
+                assert_eq!(&shape(r)[..], want, "transpose {from:?} {a} {b}");
+            }
+            None => assert_eq!(
+                r,
+                i64::from(AI_ERR_OUT_OF_RANGE),
+                "transpose {from:?} {a} {b} should fail"
+            ),
+        }
+    }
+    // A transposed tensor feeds the other rules like any other.
+    let x = codira_ai_transpose(t(&[4, 2]), 0, 1);
+    assert_eq!(shape(codira_ai_matmul(t(&[3, 2]), x)), [3, 4]);
+    let flat = [8usize];
+    assert!(
+        codira_ai_reshape(
+            codira_ai_transpose(t(&[4, 2]), 0, 1),
+            flat.as_ptr() as usize,
+            1
+        ) > 0
+    );
+
+    // linear: the layer handle has the weight's shape `(in, out)`; the input
+    // is `(.., N, in)` and the result `(.., N, out)`.
+    let layer = codira_ai_linear_new(3, 4, 7);
+    assert!(layer > 0);
+    for (x, want) in [
+        (&[2usize, 3][..], Some(&[2usize, 4][..])),
+        (&[5, 2, 3], Some(&[5, 2, 4])),
+        (&[2, 2, 5, 3], Some(&[2, 2, 5, 4])),
+        (&[2, 5], None),
+        (&[5, 2, 4], None),
+        (&[3], None),
+    ] {
+        let r = codira_ai_linear_forward(layer, t(x));
+        match want {
+            Some(want) => {
+                assert!(r > 0, "linear on {x:?}");
+                assert_eq!(&shape(r)[..], want, "linear on {x:?}");
+            }
+            None => assert!(r < 0, "linear on {x:?} should fail"),
+        }
+    }
+    assert_eq!(
+        codira_ai_linear_forward(layer, t(&[2, 5])),
+        i64::from(AI_ERR_SHAPE)
+    );
+    // weight `(in, out)` and bias `(out)`.
+    assert_eq!(shape(codira_ai_linear_weight(layer)), [3, 4]);
+    assert_eq!(shape(codira_ai_linear_bias(layer)), [4]);
+    // The training step takes x `(.., N, in)` and y `(.., N, out)`.
+    for (x, y, ok) in [
+        (&[2usize, 3][..], &[2usize, 4][..], true),
+        (&[5, 2, 3], &[5, 2, 4], true),
+        (&[2, 5], &[2, 4], false),
+        (&[2, 3], &[2, 5], false),
+        (&[2, 3], &[3, 4], false),
+    ] {
+        let code = codira_ai_linear_mse_sgd_step(layer, t(x), t(y), 0.01, 0);
+        assert_eq!(code == 0, ok, "step on {x:?} / {y:?}: {code}");
+    }
+    assert_eq!(codira_ai_linear_free(layer), 0);
 }
