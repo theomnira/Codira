@@ -109,15 +109,15 @@ from the live data).
 The runner runs `gc_stress`, `gc_threads`, `fault_injection`,
 `service_soak`, `string_fabric_threads` and `fabric_crossing` again with relocation on
 (`CODIRA_GC_COMPACT=1`), with conservative stack roots only
-(`CODIRA_GC_ROOTS=conservative`), without minor collections
-(`CODIRA_GC_MINOR=0`) and in GC stress mode
-(`CODIRA_GC_STRESS=200`, a collection at every 200th safepoint, three in
-four of them minor unless relocation is on, so that relocation tests still
-see collections that evacuate). In stress
+(`CODIRA_GC_ROOTS=conservative`), with minor collections (off by
+default; `CODIRA_GC_MINOR=1`, alone and with conservative roots) and in GC
+stress mode with them (`CODIRA_GC_STRESS=200`, a collection at every 200th
+safepoint, three in four of them minor unless relocation is on, so that
+relocation tests still see collections that evacuate). In stress
 mode the tests that wait for the heap limit or pacing to collect are
 skipped: stress mode collects first, so their trigger assertions cannot
-hold; every shadow-model and content check still runs. The conservative
-and stress runs set `CODIRA_GC_MINOR_VERIFY=1`: before each minor
+hold; every shadow-model and content check still runs. The runs with
+minor collections set `CODIRA_GC_MINOR_VERIFY=1`: before each minor
 collection sweeps, a full traversal from the same roots checks that every
 young object it reaches was marked, and panics otherwise.
 

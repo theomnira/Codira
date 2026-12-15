@@ -122,7 +122,7 @@ same collection, counted under another cause.
 (`RuntimeBuilder::gc_growth` or `gc_policy` for other hosts). `off`
 collects only at the limit and on request.
 
-### Minor collections
+### Minor collections (off by default)
 
 An object that survives a collection is *old* (a header flag). A minor
 collection keeps every old object without marking or tracing it, and
@@ -131,12 +131,16 @@ that it did not mark. There is no write barrier: in its place, every old
 object whose type may hold a reference is scanned in full as a root,
 because compiled code and the host may have stored a young reference into
 it since the last collection. Old objects whose types hold no references
-(arrays of numbers, structs of scalars) are not scanned.
-Survivors of a minor collection become old too.
+(arrays of numbers, structs of scalars) are not scanned. The sweep records
+the old objects that may hold references, so a minor collection does not
+walk the heap to find them; it traces each like a root, on the parallel
+markers when the heap is large, stopping at old children. Survivors of a
+minor collection become old too.
 
-A collection is minor only when pacing starts it (or
-`MarkSweep::collect_minor_blocking`, or three in four collections in
-stress mode unless relocation is on), and then only if a full collection has set the ages, no
+With `CODIRA_GC_MINOR=1`, a collection is minor when pacing starts it (and
+three in four collections in stress mode, unless relocation is on);
+otherwise only `MarkSweep::collect_minor_blocking` asks for one. Either
+way, only if a full collection has set the ages, no
 hot-reload migration, update rollback or snapshot restore has happened
 since (they rewrite objects outside a collection), and the live bytes have
 not doubled since the last full collection. Collections at the heap limit,
@@ -145,10 +149,32 @@ Old garbage stays until the next full collection; for Cascade that only
 delays a release (its recount after a collection counts the references of
 every allocated object, so counts can only be too high).
 
-`CODIRA_GC_MINOR=0` turns minor collections off. `CODIRA_GC_MINOR_VERIFY=1`
-checks every minor collection against a full traversal before it sweeps
-(for tests: it costs a full mark). `--runtime-stats` counts minor
-collections after the causes.
+`CODIRA_GC_MINOR=0` turns minor collections off entirely.
+`CODIRA_GC_MINOR_VERIFY=1` checks every minor collection against a full
+traversal before it sweeps (for tests: it costs a full mark).
+`--runtime-stats` counts minor collections after the causes.
+
+Why they are off by default, measured on x86-64 Linux (release build,
+`CODIRA_GC_MINOR=1` against unset at the same commit):
+
+| workload | minor | wall | longest pause | peak RSS |
+|---|---|---|---|---|
+| `server.requests`, Cascade off | on | 375-415 ms | 23-30 ms | 77.8 MB |
+| | off | 311-354 ms | 11.5-13.5 ms | 48.1 MB |
+| `server.requests`, Cascade on | on | 299-324 ms | 21-25 ms | 67.3 MB |
+| | off | 306-335 ms | 13-15 ms | 41.6 MB |
+| `par_map_objects`, 1 worker (GC time) | on | 240-271 ms (61-67 ms) | 14.5-16.2 ms | |
+| | off | 224-258 ms (61-70 ms) | 13.9-17.9 ms | |
+
+A minor collection's mark costs about what a full one does here: the old
+objects that may hold references are large arrays of references to leaf
+objects, which the full mark spends its time on anyway (leaves are colored
+but not traced). The sweep walks the whole heap in both kinds. What a
+minor collection does add is old garbage kept until the next full
+collection: on `server.requests` the heap and the pauses of the full
+collections grow with it. A minor collection that pays would need a write
+barrier that records which old objects (or which ranges of a large array)
+were written, and a sweep of young cells only.
 
 ## When memory cannot be reclaimed
 
@@ -372,7 +398,7 @@ rounds of a string workload) took 1.06, 1.08 and 1.03 s alone and 1.04,
 
 - **It stops the world.** Every collection pauses every thread running
   Codira code for the whole mark and sweep; there is no incremental or
-  concurrent collection. Minor collections (see "Pacing") skip tracing old
+  concurrent collection. Minor collections (off by default; see "Pacing") skip tracing old
   objects, but still scan every old object that may hold references and
   sweep the whole heap. Pauses grow with the heap: marking with the live
   data, sweeping and the scan for rooted objects with every object in the

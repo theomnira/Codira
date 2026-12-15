@@ -98,17 +98,23 @@ def gates(budget, seed):
          "seeded random graphs vs a shadow model; collections from Codira code, host threads and the heap limit",
          [cargo_test(["-p", "codira_runtime", *gc_tests, "--test", "heap_limit", "--test", "memory"], stress)]),
         ("gc-modes",
-         "the GC gates again with relocation on, with conservative roots only, without minor collections, and in GC stress mode",
+         "the GC gates again with relocation on, with conservative roots only, with minor collections (alone and with conservative roots), and in GC stress mode with them",
          [cargo_test(["-p", "codira_runtime", *mode_tests], {**stress, "CODIRA_GC_COMPACT": "1"}),
+          cargo_test(["-p", "codira_runtime", *mode_tests], {**stress, "CODIRA_GC_ROOTS": "conservative"}),
+          # Minor collections are off by default; these runs turn them on
+          # and check each against a full traversal.
           cargo_test(["-p", "codira_runtime", *mode_tests],
-                     {**stress, "CODIRA_GC_ROOTS": "conservative", "CODIRA_GC_MINOR_VERIFY": "1"}),
-          cargo_test(["-p", "codira_runtime", *mode_tests], {**stress, "CODIRA_GC_MINOR": "0"}),
+                     {**stress, "CODIRA_GC_MINOR": "1", "CODIRA_GC_MINOR_VERIFY": "1"}),
+          cargo_test(["-p", "codira_runtime", *mode_tests],
+                     {**stress, "CODIRA_GC_ROOTS": "conservative", "CODIRA_GC_MINOR": "1",
+                      "CODIRA_GC_MINOR_VERIFY": "1"}),
           # Stress mode collects first, so tests that wait for the heap
           # limit or pacing to collect cannot hold; the rest must.
           # Three in four stress collections are minor; each is checked
           # against a full traversal.
           cargo_test(["-p", "codira_runtime", *mode_tests],
-                     {**stress, "CODIRA_GC_STRESS": "200", "CODIRA_GC_MINOR_VERIFY": "1"},
+                     {**stress, "CODIRA_GC_STRESS": "200", "CODIRA_GC_MINOR": "1",
+                      "CODIRA_GC_MINOR_VERIFY": "1"},
                      ["--skip", "codira_graphs_survive_collections_at_a_heap_limit",
                       "--skip", "pacing_alone_keeps_codira_graphs_bounded",
                       "--skip", "host_threads_allocate_while_codira_code_collects",
