@@ -3329,69 +3329,80 @@ all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 298.3 | 511.8 | 96.5 |
-| | 4 | 268.8 | 378.0 | 89.7 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 650.4 | |
-| | 4 | | 834.8 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.6 | 3.6 |
-| | 4 | 1.8 | 1.6 | 3.7 |
-| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.5 | 1.7 | 4.2 |
-| | 4 | 1.7 | 0.9 | 3.6 |
-| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 141.0 | 88.8 | 26.3 |
-| | 4 | 89.6 | 77.6 | 44.0 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 201.1 | 87.1 | 155.6 |
-| | 4 | 140.2 | 62.9 | 55.4 |
-| building the 1M objects alone | 1 | 32.8 | 46.5 | 38.8 |
-| | 4 | 34.1 | 47.2 | 20.9 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 96.5 | 355.6 | 99.4 |
+| | 4 | 76.2 | 427.8 | 98.4 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 646.0 | |
+| | 4 | | 762.2 | |
+| producer/consumer: 1M `i64`s, the same channel (`pipeline_1m`) | 1 | 26.3 | 50.6 | 41.8 |
+| | 4 | 25.1 | 31.0 | 42.5 |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 2.6 | 2.7 | 3.2 |
+| | 4 | 2.1 | 2.0 | 4.2 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.9 | 1.6 | 3.0 |
+| | 4 | 2.1 | 1.1 | 6.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 94.1 | 87.5 | 25.9 |
+| | 4 | 112.7 | 94.4 | 46.5 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 166.5 | 75.7 | 143.7 |
+| | 4 | 120.2 | 62.0 | 65.5 |
+| building the 1M objects alone | 1 | 32.2 | 46.5 | 34.6 |
+| | 4 | 35.0 | 48.8 | 20.2 |
 
-The channels in these runs are the lock-free ring. Against the
+The channels in these runs are the lock-free ring: a slot holds its stamp
+and its element, a power of two of words on a 128-byte-aligned buffer,
+only a ring the collector scans is zeroed after a receive, and a waiting
+operation polls a hint that reads only what its partner writes anyway. Against the
 mutex-guarded queue it replaced, the three channel workloads, run
 alternately with the two runtimes on the same day (9 runs each, median,
-milliseconds, 1 / 4 workers; the spread on this shared VM is wide, so the
-minimum and maximum are given too):
+milliseconds, 1 / 4 workers, with minimum and maximum):
 
 | workload | mutex-guarded queue | lock-free ring |
 |---|---:|---:|
-| `object_pipeline_200k` | 267.0 / 267.1 (min 185.0 / 183.6, max 315.1 / 328.3) | 144.6 / 123.6 (min 110.9 / 95.7, max 177.6 / 173.8) |
-| `pipeline_1m` (scalars) | 155.9 / 149.2 (min 123.8 / 134.4, max 177.2 / 184.3) | 137.1 / 147.1 (min 83.4 / 76.8, max 274.8 / 178.6) |
-| `strings_pipeline_1m` | 246.4 / 230.9 (min 179.1 / 179.2, max 367.6 / 368.4) | 270.8 / 302.8 (min 195.2 / 33.8, max 399.8 / 388.9) |
+| `pipeline_1m` (scalars) | 168.5 / 170.9 (min 164.9 / 167.8, max 177.0 / 207.9) | 37.8 / 41.4 (min 30.3 / 35.5, max 41.2 / 47.8) |
+| `strings_pipeline_1m` | 231.1 / 236.4 (min 218.2 / 210.8, max 333.4 / 268.4) | 213.9 / 206.7 (min 202.4 / 112.3, max 239.3 / 227.9) |
+| `object_pipeline_200k` | 251.0 / 254.9 (min 237.9 / 234.3, max 307.8 / 285.1) | 115.7 / 116.4 (min 109.8 / 106.1, max 123.0 / 120.8) |
+
+The first version of the ring made strings 1.1-1.3x *slower* than the
+queue and left scalars inside the noise: its stamps sat in an array of
+their own and its 16- and 24-byte slots, in a buffer aligned only to 8
+bytes, straddled cache lines, so a hand-over touched two or three lines.
+The bare ring moved 1,000,000 24-byte elements between two threads in
+75-105 ms that way and 31-37 ms with the slots laid out as now. The
+probe runs and the table above were measured on different runs of the
+same shared VM, whose speed varied between them by up to 2x; compare
+within a table, not across.
 
 What the numbers say, losses first:
 
-- **Strings through a channel are slower with the ring: 1.1-1.3x the
-  mutex-guarded queue** (medians above; in the table's run 298.3 / 268.8
-  ms against 209.0 / 211.0 measured on December 14). Not explained: each
-  string is still one 24-byte element, the ring takes no lock and no
-  root-region slot per element, and the scalar and object pipelines got
-  faster. Not profiled; the next candidates are the producer and consumer
-  now running at once on two workers (each allocating or reading strings
-  from its own plan buffers) where the queue's lock used to serialise them.
-  Against the other languages: 3.0-3.1x Go, 0.58-0.71x crossbeam and
-  0.32-0.46x tokio.
-- **A pipeline of mutable objects: 1.2-1.6x Rust, 2.0-5.4x Go.** Every job
-  is moved, never copied; the cost is the channel. The ring halved it (267
-  to 145 / 124 ms, medians above): a send no longer takes a lock, and an
-  element no longer takes a root-region slot (a second lock and a copy of
-  its words). The rest is the channel against Go's: the scalar pipeline
-  in the same run took 167.0 / 191.8 ms, 2.8-8.6x crossbeam and 4.2-4.6x
-  Go.
-- **The scalar pipeline barely moved** (156 / 149 to 137 / 147 ms, inside
-  the spread). Where its time goes is not profiled; Rust's crossbeam is
-  60 / 22 ms on the same machine.
-- **Parallel map over objects: 2.2-2.3x Rust, 1.3-2.5x Go.** The crossing
+- **A pipeline of mutable objects: 1.1-1.2x Rust, 2.4-3.6x Go.** Every job
+  is moved, never copied. The ring halved it (251 to 116 ms, medians
+  above). What is left is the chain: four threads, each stage waiting on
+  both sides, so every hand-over is a cache-line round trip between cores
+  -- three hops of plain `i64`s through the same chain take 58-63 ms for
+  200,000 values where one hop takes 5-9. A stage that waits for each
+  element used to make it worse by reading the other end's position on
+  every poll; a waiting operation now polls a hint instead (a source that
+  allocates an object per element: 59 to 30-32 ms for 200,000). Go runs
+  the readied receiver on the sender's core, so the value and the job stay
+  in one cache; a task here is a thread blocked in place, and that
+  scheduling is not done.
+- **Parallel map over objects: 1.9-2.2x Rust, 1.2-1.8x Go.** The crossing
   is not the cost (the objects are shared, each slice is made once and,
   fresh, not copied again). Measured earlier with one worker on the
   collector before main's December 15 changes: 3 paced collections per
   call, each marking the million live objects, were about 190 of 340 ms.
   Go paces on the live heap (`GOGC`).
-- **Arrays moved into tasks: 0.9x Rust with one worker, 1.8x with four;
-  0.4-0.5x Go.** The move is what makes it cheap: the same program with
+- **Strings through a channel: 0.77-0.97x Go**, 0.18-0.27x crossbeam and
+  0.12-0.15x tokio (Rust allocates and frees a `String` per message on two
+  threads; where its time goes is not profiled).
+- **Scalars through a channel: 0.59-0.63x Go, 0.52x crossbeam with one
+  worker and 0.81x with four.**
+- **Arrays moved into tasks: 1.1x Rust with one worker, 1.9x with four;
+  0.3-0.6x Go.** The move is what makes it cheap: the same program with
   each array read again after its `spawn` (so it is copied, not moved)
   took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
   5, measured separately). With four workers Codira does not get faster:
   the spawner builds every array on one thread, and the tasks are too
   short to overlap with it.
-- **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
+- **Fan-out/fan-in returning arrays: 1.0-1.1x rayon, 0.5-0.8x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks of scalars cost what they did** before this work. Against `main`
@@ -3559,12 +3570,12 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   first-touching 8 MB -- takes about 5.7 ms. rayon writes its result in
   place, in parallel.
 - **Channels** were 2.6-5.2x slower than crossbeam's and 3.7x Go's in
-  this table, measured with a mutex-guarded queue; a channel is now a
-  lock-free ring ("What crosses between tasks" has the measurements:
-  2.8-8.6x crossbeam and 4.2-4.6x Go on December 15, the spread on this VM
-  being wide). A send or receive tries for a few microseconds before it
-  sleeps (before that change the pipeline took 534 ms and 400,000 futex
-  calls; then 68).
+  this table, measured with a mutex-guarded queue. A channel is now a
+  lock-free ring, and the same workload took 26.3 / 25.1 ms on December
+  15 against crossbeam's 50.6 / 31.0 and Go's 41.8 / 42.5 ("What crosses
+  between tasks" has the comparison). A send or receive tries for a few
+  microseconds before it sleeps (before that change the queue took 534 ms
+  and 400,000 futex calls; then 68).
 
 #### `select`: wait on several channel operations
 

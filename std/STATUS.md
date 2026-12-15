@@ -242,7 +242,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net.socket`, `std.io` | TLS verified by default | — |
 | `std.cli` | planned | application: command-line argument parsing | `std.env`, derive (optional) | — | — |
 | `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | task payloads (strings, arrays, frozen classes across `spawn`: done, with `std.task.send`) | — | — |
-| `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | richer channel element types | — | — |
+| `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | channel elements beyond scalars (done: any type that is `Send`) | — | — |
 | `std.stream` | planned | advanced: iterators over channels and I/O | `std.iter`, `std.task` | — | — |
 | `std.serde` | planned | advanced: serialization framework used by `std.json`/`std.toml` | derive, generic traits | — | — |
 | `std.binary` | planned | advanced: byte-order readers/writers, varints, fixed layouts | growable arrays, `Result` | Bounds-checked | — |
