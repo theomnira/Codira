@@ -10,11 +10,13 @@
 //!
 //! * `spawn` appears inside a `scope { .. }` of the same function (a handler
 //!   arm is a function of its own), so there is always a scope to join it.
-//! * `spawn` takes a direct call `f(args)` to a non-generic function of the
-//!   same module that declares no effects (a task has no handler to perform
+//! * `spawn` takes a direct call `f(args)` to a function of the same module (a
+//!   generic one when the type parameters its arguments use are bounded by
+//!   `Send`) that declares no effects (a task has no handler to perform
 //!   through), and every parameter of `f` is a value that may cross between
 //!   tasks (`crate::send`: scalars, `String`s, arrays -- copied at the crossing
-//!   -- records, tuples, optionals, enums and frozen classes) or a `Channel[T]`
+//!   -- records, tuples, optionals, enums and frozen classes, and objects with
+//!   `var` fields that are moved to the task, `crate::moves`) or a `Channel[T]`
 //!   or session endpoint. Nothing mutable is shared, so tasks cannot race on
 //!   memory.
 //! * `channel(capacity)` appears only as the initializer of `let name = ..`
@@ -43,11 +45,13 @@
 //!   (its value's type comes from them), and its tasks return a value -- not
 //!   `()` (that is a `scope`), not a `secret` (the value crosses to the joining
 //!   task outside the secrecy checker's sight), not a channel or endpoint. Any
-//!   other result type is allowed: a task's arguments are scalars and there is
-//!   no module-level state, so everything its result refers to was made by the
-//!   task, which has finished when the result is read -- the result is moved,
-//!   never shared. Channels and sessions are still created only inside a
-//!   `scope` (the one that owns them), which may enclose the group.
+//!   other result type is allowed: a task's arguments are copies, frozen
+//!   objects or objects moved to it, and module-level state is read-only (a
+//!   lazily initialised `let` of a shareable type), so anything mutable its
+//!   result refers to was made by the task or moved to it, and the task has
+//!   finished when the result is read -- the result is moved, never shared.
+//!   Channels and sessions are still created only inside a `scope` (the one
+//!   that owns them), which may enclose the group.
 //! * A closure is a function of its own: a `scope` around the literal does not
 //!   cover a `spawn` in its body. `spawn` never runs a function *value* (a
 //!   closure, or a named function passed around as a value): a closure carries
@@ -506,9 +510,9 @@ impl ExprValidator<'_> {
         }
     }
 
-    /// `spawn f(args)`: a direct call to a module-local, non-generic,
-    /// effect-free function whose parameters can cross between tasks (only
-    /// scalars for a group's task).
+    /// `spawn f(args)`: a direct call to a module-local, effect-free function
+    /// whose parameters can cross between tasks (no channel or session
+    /// endpoint for a group's task).
     fn validate_spawned_call(&self, call: ExprId, in_group: bool, sink: &mut DiagnosticSink<'_>) {
         let Some(function) = self.spawned_function(call) else {
             if let Expr::Call { callee, .. } = &self.body[call] {

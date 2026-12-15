@@ -28,8 +28,13 @@
 //! hands the runtime a pointer to it, its size, and a *trampoline*
 //! `f.task(ptr)` that loads them back and calls `f`. The runtime copies the
 //! bytes before `scope_spawn` returns, so the struct can live in the
-//! spawning frame. The HIR validator guarantees that `f` takes only scalars
-//! and channel handles, so the copy shares nothing with the spawner.
+//! spawning frame. The HIR validator guarantees that every argument may
+//! cross between tasks (`codira_hir::send`): an array was copied before its
+//! bytes are taken (`crossing`) unless it is moved, a frozen object is
+//! shared and never written, and a moved object is not used by the spawner
+//! again -- so the copy shares nothing mutable with the spawner. Arguments
+//! that hold references are kept where the collector sees them until the
+//! task ends (`codira.scope_spawn_rooted`).
 //!
 //! # Groups
 //!
