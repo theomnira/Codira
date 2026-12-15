@@ -53,6 +53,10 @@ use crate::{
 /// is not an error. Bounds that hold take a few thousand units.
 const CHECKED_INDEX_RLIMIT: u32 = 30_000;
 
+/// The budget a query gets on the shared, incremental solver before it moves
+/// to a fresh one (see `solve`).
+const INCREMENTAL_RLIMIT: u32 = 20_000;
+
 /// A symbolic value.
 #[derive(Clone, Copy)]
 pub(crate) enum Sym<'ctx> {
@@ -434,9 +438,9 @@ struct Exec<'a, 'ctx> {
     /// The heap slots the region's invariant ranges over (computed once,
     /// see `region_slots`).
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
-    /// While inferring: the upper bound to put in place of the next
-    /// quantifier's own (see `quantifier_templates`).
-    quant_hi: Cell<Option<BvExpr<'ctx>>>,
+    /// While inferring: the lower and upper bounds to put in place of the
+    /// next quantifier's own (see `quantifier_templates`).
+    quant_bounds: Cell<(Option<BvExpr<'ctx>>, Option<BvExpr<'ctx>>)>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -928,7 +932,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             receiver: None,
             infer: None,
-            quant_hi: Cell::new(None),
+            quant_bounds: Cell::new((None, None)),
             regions: Vec::new(),
             region_escapes,
             region_slots: RefCell::default(),
@@ -1454,7 +1458,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
-        let override_hi = self.quant_hi.take();
+        let (override_lo, override_hi) = self.quant_bounds.take();
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
@@ -1494,9 +1498,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                         (0, Some(hi)) => Sym::Int(hi, ints[0]),
                         _ => self.pure(frame, inner, *end)?,
                     };
-                    let (Sym::Int(lo, _), Sym::Int(hi, _)) =
-                        (self.pure(frame, inner, *start)?, upper)
-                    else {
+                    let lower = match (pos, override_lo) {
+                        (0, Some(lo)) => Sym::Int(lo, ints[0]),
+                        _ => self.pure(frame, inner, *start)?,
+                    };
+                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (lower, upper) else {
                         return Err(format!(
                             "`{}`: a quantifier's range must be integers",
                             frame.text(self.db, expr)
@@ -2658,6 +2664,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Expr::Quantifier {
                 binder,
                 start,
+                end: end_expr,
                 inclusive,
                 body,
                 ..
@@ -2671,22 +2678,40 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
                 continue;
             };
-            for column in columns {
-                let (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound)) =
-                    (&column.name, column.ty, column.arg)
-                else {
-                    continue;
-                };
-                if signed != int.signedness.is_signed() || width != int_width(int) {
-                    continue;
+            // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
+            // the stretch `c..d`, for named integer columns `c`, `d` of the
+            // binder's type.
+            let usable: Vec<(&str, BvExpr<'ctx>)> = columns
+                .iter()
+                .filter_map(|column| match (&column.name, column.ty, column.arg) {
+                    (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound))
+                        if signed == int.signedness.is_signed() && width == int_width(int) =>
+                    {
+                        Some((name.as_str(), bound))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let hi_text = self.frame.text(self.db, *end_expr);
+            let mut shapes: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+            for c in 0..usable.len() {
+                shapes.push((None, Some(c)));
+                shapes.push((Some(c), None));
+                for d in 0..usable.len() {
+                    if c != d && usable.len() <= 4 {
+                        shapes.push((Some(c), Some(d)));
+                    }
                 }
+            }
+            for (low, high) in shapes {
                 let (defs_before, named_before) = (
                     self.defs.borrow().len(),
                     self.named_arrays.borrow().len(),
                 );
-                self.quant_hi.set(Some(bound));
+                self.quant_bounds
+                    .set((low.map(|c| usable[c].1), high.map(|d| usable[d].1)));
                 let formula = self.pure(&self.frame, env, template);
-                self.quant_hi.set(None);
+                self.quant_bounds.set((None, None));
                 // The element arrays the quantifier named belong to the
                 // candidate, not to every premise after it.
                 let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
@@ -2699,9 +2724,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.defs.borrow_mut().truncate(defs_before);
                 self.named_arrays.borrow_mut().truncate(named_before);
                 if let Ok(Sym::Bool(formula)) = formula {
+                    let lo_text = match low {
+                        Some(c) => usable[c].0.to_string(),
+                        None => self.frame.text(self.db, *start),
+                    };
+                    let hi_name = match high {
+                        Some(d) => usable[d].0.to_string(),
+                        None => hi_text.clone(),
+                    };
                     let text = format!(
-                        "forall {binder_name} in {}..{}{name}: {}",
-                        self.frame.text(self.db, *start),
+                        "forall {binder_name} in {lo_text}..{}{hi_name}: {}",
                         if *inclusive { "=" } else { "" },
                         self.frame.text(self.db, *body),
                     );
@@ -3609,7 +3641,10 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
     fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
+        // Its budget is set once: changing a solver's parameters between
+        // queries costs Z3 a reset of its state.
         let shared = self.ctx.solver();
+        shared.set_rlimit(INCREMENTAL_RLIMIT.min(CHECKED_INDEX_RLIMIT));
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -3668,30 +3703,55 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if replayed {
                         Verdict::Proven
                     } else {
-                        // A function whose clauses hold quantifiers gets a
-                        // fresh solver per query: Z3's incremental core (what
-                        // push/pop selects) handles quantifiers far worse
-                        // than its non-incremental one.
-                        let fresh = self.quantified.get().then(|| self.ctx.solver());
-                        let solver = fresh.as_ref().unwrap_or(&shared);
-                        if fresh.is_none() {
-                            solver.push();
-                        }
-                        solver.assert(pending.premise);
-                        solver.assert(neg_goal);
                         // A checked index that is not proven keeps its run-time
                         // check and is no error, so its query gets a small
                         // budget: one that runs out costs nothing but the
                         // check, and a bound that holds is a short proof.
                         let small = pending.kind == ObligationKind::IndexInBounds
                             && pending.runtime_checked;
-                        if small {
-                            solver.set_rlimit(CHECKED_INDEX_RLIMIT);
+                        let budget = if small {
+                            CHECKED_INDEX_RLIMIT
+                        } else {
+                            self.ctx.rlimit()
+                        };
+                        // Two solvers. The shared one, under push/pop, runs
+                        // Z3's incremental core: no set-up, so best for the
+                        // many easy queries, but it bit-blasts arithmetic
+                        // badly. A fresh one runs the non-incremental
+                        // bit-vector pipeline: some milliseconds of set-up,
+                        // then far faster on hard arithmetic. So a query
+                        // first gets the shared solver with a small budget and
+                        // then, if that runs out, a fresh one with the whole
+                        // budget. A function whose clauses hold quantifiers
+                        // goes straight to a fresh solver: the incremental
+                        // core handles quantifiers far worse. So does a
+                        // checked index, whose small budget the shared
+                        // solver would mostly spend. Both budgets
+                        // are deterministic, so the verdict is too.
+                        let quantified = self.quantified.get();
+                        let mut outcome = None;
+                        if !quantified && !small {
+                            shared.push();
+                            shared.assert(pending.premise);
+                            shared.assert(neg_goal);
+                            let first = shared.check_detailed();
+                            let gave_up = matches!(first, CheckOutcome::Unknown(_))
+                                && budget > INCREMENTAL_RLIMIT;
+                            if !gave_up {
+                                outcome = Some(first);
+                            }
                         }
-                        let outcome = solver.check_detailed();
-                        if small {
-                            solver.set_rlimit(self.ctx.rlimit());
-                        }
+                        let fresh = outcome.is_none().then(|| self.ctx.solver());
+                        let solver = fresh.as_ref().unwrap_or(&shared);
+                        let outcome = match outcome {
+                            Some(outcome) => outcome,
+                            None => {
+                                solver.assert(pending.premise);
+                                solver.assert(neg_goal);
+                                solver.set_rlimit(budget);
+                                solver.check_detailed()
+                            }
+                        };
                         let verdict = match outcome {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
@@ -3748,8 +3808,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        if fresh.is_none() {
-                            solver.pop(1);
+                        if !quantified && !small {
+                            shared.pop(1);
                         }
                         verdict
                     }

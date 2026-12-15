@@ -14,9 +14,11 @@
 //! and a receive. When the value holds GC references (a `String`, an array,
 //! a frozen object; see `codira_hir::send`), that memory is the only place
 //! the references live for a while -- the sender's frame may be gone, the
-//! receiver has not read them yet -- so it must be scanned. Both live in a
-//! [`RootRegion`] (scanned conservatively, so what they refer to is also
-//! never moved by relocation while in flight).
+//! receiver has not read them yet -- so it must be scanned. Arguments live
+//! in a [`RootRegion`], kept here; a channel's elements in its ring's words,
+//! registered as a root span (`tasks::ring`). Both are scanned
+//! conservatively, so what they refer to is also never moved by relocation
+//! while in flight.
 //!
 //! # The rule for writers
 //!
@@ -105,105 +107,9 @@ impl Drop for RootedArgs {
     }
 }
 
-/// A FIFO of fixed-size elements stored as words, for a channel's queue.
-/// Popped words are zeroed, and the front is cut off once it is at least
-/// half the storage, so the storage is at most about twice the most
-/// elements ever queued at once.
-pub(super) struct WordQueue {
-    words: Vec<usize>,
-    head: usize,
-}
-
-impl WordQueue {
-    pub(super) const fn new() -> WordQueue {
-        WordQueue {
-            words: Vec::new(),
-            head: 0,
-        }
-    }
-
-    /// Appends the `size` bytes at `value` as `stride` words.
-    ///
-    /// # Safety
-    /// `value` points to `size` readable bytes, and `size <= stride * 8`.
-    pub(super) unsafe fn push(words: &mut Vec<usize>, stride: usize, value: usize, size: usize) {
-        let at = words.len();
-        words.resize(at + stride, 0);
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                value as *const u8,
-                words[at..].as_mut_ptr().cast::<u8>(),
-                size,
-            );
-        }
-    }
-
-    /// Moves the first element (`size` bytes in `stride` words) to `out`.
-    ///
-    /// # Safety
-    /// The queue holds an element, `out` points to `size` writable bytes, and
-    /// `size <= stride * 8`.
-    pub(super) unsafe fn pop(
-        words: &mut Vec<usize>,
-        head: &mut usize,
-        stride: usize,
-        out: usize,
-        size: usize,
-    ) {
-        let at = *head;
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words[at..].as_ptr().cast::<u8>(), out as *mut u8, size);
-        }
-        words[at..at + stride].fill(0);
-        *head = at + stride;
-        if *head * 2 >= words.len() {
-            words.drain(..*head);
-            *head = 0;
-        }
-    }
-
-    /// The storage and the front, for [`WordQueue::push`] and
-    /// [`WordQueue::pop`].
-    pub(super) fn parts(&mut self) -> (&mut Vec<usize>, &mut usize) {
-        (&mut self.words, &mut self.head)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_word_queue_is_first_in_first_out_and_stays_small() {
-        let mut queue = WordQueue::new();
-        let mut next = 0u64;
-        let mut expected = 0u64;
-        for round in 0..1000u64 {
-            for _ in 0..(round % 7) {
-                let value = [next, !next, next * 3];
-                let (words, _) = queue.parts();
-                // SAFETY: 24 bytes in three words.
-                unsafe { WordQueue::push(words, 3, value.as_ptr() as usize, 24) };
-                next += 1;
-            }
-            for _ in 0..(round % 5) {
-                if expected == next {
-                    break;
-                }
-                let mut out = [0u64; 3];
-                let (words, head) = queue.parts();
-                // SAFETY: the queue holds an element; `out` has 24 bytes.
-                unsafe { WordQueue::pop(words, head, 3, out.as_mut_ptr() as usize, 24) };
-                assert_eq!(out, [expected, !expected, expected * 3]);
-                expected += 1;
-            }
-            let (words, head) = queue.parts();
-            assert!(*head * 2 < words.len().max(1));
-            assert!(words.len() <= 3 * 2 * (next - expected + 1) as usize + 3);
-        }
-    }
 
     #[test]
     fn held_arguments_are_seen_until_released_and_slots_are_reused() {

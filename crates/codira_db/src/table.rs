@@ -594,6 +594,28 @@ pub enum Migration {
     AddColumn(Column),
 }
 
+/// What [`Table::evolve`] changed about a stored table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evolution {
+    /// The stored schema version before, and after (equal when nothing
+    /// changed).
+    pub from_version: u32,
+    pub to_version: u32,
+    /// Columns appended (rows written before them read their default).
+    pub added_columns: Vec<String>,
+    /// Indexes built from the existing rows.
+    pub added_indexes: Vec<String>,
+    /// Indexes whose entries were deleted.
+    pub dropped_indexes: Vec<String>,
+}
+
+impl Evolution {
+    /// Whether the stored table already was the declared one.
+    pub fn is_empty(&self) -> bool {
+        self.from_version == self.to_version
+    }
+}
+
 const CATALOG_PREFIX: &[u8] = b"\xFFcodira_db/catalog/";
 const ROW_PREFIX: &[u8] = b"\xFFcodira_db/rows/";
 const INDEX_PREFIX: &[u8] = b"\xFFcodira_db/idx/";
@@ -721,6 +743,139 @@ impl Table {
         }
         txn.put(&catalog_key(name), &schema.encode())?;
         Ok(Table::from_schema(schema))
+    }
+
+    /// Brings the stored table `declared.name()` to the declared schema, in
+    /// `txn`, and returns it with what changed.
+    ///
+    /// Done automatically: new columns (declared after every stored column,
+    /// each nullable or with a default, which rows written earlier read as),
+    /// indexes added (built from the existing rows) and indexes dropped or
+    /// redefined (their entries deleted, then rebuilt). Each change bumps the
+    /// table's schema version once, so handles opened before it go stale.
+    ///
+    /// Refused, with an error naming the column: a column removed from the
+    /// declaration, moved, or whose type or nullability changed, a new column
+    /// with no default, and a different primary key. None of those can be
+    /// done without rewriting rows, which needs a migration the caller
+    /// supplies.
+    ///
+    /// Everything happens in `txn`, so it is applied by its commit or not at
+    /// all, a crash included: a reopened database has the old schema and old
+    /// indexes, or the new ones, never a mixture.
+    pub fn evolve(txn: &mut Txn<'_>, declared: &Schema) -> Result<(Table, Evolution)> {
+        let name = declared.name.as_str();
+        let stored = Table::open(txn, name)?.schema;
+        let refuse = |why: String| Error::Schema(format!("table `{name}`: {why}"));
+        let describe = |c: &Column| format!("{:?}{}", c.ty, if c.nullable { "?" } else { "" });
+
+        let keys = |s: &Schema| -> Vec<String> {
+            s.primary_key.iter().map(|&k| s.columns[k].name.clone()).collect()
+        };
+        if keys(&stored) != keys(declared) {
+            return Err(refuse(format!(
+                "the primary key is ({}) in the database and ({}) in the declaration; a key \
+                 cannot be changed without rewriting every row",
+                keys(&stored).join(", "),
+                keys(declared).join(", ")
+            )));
+        }
+        for (at, old) in stored.columns.iter().enumerate() {
+            let Some(new_at) = declared.column_index(&old.name) else {
+                return Err(refuse(format!(
+                    "column `{}` is in the database but not in the declaration; removing a \
+                     column needs a migration",
+                    old.name
+                )));
+            };
+            if new_at != at {
+                return Err(refuse(format!(
+                    "column `{}` is declared at position {} but stored at {}; keep the existing \
+                     columns in their original order and declare new ones after them",
+                    old.name,
+                    new_at + 1,
+                    at + 1
+                )));
+            }
+            let new = &declared.columns[new_at];
+            if new.ty != old.ty || new.nullable != old.nullable {
+                return Err(refuse(format!(
+                    "column `{}` is {} in the database and {} in the declaration; changing a \
+                     column's type needs a migration",
+                    old.name,
+                    describe(old),
+                    describe(new)
+                )));
+            }
+        }
+        let next = stored.version + 1;
+        let mut schema = stored.clone();
+        let mut evolution = Evolution {
+            from_version: stored.version,
+            to_version: stored.version,
+            ..Evolution::default()
+        };
+        for new in &declared.columns[stored.columns.len()..] {
+            let default = match (&new.default, new.nullable) {
+                (Some(d), _) => d.clone(),
+                (None, true) => Value::Null,
+                (None, false) => {
+                    return Err(refuse(format!(
+                        "new column `{}` has no default: rows already stored need a value for \
+                         it (write `default <value>`, or make the column nullable)",
+                        new.name
+                    )))
+                }
+            };
+            let mut added = new.clone();
+            added.default = Some(default);
+            added.added_in = next;
+            check_default(&added)?;
+            if schema.columns.len() >= u16::MAX as usize {
+                return Err(refuse("too many columns".into()));
+            }
+            evolution.added_columns.push(added.name.clone());
+            schema.columns.push(added);
+        }
+        let same = |a: &Index, b: &Index| a.name == b.name && a.columns == b.columns;
+        let dropped: Vec<&Index> = stored
+            .indexes
+            .iter()
+            .filter(|i| !declared.indexes.iter().any(|d| same(i, d)))
+            .collect();
+        let added: Vec<&Index> = declared
+            .indexes
+            .iter()
+            .filter(|d| !stored.indexes.iter().any(|i| same(i, d)))
+            .collect();
+        if evolution.added_columns.is_empty() && dropped.is_empty() && added.is_empty() {
+            return Ok((Table::from_schema(stored), evolution));
+        }
+        schema.indexes = declared.indexes.clone();
+        schema.version = next;
+        evolution.to_version = next;
+        evolution.dropped_indexes = dropped.iter().map(|i| i.name.clone()).collect();
+        evolution.added_indexes = added.iter().map(|i| i.name.clone()).collect();
+
+        for index in &dropped {
+            let prefix = index_prefix(name, &index.name);
+            let entries: Vec<Vec<u8>> = txn.scan_prefix(&prefix).into_iter().map(|(k, _)| k).collect();
+            for entry in entries {
+                txn.delete(&entry)?;
+            }
+        }
+        let table = Table::from_schema(schema);
+        if !added.is_empty() {
+            let rows = txn.scan_prefix(&table.prefix);
+            for (row_key, data) in rows {
+                let row = table.decode_row(&data)?;
+                for index in &added {
+                    txn.put(&table.index_key(index, &row, &row_key), &row_key)?;
+                }
+            }
+        }
+        txn.put(&catalog_key(name), &table.schema.encode())?;
+        Ok((table, evolution))
     }
 
     /// The schema this handle was opened with.
@@ -859,15 +1014,18 @@ impl Table {
         self.schema
             .indexes
             .iter()
-            .map(|index| {
-                let mut k = index_prefix(&self.schema.name, &index.name);
-                for &column in &index.columns {
-                    k.extend(self.indexed(column, &row[column]));
-                }
-                k.extend_from_slice(row_key);
-                k
-            })
+            .map(|index| self.index_key(index, row, row_key))
             .collect()
+    }
+
+    /// The entry of `row`, whose key is `row_key`, in `index`.
+    fn index_key(&self, index: &Index, row: &[Value], row_key: &[u8]) -> Vec<u8> {
+        let mut k = index_prefix(&self.schema.name, &index.name);
+        for &column in &index.columns {
+            k.extend(self.indexed(column, &row[column]));
+        }
+        k.extend_from_slice(row_key);
+        k
     }
 
     /// The index encoding of `value` in column `column`. A nullable column's

@@ -316,6 +316,106 @@ public func shop_read() -> i64 {
 }
 "#;
 
+/// A table as one program declares it, and as a later one does: a column
+/// with a default, a composite index and a dropped index added.
+const ITEMS_V1: &str = r#"
+table Items {
+    key id: i64,
+    kind: String,
+    index by_kind(kind),
+}
+
+public func items_v1() -> i64 {
+    let dir = "{dir}/items";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    if Items.create_table(txn) != 0 { return 2; }
+    let one = Items { id: 1, kind: "b" };
+    let two = Items { id: 2, kind: "a" };
+    let three = Items { id: 3, kind: "b" };
+    if one.insert(txn) != 0 { return 3; }
+    if two.insert(txn) != 0 { return 4; }
+    if three.insert(txn) != 0 { return 5; }
+    if codira_db_commit(txn) <= 0 { return 6; }
+    if codira_db_close(db) != 0 { return 7; }
+    0
+}
+"#;
+
+const ITEMS_V2: &str = r#"
+table Items {
+    key id: i64,
+    kind: String,
+    qty: i64 default 5,
+    note: String?,
+    index by_kind_qty(kind, qty),
+}
+
+func ids(rows: [Items]) -> i64 {
+    var total: i64 = 0;
+    for r in rows { total = total * 10 + r.id; }
+    total
+}
+
+public func items_v2() -> i64 {
+    let dir = "{dir}/items";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    // The stored table has two columns and the `by_kind` index; this
+    // declaration has two more columns and another index: evolved in place.
+    if Items.create_table(txn) != 0 { return 2; }
+    let old = Items.get(txn, 1);
+    if old == nil { return 3; }
+    if old!.qty != 5 { return 4; }
+    if old!.note != nil { return 5; }
+    // The index built from the rows that were there.
+    if ids(Items.by_kind_qty_prefix1(txn, "b")) != 13 { return 6; }
+    let fresh = Items { id: 4, kind: "b", qty: 1, note: nil };
+    if fresh.insert(txn) != 0 { return 7; }
+    if ids(Items.by_kind_qty_prefix1(txn, "b")) != 413 { return 8; }
+    if codira_db_commit(txn) <= 0 { return 9; }
+    if codira_db_close(db) != 0 { return 10; }
+    0
+}
+
+// Declared again, as it is now stored: nothing to do.
+public func items_v2_again() -> i64 {
+    let dir = "{dir}/items";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    if Items.create_table(txn) != 0 { return 2; }
+    if ids(Items.all(txn)) != 1234 { return 3; }
+    if codira_db_commit(txn) < 0 { return 4; }
+    if codira_db_close(db) != 0 { return 5; }
+    0
+}
+"#;
+
+/// The same, with the `qty` column's type changed: refused.
+const ITEMS_RETYPED: &str = r#"
+table Items {
+    key id: i64,
+    kind: String,
+    qty: String,
+    note: String?,
+    index by_kind_qty(kind, qty),
+}
+
+public func items_retyped() -> i64 {
+    let dir = "{dir}/items";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 { return 1; }
+    let txn = codira_db_begin(db);
+    let code = Items.create_table(txn);
+    codira_db_abort(txn);
+    codira_db_close(db);
+    code
+}
+"#;
+
 /// The same table as `USERS` with the score column an `i64`: not the stored
 /// one.
 const DIFFERENT_USERS: &str = r#"
@@ -440,6 +540,24 @@ fn composite_indexes_and_joins_work_through_a_program() {
         let step: i64 = runtime.invoke(name, ()).unwrap();
         assert_eq!(step, 0, "step {step} of `{name}` failed");
     }
+}
+
+#[test]
+fn a_table_is_evolved_when_a_later_declaration_adds_columns_and_indexes() {
+    let data = tempfile::tempdir().unwrap();
+    let step = |declarations: &str, program: &str, entry: &str| -> i64 {
+        let project = tempfile::tempdir().unwrap();
+        let source = format!("{declarations}{program}").replace("{dir}", &literal(data.path()));
+        let runtime = load(project.path(), &source);
+        runtime.invoke(entry, ()).unwrap()
+    };
+    assert_eq!(step(DECLARATIONS, ITEMS_V1, "items_v1"), 0);
+    let both = format!("{ITEMS_V2}");
+    assert_eq!(step(DECLARATIONS, &both, "items_v2"), 0);
+    assert_eq!(step(DECLARATIONS, &both, "items_v2_again"), 0);
+    // A type change is refused (DB_ERR_SCHEMA, -16), and the table is as it was.
+    assert_eq!(step(DECLARATIONS, ITEMS_RETYPED, "items_retyped"), -16);
+    assert_eq!(step(DECLARATIONS, &both, "items_v2_again"), 0);
 }
 
 #[test]

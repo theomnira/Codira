@@ -645,3 +645,100 @@ public func main() {
     println(f"{s:?}")
 }
 "#;
+
+/// A trait method may take type parameters of its own (`func apply[U]`):
+/// called on a concrete type, through a bound, with a generic default body
+/// that an implementation overrides under another parameter name, on a
+/// generic trait, with two own parameters, and across modules. Each
+/// instantiation is its own function (static dispatch).
+#[test]
+fn generic_trait_methods_dispatch_statically() {
+    let main = r##"
+import shapes.{Holder, Cell, twice_via}
+trait Show { func show(self) -> String; }
+extend i64: Show { func show(self) -> String { let v = self; f"i{v}" } }
+extend String: Show { func show(self) -> String { let v = self; f"s{v}" } }
+
+trait Store[K] {
+    func key(self) -> K;
+    func with[U: Show](self, extra: U) -> String { let e = extra.show(); f"+{e}" }
+    func pair[U, V](self, u: U, v: V) -> (U, V) { (u, v) }
+}
+struct Named { name: String }
+extend Named: Store[String] { func key(self) -> String { self.name } }
+struct Numbered { n: i64 }
+extend Numbered: Store[i64] {
+    func key(self) -> i64 { self.n }
+    func with[W: Show](self, extra: W) -> String { let n = self.n; let e = extra.show(); f"#{n}:{e}" }
+}
+func use_store[S: Store[K], K](s: S) -> String {
+    let x: String = "x"
+    s.with(5i64) + " " + s.with(x)
+}
+
+public func main() {
+    println(use_store(Named { name: "a" }))
+    println(use_store(Numbered { n: 9 }))
+    let p = Numbered { n: 1 }.pair(3, "t")
+    let a = p.0
+    let b = p.1
+    println(f"{a} {b}")
+    let c = Cell { v: 4 }
+    println(c.hold(func(x) { x * 10 }))
+    println(c.hold(func(x) { x > 3 }))
+    println(twice_via(c))
+}
+"##;
+    let shapes = r#"
+public trait Holder {
+    func hold[U](self, f: func(i64) -> U) -> U;
+}
+public struct Cell { public v: i64 }
+extend Cell: Holder { func hold[U](self, f: func(i64) -> U) -> U { f(self.v) } }
+public func twice_via[H: Holder](h: H) -> String { h.hold(func(x) { f"{x}{x}" }) }
+"#;
+    let (stdout, _) = run_ok(&[("mod.code", main), ("shapes.code", shapes)], &[]);
+    assert_eq!(stdout, "+i5 +sx\n#9:i5 #9:sx\n3 t\n40\ntrue\n44\n");
+}
+
+/// An implementation of a generic trait method has as many type parameters
+/// of its own as the declaration (matched by position, names free), the
+/// same signature with them, and no bound on them the declaration lacks: a
+/// call through the trait checks only the declaration's. A generic method
+/// is not callable through a trait object.
+#[test]
+fn generic_trait_method_implementations_must_match() {
+    let source = r#"
+trait Show { func show(self) -> String; }
+trait Mapper {
+    func apply[U](self, f: func(i64) -> U) -> U;
+    func shown[U: Show](self, u: U) -> String;
+    func plain[U](self, u: U) -> i64;
+}
+struct A { v: i64 }
+extend A: Mapper {
+    func apply(self, f: func(i64) -> i64) -> i64 { f(self.v) }
+    func shown[U: Show](self, u: U) -> String { u.show() }
+    func plain[U: Show](self, u: U) -> i64 { 1 }
+}
+struct B { v: i64 }
+extend B: Mapper {
+    func apply[V](self, f: func(i64) -> V) -> i64 { 1 }
+    func shown[U](self, u: U) -> String { "fewer bounds are fine" }
+    func plain[U](self, u: U) -> i64 { 2 }
+}
+func boxed(m: dyn Mapper) {}
+public func main() { println("unreachable") }
+"#;
+    let stderr = run_err(&[("mod.code", source)]);
+    for expected in [
+        "`apply` of trait `Mapper` takes 1 type parameter(s) of its own, and this one takes 0",
+        "`plain` requires `U: Show`, which its declaration in trait `Mapper` does not",
+        "`apply` does not match its declaration in trait `Mapper` (with `Self` = `B`): expected \
+         `func(self, func(i64) -> V) -> V`, found `func(self, func(i64) -> V) -> i64`",
+        "`apply` of `Mapper` has type parameters of its own",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+    assert_eq!(stderr.matches("^ `shown`").count(), 0, "{stderr}");
+}

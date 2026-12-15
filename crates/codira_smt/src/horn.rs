@@ -421,7 +421,11 @@ impl<'ctx> Term<'ctx> {
                         }
                     }
                     let np = ffi::Z3_get_decl_num_parameters(c, decl);
+                    // Only integer parameters (`extract`'s bounds); a sort, a
+                    // symbol or an expression is not one, and asking for it
+                    // as one is a Z3 error that ends the process.
                     let params = (0..np)
+                        .filter(|&i| ffi::Z3_get_decl_parameter_kind(c, decl, i) == 0)
                         .map(|i| ffi::Z3_get_decl_int_parameter(c, decl, i) as i32)
                         .collect();
                     View::App { name, args, params }
@@ -489,5 +493,25 @@ mod tests {
         let solver = ctx.solver();
         solver.assert(found.iff(a.sle(b)).not());
         assert_eq!(solver.check(), crate::SatResult::Unsat);
+    }
+
+    /// A term over arrays and constant arrays has declarations whose
+    /// parameters are sorts, not integers; looking at it must not trip Z3.
+    #[test]
+    fn viewing_an_array_term_is_safe() {
+        let ctx = Context::new();
+        let bv = Sort::Bv(8);
+        let a = ctx.array_var("a", &bv, &bv);
+        let zero = ctx.const_array(&bv, Term::Bv(ctx.bv_lit(0, 8)));
+        let formula = a.store(Term::Bv(ctx.bv_lit(1, 8)), Term::Bv(ctx.bv_lit(2, 8))).eq(zero);
+        let mut stack = vec![Term::Bool(formula)];
+        let mut seen = 0;
+        while let Some(t) = stack.pop() {
+            seen += 1;
+            if let View::App { args, .. } = t.view() {
+                stack.extend(args);
+            }
+        }
+        assert!(seen > 3);
     }
 }

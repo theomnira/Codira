@@ -11,6 +11,10 @@
 //!   variable and a working directory given to a child, a signal that ended
 //!   one, a program that does not exist, and a child killed while it runs.
 
+// The service under test is Unix-only; elsewhere the file would hold only
+// unused helpers, which `-D warnings` rejects.
+#![cfg(unix)]
+
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -23,7 +27,6 @@ fn std_dir() -> PathBuf {
         .unwrap()
 }
 
-#[cfg(unix)]
 #[test]
 fn std_process_runs_and_controls_children() {
     let dir = tempfile::Builder::new()
