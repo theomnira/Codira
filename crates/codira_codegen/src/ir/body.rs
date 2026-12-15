@@ -372,7 +372,14 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         // `never` there is no need to generate a return statement.
         let block_ret_type = &self.infer[self.body.body_expr()];
         let fn_ret_type = self.instance.sig(self.db).ret().clone();
-        if !block_ret_type.is_never() {
+        // A body whose every path already ended its block (`if c { exit(1) }
+        // else { exit(2) }`, though typed as unit) leaves the builder in a
+        // terminated block: nothing follows a terminator.
+        let ends_open = self
+            .builder
+            .get_insert_block()
+            .is_some_and(|block| block.get_terminator().is_none());
+        if !block_ret_type.is_never() && ends_open {
             if fn_ret_type.is_empty() {
                 self.builder
                     .build_return(None)
@@ -3363,7 +3370,14 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .move_after(then_block)
                 .expect("programmer error, then_block is invalid");
             self.builder.position_at_end(else_block);
-            let result_ir = self.gen_expr(*else_branch);
+            let mut result_ir = self.gen_expr(*else_branch);
+            // A branch that never finishes (`exit(1)`, a `Never` call) has
+            // already terminated its block, so no jump to the merge block
+            // follows it, and it contributes no value: same as the `then`
+            // branch above.
+            if self.infer[*else_branch].is_never() {
+                result_ir = None;
+            }
             if result_ir.is_some() {
                 self.builder
                     .build_unconditional_branch(merge_block)
