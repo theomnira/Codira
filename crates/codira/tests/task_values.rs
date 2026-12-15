@@ -617,3 +617,68 @@ public func main() {
         "{stderr}"
     );
 }
+
+/// `run` with extra environment variables.
+fn run_with_env(source: &str, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let dir = package_with(&[("mod.code", source)]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codira"));
+    command
+        .arg("run")
+        .arg("--manifest-path")
+        .arg(dir.path().join("codira.toml"))
+        .arg("--color")
+        .arg("disable")
+        .env("CODIRA_STD_PATH", std_dir());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output: Output = command.output().expect("failed to spawn codira");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    (
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr),
+    )
+}
+
+/// Lazily initialised `let`s read by sibling tasks at once, one of them
+/// computed from the other by a slow initializer: every reader waits for the
+/// one value, computed once. With tasks as fibers a reader that finds the
+/// initialisation running on another worker suspends (its worker runs other
+/// tasks meanwhile) instead of blocking its worker, so the initialisation is
+/// owned by the reader's fiber, not its thread.
+#[test]
+fn lazy_lets_read_by_sibling_tasks_are_computed_once() {
+    let source = r#"
+func spin(n: i64) -> i64 {
+    var x = 0
+    var i = 0
+    while i < n { x = (x * 31 + i) % 1000003; i += 1 }
+    x
+}
+
+let BASE: i64 = spin(3000000) * 0 + 40
+let ANSWER: i64 = BASE + spin(2000000) * 0 + 2
+
+func read(i: i64) -> i64 { ANSWER * 10 + i }
+
+public func main() {
+    let r = group {
+        spawn read(0); spawn read(1); spawn read(2); spawn read(3);
+        spawn read(4); spawn read(5); spawn read(6); spawn read(7);
+    }
+    println(r[0], " ", r[3], " ", r[7])
+}
+"#;
+    for (fibers, workers) in [("0", "4"), ("1", "1"), ("1", "4")] {
+        let (code, stdout, stderr) = run_with_env(
+            source,
+            &[
+                ("CODIRA_TASK_FIBERS", fibers),
+                ("CODIRA_TASK_WORKERS", workers),
+            ],
+        );
+        assert_eq!(code, Some(0), "fibers={fibers} workers={workers}: {stderr}");
+        assert_eq!(stdout, "420 423 427\n", "fibers={fibers} workers={workers}");
+    }
+}

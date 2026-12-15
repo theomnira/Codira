@@ -110,7 +110,7 @@ use std::{
 };
 
 use codira_memory::gc::safepoint::blocking;
-use fiber::WaitQueue;
+pub(crate) use fiber::{identity as fiber_identity, WaitQueue};
 use parking_lot::Mutex;
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
@@ -620,6 +620,12 @@ extern "C" fn scope_begin() -> usize {
 pub(crate) enum Open {
     Scope(usize),
     Group(usize),
+}
+
+/// Exchanges the thread's open scopes and groups with `state`: a switch to
+/// or from a fiber (`fiber`), whose scopes are its own.
+fn swap_fiber_open(state: &mut Vec<Open>) {
+    OPEN.with(|open| std::mem::swap(&mut *open.borrow_mut(), state));
 }
 
 fn note_opened(open: Open) {

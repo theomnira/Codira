@@ -40,7 +40,9 @@ use std::{
 };
 
 use codira_memory::gc::{root_region::RootSpan, safepoint};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+
+use crate::tasks::WaitQueue;
 
 const UNINIT: u32 = 0;
 const RUNNING: u32 = 1;
@@ -156,14 +158,20 @@ fn header<'a>(cell: *mut u8) -> &'a Header {
     unsafe { &*cell.cast::<Header>() }
 }
 
-/// The thread's identity for ownership.
+/// The identity that owns an initialisation: the running task's fiber when
+/// tasks run as fibers (a worker runs other fibers while one waits, so the
+/// thread is not who is initialising), else the thread. Fiber identities
+/// have the top bit set, so the two never collide.
 fn me() -> u64 {
     use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     thread_local! {
         static ME: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
     }
-    ME.with(|me| *me)
+    match crate::tasks::fiber_identity() {
+        Some(fiber) => fiber | 1 << 63,
+        None => ME.with(|me| *me),
+    }
 }
 
 /// The threads that are waiting for a cell to be initialised, by the address
@@ -173,7 +181,9 @@ static WAITING: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
 /// Held while checking and waiting for a state change, so a wake-up is never
 /// lost.
 static WAKE: Mutex<()> = Mutex::new(());
-static CHANGED: Condvar = Condvar::new();
+/// Where readers wait for a running initialisation: a fiber suspends (its
+/// worker runs other fibers, the initializer's among them), a thread waits.
+static CHANGED: WaitQueue = WaitQueue::new();
 
 fn fatal(message: &str) -> ! {
     crate::builtins::report_panic(message, "lazy initialisation", 0, 0)

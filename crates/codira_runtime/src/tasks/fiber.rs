@@ -18,9 +18,13 @@
 //! the worker that starts its task and is only ever resumed there (it is
 //! *pinned*). The runtime keeps state in thread-local storage that is the
 //! running task's -- the collector's mutator record (`FiberMutator`), the
-//! current task, its priority, its run-time budgets, database scopes and
-//! the last OS errors of its file, network and database calls -- and a
-//! switch exchanges all of it, so code on a fiber sees its own.
+//! current task, the scopes and groups it has open, its priority, its
+//! run-time budgets, database scopes and transactions, and the last errors
+//! of its file, network, TLS and database calls -- and a switch exchanges
+//! all of it, so code on a fiber sees its own. Code that tracks *who* does
+//! something (a lazy global's initialisation) uses the fiber's
+//! [`identity`], not the thread's. `agents/FIBERS_TLS_AUDIT.md` lists every
+//! thread-local and why each is swapped or left per thread.
 //! Moving a suspended fiber to another thread would need every such access
 //! re-read after a switch; that is not done.
 //!
@@ -128,6 +132,9 @@ const NOTIFIED: u8 = 3;
 
 /// One task's fiber.
 pub(super) struct Fiber {
+    /// Unique for the process's life: the identity of the task it runs
+    /// (`identity`).
+    id: u64,
     state: AtomicU8,
     /// The worker it is pinned to.
     owner: Arc<Inbox>,
@@ -161,6 +168,9 @@ struct TaskTls {
     priority: scheduler::Priority,
     budgets: crate::fuel::FiberBudgets,
     db_scopes: Vec<i64>,
+    db_transactions: Vec<i64>,
+    open: Vec<super::Open>,
+    tls_error: String,
     db_error: i32,
     db_schema_error: String,
     fs_error: i32,
@@ -176,6 +186,9 @@ impl TaskTls {
         self.priority = scheduler::set_current_priority(self.priority);
         crate::fuel::swap_fiber_budgets(&mut self.budgets);
         crate::native_db::swap_fiber_scopes(&mut self.db_scopes);
+        crate::native_db::swap_fiber_transactions(&mut self.db_transactions);
+        super::swap_fiber_open(&mut self.open);
+        crate::native_tls::swap_fiber_last_error(&mut self.tls_error);
         crate::native_db::swap_fiber_os_error(&mut self.db_error);
         crate::native_db::table::swap_fiber_schema_error(&mut self.db_schema_error);
         crate::native_fs::swap_fiber_os_error(&mut self.fs_error);
@@ -220,6 +233,15 @@ thread_local! {
 #[inline]
 pub(super) fn on_fiber() -> bool {
     !RUNNING_FIBER.with(Cell::get).is_null()
+}
+
+/// The identity of the fiber running on this thread, if any: what code
+/// that tracks *who* is doing something (a lazy global's initialisation)
+/// must use instead of the thread, which runs other fibers meanwhile.
+pub(crate) fn identity() -> Option<u64> {
+    let fiber = RUNNING_FIBER.with(Cell::get);
+    // SAFETY: the worker holds an `Arc` of the running fiber while it runs.
+    (!fiber.is_null()).then(|| unsafe { (*fiber).id })
 }
 
 /// The fiber running on this thread.
@@ -355,7 +377,9 @@ pub(super) fn start(job: Job) {
         YIELDER.with(|current| current.set(std::ptr::from_ref(yielder)));
         super::run(job);
     });
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let fiber = Arc::new(Fiber {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         state: AtomicU8::new(RUNNING),
         owner,
         body: UnsafeCell::new(Some(Body {
@@ -519,13 +543,13 @@ pub(super) fn yield_now() {
 /// Where tasks wait: the fibers suspended on it and a condition variable
 /// for threads. Used with a mutex the caller holds; wake-ups happen under
 /// it.
-pub(super) struct WaitQueue {
+pub(crate) struct WaitQueue {
     condvar: Condvar,
     fibers: Mutex<Vec<Arc<Fiber>>>,
 }
 
 impl WaitQueue {
-    pub(super) const fn new() -> WaitQueue {
+    pub(crate) const fn new() -> WaitQueue {
         WaitQueue {
             condvar: Condvar::new(),
             fibers: parking_lot::const_mutex(Vec::new()),
@@ -533,7 +557,7 @@ impl WaitQueue {
     }
 
     /// Wakes every waiter.
-    pub(super) fn notify_all(&self) {
+    pub(crate) fn notify_all(&self) {
         self.condvar.notify_all();
         let fibers = std::mem::take(&mut *self.fibers.lock());
         for fiber in fibers {
@@ -542,7 +566,7 @@ impl WaitQueue {
     }
 
     /// Wakes one waiter: a fiber if one waits, else a thread.
-    pub(super) fn notify_one(&self) {
+    pub(crate) fn notify_one(&self) {
         let fiber = {
             let mut fibers = self.fibers.lock();
             (!fibers.is_empty()).then(|| fibers.remove(0))
@@ -560,7 +584,7 @@ impl WaitQueue {
     /// condition variable -- inside the blocking region the caller holds,
     /// as the scheduler's compensation (`block_begin`) is the caller's.
     /// Returns with the lock held again. Wake-ups may be spurious.
-    pub(super) fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
+    pub(crate) fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
         if on_fiber() {
             let fiber = current();
             scheduler::scheduler()
