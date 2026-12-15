@@ -33,7 +33,6 @@ use super::{
 };
 mod heap_eval;
 mod heap_ops;
-mod invariant;
 pub(crate) mod region;
 mod termination;
 
@@ -74,6 +73,9 @@ pub(crate) enum Sym<'ctx> {
     /// A value struct: an index into the executor's struct values, which
     /// hold one value per field.
     Struct(u32),
+    /// A `str` or `String`: an index into the executor's text values, each
+    /// the address of its bytes and their count (see `new_text`).
+    Text(u32),
     /// A value the verifier does not model.
     Opaque,
 }
@@ -287,6 +289,40 @@ fn region_clause(
     }
 }
 
+/// `text` with each whole identifier `name` replaced by `with` (not a field
+/// access `.name`, not part of a longer name).
+pub(super) fn replace_identifier(text: &str, name: &str, with: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let target: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let matches_here = chars[i..].starts_with(&target)
+            && (i == 0 || (!is_word(chars[i - 1]) && chars[i - 1] != '.'))
+            && chars.get(i + target.len()).map_or(true, |c| !is_word(*c));
+        if matches_here {
+            out.push_str(with);
+            i += target.len();
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// What replaces one binder of the next quantifier while inferring (see
+/// `quantifier_templates`): another lower or upper bound for its range, or,
+/// with `fixed`, a value in place of the binder, which then ranges over
+/// nothing.
+#[derive(Clone, Copy, Default)]
+struct QuantOverride<'ctx> {
+    lo: Option<BvExpr<'ctx>>,
+    hi: Option<BvExpr<'ctx>>,
+    fixed: Option<BvExpr<'ctx>>,
+}
+
 /// A region of memory the function's caller owns, from a `requires`.
 #[derive(Clone, Copy)]
 struct Region<'ctx> {
@@ -436,13 +472,6 @@ struct Exec<'a, 'ctx> {
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
     /// Whether a quantifier was encoded (see `solve`).
     quantified: Cell<bool>,
-    /// Each struct's `@invariant` method, once looked up (see `invariant`).
-    invariants: RefCell<FxHashMap<Struct, Option<Function>>>,
-    /// How many calls a contract clause is unfolding (see `pure_unfold`).
-    unfold_depth: Cell<u32>,
-    /// Whether a call's result is its callee's body expression when the
-    /// body is one (off while a lazy `let` is read).
-    unfold_calls: Cell<bool>,
     /// A method's receiver on entry, for counterexamples.
     receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
@@ -457,7 +486,7 @@ struct Exec<'a, 'ctx> {
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
     /// While inferring: the lower and upper bounds to put in place of the
     /// next quantifier's own (see `quantifier_templates`).
-    quant_bounds: Cell<(Option<BvExpr<'ctx>>, Option<BvExpr<'ctx>>)>,
+    quant_bounds: RefCell<Vec<QuantOverride<'ctx>>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -465,6 +494,9 @@ struct Exec<'a, 'ctx> {
     /// `writable`, over its parameters on entry. They hold for the whole
     /// body: parameters are not re-read, only their entry values are named.
     regions: Vec<Region<'ctx>>,
+    /// The `str` and `String` values (`Sym::Text`): the address of the bytes
+    /// and their count. Each is a readable region (see `new_text`).
+    texts: RefCell<Vec<(BvExpr<'ctx>, BvExpr<'ctx>)>>,
 }
 
 /// The index of a `for` loop as its invariants see it: the number of the
@@ -569,11 +601,7 @@ pub(crate) fn verify_recording(
     }
     let check_own = is_participating(db, func)
         || (crate::escape::is_region_function(db, func) && region::is_verified_region(db, func));
-    if !check_own
-        && !calls_contracted_function(db, &frame)
-        && !uses_memory_intrinsics(db, &frame)
-        && !invariant::touches_invariant_struct(db, &frame)
-    {
+    if !check_own && !calls_contracted_function(db, &frame) && !uses_memory_intrinsics(db, &frame) {
         return empty();
     }
 
@@ -660,6 +688,9 @@ pub(crate) struct ContractTerms<'ctx> {
     pub requires: Vec<(String, Result<BoolExpr<'ctx>, String>)>,
     /// `ensures` clauses, then the return type's refinement.
     pub ensures: Vec<(String, Result<BoolExpr<'ctx>, String>)>,
+    /// Over the heap: the components (name and sort) the clauses read in
+    /// the heap the call returns to.
+    pub post_reads: Vec<(String, Sort)>,
 }
 
 /// The constant named `name` standing for a value of type `ty`: a
@@ -680,18 +711,63 @@ pub(crate) fn interface_value<'ctx>(
 }
 
 /// Encodes `func`'s contract over its interface; see [`ContractTerms`].
+/// The heap is not modelled: a clause that reads it cannot be encoded.
 pub(crate) fn contract_terms<'ctx>(
     db: &dyn HirDatabase,
     func: Function,
     ctx: &'ctx Context,
 ) -> ContractTerms<'ctx> {
+    contract_terms_in(db, func, ctx, false)
+}
+
+/// Encodes `func`'s contract over its interface and the heap: a class or
+/// array parameter `p<i>` (or `result`) is an object identity, `requires`
+/// reads the heap the call is made in and `ensures` the heap it returns
+/// to, with `old(e)` reading the first. Both heaps are shared by every
+/// contract encoded this way in `ctx` (see [`HeapModel::named`]), a
+/// component being named by its class and field (or element type), so
+/// two versions' clauses over the same fields read the same arrays.
+/// Nothing here relates the two heaps; the caller may (a frame axiom over
+/// `post_reads`).
+pub(crate) fn contract_terms_over_heap<'ctx>(
+    db: &dyn HirDatabase,
+    func: Function,
+    ctx: &'ctx Context,
+) -> ContractTerms<'ctx> {
+    contract_terms_in(db, func, ctx, true)
+}
+
+fn contract_terms_in<'ctx>(
+    db: &dyn HirDatabase,
+    func: Function,
+    ctx: &'ctx Context,
+    over_heap: bool,
+) -> ContractTerms<'ctx> {
     let frame = Frame::new(db, func);
     let body = Arc::clone(&frame.body);
     let exec = Exec::new(db, ctx, frame, None, false, false, None);
-    let interface = |ty: &Ty, name: &str| interface_value(db, ctx, ty, name);
-    let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId| match exec.pure(
+    let heaps = over_heap.then(|| (exec.heap.named("pre"), exec.heap.named("post")));
+    let interface = |ty: &Ty, name: &str| match kind_of(db, ty) {
+        Kind::Class | Kind::Array if over_heap => {
+            Sym::Ref(ctx.bv_var(name, REF_WIDTH), exec.intern_ty(ty))
+        }
+        _ => interface_value(db, ctx, ty, name),
+    };
+    let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId, post: bool| match exec.pure(
         &exec.frame,
-        Env::plain(vars),
+        match &heaps {
+            None => Env::plain(vars),
+            Some((pre, _)) if !post => Env {
+                vars,
+                heap: Some(pre),
+                old: None,
+            },
+            Some((pre, post)) => Env {
+                vars,
+                heap: Some(post),
+                old: Some((vars, pre)),
+            },
+        },
         clause,
     ) {
         Ok(Sym::Bool(b)) => Ok(b),
@@ -710,7 +786,7 @@ pub(crate) fn contract_terms<'ctx>(
         .contracts()
         .requires
         .iter()
-        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause)))
+        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause, false)))
         .collect();
     for (refinement, value) in refinement::param_refinements(db, func)
         .into_iter()
@@ -730,13 +806,22 @@ pub(crate) fn contract_terms<'ctx>(
         .contracts()
         .ensures
         .iter()
-        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause)))
+        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause, true)))
         .collect();
     if let Some(refinement) = refinement::return_refinement(db, func) {
         let encoded = refinement::encode(ctx, &refinement, result);
         ensures.push((refinement.text, encoded));
     }
-    ContractTerms { requires, ensures }
+    let post_reads = if heaps.is_some() {
+        exec.heap.named_reads("post")
+    } else {
+        Vec::new()
+    };
+    ContractTerms {
+        requires,
+        ensures,
+        post_reads,
+    }
 }
 
 /// What a function can return, as symbolic values over its parameters.
@@ -873,6 +958,7 @@ pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -
         (Sym::Bool(x), Sym::Bool(y)) if x.is_identical(y) => Sym::Bool(x),
         (Sym::Bool(x), Sym::Bool(y)) => Sym::Bool(sel.ite_bool(x, y)),
         (Sym::Unit, Sym::Unit) => Sym::Unit,
+        (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
         _ => Sym::Opaque,
     }
 }
@@ -951,13 +1037,11 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             frame_items: None,
             reach_memo: RefCell::default(),
             quantified: Cell::new(false),
-            invariants: RefCell::default(),
-            unfold_depth: Cell::new(0),
-            unfold_calls: Cell::new(true),
             receiver: None,
             infer: None,
-            quant_bounds: Cell::new((None, None)),
+            quant_bounds: RefCell::default(),
             regions: Vec::new(),
+            texts: RefCell::default(),
             region_escapes,
             region_slots: RefCell::default(),
             inferred_frames: RefCell::default(),
@@ -978,6 +1062,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty && x.is_identical(y) => Sym::Ref(x, tx),
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty => Sym::Ref(sel.ite_bv(x, y), tx),
             (Sym::Struct(x), Sym::Struct(y)) if x == y => Sym::Struct(x),
+            (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
             (Sym::Struct(x), Sym::Struct(y)) => {
                 let (sx, fx) = self.struct_value(x);
                 let (sy, fy) = self.struct_value(y);
@@ -1029,12 +1114,20 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// argument's root variable gets a fresh value. The aliasing rule
     /// (`ty::infer::inout`) makes these the only variables the call can
     /// change.
-    fn havoc_inout_args(&mut self, state: &mut State<'ctx>, callee: Function, args: &[ExprId]) {
+    fn havoc_inout_args(
+        &mut self,
+        state: &mut State<'ctx>,
+        callee: Function,
+        receiver: Option<ExprId>,
+        args: &[ExprId],
+    ) {
         let data = callee.data(self.db);
         if !data.has_inout_params() {
             return;
         }
-        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+        let receiver = receiver.map(|r| (r, data.inout_self()));
+        let operands = args.iter().copied().zip(data.inout_params().iter().copied());
+        for (arg, inout) in receiver.into_iter().chain(operands) {
             if !inout {
                 continue;
             }
@@ -1076,6 +1169,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let (s, _) = self.struct_value(idx);
                 self.fresh_value(&s.ty(self.db), hint)
             }
+            // A text value that may have been written is a different text.
+            Sym::Text(_) => self.new_text(hint),
             other => other,
         }
     }
@@ -1164,9 +1259,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     self.pure(&self.frame, env, base),
                     self.pure(&self.frame, env, len),
                 ) {
-                    (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _)))
-                        if base.width() == len.width() =>
-                    {
+                    (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) if base.width() == len.width() => {
                         // A real allocation does not wrap around the
                         // address space.
                         pc = pc.and(base.ule(base.add(len)));
@@ -1216,12 +1309,6 @@ impl<'ctx> Exec<'_, 'ctx> {
             vars,
             heap: HeapState::entry(),
         };
-        // A value of a struct with an invariant was built where the
-        // invariant was proven (see `invariant`).
-        let values: Vec<Sym<'ctx>> = state.vars.values().copied().collect();
-        for value in values {
-            self.assume_invariant(&mut state, value);
-        }
         self.region_entry(&mut state);
         state
     }
@@ -1300,7 +1387,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 .ok_or_else(|| unsupported("a literal of an unmodelled type")),
             Expr::Path(path) => match frame.resolve_local(self.db, expr, path) {
                 Some(pat) => match env.vars.get(&pat) {
-                    Some(Sym::Opaque) | None => Err(format!(
+                    Some(Sym::Opaque | Sym::Text(_)) | None => Err(format!(
                         "`{}` has a type the verifier does not model",
                         frame.text(self.db, expr)
                     )),
@@ -1430,48 +1517,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             Expr::Quantifier { .. } => self.pure_quantifier(frame, env, expr).map(Sym::Bool),
-            Expr::RecordLit {
-                fields,
-                spread: None,
-                ..
-            } => {
-                let Kind::Value(s) = kind_of(self.db, &frame.infer[expr]) else {
-                    return Err(unsupported("a literal of a struct that is not a value"));
-                };
-                let mut values = vec![None; s.fields(self.db).len()];
-                for field in fields {
-                    let slot = s
-                        .field(self.db, &field.name)
-                        .and_then(|f| values.get_mut(f.index(self.db) as usize))
-                        .ok_or_else(|| unsupported("a literal naming an unknown field"))?;
-                    *slot = Some(self.pure(frame, env, field.expr)?);
-                }
-                let values = values
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| unsupported("a literal missing a field"))?;
-                Ok(self.new_struct(s, values))
-            }
-            Expr::Call { callee, args } => {
-                let f = frame
-                    .callee(*callee)
-                    .ok_or_else(|| unsupported("a call of a function value"))?;
-                let args = args
-                    .iter()
-                    .map(|a| self.pure(frame, env, *a))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.pure_unfold(env, f, None, &args)
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                let f = method_target(self.db, frame, expr)
-                    .ok_or_else(|| unsupported("a call of a method chosen at run time"))?;
-                let receiver = self.pure(frame, env, *receiver)?;
-                let args = args
-                    .iter()
-                    .map(|a| self.pure(frame, env, *a))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.pure_unfold(env, f, Some(receiver), &args)
-            }
+            Expr::Call { .. } | Expr::MethodCall { .. } => Err(unsupported("a call")),
             _ => Err(unsupported("an expression")),
         }
     }
@@ -1532,12 +1578,14 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
-        let (override_lo, override_hi) = self.quant_bounds.take();
+        let overrides = std::mem::take(&mut *self.quant_bounds.borrow_mut());
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
         let mut ints = Vec::new();
-        for (binder, ..) in &binders {
+        // Which binders are quantified: one with a fixed value is not.
+        let mut live: Vec<usize> = Vec::new();
+        for (pos, (binder, ..)) in binders.iter().enumerate() {
             let name = match &frame.body[*binder] {
                 Pat::Bind { name } => name.to_string(),
                 _ => "_".to_string(),
@@ -1548,13 +1596,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                     frame.text(self.db, expr)
                 ));
             };
+            ints.push(int);
+            if let Some(value) = overrides.get(pos).and_then(|o| o.fixed) {
+                vars.insert(*binder, Sym::Int(value, int));
+                continue;
+            }
             let b = self
                 .ctx
                 .bv_var(&self.fresh_name(&format!("{name}!q")), int_width(int));
             vars.insert(*binder, Sym::Int(b, int));
             bound.push(b);
             names.push(name);
-            ints.push(int);
+            live.push(pos);
         }
         let inner = Env {
             vars: &vars,
@@ -1567,14 +1620,16 @@ impl<'ctx> Exec<'_, 'ctx> {
             &names,
             || {
                 let mut guard = self.ctx.bool_true();
-                for (pos, (_, start, end, inclusive)) in binders.iter().enumerate() {
-                    let upper = match (pos, override_hi) {
-                        (0, Some(hi)) => Sym::Int(hi, ints[0]),
-                        _ => self.pure(frame, inner, *end)?,
+                for (slot, &pos) in live.iter().enumerate() {
+                    let (_, start, end, inclusive) = &binders[pos];
+                    let o = overrides.get(pos).copied().unwrap_or_default();
+                    let upper = match o.hi {
+                        Some(hi) => Sym::Int(hi, ints[pos]),
+                        None => self.pure(frame, inner, *end)?,
                     };
-                    let lower = match (pos, override_lo) {
-                        (0, Some(lo)) => Sym::Int(lo, ints[0]),
-                        _ => self.pure(frame, inner, *start)?,
+                    let lower = match o.lo {
+                        Some(lo) => Sym::Int(lo, ints[pos]),
+                        None => self.pure(frame, inner, *start)?,
                     };
                     let (Sym::Int(lo, _), Sym::Int(hi, _)) = (lower, upper) else {
                         return Err(format!(
@@ -1582,7 +1637,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                             frame.text(self.db, expr)
                         ));
                     };
-                    let b = bound[pos];
+                    let b = bound[slot];
                     if lo.width() != b.width() || hi.width() != b.width() {
                         return Err("a quantifier's bounds must have one type".to_string());
                     }
@@ -1655,10 +1710,21 @@ impl<'ctx> Exec<'_, 'ctx> {
                 if let Some((crate::resolve::ValueNs::ConstId(c), _)) =
                     resolver.resolve_path_as_value_fully(self.db, path)
                 {
+                    let c = crate::Const::from(c);
+                    // A lazily initialised `let` is the result of its
+                    // initializer, run once. When that is a call of a
+                    // function with no parameters or preconditions, the
+                    // verified postconditions of the function hold of every
+                    // read; anything else about the value is unknown.
+                    if c.is_lazy(self.db) {
+                        return Some(match self.lazy_initializer_call(c) {
+                            Some(callee) => self.apply_callee(state, expr, callee, None, &[]),
+                            None => Sym::Opaque,
+                        });
+                    }
                     let frame = &self.frame;
                     return Some(
-                        crate::Const::from(c)
-                            .value(self.db)
+                        c.value(self.db)
                             .ok()
                             .and_then(|lit| self.literal(frame, expr, &lit))
                             .unwrap_or(Sym::Opaque),
@@ -1788,7 +1854,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(match self.frame.callee(*callee) {
                     Some(f) => {
                         let result = self.apply_callee(state, expr, f, None, &values);
-                        self.havoc_inout_args(state, f, args);
+                        self.havoc_inout_args(state, f, None, args);
                         result
                     }
                     None => {
@@ -1824,7 +1890,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     Some(f) if !self.frame.infer.is_indirect_call(expr) => {
                         let result =
                             self.apply_callee(state, expr, f, Some(receiver_value), &values);
-                        self.havoc_inout_args(state, f, args);
+                        self.havoc_inout_args(state, f, Some(*receiver), args);
                         result
                     }
                     _ => {
@@ -2695,6 +2761,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             .chain(contracts.ensures.iter())
             .copied()
             .collect();
+        // The inner quantifiers of a chain `forall i: forall j: ..` are part
+        // of the chain's first, not templates of their own.
+        let mut inner: Vec<ExprId> = Vec::new();
         while let Some(expr) = stack.pop() {
             let node = &self.frame.body[expr];
             if let Expr::Quantifier {
@@ -2703,12 +2772,22 @@ impl<'ctx> Exec<'_, 'ctx> {
                 ..
             } = node
             {
-                if !matches!(self.frame.body[*body], Expr::Quantifier { .. }) {
+                if matches!(
+                    self.frame.body[*body],
+                    Expr::Quantifier {
+                        kind: crate::expr::QuantifierKind::Forall,
+                        ..
+                    }
+                ) {
+                    inner.push(*body);
+                }
+                if !inner.contains(&expr) {
                     out.push(expr);
                 }
             }
             node.walk_child_exprs(|child| stack.push(child));
         }
+        out.retain(|e| !inner.contains(e));
         out.sort_by_key(|e| u32::from(e.into_raw()));
         out
     }
@@ -2757,27 +2836,51 @@ impl<'ctx> Exec<'_, 'ctx> {
             old: None,
         };
         for &template in templates {
-            let Expr::Quantifier {
+            // The chain of binders (`forall i in ..: forall j in ..: p`) and
+            // its predicate.
+            let mut chain: Vec<(PatId, ExprId, ExprId, bool)> = Vec::new();
+            let mut cur = template;
+            while let Expr::Quantifier {
+                kind: crate::expr::QuantifierKind::Forall,
                 binder,
                 start,
-                end: end_expr,
+                end,
                 inclusive,
                 body,
-                ..
-            } = &self.frame.body[template]
-            else {
+            } = &self.frame.body[cur]
+            {
+                chain.push((*binder, *start, *end, *inclusive));
+                cur = *body;
+            }
+            let predicate = cur;
+            let Some(&(first, ..)) = chain.first() else {
                 continue;
             };
-            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[*binder]) else {
+            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[first]) else {
                 continue;
             };
-            let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
+            let binder_is_size = self.is_pointer_sized(&self.frame.infer[first]);
+            // Every binder has the first one's type, so one set of columns
+            // serves them all.
+            let same_type = chain.iter().all(|(b, ..)| {
+                matches!(kind_of(self.db, &self.frame.infer[*b]), Kind::Int(i) if i == int)
+                    && self.is_pointer_sized(&self.frame.infer[*b]) == binder_is_size
+            });
+            let names: Vec<String> = chain
+                .iter()
+                .filter_map(|(b, ..)| match &self.frame.body[*b] {
+                    Pat::Bind { name } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !same_type || names.len() != chain.len() {
                 continue;
-            };
-            let binder_is_size = self.is_pointer_sized(&self.frame.infer[*binder]);
-            // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
-            // the stretch `c..d`, for named integer columns `c`, `d` of the
-            // binder's type.
+            }
+            // The ranges to try for one binder: the prefix `lo..c`, the
+            // suffix `c..hi` and the stretch `c..d`, for named integer
+            // columns `c`, `d` of the binder's type. For a chain, each
+            // binder takes a prefix `lo..c` or keeps its own range, and at
+            // least one is replaced.
             let usable: Vec<(&str, BvExpr<'ctx>)> = columns
                 .iter()
                 .filter_map(|column| match (&column.name, column.ty, column.arg) {
@@ -2791,26 +2894,79 @@ impl<'ctx> Exec<'_, 'ctx> {
                     _ => None,
                 })
                 .collect();
-            let hi_text = self.frame.text(self.db, *end_expr);
-            let mut shapes: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-            for c in 0..usable.len() {
-                shapes.push((None, Some(c)));
-                shapes.push((Some(c), None));
-                for d in 0..usable.len() {
-                    if c != d && usable.len() <= 4 {
-                        shapes.push((Some(c), Some(d)));
+            // How one binder of the chain is replaced.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Level {
+                Own,
+                Prefix(usize),
+                Suffix(usize),
+                Stretch(usize, usize),
+                Fixed(usize),
+            }
+            let mut shapes: Vec<Vec<Level>> = Vec::new();
+            if chain.len() == 1 {
+                for c in 0..usable.len() {
+                    shapes.push(vec![Level::Prefix(c)]);
+                    shapes.push(vec![Level::Suffix(c)]);
+                    for d in 0..usable.len() {
+                        if c != d && usable.len() <= 4 {
+                            shapes.push(vec![Level::Stretch(c, d)]);
+                        }
+                    }
+                }
+            } else if chain.len() <= 2 && usable.len() <= 6 {
+                // Each binder keeps its range, takes the prefix `lo..c`, or
+                // (the first one only) is fixed to a column: a whole row
+                // done, a prefix of the current one.
+                let options = |first: bool| -> Vec<Level> {
+                    let mut o = vec![Level::Own];
+                    o.extend((0..usable.len()).map(Level::Prefix));
+                    if first {
+                        o.extend((0..usable.len()).map(Level::Fixed));
+                    }
+                    o
+                };
+                for l0 in options(true) {
+                    for l1 in options(false) {
+                        let live_changed = [l0, l1]
+                            .iter()
+                            .any(|l| matches!(l, Level::Prefix(_) | Level::Fixed(_)));
+                        if live_changed {
+                            shapes.push(vec![l0, l1]);
+                        }
                     }
                 }
             }
-            for (low, high) in shapes {
+            for shape in shapes {
                 let (defs_before, named_before) = (
                     self.defs.borrow().len(),
                     self.named_arrays.borrow().len(),
                 );
-                self.quant_bounds
-                    .set((low.map(|c| usable[c].1), high.map(|d| usable[d].1)));
+                *self.quant_bounds.borrow_mut() = shape
+                    .iter()
+                    .map(|level| match *level {
+                        Level::Own => QuantOverride::default(),
+                        Level::Prefix(c) => QuantOverride {
+                            hi: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                        Level::Suffix(c) => QuantOverride {
+                            lo: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                        Level::Stretch(c, d) => QuantOverride {
+                            lo: Some(usable[c].1),
+                            hi: Some(usable[d].1),
+                            fixed: None,
+                        },
+                        Level::Fixed(c) => QuantOverride {
+                            fixed: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
                 let formula = self.pure(&self.frame, env, template);
-                self.quant_bounds.set((None, None));
+                self.quant_bounds.borrow_mut().clear();
                 // The element arrays the quantifier named belong to the
                 // candidate, not to every premise after it.
                 let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
@@ -2823,19 +2979,48 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.defs.borrow_mut().truncate(defs_before);
                 self.named_arrays.borrow_mut().truncate(named_before);
                 if let Ok(Sym::Bool(formula)) = formula {
-                    let lo_text = match low {
-                        Some(c) => usable[c].0.to_string(),
-                        None => self.frame.text(self.db, *start),
-                    };
-                    let hi_name = match high {
-                        Some(d) => usable[d].0.to_string(),
-                        None => hi_text.clone(),
-                    };
-                    let text = format!(
-                        "forall {binder_name} in {lo_text}..{}{hi_name}: {}",
-                        if *inclusive { "=" } else { "" },
-                        self.frame.text(self.db, *body),
+                    // The source text: a fixed binder's name stands for its
+                    // column everywhere after it.
+                    let mut fixed: Vec<(&str, &str)> = Vec::new();
+                    let mut text = String::new();
+                    for (pos, (_, start, end, inclusive)) in chain.iter().enumerate() {
+                        let replaced = |t: String| {
+                            fixed
+                                .iter()
+                                .fold(t, |t, (name, with)| replace_identifier(&t, name, with))
+                        };
+                        let (lo_text, hi_text) = match shape[pos] {
+                            Level::Own => (
+                                replaced(self.frame.text(self.db, *start)),
+                                replaced(self.frame.text(self.db, *end)),
+                            ),
+                            Level::Prefix(c) => (
+                                replaced(self.frame.text(self.db, *start)),
+                                usable[c].0.to_string(),
+                            ),
+                            Level::Suffix(c) => (
+                                usable[c].0.to_string(),
+                                replaced(self.frame.text(self.db, *end)),
+                            ),
+                            Level::Stretch(c, d) => {
+                                (usable[c].0.to_string(), usable[d].0.to_string())
+                            }
+                            Level::Fixed(c) => {
+                                fixed.push((names[pos].as_str(), usable[c].0));
+                                continue;
+                            }
+                        };
+                        text.push_str(&format!(
+                            "forall {} in {lo_text}..{}{hi_text}: ",
+                            names[pos],
+                            if *inclusive { "=" } else { "" },
+                        ));
+                    }
+                    let predicate_text = fixed.iter().fold(
+                        self.frame.text(self.db, predicate),
+                        |t, (name, with)| replace_identifier(&t, name, with),
                     );
+                    text.push_str(&predicate_text);
                     out.push(infer::Templated {
                         formula,
                         text,
@@ -3477,7 +3662,20 @@ impl<'ctx> Exec<'_, 'ctx> {
         write: bool,
     ) -> BoolExpr<'ctx> {
         let mut inside = self.ctx.bool_false();
-        for region in &self.regions {
+        let texts: Vec<Region<'ctx>> = if write {
+            Vec::new()
+        } else {
+            self.texts
+                .borrow()
+                .iter()
+                .map(|&(base, len)| Region {
+                    base,
+                    len,
+                    writable: false,
+                })
+                .collect()
+        };
+        for region in self.regions.iter().chain(texts.iter()) {
             if region.base.width() != addr.width() || (write && !region.writable) {
                 continue;
             }
@@ -3492,6 +3690,47 @@ impl<'ctx> Exec<'_, 'ctx> {
             inside = inside.and(addr.bitand(mask).eq(zero));
         }
         inside
+    }
+
+    /// The function a lazily initialised `let` is the result of, when its
+    /// initializer is exactly a call `f()` of a function with no parameters,
+    /// no preconditions and the type of the `let` as its result: the only
+    /// shape whose postconditions say something about the value that does not
+    /// depend on the state at a read.
+    fn lazy_initializer_call(&self, c: crate::Const) -> Option<Function> {
+        let init = c.lazy_init(self.db)?;
+        let frame = Frame::new(self.db, init);
+        let mut at = frame.body.body_expr();
+        // `{ f() }`: a block with only a tail.
+        while let Expr::Block {
+            statements,
+            tail: Some(tail),
+            ..
+        } = &frame.body[at]
+        {
+            if !statements.is_empty() {
+                return None;
+            }
+            at = *tail;
+        }
+        let Expr::Call { callee, args, .. } = &frame.body[at] else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let Some(crate::CallableDef::Function(f)) = frame.infer[*callee].as_callable_def() else {
+            return None;
+        };
+        let f_body = f.body(self.db);
+        if f.ret_type(self.db) != c.ty(self.db)
+            || !f_body.params().is_empty()
+            || !f_body.contracts().requires.is_empty()
+            || f.is_generic(self.db)
+        {
+            return None;
+        }
+        Some(f)
     }
 
     /// A call: the callee's `requires` and parameter refinements are
@@ -3519,6 +3758,21 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let site = self.frame.site(call);
+        // `str_data(s)`, `string_data(s)` and `str_len(s)`: the parts of a
+        // text value (see `new_text`).
+        if callee.is_intrinsic(self.db) {
+            let want_len = match callee_name.as_str() {
+                "str_data" | "string_data" => Some(false),
+                "str_len" => Some(true),
+                _ => None,
+            };
+            if let (Some(want_len), [Sym::Text(idx)]) = (want_len, args) {
+                let ret = callee.ret_type(self.db);
+                if let Some(part) = self.text_part(state, *idx, want_len, &ret) {
+                    return part;
+                }
+            }
+        }
         if let Some(access @ (MemoryIntrinsic::Load { .. } | MemoryIntrinsic::Store { .. })) =
             memory_intrinsic(self.db, callee)
         {
@@ -3675,29 +3929,8 @@ impl<'ctx> Exec<'_, 'ctx> {
             self.region_callee_allocates(state, pre);
         }
         let ret_ty = callee.ret_type(self.db);
-        let mut result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
+        let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
-        // A function whose body is one expression returns its value: on
-        // every path the call returns on, the expression did not trap, so
-        // it has its plain meaning.
-        if self.unfold_calls.get() && invariant::unfolding(self.db, callee).is_some() {
-            let env = Env {
-                vars: &vars,
-                heap: Some(&state.heap),
-                old: None,
-            };
-            if let Ok(value) = self.pure_unfold(env, callee, receiver, args) {
-                match (result, value) {
-                    (Sym::Int(r, _), Sym::Int(v, _)) if r.width() == v.width() => {
-                        state.pc = state.pc.and(r.eq(v));
-                    }
-                    (Sym::Bool(r), Sym::Bool(v)) => state.pc = state.pc.and(r.xor(v).not()),
-                    (Sym::Struct(_), Sym::Struct(_)) => result = value,
-                    _ => {}
-                }
-            }
-        }
-        self.assume_invariant(state, result);
         if let Some(pre) = region_pre {
             self.region_call(state, &pre, receiver, args, result);
         }

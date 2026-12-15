@@ -170,7 +170,7 @@ struct Signature {
     problems: Vec<String>,
 }
 
-pub(crate) fn has_attribute(src: &ast::FunctionDef, wanted: &str) -> bool {
+fn has_attribute(src: &ast::FunctionDef, wanted: &str) -> bool {
     src.attribute_list().is_some_and(|list| {
         list.attributes().any(|attr| {
             attr.path().and_then(|p| p.segment()).is_some_and(|s| {

@@ -165,10 +165,22 @@ secret, directly or through a branch; the escape analysis counts what is
 written into one as escaping. Code generation passes the address of the
 caller's storage.
 
-A function with an in-place parameter is, for now, called directly and
-only from its own module: it cannot be `public`, a trait method,
-`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
---jit` falls back to LLVM for it ("an in-place parameter"). `out`
+A method of a value struct can take its receiver in place, `inout self`
+(`c.bump()` changes the caller's `var c`): the receiver is then an
+argument passed in place like any other, under the same rules, and no
+other operand of the call may mention its variable (`c.add(c.n)` is
+rejected). A class's methods do not need it (plain `self` is the shared
+instance, and `inout self` is refused there), and `mut self`/`var self`
+remain a mutable *copy*.
+
+A function with an in-place parameter can be `public` and called from
+other modules: the aliasing rule is checked at each call site, in the
+caller's module, and the exported signature (and the dispatch-table slot a
+hot reload checks) gives the parameter as a pointer to its type, so
+adding or removing `inout` changes the function's signature. It is called directly: it
+cannot be a trait method, `extern`, `@asm`, used as a function value, or
+`spawn`ed, and `codira run --jit` falls back to LLVM for it ("an in-place
+parameter"). `out`
 parameters and the mutable reference types `mut T` and `&mut T` are
 rejected: return the new value or use `inout`.
 
@@ -252,6 +264,13 @@ read of `x` in the `else` of an `if` whose `then` transfers it, or after
 operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
 compile it.
 
+`^` is a transfer only when no operand follows it on the same line:
+`a ^ b`, `a ^ (b)`, `a ^ 1` and `a ^ <-ch` are xor, while `f(x^)`,
+`(x^, y)` and `let y = x^` at the end of a line are transfers. So an xor
+spanning lines puts its right operand on the `^`'s line. Likewise a line
+that begins with `<-` is a receive starting a new statement, never a send
+continuing the line before.
+
 #### Module-level `let`: constants
 
 ```codira
@@ -276,11 +295,12 @@ public let NAME: str = "limits"
   `/ %` truncate, shifts are masked, a float-to-integer `as` saturates.
   A division by zero (or the signed `MIN / -1`) is a compile-time error
   instead of a panic at every read.
-- **Not a constant**, each an error naming the binding and the reason: an
-  initializer that calls a function (it would have to run when the program
-  starts) and one whose type needs storage at run time (`String`, arrays,
-  structs, classes, enums, optionals). There are no lazily initialised
-  globals yet: compute such a value in a function and call it.
+- **Not a constant**: an initializer that calls a function, or whose type
+  needs storage at run time (`String`, a record, an optional, an enum), makes
+  the `let` *lazily initialised* (below). What stays an error naming the
+  binding and the reason: a compile-time failure of an initializer that is a
+  constant expression (a division by zero), an initializer that does not
+  type-check, and a lazy `let` that breaks one of the lazy rules.
 - **What reading one costs:** nothing; a constant has no storage. So there
   is nothing for the collector to root or trace, nothing for tasks to race
   on, and nothing for a hot reload to migrate: a reload recompiles the code
@@ -289,6 +309,90 @@ public let NAME: str = "limits"
   read it; the contract verifier knows its value.
 - **Back ends:** LLVM. `codira run --jit` refuses "a module-level
   constant" by name and the program runs on LLVM.
+
+#### Lazily initialised `let`s
+
+```codira
+func build_routes() -> Routes { .. }
+
+let ROUTES: Routes = build_routes()     // runs once, at the first read
+let GREETING: String = "hello" + ", world"
+public let LIMIT: i64 = compute_limit() // importable like a constant
+```
+
+A module-level `let` whose initializer is not a constant expression is
+initialised **at its first read**, once per process, by an ordinary function
+the compiler writes from the initializer (`__lazy_init_NAME`); every read is
+the value that one run produced. No new syntax; `var` stays refused.
+
+- **Under tasks.** The value lives in a runtime-owned cell (a GC root).
+  Exactly one reader runs the initializer; readers that arrive meanwhile wait
+  (never spinning, and never holding up a collection) and then read the same
+  value. A read of an initialised `let` is one acquire load of the cell's
+  state and a load of the value; a field of a record `let` is read in place.
+- **Cycles are errors, not hangs.** An initializer that reads its own `let`,
+  directly or through functions it calls or other lazy `let`s that read it,
+  is a compile error naming the `let`. The runtime checks the same at the
+  first read (an initializer reading its own cell, or two tasks each waiting
+  for the `let` the other is computing) and ends the program with a panic
+  that names the chain. An initializer that panics poisons its cell where the
+  panic does not end the process (every panic does today): later reads report
+  it instead of retrying.
+- **Types.** The value is shared by every task, so its type must cross tasks
+  without a copy: scalars, `str`, `String`, frozen classes, and records,
+  tuples, optionals and enums of those. Arrays and maps are not supported yet
+  (a read-only view type is planned); the error says so.
+- **Arrays and maps: frozen containers.** `std.collections.frozen` has
+  `FrozenArray[E]` and `FrozenMap[K, V]`: `freeze_array(xs)` and
+  `freeze_map(m)` copy the data once into a value whose only reference is
+  inside it and whose methods only read it (`len`, `get`, `first`, `last`,
+  `contains_key`, `get_or`; `to_array`, `keys`, `values` and `entries` hand
+  out fresh copies). Such a value is shareable, so it can be a lazy `let` and
+  cross to tasks as an 8-byte reference:
+
+  ```codira
+  let ROUTES: FrozenMap[str, i64] = freeze_map(build_routes())
+  let SQUARES: FrozenArray[i64] = freeze_array(squares())
+  ```
+
+  The compiler treats a class declared `@frozen_container` as shareable when
+  its type arguments are (a `FrozenArray[[i64]]` is not: the inner arrays are
+  mutable; `FrozenArray[FrozenArray[i64]]` is), trusting the attribute and
+  honouring it only in the standard library. The guarantee is encapsulation,
+  not a use-site analysis: the field is private, the constructor stores a
+  fresh copy, no method writes or returns it. The collector does not move
+  objects, so a frozen value needs no pinning.
+- **What an initializer may do:** compute. It may allocate, panic (`panic`,
+  `assert`, `unwrap`, `expect`, `!`), loop, call functions and read constants
+  and other lazy `let`s. It may not block, call
+  runtime services (files, network, processes, environment, clock), call
+  `extern` code (except what the standard library's `panic`, `assert` and a new
+  `Map`'s hash key use) or function values, spawn, perform effects, need a capability
+  or handle secrets: each is an error naming the call. So it needs no
+  capability in `enforce` mode, and starting a program is the same every
+  time; load configuration in `main` and pass it down.
+- **Effects of a read.** A read has the effects of the initializer plus
+  *may block* (it can wait for another task), so `@noblock` and `@realtime`
+  code cannot read a lazy `let`: read it into a local first. **The
+  verifier** knows the type, and, when the initializer is exactly a call `f()`
+  of a function with no parameters and no `requires` (and the `let`'s type
+  as its result), `f`'s verified `ensures` and result refinement as facts
+  about every read (`let LIMIT: i64 = compute()` with `ensures result > 0`
+  on `compute` proves `LIMIT > 0` wherever it is read); about any other
+  initializer it knows nothing.
+- **Hot reload.** The value is kept across a reload while the `let`'s type,
+  its initializer and every function the initializer reaches are unchanged
+  (the compiler gives the cell a hash of exactly those); when any of them
+  changed, however deep, the cell is forgotten and the next read computes
+  the value again with the new code. Readers that already hold the old value
+  keep it. Heap snapshots do not save these values; they are computed again
+  at the first read after a restore.
+- **Back ends:** LLVM; `codira run --jit` refuses it like a constant.
+- Tests: `crates/codira/tests/lazy_globals.rs` (strings, records, options,
+  many tasks, another module, `@noblock`), `codira_hir::lazy_derive` (the
+  refusals, the hash), `codira_runtime::lazy` (the state machine, cycles,
+  poisoning, relinking) and `crates/codira_runtime/tests/lazy_globals.rs`
+  (reload: kept, forgotten two levels down, forgotten at the initializer).
 
 #### Module-level `var`: refused by design
 
@@ -2236,6 +2340,27 @@ extend Actor {
 }
 ```
 
+`Actor` is a class, so `self` is the caller's instance and the change is
+seen. The receiver of a method on a value type (a struct that is not a
+class, a tuple, a number, an enum) is a **copy** of the caller's value,
+whether written `self`, `var self` or `mut self`: assigning it, or a field
+of it, changes the copy only. An assignment to such a receiver that nothing
+reads afterwards is an error ("this assignment is lost"). To change the
+caller's variable, take the receiver **in place**, `inout self` (a value
+struct's own methods; see in-place parameters); otherwise return the
+changed value (`func bumped(var self) -> Counter { self.n += 1; self }`).
+
+```codira
+struct Counter { n: i64 }
+extend Counter {
+    func bump(inout self) { self.n += 1 }
+}
+var c = Counter { n: 0 }
+c.bump()                 // c.n == 1; `let c` would be an error
+```
+ A field of a class or an element of an array reached from the
+receiver is shared storage, and writing it is seen by the caller.
+
 ### Enums & pattern matching
 
 ```codira
@@ -2483,6 +2608,41 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   does not (a call through the trait checks only the declaration's
   bounds); fewer bounds are fine. A trait with a generic method cannot be
   a trait object.
+- **Associated types.** A trait declares `type Item;` and names it
+  `Self.Item`; each implementation gives it, `type Item = i64` (and may
+  write `Self.Item` for it). A generic function bounded by the trait
+  names it `S.Item`, may bound it (`where S.Item: Show`), and each call
+  infers it from the argument's one implementation:
+
+  ```codira
+  trait Source {
+      type Item;
+      func next(self) -> Self.Item?;
+  }
+  extend Counter: Source {
+      type Item = i64;
+      func next(self) -> i64? { .. }
+  }
+  func collect[S: Source](s: S) -> [S.Item] {
+      var out: [S.Item] = []
+      while let x = s.next() { out.push(x) }
+      out
+  }
+  func shown[S: Source](s: S) -> String where S.Item: Show { .. }
+  ```
+
+  It works like a type parameter of the trait that the implementation
+  fixes: `S.Item` is a hidden parameter of `collect`, so each
+  instantiation is static. A trait may have parameters and associated
+  types both (`trait Convert[T] { type Output; .. }`). Each implementation
+  gives every associated type exactly once; there are no defaults (`type
+  Item = T` in the trait). A bound may give one by value, `[S:
+  Source[Item = i64]]` (then `S.Item` is `i64`), and a trait object gives
+  each of them, `dyn Source[Item = i64]`: values of any types implementing
+  `Source` with that `Item` share one object type (`[dyn Source[Item =
+  i64]]`). Not yet: a trait with associated types as a supertrait or
+  bounding an `extend` block's parameters (bound a function's own
+  parameter instead).
 - Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
@@ -2491,8 +2651,8 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   named on a declaration (`struct P: Shape`: write `extend P: Shape`); a
   bare trait used as a type (`x: Shape`: write `dyn Shape` for a trait
   object, see "Trait objects"); operators on a type parameter other than the comparisons
-  (which go through `eq` and `lt`). There are no associated types
-  or constants, no blanket implementations (`extend T: Shape`), no
+  (which go through `eq` and `lt`). There are no associated
+  constants, no blanket implementations (`extend T: Shape`), no
   negative or specialised implementations, and one type cannot implement
   two traits that declare a method of the same name (a type's methods
   share one namespace).
@@ -2678,6 +2838,19 @@ let forced = find(xs, 7)!         // panics with its location on `nil`
 let missing = find(xs, 8) == nil  // `==`/`!=` work; optionals are not ordered
 while let v = next() { }          // loops while present
 ```
+
+`if let <pattern> = maybe` (and `while let`) means "is present and
+matches": the pattern is tested on the payload, so `if let _ = maybe` is a
+presence test like `if let x = maybe`, and `if let (_, y) = pair` or `if
+let Shape.Circle(_) = s` needs a value too. In a `match` arm, `nil` and `_`
+match the optional itself (`match maybe { nil -> .., _ -> .. }`), and any
+other pattern its payload.
+
+Inside a tuple or a variant's payload a name binds the value whole, an
+optional included: `Result.Ok(found)` over a `Result[String?, E]` covers
+`Ok(nil)` too, and `found` is a `String?`. After an arm with `nil` at the
+same position, the name binds the present value instead (`Maybe(nil) ->
+.., Maybe(v) -> v + 1`).
 
 `T?` is a value -- a present flag plus the payload, no allocation. A `T` is
 accepted wherever a `T?` is expected. `nil` needs an optional type from
@@ -3046,6 +3219,29 @@ public func main() -> i32 {
   program with a message instead.
 - `codira run --jit` (Cranelift) does not compile function values; such a
   program runs on the LLVM backend.
+- **`send func(A) -> R`** is a function value that may cross to a task --
+  a task's argument, or a value sent on a channel:
+
+  ```codira
+  func serve(h: send func(Conn) -> i64, c: Conn, results: Channel[i64]) {
+      results <- h(c)
+  }
+  let limit: i64 = 100
+  let handler: send func(Conn) -> i64 = func(c: Conn) -> i64 { c.id % limit }
+  scope { spawn serve(handler, conn, results) }
+  ```
+
+  A closure gets the type where it is created, when everything it captures
+  crosses without a copy (scalars, `str`, `String`, frozen objects, values
+  of those): it is then shared like a frozen object, since a closure never
+  writes its captures. Capturing an array or a class with a `var` field is
+  an error naming the capture and why. A named function converts to `send
+  func` as it is (it captures nothing); a `send func` converts to the plain
+  `func` of its signature, but a plain `func` value never becomes a `send
+  func` (its captures were not checked). `spawn` still runs a named
+  function: hand the value to it as an argument. A reload repoints the
+  value's code cell as for any function value, so a task calls the new
+  code.
 
 ### Algebraic effects: `effect`, `uses`, `perform`, `handle`, `resume`
 
@@ -3234,7 +3430,8 @@ checker (`codira_hir::send`) decides, per type, how:
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
 | a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
-| function values, `Iter`, generic `T` | rejected | -- |
+| `send func(A) -> R` (below) | shared | 8 bytes |
+| plain `func` values, `Iter`, generic `T` | rejected | -- |
 
 *Shareable* means "crosses without a copy": scalars, `str`, `String`, frozen
 classes, and records, tuples, optionals and enums of those. A frozen class
@@ -3336,69 +3533,80 @@ all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 298.3 | 511.8 | 96.5 |
-| | 4 | 268.8 | 378.0 | 89.7 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 650.4 | |
-| | 4 | | 834.8 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.6 | 3.6 |
-| | 4 | 1.8 | 1.6 | 3.7 |
-| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.5 | 1.7 | 4.2 |
-| | 4 | 1.7 | 0.9 | 3.6 |
-| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 141.0 | 88.8 | 26.3 |
-| | 4 | 89.6 | 77.6 | 44.0 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 201.1 | 87.1 | 155.6 |
-| | 4 | 140.2 | 62.9 | 55.4 |
-| building the 1M objects alone | 1 | 32.8 | 46.5 | 38.8 |
-| | 4 | 34.1 | 47.2 | 20.9 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 96.5 | 355.6 | 99.4 |
+| | 4 | 76.2 | 427.8 | 98.4 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 646.0 | |
+| | 4 | | 762.2 | |
+| producer/consumer: 1M `i64`s, the same channel (`pipeline_1m`) | 1 | 26.3 | 50.6 | 41.8 |
+| | 4 | 25.1 | 31.0 | 42.5 |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 2.6 | 2.7 | 3.2 |
+| | 4 | 2.1 | 2.0 | 4.2 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.9 | 1.6 | 3.0 |
+| | 4 | 2.1 | 1.1 | 6.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 94.1 | 87.5 | 25.9 |
+| | 4 | 112.7 | 94.4 | 46.5 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 166.5 | 75.7 | 143.7 |
+| | 4 | 120.2 | 62.0 | 65.5 |
+| building the 1M objects alone | 1 | 32.2 | 46.5 | 34.6 |
+| | 4 | 35.0 | 48.8 | 20.2 |
 
-The channels in these runs are the lock-free ring. Against the
+The channels in these runs are the lock-free ring: a slot holds its stamp
+and its element, a power of two of words on a 128-byte-aligned buffer,
+only a ring the collector scans is zeroed after a receive, and a waiting
+operation polls a hint that reads only what its partner writes anyway. Against the
 mutex-guarded queue it replaced, the three channel workloads, run
 alternately with the two runtimes on the same day (9 runs each, median,
-milliseconds, 1 / 4 workers; the spread on this shared VM is wide, so the
-minimum and maximum are given too):
+milliseconds, 1 / 4 workers, with minimum and maximum):
 
 | workload | mutex-guarded queue | lock-free ring |
 |---|---:|---:|
-| `object_pipeline_200k` | 267.0 / 267.1 (min 185.0 / 183.6, max 315.1 / 328.3) | 144.6 / 123.6 (min 110.9 / 95.7, max 177.6 / 173.8) |
-| `pipeline_1m` (scalars) | 155.9 / 149.2 (min 123.8 / 134.4, max 177.2 / 184.3) | 137.1 / 147.1 (min 83.4 / 76.8, max 274.8 / 178.6) |
-| `strings_pipeline_1m` | 246.4 / 230.9 (min 179.1 / 179.2, max 367.6 / 368.4) | 270.8 / 302.8 (min 195.2 / 33.8, max 399.8 / 388.9) |
+| `pipeline_1m` (scalars) | 168.5 / 170.9 (min 164.9 / 167.8, max 177.0 / 207.9) | 37.8 / 41.4 (min 30.3 / 35.5, max 41.2 / 47.8) |
+| `strings_pipeline_1m` | 231.1 / 236.4 (min 218.2 / 210.8, max 333.4 / 268.4) | 213.9 / 206.7 (min 202.4 / 112.3, max 239.3 / 227.9) |
+| `object_pipeline_200k` | 251.0 / 254.9 (min 237.9 / 234.3, max 307.8 / 285.1) | 115.7 / 116.4 (min 109.8 / 106.1, max 123.0 / 120.8) |
+
+The first version of the ring made strings 1.1-1.3x *slower* than the
+queue and left scalars inside the noise: its stamps sat in an array of
+their own and its 16- and 24-byte slots, in a buffer aligned only to 8
+bytes, straddled cache lines, so a hand-over touched two or three lines.
+The bare ring moved 1,000,000 24-byte elements between two threads in
+75-105 ms that way and 31-37 ms with the slots laid out as now. The
+probe runs and the table above were measured on different runs of the
+same shared VM, whose speed varied between them by up to 2x; compare
+within a table, not across.
 
 What the numbers say, losses first:
 
-- **Strings through a channel are slower with the ring: 1.1-1.3x the
-  mutex-guarded queue** (medians above; in the table's run 298.3 / 268.8
-  ms against 209.0 / 211.0 measured on December 14). Not explained: each
-  string is still one 24-byte element, the ring takes no lock and no
-  root-region slot per element, and the scalar and object pipelines got
-  faster. Not profiled; the next candidates are the producer and consumer
-  now running at once on two workers (each allocating or reading strings
-  from its own plan buffers) where the queue's lock used to serialise them.
-  Against the other languages: 3.0-3.1x Go, 0.58-0.71x crossbeam and
-  0.32-0.46x tokio.
-- **A pipeline of mutable objects: 1.2-1.6x Rust, 2.0-5.4x Go.** Every job
-  is moved, never copied; the cost is the channel. The ring halved it (267
-  to 145 / 124 ms, medians above): a send no longer takes a lock, and an
-  element no longer takes a root-region slot (a second lock and a copy of
-  its words). The rest is the channel against Go's: the scalar pipeline
-  in the same run took 167.0 / 191.8 ms, 2.8-8.6x crossbeam and 4.2-4.6x
-  Go.
-- **The scalar pipeline barely moved** (156 / 149 to 137 / 147 ms, inside
-  the spread). Where its time goes is not profiled; Rust's crossbeam is
-  60 / 22 ms on the same machine.
-- **Parallel map over objects: 2.2-2.3x Rust, 1.3-2.5x Go.** The crossing
+- **A pipeline of mutable objects: 1.1-1.2x Rust, 2.4-3.6x Go.** Every job
+  is moved, never copied. The ring halved it (251 to 116 ms, medians
+  above). What is left is the chain: four threads, each stage waiting on
+  both sides, so every hand-over is a cache-line round trip between cores
+  -- three hops of plain `i64`s through the same chain take 58-63 ms for
+  200,000 values where one hop takes 5-9. A stage that waits for each
+  element used to make it worse by reading the other end's position on
+  every poll; a waiting operation now polls a hint instead (a source that
+  allocates an object per element: 59 to 30-32 ms for 200,000). Go runs
+  the readied receiver on the sender's core, so the value and the job stay
+  in one cache; a task here is a thread blocked in place, and that
+  scheduling is not done.
+- **Parallel map over objects: 1.9-2.2x Rust, 1.2-1.8x Go.** The crossing
   is not the cost (the objects are shared, each slice is made once and,
   fresh, not copied again). Measured earlier with one worker on the
   collector before main's December 15 changes: 3 paced collections per
   call, each marking the million live objects, were about 190 of 340 ms.
   Go paces on the live heap (`GOGC`).
-- **Arrays moved into tasks: 0.9x Rust with one worker, 1.8x with four;
-  0.4-0.5x Go.** The move is what makes it cheap: the same program with
+- **Strings through a channel: 0.77-0.97x Go**, 0.18-0.27x crossbeam and
+  0.12-0.15x tokio (Rust allocates and frees a `String` per message on two
+  threads; where its time goes is not profiled).
+- **Scalars through a channel: 0.59-0.63x Go, 0.52x crossbeam with one
+  worker and 0.81x with four.**
+- **Arrays moved into tasks: 1.1x Rust with one worker, 1.9x with four;
+  0.3-0.6x Go.** The move is what makes it cheap: the same program with
   each array read again after its `spawn` (so it is copied, not moved)
   took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
   5, measured separately). With four workers Codira does not get faster:
   the spawner builds every array on one thread, and the tasks are too
   short to overlap with it.
-- **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
+- **Fan-out/fan-in returning arrays: 1.0-1.1x rayon, 0.5-0.8x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks of scalars cost what they did** before this work. Against `main`
@@ -3566,12 +3774,71 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   first-touching 8 MB -- takes about 5.7 ms. rayon writes its result in
   place, in parallel.
 - **Channels** were 2.6-5.2x slower than crossbeam's and 3.7x Go's in
-  this table, measured with a mutex-guarded queue; a channel is now a
-  lock-free ring ("What crosses between tasks" has the measurements:
-  2.8-8.6x crossbeam and 4.2-4.6x Go on December 15, the spread on this VM
-  being wide). A send or receive tries for a few microseconds before it
-  sleeps (before that change the pipeline took 534 ms and 400,000 futex
-  calls; then 68).
+  this table, measured with a mutex-guarded queue. A channel is now a
+  lock-free ring, and the same workload took 26.3 / 25.1 ms on December
+  15 against crossbeam's 50.6 / 31.0 and Go's 41.8 / 42.5 ("What crosses
+  between tasks" has the comparison). A send or receive tries for a few
+  microseconds before it sleeps (before that change the queue took 534 ms
+  and 400,000 futex calls; then 68).
+
+#### Tasks as fibers (`CODIRA_TASK_FIBERS=1`, experimental)
+
+Off by default. With `CODIRA_TASK_FIBERS=1` in the environment (read once
+per process, Linux on x86-64 and AArch64), a task runs on a stack of its
+own (8 MiB reserved, committed as used, pooled per worker) switched in
+user space on the worker that started it, and stays on that worker:
+
+- A task that waits -- a channel operation, `select`, a join -- suspends
+  and its worker runs another task, instead of parking an OS thread. A
+  send or receive that readies a task waiting on the same worker runs it
+  next (a *run-next* slot, as Go's): a producer and its consumer on one
+  worker hand over in cache. The slot is bounded (64 picks in a row or
+  1 ms), and every 61st pick starts a new task, so a ping-pong pair
+  cannot keep its worker from other tasks.
+- A suspended task is, for the collector, a parked mutator of its own: its
+  stack and frame records are scanned, it is never waited for, and it
+  counts as inside Codira code (a reload, an update or the drain gate
+  waits for it, as for a parked thread). `codira_runtime/tests/fibers.rs`
+  moves objects through fiber stages while collections relocate them, and
+  refuses a reload while fibers are suspended mid-pipeline.
+- A blocking call (`blocking_io`: file and network operations, sleeps,
+  child processes) runs on an I/O thread while the task is suspended.
+  Foreign code that blocks without going through it still blocks the
+  worker -- and every task pinned to it.
+- A task that overflows its stack stops the process with the standard
+  library's stack-overflow error, as on a thread (the fiber's guard page).
+- A task that polls (`select` with `default`, `cancelled()`) lets the
+  other tasks of its worker run between looks.
+
+**Measured** against the default (threads), same machine, the
+`examples/fabric_bench` host with `CODIRA_TASK_FIBERS=0` and `=1`
+alternately, 7 runs each, median, milliseconds, 1 / 4 workers; peak RSS
+of the process running the one workload:
+
+| workload | threads | fibers | peak RSS threads / fibers (MiB) |
+|---|---:|---:|---:|
+| `object_pipeline_200k` (the host thread is the last stage) | 94.3 / 110.0 | 57.7 / 96.4 | 15 / 14 (1 worker), 23 / 22 (4) |
+| the same with the last stage a task too (median of 5, separately) | 145.2 / 92.4 | 22.8 / 72.5 | |
+| `pipeline_1m` | 27.7 / 27.1 | 27.7 / 22.9 | 14 / 14 |
+| `strings_pipeline_1m` | 104.7 / 92.5 | 78.1 / 82.8 | 14 / 14 |
+| `par_map_objects_1m_x10` | 207.7 / 137.4 | 193.1 / 138.7 | 136 / 136, 141 / 141 |
+| `spawn_join_100k` | 90.3 / 92.5 | 97.1 / 108.1 | 14 / 14 |
+
+Losses first:
+
+- **Spawn/join is 1.08-1.17x slower**: every task gets a stack from the
+  pool and two switches, even one that never waits.
+- **With four workers, a pipeline spreads out.** Tasks spawned by the host
+  go to the shared queue and idle workers take them, so the stages of one
+  pipeline start on different workers and stay there: 72.5 ms with every
+  stage a task, against 22.8 ms on one worker (Go: 26-41 ms). Keeping a
+  scope's tasks together, or moving a suspended task to its waker's
+  worker, is not done.
+- The object pipeline as benchmarked ends in the host thread, which is
+  not a fiber: every element still crosses to it (57.7 ms, against 22.8 ms
+  when the last stage is a task).
+- Memory: the same peak RSS in these runs; `service_soak` (which spawns no
+  tasks) commits the same 1.98-2.05 MB in both modes.
 
 #### `select`: wait on several channel operations
 
@@ -3839,18 +4106,48 @@ func sum_to(n: i64) -> i64
   constrained Horn clause problem over the symbolic executor's own
   obligations (array lengths, scalar fields, `old(field)` and the element
   stores of arrays are columns too; a `forall` in the contract becomes a
-  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
+  candidate over a prefix, `forall k in 0..i: ..`; a contract `forall` with two binders is tried with a prefix of either or both, and with the outer binder fixed to a counter), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
   obligations fail. Nothing is written without `--apply` (which asks first;
-  `--yes` skips the question). A loop with a `break` is left alone.
+  `--yes` skips the question). A loop with a `break` is left alone, and
+  supporting it converts nothing today: std has 16 `break`s, the examples and
+  `eval/workloads` none, and no loop with one has an unproved obligation, so
+  do not build that analysis without a new case. For a package of several
+  files give `--manifest-path`; `--path` loads a directory without its
+  module graph, and `codira infer` stops with the checker's `unresolved
+  import` instead of reporting on code it could not read.
+  `codira infer --suggest-ensures` lists, for public functions with an integer
+  result and no `ensures`, the postconditions the checker proves (not
+  negative, ordered against a parameter, bounded by an array's length), and
+  counts what they would discharge in the package; it prints only. On std it
+  finds 12 trivial ones (the `*_MAX` constants and error codes) and
+  discharges no obligation; over `eval/workloads` it finds a few and
+  discharges none.
   `codira check --infer` checks the source as if those clauses were written
   and lists them as inferred; `codira build --certify --infer` marks them as
   inferred in the certificate. `--oracle "<command>"` also asks an external
   program for candidate clauses (one boolean expression per line, over the
   variables the prompt lists); the engine keeps only the inductive ones, and
   without an oracle everything still works.
+  Speed: an inference run is dominated by the few candidate checks that
+  involve a 64-bit multiplication (`s <= i * c`), 100-400 ms each. Checking
+  candidates over unbounded integers first (with a no-overflow side
+  condition) and re-checking the survivors in bit-vectors was tried and is
+  slower (about 2.5x on `examples/inference`: 37-40 s against 14.7 s): the
+  candidates that need the expensive check are the true ones, which survive
+  the integer pass and must be re-proved in bit-vectors anyway, while the
+  integer pass adds its own cost and keeps some candidates that only hold if
+  nothing wraps. Dropping the bit-vector re-check is faster than that but
+  still slower than the baseline, and loses invariants the checker then
+  rejects. Caching solver queries and batching candidates into one query per
+  clause were also slower. Encoding the same checks at a narrower width
+  (proving from the range facts that no value needs 64 bits) was measured
+  and is not worth building: the step check of `s <= i * 1000` takes the
+  same time at 20, 24, 32 and 64 bits (about 73 ms each; 16 bits is wrong,
+  the product wraps), so the width is not what the solver pays for. Do not
+  retry these without a new idea.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3883,6 +4180,14 @@ func sum_to(n: i64) -> i64
   verification error in a function that has a contract, and in any function
   makes `panic` unproven. Nothing else about the access changes: no
   allocation, no foreign call, no blocking.
+  A `str` or `String` value is a region too: its bytes are readable from
+  `str_data(s)` / `string_data(s)` for `str_len(s)` / `s.len()` bytes, and
+  that count is at most `isize::MAX`. The verifier trusts this (it is how the
+  runtime lays the values out, the same trust as the load and store
+  intrinsics), so `first_byte(str_data(s), str_len(s))` proves against a
+  callee that `requires readable(data, len)`, and `str_len(s) + 1` or the
+  length of another text does not. A text that is assigned again is a
+  different text.
 
   Besides its `requires`, a function has the regions it makes:
   `stack_alloc(size, align)` returns `size` writable bytes of its own frame,
@@ -3892,57 +4197,6 @@ func sum_to(n: i64) -> i64
   `stack_alloc(bytes.len() + 1, 8)` is not a zero-byte buffer. A count an
   `extern` function returns is not known to fit any buffer: bound it before
   reading that many bytes (`let got = if n > cap { cap } else { n }`).
-- **Struct invariants.** A value struct whose fields are all private to its
-  module may mark one method `@invariant`; it takes `self` alone, and its
-  `requires` clauses are the invariant:
-
-  ```codira
-  public struct View { data: usize, n: usize }
-
-  extend View {
-      @invariant
-      func holds(self)
-          requires writable(self.data, self.n)
-      {}
-
-      public func len(self) -> usize { self.n }
-
-      public func get(self, i: usize) -> u8
-          requires i < self.n
-      {
-          load_u8(self.data + i)                // proven from the invariant
-      }
-  }
-
-  public func view(data: usize, n: usize) -> View
-      requires writable(data, n)              // the builder's promise
-  {
-      View { data: data, n: n }               // proves the invariant
-  }
-  ```
-
-  The verifier proves the invariant at every record literal of the struct and
-  after every write to one of its fields in a local (`w.n = k`), in every
-  function, with a contract or without; a field write into such a struct held
-  in an object or an array is reported unproven. It assumes the invariant of
-  every parameter, `self` and call result of the struct (and of every struct
-  value among their fields). Only the struct's module (and its sub-modules)
-  can build or change a value -- a record literal needs every field visible
-  -- so that is where every value comes from. A struct with a public field
-  has no invariant: `@invariant` on it is ignored. A region clause in an
-  invariant is the promise of whoever built the value (above, `view`'s
-  caller); the verifier trusts it for as long as the value exists and does
-  **not** check that the memory stays allocated: freeing it while a value
-  still points into it is not caught.
-- **Calls of one-expression functions.** A call, in code, of a function
-  whose whole body is one expression (`self.n`, an `if`/`else` expression, a
-  record literal; not generic, not `extern`) has that expression's value, so
-  `if i < v.len() { v.get(i) }` proves `get`'s `requires i < self.n` when
-  `len` is `{ self.n }`. Contract clauses themselves still may not call
-  functions (they are erased before code generation, so the front end
-  rejects any call in one); write the field instead. A read of a lazily
-  initialised `let` is not unfolded: it has its initializer's postconditions
-  and nothing more.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
@@ -4561,19 +4815,37 @@ from the right: dimensions agree when equal or when one is `1`), `same` (the
 result has the first argument's shape: `relu`), `softmax` (as `same`, and a
 literal axis must be within the rank) and `reshape` (the literal arguments
 after the first are the new dimensions, and their product must equal the
-first argument's element count). `std/ai/runtime.code` declares the runtime's
-tensor services this way (`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
-`ai_reshape2`, `ai_reshape3`; the runtime gained `codira_ai_reshape`) and gives its constructors (`ai_tensor_1d`,
-`ai_tensor_2d`) the shape they build.
+first argument's element count) and `transpose` (`(tensor, a, b)` swaps the
+dimensions at the literal axes `a` and `b`, which must be within the rank), `reduce` / `reduce_keep` (`(tensor, axis)` drops the
+dimension at the literal axis, or sets it to `1`) and `concat` (`(a, b, axis)`
+joins along the literal axis: the other dimensions must be equal and the extent
+along the axis is the sum) and `slice` (`(tensor, axis, start, end)` keeps
+`start..end` of the literal axis; the range must fit a constant dimension, a
+symbolic one is unknown).
+`std/ai/runtime.code` declares the runtime's tensor services this way
+(`ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_sum`, `ai_mean`, `ai_max`, `ai_min` (and
+`_keep` forms), `ai_div`, `ai_neg`, `ai_exp`, `ai_concat`, `ai_slice`, `ai_relu`, `ai_softmax`, `ai_transpose`,
+`ai_reshape2`, `ai_reshape3`) and gives its constructors (`ai_tensor_1d`,
+`ai_tensor_2d`) the shape they build. A Linear layer handle carries the
+shape of its weight: `ai_linear_new(i, o, seed)` is `shape(i, o)`, and
+`ai_linear_forward` takes `x: shape(..S, N, i)` and gives `shape(..S, N, o)`
+(`ai_linear_mse_sgd_step` takes `y` of exactly that result shape; the runtime
+also accepts a `y` that broadcasts, which the signature leaves out on
+purpose).
 
 **What is checked.** Every function that writes a shape itself: on a
 parameter, on its result, or on a `let` (`let x: i64 shape(2, 3) = ..`).
 Calling a shaped function or an `@shape_op` one does not opt a caller in, so a
 library can add shapes without breaking programs that never mention them. A shape
-is *required* where a shaped parameter, `let` or result takes a value, and a
-value whose shape the checker cannot establish (read from a field or an
-array, returned by an unshaped function, an unrecognised expression) is an
-error there, never a pass. An `if` whose arms have different shapes, an
+is *required* where a shaped parameter, `let` or result takes a value. A
+mismatch is reported only between two *known* dimensions (a constant, or a
+declared variable); a value whose shape the checker cannot establish (read
+from a field or an array, returned by an unshaped function, an unrecognised
+expression, a non-literal dimension or axis, a rank hidden behind `..S`) is
+*unknown*, and unknown never turns into a mismatch. By default unknown shapes
+are not reported (the runtime still checks every call); `[shapes] strict =
+true` in `codira.toml` makes each place a required shape is unknown an
+error. An `if` whose arms have different shapes, an
 assignment that changes a variable's shape, a dimension that is not provably
 equal, a rank that differs, a softmax axis out of range, a reshape that
 changes the element count, a broadcast of two dimensions that are neither
@@ -4721,7 +4993,7 @@ Every call of a service must be in a function that holds, as a parameter, a
 | `codira_time_*` | `Clock` |
 | `codira_process_*`, `codira_exit`, `codira_abort` | `Process` |
 | `codira_env_*` | `Env` |
-| `codira_net_*` | `Net` |
+| `codira_net_*`, `codira_tls_*` | `Net` |
 | any other `extern` function that is not a `codira_*` runtime service (C, libm, ..) | `Ffi` |
 
 The runtime's computation, memory, hashing, tensor and in-memory database
@@ -4769,9 +5041,13 @@ standard-library function as a value (`let f = tcp_connect`, or passing it on)
 needs what it reaches, at the function that names it, as a call would; and
 making a value into a `dyn Trait` whose vtable runs a standard-library method
 that reaches a service needs it at the function that makes the object. The
-check follows these and direct and method calls. It does not follow a call
-through a generic parameter's trait method (the implementation is not known at
-the call), and it enforces nothing at run time.
+check follows these and direct and method calls, and a trait method called
+through a generic parameter: `func run[T: Reader](r: T) { r.read() }` is checked
+where it is instantiated, so a function that calls `run(sock)` with a
+standard-library `Sock` whose `read` reaches the network needs `Net` (through
+nested generic functions too). A call through a function value or a trait object
+that the program receives from elsewhere is not followed (the callee is not
+known there), and the check enforces nothing at run time.
 `@gated(C)` on a standard-library function is honoured the same way, in enforce
 mode only; outside it the standard library's gates are not checked, where a
 program's own `@gated` functions are always checked.
@@ -4916,6 +5192,8 @@ is the order of the index the method names: there is no ordering by a column
 that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
 exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
 side you iterate by key).
+
+**Which methods exist.** The plain query methods (`get`, `all`, `between`, `with_..`, each index's three) are always generated. The derived ones (every `_ordered` form and every aggregate: `_count`, `_sum_<col>`, `_min_<col>`, `_max_<col>`) are generated only when the name appears somewhere in a source file of the program (in any file of any package of the build: the words of every file are scanned), so a table's expansion does not grow with its columns for programs that never use them. A name you build some other way does not exist; there is no dynamic lookup to miss.
 
 **Aggregates.** Every query form (`all`, `between`, `with_<key>`, an index's
 exact, `_prefix<k>` and `_between` forms) also has aggregate methods that
@@ -6035,9 +6313,29 @@ anyway: its rejections record why, and no checker admits it.
     proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
     `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, and a heap call to a callee declared
-    `refines`/`replaces` or `equal` only under `when`. These are reported as
-    unsupported and the update is refused.
+    allocation inside a `while` loop, a heap call to a callee `equal` only
+    under `when`, and a heap call to a changed callee that may write
+    anything. These are reported as unsupported and the update is refused.
+  - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
+    its own version's frame, using `verify::frame_infer`'s inferred frame
+    (fields of objects named from the arguments, whole components
+    elsewhere) or the type-level write set. Each side then assumes its own
+    version's `ensures`, evaluated after the call with `old(e)` read before
+    it. Two implementations of `ensures c.n == old(c.n) + 1` make their
+    callers equal. A clause with an index or a division (`c.n == old(c.n) /
+    k`) is assumed where its side conditions hold (in bounds, no trap), and
+    those are proven at the call: the caller must show `k != 0` there, from
+    its path or its `requires`.
+  - A `requires` that reads the heap (`c.n > 0`, `a.len() > 0`) bounds the
+    inputs too: each side evaluates it over the shared entry heap. It, and
+    a scalar `requires` that divides by anything but a non-zero literal, is
+    assumed where its own index and division side conditions hold, so
+    `requires a[0] > 0` says nothing of an empty array and `requires 10 / k
+    == 5` nothing of `k == 0`; write `a.len() > 0 && a[0] > 0`, `k != 0 &&
+    10 / k == 5`.
+  - Declared relations are assumed only at objects that certainly existed
+    on entry: parameters, and objects reached before any call or loop
+    summary that may allocate.
   - A counterexample is printed when the query used no call or loop
     abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
@@ -6048,9 +6346,22 @@ anyway: its rejections record why, and no checker admits it.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
-    A new version that may write the heap is not admitted by its contract,
-    because frames (`modifies`) are not compared across versions. Declare it
-    `equal`, or `replaces` with the callers' obligations.
+    A new version that may write the heap must keep within the old one's
+    frame (inferred by `verify::frame_infer`, else the type-level write set;
+    compared by parameter, field path, class and field). An extra write is
+    refused and named: `the new version may write `Account.id` of `a`, which
+    the old version's frame does not include`. A version with `modifies` is
+    not compared (refused). Clauses that read the heap (`a.balance`,
+    `old(a.balance)`) are compared over one heap before and one after the
+    call, shared by both versions. `post` assumes the new frame between
+    them: a component it cannot write keeps its value, and one it writes at
+    named objects keeps it everywhere else, so an old `ensures o.m ==
+    old(o.m)` follows when the new version writes only `c.n`. Where the
+    frame may write a component at any object, or an object may alias one
+    it writes, nothing is assumed. This
+    needs every class to keep its layout; with a layout change, declare the
+    function `replaces`. Example: `examples/updates/ledger/v6_audited` to
+    `v7_audited_wider` (admitted) and `v8_audited_leak` (refused).
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -6122,9 +6433,60 @@ anyway: its rejections record why, and no checker admits it.
     pending afterwards. What the swap kept is released then if no Codira
     code runs anywhere in the process, and otherwise by a later commit or
     the next swap. The next swap also commits the previous one.
-  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
+  - **Probation (automatic rollback on a fault):**
+    `RuntimeBuilder::update_probation(Probation::Calls(n) | Probation::Duration(d))`
+    (C: `codira_runtime_set_update_probation(runtime, calls, millis)`) puts
+    every swap on probation, and implies `update_rollback`.
+    - During the window, every `invoke` runs behind a guard. The window is
+      the first `n` calls after the swap, or the calls that start within
+      `d` of it.
+    - A panic or trap (division by zero, index out of bounds, `panic`) in a
+      function the update replaced does not end the process. The faulting
+      call returns `Err`, with `InvokeErr::fault()` naming the function and
+      the panic report. It is not retried. Its arguments are not dropped,
+      what it did before the panic stays done, and memory its frames held
+      is leaked.
+    - From the fault until the rollback, `invoke` refuses every call, so no
+      new call runs the faulty code. The next `Runtime::update()` rolls the
+      update back. Calls already running on other threads finish on the new
+      code first, as for any rollback: `update` retries while one runs.
+    - The next call runs the old code. `Runtime::last_fault()` (C:
+      `codira_runtime_last_fault`) and `fault_rollbacks()` (C:
+      `codira_runtime_fault_rollbacks`) report it, and so does the log, at
+      error level.
+    - A window that ends without a fault commits the swap at the next
+      `update`.
+    - A gated update's replaced functions are those its certificate does
+      not prove by identity. An ungated update replaces every function of
+      the reloaded libraries.
+    - A panic is attributed to the nearest preceding function start the
+      dispatch table knows, so code the table does not list (a closure)
+      counts as the function before it.
+    - A panic in code the update did not replace, or after the window, ends
+      the process as always.
+    - What the jump leaves behind is handled (see the `probation` module):
+      - A panic is taken only if no Rust frame that called back into Codira
+        code lies between the guard and the panic. Such frames (a task run
+        inline, a host mutator) hold a mutator guard, so a deeper guard
+        depth means the panic ends the process instead.
+      - Runtime builtins release their locks before they return and never
+        call back into Codira code.
+      - Task scopes and groups the call opened are cancelled and joined
+        before the jump. A running task finishes on the new code, and a
+        panic inside a task is not guarded.
+      - Transactions the call began are aborted before the jump.
+      - After the jump, the safepoint state and the frame-record chain
+        head, the `@budget` and debug-format stacks, the `transact` marks,
+        and the current task and priority are restored.
+    - Hard rule for runtime changes: nothing on the jump path (the guard's
+      thunk, the invoke closure, `InvokeArgs::invoke`) may own a value with
+      a destructor. A compile-time assertion checks the closure.
+    - Only Unix targets guard calls (`sigsetjmp` in
+      `native/fault_guard.c`). Elsewhere a panic ends the process, and the
+      window only delays the commit. Hardware traps (`llvm.trap` from
+      checked entry conditions) are not caught.
 - **Not built:** invariants over the heap or for inner loops in coupling
-  queries, effect-trace comparison, automatic rollback on a fault, quiescence
+  queries, effect-trace comparison, catching hardware traps during probation, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in

@@ -43,6 +43,9 @@ struct _ArcControlBlock {
 }
 
 // An atomically reference-counted, shared-ownership heap pointer.
+// Crosses between tasks when T is shareable (`codira_hir::send`): it only
+// reads the pointee and counts atomically, so sharing it shares T.
+@shared_pointee
 public struct ArcPointer[T] {
     // Points to the start of the control block (not the payload).
     _block: UnsafePointer[_ArcControlBlock],
@@ -70,14 +73,14 @@ extend ArcPointer[T] {
         let total_size = header_size + padding + payload_size;
 
         let addr = __intrinsic_alloc(total_size, align);
-        let block_ptr: UnsafePointer[_ArcControlBlock] = UnsafePointer.from_address(addr);
+        let block_ptr = UnsafePointer[_ArcControlBlock] { _addr: addr };
 
         // Initialize control block.
         block_ptr.store(_ArcControlBlock { strong_count: 1, weak_count: 0 });
 
         // Initialize payload.
         let payload_addr = addr + header_size + padding;
-        let payload_ptr: UnsafePointer[T] = UnsafePointer.from_address(payload_addr);
+        let payload_ptr = UnsafePointer[T] { _addr: payload_addr };
         payload_ptr.init_pointee_move(value);
 
         return ArcPointer[T] { _block: block_ptr };
@@ -100,7 +103,7 @@ extend ArcPointer[T] {
         }
         let padding = (align - (header_size % align)) % align;
         let payload_addr = self._block.address() + header_size + padding;
-        return UnsafePointer.from_address(payload_addr);
+        return UnsafePointer[T] { _addr: payload_addr };
     }
 }
 
@@ -189,7 +192,7 @@ extend ArcPointer[T] {
 // Otherwise, clone the payload into a new allocation and return a mutable
 // reference to that.  This implements copy-on-write (COW) semantics.
 extend ArcPointer[T: Copyable] {
-    public func make_unique(self) -> &T {
+    public func make_unique(inout self) -> &T {
         if self.is_unique() {
             return __intrinsic_addr_to_ref(self._payload_ptr().address());
         }
@@ -211,7 +214,7 @@ extend ArcPointer[T: Copyable] {
 // If this is the only strong reference, destroy the arc and return the
 // value.  Otherwise returns an error.
 extend ArcPointer[T] {
-    public func try_unwrap(self) -> Result[T, ArcPointer[T]] {
+    public func try_unwrap(inout self) -> Result[T, ArcPointer[T]] {
         if self.is_unique() {
             let val = self._payload_ptr().take_pointee();
             // Free the control block.
@@ -233,7 +236,7 @@ extend ArcPointer[T] {
 // Decrement the strong count.  If it reaches zero, destroy the payload
 // and free the allocation.
 extend ArcPointer[T] {
-    public func destroy(self) {
+    public func destroy(inout self) {
         if self._block.is_null() {
             return;
         }
@@ -267,7 +270,7 @@ extend ArcPointer[T] {
 // ArcPointer is NOT Copyable — import clone() explicitly.
 // ArcPointer IS Movable.
 extend ArcPointer[T] {
-    public func move(self) -> ArcPointer[T] {
+    public func move(inout self) -> ArcPointer[T] {
         let moved = ArcPointer[T] { _block: self._block };
         self._block = UnsafePointer.null();
         return moved;

@@ -185,10 +185,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
-        let value = self.construct(state, site, ty, s, given);
-        self.check_invariant(state, site, value);
-        self.assume_invariant(state, value);
-        value
+        self.construct(state, site, ty, s, given)
     }
 
     /// A builtin method call (`xs.len()`, `xs.push(v)`, ...), its operands
@@ -208,11 +205,18 @@ impl<'ctx> Exec<'_, 'ctx> {
         let takes_fn = arg_exprs.iter().any(|a| {
             matches!(
                 self.frame.infer[*a].interned(),
-                TyKind::Function(_) | TyKind::FnDef(..)
+                TyKind::Function(..) | TyKind::FnDef(..)
             )
         });
         if takes_fn {
             self.unknown_code(state, expr, "a function value called by a builtin");
+        }
+        // `s.len()` of a `str` or `String` is the count the value's region
+        // has.
+        if let (BuiltinFn::String(crate::StringOp::Len), Sym::Text(idx)) = (builtin, receiver) {
+            if let Some(len) = self.text_part(state, idx, true, &ty) {
+                return len;
+            }
         }
         let array = match receiver {
             Sym::Ref(r, t) => self.array_elem(t).map(|elem| (r, elem)),
@@ -438,15 +442,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let old = state.vars.get(&pat).copied().unwrap_or(Sym::Opaque);
                 let new = self.replace_in(old, &path, value);
                 state.vars.insert(pat, new);
-                // The changed value: its invariant, and those of the structs
-                // inside it, hold again after the write.
-                if !path.is_empty() {
-                    self.check_invariant(state, expr, new);
-                    self.assume_invariant(state, new);
-                }
             }
             Place::Field(obj, class, path) => {
-                self.heap_write_into_invariant(state, expr);
                 let loc = Loc::Field {
                     class: class.clone(),
                     path: vec![path[0]].into(),
@@ -457,11 +454,10 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             Place::Elem(arr, elem, idx, path) => {
-                self.heap_write_into_invariant(state, expr);
                 self.oblige_frame(state, expr, &Loc::Elems(elem.clone()), arr);
                 self.write_elem_path(&mut state.heap, arr, &elem, idx, path, value);
             }
-            Place::Unmodelled => self.heap_write_into_invariant(state, expr),
+            Place::Unmodelled => {}
         }
     }
 
