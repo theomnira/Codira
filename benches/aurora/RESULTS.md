@@ -84,6 +84,21 @@ Later commits of main were measured against the stored baseline:
   indirect call is not where the cost is; the record's stores, the spills
   and their effect on the optimizer are. The change was not kept.
 
+- **Map iteration is a cache effect, not map code** (same machine). The
+  1M-entry string iteration kernels are 3.7x Rust's time, but the same
+  table iterated four times in one process takes 19.6 ms the first time and
+  8.2-8.8 ms on each later pass, which is Rust's 8.5 ms. A 300 ms pause
+  before the first pass changes nothing, the pass takes the same number of
+  page faults as one that is not run (49,239 against 49,242), the `next`
+  loop is about 55 instructions per entry, and marking `next` `@inline`
+  (so that LLVM keeps the iterator's fields in registers) gave 25 ms
+  before and after. What differs from Rust is the cache: building the map
+  allocates about 230 MB, six paced collections walk the 160 MB heap, and
+  that evicts the 64 MB slot array, so the first pass reads it from memory;
+  the Rust run never evicts it. Map insertion (1.1-3.5x) is mostly the
+  allocations of the map, its control words and its slots, and follows the
+  allocation path (below).
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,
