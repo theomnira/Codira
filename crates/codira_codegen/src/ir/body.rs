@@ -3811,7 +3811,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         match &body[pat] {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
-            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value, &ty)),
+            Pat::Literal(literal) => {
+                let negated = self.body.is_negated_pat(pat);
+                Some(self.gen_literal_test(literal, negated, value, &ty))
+            }
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -3893,6 +3896,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn gen_literal_test(
         &mut self,
         literal: &Literal,
+        negated: bool,
         value: BasicValueEnum<'ink>,
         ty: &Ty,
     ) -> IntValue<'ink> {
@@ -3906,13 +3910,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Literal::Int(int) => {
                 let int_value = value.into_int_value();
                 let int_type = int_value.get_type();
-                let constant = if int_type.get_bit_width() > 64 {
-                    int_type.const_int_arbitrary_precision(&[
-                        int.value as u64,
-                        (int.value >> 64) as u64,
-                    ])
+                // `-4`: the literal is the magnitude; its two's complement,
+                // truncated to the type's width, is the value.
+                let bits = if negated {
+                    0u128.wrapping_sub(int.value)
                 } else {
-                    int_type.const_int(int.value as u64, false)
+                    int.value
+                };
+                let constant = if int_type.get_bit_width() > 64 {
+                    int_type.const_int_arbitrary_precision(&[bits as u64, (bits >> 64) as u64])
+                } else {
+                    int_type.const_int(bits as u64, false)
                 };
                 self.builder
                     .build_int_compare(IntPredicate::EQ, int_value, constant, "is_lit")

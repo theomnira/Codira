@@ -87,6 +87,10 @@ pub struct Body {
     /// nested patterns included: the bindings an assignment may not change
     /// (see `InferenceResultBuilder::check_immutable_assignment`).
     immutable_pats: FxHashSet<PatId>,
+    /// Integer literal patterns written with a unary minus (`-4 -> ..`): the
+    /// literal holds the magnitude. (A negated float pattern holds its
+    /// negated value.)
+    negated_pats: FxHashSet<PatId>,
 }
 
 /// The verification-only half of a [`Body`].
@@ -238,6 +242,13 @@ impl Body {
     /// assigned to.
     pub fn is_immutable_binding(&self, pat: PatId) -> bool {
         self.immutable_pats.contains(&pat)
+    }
+
+    /// Whether `pat` is a literal pattern written with a unary minus that
+    /// is not a float: an integer (`-4`), whose literal holds the
+    /// magnitude, or something else (`-true`), which is an error.
+    pub fn is_negated_pat(&self, pat: PatId) -> bool {
+        self.negated_pats.contains(&pat)
     }
 
     /// Adds all the `InferenceDiagnostic`s of the result to the
@@ -967,6 +978,7 @@ pub(crate) struct ExprCollector<'a> {
     diagnostics: Vec<ExprDiagnostic>,
     contracts: BodyContracts,
     immutable_pats: FxHashSet<PatId>,
+    negated_pats: FxHashSet<PatId>,
     /// How many contract clauses or ghost initializers enclose the
     /// expression being lowered: inside one, `old(e)` is [`Expr::Old`].
     ghost_depth: u32,
@@ -989,6 +1001,7 @@ impl<'a> ExprCollector<'a> {
             diagnostics: Vec::new(),
             contracts: BodyContracts::default(),
             immutable_pats: FxHashSet::default(),
+            negated_pats: FxHashSet::default(),
             ghost_depth: 0,
         }
     }
@@ -1791,6 +1804,7 @@ impl<'a> ExprCollector<'a> {
     }
 
     fn collect_pat(&mut self, pat: ast::Pat) -> PatId {
+        let pat_node = pat.clone();
         let pattern = match pat.kind() {
             ast::PatKind::BindPat(bp) => {
                 let name = bp.name().map_or_else(Name::missing, |nr| nr.as_name());
@@ -1802,6 +1816,11 @@ impl<'a> ExprCollector<'a> {
                 .and_then(Path::from_ast)
                 .map_or(Pat::Missing, Pat::Path),
             ast::PatKind::LiteralPat(lit_pat) => {
+                // `-4`, `-1.5`: the parser keeps the minus inside the pattern.
+                let negated = lit_pat
+                    .syntax()
+                    .children_with_tokens()
+                    .any(|t| t.kind() == codira_syntax::SyntaxKind::MINUS);
                 let literal = lit_pat.literal().map(|lit| match lit.kind() {
                     ast::LiteralKind::Bool(value) => Literal::Bool(value),
                     ast::LiteralKind::IntNumber(lit) => {
@@ -1817,7 +1836,26 @@ impl<'a> ExprCollector<'a> {
                     }
                     ast::LiteralKind::Nil => Literal::Nil,
                 });
-                literal.map_or(Pat::Missing, Pat::Literal)
+                let literal = match literal {
+                    Some(Literal::Float(LiteralFloat { kind, value })) if negated => {
+                        Some(Literal::Float(LiteralFloat {
+                            kind,
+                            value: -value,
+                        }))
+                    }
+                    other => other,
+                };
+                // A negated integer keeps its magnitude and is recorded; so
+                // is a negated literal that is not a number (`-true`), which
+                // inference reports.
+                let negated_int = negated && !matches!(literal, Some(Literal::Float(_)) | None);
+                let pat = literal.map_or(Pat::Missing, Pat::Literal);
+                if negated_int {
+                    let id = self.alloc_pat(pat, Either::Left(AstPtr::new(&pat_node)));
+                    self.negated_pats.insert(id);
+                    return id;
+                }
+                pat
             }
             ast::PatKind::TupleStructPat(ts) => {
                 let path = ts.path().and_then(Path::from_ast);
@@ -1960,6 +1998,7 @@ impl<'a> ExprCollector<'a> {
             diagnostics: self.diagnostics,
             contracts: self.contracts,
             immutable_pats: self.immutable_pats,
+            negated_pats: self.negated_pats,
         };
         self.source_map.type_refs = type_ref_source_map;
         (body, self.source_map)
