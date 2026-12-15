@@ -41,6 +41,7 @@ pub mod native_net;
 pub mod native_sign;
 pub mod native_spawn;
 mod native_process;
+mod probation;
 pub mod native_random;
 pub mod native_time;
 pub mod native_zone;
@@ -96,6 +97,7 @@ use notify::{
     event::{ModifyKind, RenameMode},
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
+pub use probation::{Fault, Probation};
 pub use update_gate::{certificate_path as update_certificate_path, UpdatePolicy};
 
 pub use crate::{
@@ -161,6 +163,9 @@ pub struct RuntimeOptions {
     /// Whether a swap can be rolled back until it is committed. See
     /// [`RuntimeBuilder::update_rollback`].
     pub update_rollback: bool,
+    /// The probation window of every swap. See
+    /// [`RuntimeBuilder::update_probation`].
+    pub update_probation: Option<Probation>,
 }
 
 /// Environment variable that arms test-only allocation fault injection in
@@ -618,6 +623,7 @@ impl RuntimeBuilder {
                 fail_nth_allocation: None,
                 update_policy: UpdatePolicy::Unchecked,
                 update_rollback: false,
+                update_probation: None,
             },
         }
     }
@@ -707,6 +713,22 @@ impl RuntimeBuilder {
     /// and libraries kept alive until then.
     pub fn update_rollback(mut self, keep: bool) -> Self {
         self.options.update_rollback = keep;
+        self
+    }
+
+    /// Puts every swap on probation for `window` (implies
+    /// [`RuntimeBuilder::update_rollback`]). During the window, a panic in a
+    /// function the update replaced fails that call and the update is
+    /// rolled back at the next [`Runtime::update`]; a window that ends
+    /// without one commits the swap there. A gated update's replaced
+    /// functions are those its certificate does not prove by identity; an
+    /// ungated one replaces every function of the reloaded libraries. See
+    /// the `probation` module for what happens to the faulting call. Only
+    /// Unix targets guard calls; elsewhere a panic ends the process as
+    /// always and the window only delays the commit.
+    pub fn update_probation(mut self, window: Probation) -> Self {
+        self.options.update_probation = Some(window);
+        self.options.update_rollback = true;
         self
     }
 
@@ -819,6 +841,14 @@ pub struct Runtime {
     /// process, which a commit cannot always have at once. A committed swap
     /// is final either way.
     committed: Option<PendingRollback>,
+    /// The probation window every swap gets, if any.
+    update_probation: Option<Probation>,
+    /// The window of the last swap, while it lasts.
+    probation: Option<Arc<probation::Window>>,
+    /// The last fault that rolled an update back.
+    last_fault: Option<Fault>,
+    /// How many updates a fault rolled back.
+    fault_rollbacks: u64,
 }
 
 /// Why [`Runtime::rollback_update`] did not roll back.
@@ -933,6 +963,10 @@ impl Runtime {
             last_update_refusal: None,
             update_decisions: 0,
             update_rollback: options.update_rollback,
+            update_probation: options.update_probation,
+            probation: None,
+            last_fault: None,
+            fault_rollbacks: 0,
             pending_rollback: None,
             committed: None,
         };
@@ -1123,6 +1157,7 @@ impl Runtime {
     /// is deferred and `update` returns `false`; a later `update` retries it
     /// even without new file events.
     pub unsafe fn update(&mut self) -> bool {
+        self.settle_probation();
         unsafe fn relink_assemblies(
             runtime: &mut Runtime,
             retired: &mut Vec<(PathBuf, Assembly)>,
@@ -1322,6 +1357,7 @@ impl Runtime {
                 self.relink_deferred = relinked.is_none();
                 match relinked {
                     Some(Ok(committed)) => {
+                        self.start_probation(&admitted, &committed);
                         // The next update is checked against what runs now.
                         for (old_path, new_path) in committed {
                             if let Ok(bytes) = std::fs::read(&new_path) {
@@ -1448,6 +1484,7 @@ impl Runtime {
         match restored {
             Some(Ok(restored)) => {
                 info!("Rolled back the last update: {restored} object(s) restored.");
+                self.probation = None;
                 Ok(restored)
             }
             Some(Err(refused)) => {
@@ -1461,6 +1498,118 @@ impl Runtime {
         }
     }
 
+    /// Opens the probation window of a swap that just happened (when the
+    /// runtime puts swaps on probation and the swap can be rolled back).
+    fn start_probation(
+        &mut self,
+        admitted: &Option<Vec<(PathBuf, update_gate::Admitted)>>,
+        committed: &[(PathBuf, PathBuf)],
+    ) {
+        self.probation = None;
+        let Some(limit) = self.update_probation else {
+            return;
+        };
+        if self.pending_rollback.is_none() {
+            return;
+        }
+        // The functions the update replaced: the certificate's, or every
+        // function of the libraries just loaded.
+        let replaced: std::collections::HashSet<String> = match admitted {
+            Some(admitted) => admitted
+                .iter()
+                .flat_map(|(_, a)| update_gate::replaced_functions(a))
+                .collect(),
+            None => committed
+                .iter()
+                .filter_map(|(_, new_path)| self.assemblies.get(new_path))
+                .flat_map(|assembly| {
+                    assembly
+                        .info()
+                        .symbols
+                        .functions()
+                        .iter()
+                        .map(|f| f.prototype.name().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        };
+        let starts: Vec<(usize, String, bool)> = self
+            .dispatch_table
+            .get_fn_names()
+            .filter_map(|name| {
+                let f = self.dispatch_table.get_fn(name)?;
+                Some((f.fn_ptr as usize, name.to_string(), replaced.contains(name)))
+            })
+            .collect();
+        info!(
+            "The update is on probation ({limit:?}) for {} replaced function(s).",
+            starts.iter().filter(|s| s.2).count()
+        );
+        self.probation = Some(Arc::new(probation::Window::new(limit, starts)));
+    }
+
+    /// Rolls back an update that faulted during its window, or commits one
+    /// whose window ended without a fault.
+    fn settle_probation(&mut self) {
+        let Some(window) = self.probation.clone() else {
+            return;
+        };
+        if let Some(fault) = window.faulted() {
+            // Safety: the restored libraries were loaded once already, and
+            // the runtime keeps no raw pointers into the code it replaces.
+            match unsafe { self.rollback_update() } {
+                Ok(restored) => {
+                    error!(
+                        "Rolled back the last update after a fault in `{}` during its probation                          window ({restored} object(s) restored): {}",
+                        fault.function, fault.report
+                    );
+                    self.fault_rollbacks += 1;
+                    self.last_fault = Some(fault);
+                }
+                // Calls still running finish on the new code; the next
+                // update retries.
+                Err(RollbackError::Busy) => {}
+                Err(why) => {
+                    error!(
+                        "The last update faulted in `{}` during its probation window, but it                          cannot be rolled back ({why}); it stays.",
+                        fault.function
+                    );
+                    self.last_fault = Some(fault);
+                    self.probation = None;
+                }
+            }
+        } else if window.expired() {
+            info!("The last update's probation window ended without a fault: committing it.");
+            self.commit_update();
+        }
+    }
+
+    /// The fault that last rolled an update back (see
+    /// [`RuntimeBuilder::update_probation`]).
+    pub fn last_fault(&self) -> Option<&Fault> {
+        self.last_fault.as_ref()
+    }
+
+    /// How many updates a fault during their probation window rolled back.
+    pub fn fault_rollbacks(&self) -> u64 {
+        self.fault_rollbacks
+    }
+
+    /// Whether the last swap is still on probation.
+    pub fn on_probation(&self) -> bool {
+        self.probation.is_some()
+    }
+
+    /// Sets the probation window of later swaps (see
+    /// [`RuntimeBuilder::update_probation`]); `None` turns it off. A window
+    /// implies keeping swaps reversible.
+    pub fn set_update_probation(&mut self, window: Option<Probation>) {
+        self.update_probation = window;
+        if window.is_some() {
+            self.update_rollback = true;
+        }
+    }
+
     /// Makes the last swap final: from now on it cannot be rolled back. The
     /// replaced libraries, tables and old payloads are released as soon as
     /// no Codira code runs anywhere in the process (the safepoint is
@@ -1468,6 +1617,7 @@ impl Runtime {
     /// otherwise by a later commit or the next swap. A no-op when nothing is
     /// pending.
     pub fn commit_update(&mut self) {
+        self.probation = None;
         if let Some(pending) = self.pending_rollback.take() {
             self.committed = Some(pending);
         }
@@ -1885,7 +2035,18 @@ fn drain_watcher_events(
 pub struct InvokeErr<'name, T> {
     msg: String,
     function_name: &'name str,
-    arguments: T,
+    /// `None` after a fault: the call consumed them.
+    arguments: Option<T>,
+    fault: Option<Fault>,
+}
+
+impl<T> InvokeErr<'_, T> {
+    /// The fault that ended the call, when a panic in code the last update
+    /// replaced ended it during the update's probation window. Such a call
+    /// is not retried.
+    pub fn fault(&self) -> Option<&Fault> {
+        self.fault.as_ref()
+    }
 }
 
 impl<T> Debug for InvokeErr<'_, T> {
@@ -1924,6 +2085,9 @@ impl<T: InvokeArgs> InvokeErr<'_, T> {
         Output: 'o + ReturnTypeReflection + Marshal<'o>,
         'r: 'o,
     {
+        if let Some(fault) = &self.fault {
+            panic!("a call that faulted is not retried: {}", fault.report);
+        }
         loop {
             self = match unsafe { self.retry_impl(runtime) } {
                 Ok(output) => return output,
@@ -1948,12 +2112,16 @@ impl<T: InvokeArgs> InvokeErr<'_, T> {
         // Safety: Guaranteed by the caller to be valid to dereference.
         let runtime = &mut *runtime;
 
+        if self.fault.is_some() {
+            return Err(self);
+        }
         eprintln!("{}", self.msg);
         while !runtime.update() {
             // Wait until there has been an update that might fix the error
         }
 
-        runtime.invoke(self.function_name, self.arguments)
+        let arguments = self.arguments.expect("only a fault consumes the arguments");
+        runtime.invoke(self.function_name, arguments)
     }
 }
 
@@ -2051,7 +2219,8 @@ impl Runtime {
                 return Err(InvokeErr {
                     msg: suggested_message,
                     function_name,
-                    arguments,
+                    arguments: Some(arguments),
+                    fault: None,
                 });
             }
         };
@@ -2063,7 +2232,8 @@ impl Runtime {
                 return Err(InvokeErr {
                     msg,
                     function_name,
-                    arguments,
+                    arguments: Some(arguments),
+                    fault: None,
                 })
             }
         };
@@ -2077,15 +2247,63 @@ impl Runtime {
                     ReturnType::type_hint()
                 ),
                 function_name,
-                arguments,
+                arguments: Some(arguments),
+                fault: None,
             });
         }
 
         // The thread runs Codira code until the result is marshalled: a
         // collection on another thread scans its stack meanwhile.
+        let window = self.probation.clone();
+        if let Some(fault) = window.as_ref().and_then(|w| w.faulted()) {
+            return Err(InvokeErr {
+                msg: format!(
+                    "refused: the last update faulted in `{}` during its probation window and is \
+                     rolled back at the next update",
+                    fault.function
+                ),
+                function_name,
+                arguments: Some(arguments),
+                fault: None,
+            });
+        }
         let _guard = enter_codira();
-        let result: ReturnType::CodiraType = unsafe { arguments.invoke(function_info.fn_ptr) };
-        Ok(Marshal::marshal_from(result, self))
+        match window.filter(|w| w.admit_call()) {
+            None => {
+                let result: ReturnType::CodiraType =
+                    unsafe { arguments.invoke(function_info.fn_ptr) };
+                Ok(Marshal::marshal_from(result, self))
+            }
+            Some(window) => {
+                let fn_ptr = function_info.fn_ptr;
+                let mut result: Option<ReturnType::CodiraType> = None;
+                let slot = &mut result;
+                // The closure holds the arguments and a reference: nothing
+                // a fault's jump past it must drop.
+                let guarded = unsafe {
+                    probation::guarded(&window, move || {
+                        *slot = Some(arguments.invoke(fn_ptr));
+                    })
+                };
+                match guarded {
+                    Ok(()) => Ok(Marshal::marshal_from(
+                        result.expect("a guarded call that returned has a result"),
+                        self,
+                    )),
+                    Err(fault) => Err(InvokeErr {
+                        msg: format!(
+                            "`{function_name}` faulted in `{}`, which the last update replaced, \
+                             during the update's probation window ({}); the update is rolled \
+                             back at the next update",
+                            fault.function, fault.report
+                        ),
+                        function_name,
+                        arguments: None,
+                        fault: Some(fault),
+                    }),
+                }
+            }
+        }
     }
 }
 
