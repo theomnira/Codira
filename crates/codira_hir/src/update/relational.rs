@@ -38,7 +38,26 @@
 //! runtime's migration does to it, and the reason the proof does not depend
 //! on the migration: a field that survives the swap under the same name and
 //! type keeps its value (the runtime's rule), and every other field is
-//! arbitrary.
+//! arbitrary -- unless the class has a declared relation.
+//!
+//! # Declared relations
+//!
+//! A class whose layout changes may come with the intent's relation `rho`
+//! (and old and new invariants), over `old.<field>` and `new.<field>`,
+//! evaluated over 256-bit integers like the migration obligation. The
+//! migration obligation proves every migrated object satisfies `rho` and the
+//! new invariant given the old one, which the gate checks on the live heap.
+//! The product relies on that at every object of the class either side
+//! touches (and at every class-typed parameter): the premise assumes `rho`
+//! and both invariants of the entry values there, except at objects the
+//! function allocates. The goal requires `rho` of the values each version
+//! leaves at every such object, new ones included. Components of fields that
+//! exist under the same name and type in both versions are still compared
+//! for equality; the others (renamed, retyped, added, dropped) only through
+//! `rho`. Every object a function can write a field of is one it touched,
+//! except through a call or a loop summary: a call or a loop that may write
+//! such a field is unsupported. The query assumes `migration:<class>`, the
+//! obligation that justifies the premise.
 //!
 //! The observable is the result *and the final heap*: every component
 //! either version touched must hold the same array in both final states. Two
@@ -72,10 +91,19 @@
 //! heap (the shared entry arrays) and requires one iteration followed by the
 //! summary to leave the same locals and the same written components. Two
 //! loops are paired only if their footprints and write sets agree by name.
-//! Loop locals may be references (each one read escapes). The coupling query
-//! has no invariant: an index's bounds must follow from the loop condition.
-//! An allocation inside a loop is unsupported (the allocation order no
-//! longer pairs objects).
+//! Loop locals may be references (each one read escapes). An allocation
+//! inside a loop is unsupported (the allocation order no longer pairs
+//! objects).
+//!
+//! A top-level loop pair gets an invariant from the compiler's own
+//! inference ([`crate::verify::infer`]): its candidates over the loop's
+//! integer and `bool` locals, filtered by Houdini against the states where
+//! both bodies reach the loop and one iteration of each side. Nothing of it
+//! is trusted: the main query proves it at every entry, and the coupling
+//! query assumes it of the shared state and proves that each side's body
+//! re-establishes it, so every state the summary is applied to satisfies
+//! it. The coupling query can then rely on it, for example for an index's
+//! bounds (`i >= 0` for `while i < a.len()`).
 //!
 //! # Allocation
 //!
@@ -153,6 +181,7 @@ use crate::{
     verify::{
         exec::{self, kind_of, Frame, Kind, Sym},
         heap::{elem_of, HeapModel, HeapState, Loc, REF_WIDTH},
+        infer::{self, Column, ColumnTy, LoopPredicate, Problem},
     },
     Expr, ExprId, HirDatabase, HirDisplay, IntTy, Literal, Pat, PatId, TyKind,
 };
@@ -207,6 +236,23 @@ pub enum CalleeModel {
 #[derive(Debug, Clone, Default)]
 pub struct CallEnv {
     pub callees: BTreeMap<String, CalleeModel>,
+    /// The declared abstraction relation of each class whose layout the
+    /// update changes, by the class's full path (see [`TypeRelation`]).
+    pub relations: BTreeMap<String, TypeRelation>,
+}
+
+/// A class's declared migration contract, as the intent states it: over
+/// `old.<field>` and `new.<field>`, evaluated over 256-bit integers like the
+/// migration obligation. The migration obligation proves that every
+/// migrated object satisfies `relation` and `new_invariant` given
+/// `old_invariant` (checked on the live heap); the relational verifier
+/// relies on that at the objects a function touches, and requires the
+/// function to keep `relation` between the objects it leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRelation {
+    pub relation: Pred,
+    pub old_invariant: Option<Pred>,
+    pub new_invariant: Option<Pred>,
 }
 
 /// One query of a proof, decided `unsat`.
@@ -759,6 +805,14 @@ struct Side<'a, 'ctx> {
     fresh_objects: BTreeMap<String, BvExpr<'ctx>>,
     /// Every reference this side stores into the heap.
     stored_refs: Vec<BvExpr<'ctx>>,
+    /// Where the body reaches each loop: the path condition and the values
+    /// of the locals the loop reads, by loop id.
+    loop_entries: Vec<(String, BoolExpr<'ctx>, Vec<Sym<'ctx>>)>,
+    /// Every class instance whose fields this side reads or writes, with
+    /// its class's full path.
+    objects: Vec<(String, BvExpr<'ctx>)>,
+    /// The components a call or a loop summary gives an unknown value.
+    havocked: BTreeSet<String>,
 }
 
 type Ev<'ctx> = Result<Option<Sym<'ctx>>, String>;
@@ -793,6 +847,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             comps: FxHashMap::default(),
             fresh_objects: BTreeMap::new(),
             stored_refs: Vec::new(),
+            loop_entries: Vec::new(),
+            objects: Vec::new(),
+            havocked: BTreeSet::new(),
         }
     }
 
@@ -980,6 +1037,15 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
 
     /// The class instance a reference value is.
     fn object(
+        &mut self,
+        value: Sym<'ctx>,
+    ) -> Result<(BvExpr<'ctx>, crate::code_model::Struct), String> {
+        let (obj, class) = self.object_of(value)?;
+        self.objects.push((class.full_name(self.db), obj));
+        Ok((obj, class))
+    }
+
+    fn object_of(
         &self,
         value: Sym<'ctx>,
     ) -> Result<(BvExpr<'ctx>, crate::code_model::Struct), String> {
@@ -1755,6 +1821,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             format!("{:016x}", h.finish())
         };
         for comp in footprint.iter().filter(|c| written.contains(&c.name)) {
+            self.havocked.insert(comp.name.clone());
             let f = self.ctx.func(
                 &format!("call!{name}!{tag}!{}", comp.name),
                 &domain,
@@ -1929,6 +1996,11 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         self.assumes
             .insert(format!("equivalence:{}:loop{id}", self.func_name));
         let (footprint, heap_writes) = self.loop_footprint(condition, body)?;
+        self.loop_entries.push((
+            id.clone(),
+            st.pc,
+            reads.iter().map(|(_, pat)| st.vars[pat]).collect(),
+        ));
         let mut domain = Vec::new();
         let mut args = Vec::new();
         let mut types = Vec::new();
@@ -1961,6 +2033,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             st.vars.insert(*pat, loop_like(f.apply(&args), v));
         }
         for comp in footprint.iter().filter(|c| heap_writes.contains(&c.name)) {
+            self.havocked.insert(comp.name.clone());
             let f = self.ctx.func(
                 &self.loop_function(&id, &format!("heap!{}", comp.name)),
                 &domain,
@@ -2194,7 +2267,11 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
         let value = match value {
             Sym::Ref(r, _) => {
                 let ty = side.frame.infer[*pat].clone();
-                Sym::Ref(*r, side.intern(&ty))
+                let value = Sym::Ref(*r, side.intern(&ty));
+                if matches!(kind_of(side.db, &ty), Kind::Class) {
+                    side.object(value)?;
+                }
+                value
             }
             v => *v,
         };
@@ -2235,6 +2312,278 @@ fn freshness<'ctx>(
     BoolExpr::conjunction(ctx, &facts)
 }
 
+/// A class with a declared relation, as the two versions see it.
+struct Related<'r> {
+    class: String,
+    relation: &'r TypeRelation,
+    /// Each version's fields: name, type, component name.
+    old_fields: Vec<(String, crate::Ty, String)>,
+    new_fields: Vec<(String, crate::Ty, String)>,
+    /// Components of fields that do not exist under the same name and type
+    /// in the other version: compared through the relation, not equal.
+    one_sided: BTreeSet<String>,
+}
+
+fn class_fields(db: &dyn HirDatabase, class: &str) -> Option<Vec<(String, crate::Ty, String)>> {
+    let s = super::program_structs(db, |_| true)
+        .into_iter()
+        .find(|s| s.full_name(db) == class)?;
+    Some(
+        s.fields(db)
+            .into_iter()
+            .map(|f| {
+                let ty = f.ty(db);
+                let name = f.name(db).to_string();
+                let comp = format!("{class}.{name}:{}", ty_key(db, &ty));
+                (name, ty, comp)
+            })
+            .collect(),
+    )
+}
+
+/// The classes with a declared relation that either side touches.
+fn related_fields<'r>(
+    old_db: &dyn HirDatabase,
+    old: &Side<'_, '_>,
+    new_db: &dyn HirDatabase,
+    new: &Side<'_, '_>,
+    env: &'r CallEnv,
+) -> Result<Vec<Related<'r>>, String> {
+    let mut out = Vec::new();
+    for (class, relation) in &env.relations {
+        let touched = old
+            .objects
+            .iter()
+            .chain(&new.objects)
+            .any(|(c, _)| c == class);
+        if !touched {
+            continue;
+        }
+        let (Some(old_fields), Some(new_fields)) =
+            (class_fields(old_db, class), class_fields(new_db, class))
+        else {
+            continue;
+        };
+        let shared: BTreeSet<&String> = old_fields
+            .iter()
+            .map(|f| &f.2)
+            .filter(|c| new_fields.iter().any(|g| &g.2 == *c))
+            .collect();
+        let one_sided: BTreeSet<String> = old_fields
+            .iter()
+            .chain(&new_fields)
+            .map(|f| f.2.clone())
+            .filter(|c| !shared.contains(c))
+            .collect();
+        // A call or a loop that may rewrite such a field may do it at any
+        // object, not only at those the relation is checked at.
+        if let Some(c) = one_sided
+            .iter()
+            .find(|c| old.havocked.contains(*c) || new.havocked.contains(*c))
+        {
+            return Err(format!(
+                "a call or a loop that writes `{c}`, a field the update relates through \
+                 `{class}`'s declared relation"
+            ));
+        }
+        out.push(Related {
+            class: class.clone(),
+            relation,
+            old_fields,
+            new_fields,
+            one_sided,
+        });
+    }
+    Ok(out)
+}
+
+/// The value of field `comp` (of type `ty`) of `obj`: in `heap` when the
+/// side touched it, else on entry.
+fn field_at<'ctx>(
+    ctx: &'ctx Context,
+    side: &Side<'_, 'ctx>,
+    heap: Option<&HeapState<'ctx>>,
+    comp_name: &str,
+    ty: &crate::Ty,
+    obj: BvExpr<'ctx>,
+) -> Option<Sym<'ctx>> {
+    let leaf = match kind_of(side.db, ty) {
+        Kind::Int(int) => Sort::Bv(exec::int_width(int)),
+        Kind::Bool => Sort::Bool,
+        _ => return None,
+    };
+    let sort = Sort::Array(Box::new(Sort::Bv(REF_WIDTH)), Box::new(leaf));
+    let touched = heap.and_then(|h| {
+        side.comps
+            .values()
+            .find(|c| c.name == comp_name)
+            .map(|c| side.read_comp(h, c))
+    });
+    let arr = touched.unwrap_or_else(|| match ctx.var(&format!("{comp_name}@entry"), &sort) {
+        Term::Array(a) => a,
+        _ => unreachable!("a component's sort is an array sort"),
+    });
+    match (arr.select(Term::Bv(obj)), kind_of(side.db, ty)) {
+        (Term::Bv(bv), Kind::Int(int)) => Some(Sym::Int(bv, int)),
+        (Term::Bool(b), Kind::Bool) => Some(Sym::Bool(b)),
+        _ => None,
+    }
+}
+
+/// The declared relations at every object of a related class either side
+/// touched: assumed on entry (with both invariants) at the objects that
+/// existed before the call -- the migration obligation proved them of
+/// every migrated object -- and required at every one of them, new ones
+/// included, at the end.
+fn relation_goals<'ctx>(
+    ctx: &'ctx Context,
+    old: &Side<'_, 'ctx>,
+    old_heap: &HeapState<'ctx>,
+    new: &Side<'_, 'ctx>,
+    new_heap: &HeapState<'ctx>,
+    related: &[Related<'_>],
+) -> Result<(BoolExpr<'ctx>, Vec<(String, BoolExpr<'ctx>)>), String> {
+    let mut assumed = Vec::new();
+    let mut out = Vec::new();
+    for r in related {
+        let mut kept = Vec::new();
+        let mut objects: Vec<BvExpr<'ctx>> = Vec::new();
+        for (c, obj) in old.objects.iter().chain(&new.objects) {
+            if c == &r.class && !objects.iter().any(|o| o.is_identical(*obj)) {
+                objects.push(*obj);
+            }
+        }
+        let fresh = |obj: BvExpr<'ctx>| {
+            old.fresh_objects
+                .values()
+                .chain(new.fresh_objects.values())
+                .any(|f| f.is_identical(obj))
+        };
+        let names = |obj: BvExpr<'ctx>, at_end: bool| {
+            let mut names = BTreeMap::new();
+            for (field, ty, comp) in &r.old_fields {
+                let heap = at_end.then_some(old_heap);
+                if let Some(v) = field_at(ctx, old, heap, comp, ty, obj) {
+                    names.insert(format!("old.{field}"), v);
+                }
+            }
+            for (field, ty, comp) in &r.new_fields {
+                let heap = at_end.then_some(new_heap);
+                if let Some(v) = field_at(ctx, new, heap, comp, ty, obj) {
+                    names.insert(format!("new.{field}"), v);
+                }
+            }
+            names
+        };
+        for obj in objects {
+            let end = names(obj, true);
+            kept.push(encode_wide(ctx, &r.relation.relation, &end).map_err(|why| {
+                format!("`{}`'s declared relation cannot be encoded: {why}", r.class)
+            })?);
+            if fresh(obj) {
+                continue;
+            }
+            let entry = names(obj, false);
+            for pred in std::iter::once(&r.relation.relation)
+                .chain(&r.relation.old_invariant)
+                .chain(&r.relation.new_invariant)
+            {
+                assumed.push(encode_wide(ctx, pred, &entry).map_err(|why| {
+                    format!("`{}`'s declared contract cannot be encoded: {why}", r.class)
+                })?);
+            }
+        }
+        out.push((
+            format!("relation:{}", r.class),
+            BoolExpr::conjunction(ctx, &kept),
+        ));
+    }
+    Ok((BoolExpr::conjunction(ctx, &assumed), out))
+}
+
+/// The width the declared relations are evaluated in, as the migration
+/// obligation evaluates them: wide enough that arithmetic on fields of up
+/// to 64 bits does not wrap.
+const WIDE: u32 = 256;
+
+/// `pred` over `names`, every integer widened (by its signedness) to
+/// [`WIDE`] bits and every operation signed there: integers, not machine
+/// words.
+fn encode_wide<'ctx>(
+    ctx: &'ctx Context,
+    pred: &Pred,
+    names: &BTreeMap<String, Sym<'ctx>>,
+) -> Result<BoolExpr<'ctx>, String> {
+    enum W<'ctx> {
+        Int(BvExpr<'ctx>),
+        Bool(BoolExpr<'ctx>),
+    }
+    fn go<'ctx>(
+        ctx: &'ctx Context,
+        pred: &Pred,
+        names: &BTreeMap<String, Sym<'ctx>>,
+    ) -> Result<W<'ctx>, String> {
+        Ok(match pred {
+            Pred::Int(v) => W::Int(ctx.bv_lit(*v as u128, 128).resize(WIDE, true)),
+            Pred::Bool(b) => W::Bool(if *b {
+                ctx.bool_true()
+            } else {
+                ctx.bool_false()
+            }),
+            Pred::Var(name) => match names.get(name) {
+                Some(Sym::Int(bv, ty)) => W::Int(bv.resize(WIDE, ty.signedness.is_signed())),
+                Some(Sym::Bool(b)) => W::Bool(*b),
+                _ => return Err(format!("`{name}` is not an integer or `bool` field")),
+            },
+            Pred::Not(e) => match go(ctx, e, names)? {
+                W::Bool(b) => W::Bool(b.not()),
+                W::Int(_) => return Err("`!` of an integer".to_string()),
+            },
+            Pred::Neg(e) => match go(ctx, e, names)? {
+                W::Int(x) => W::Int(x.neg()),
+                W::Bool(_) => return Err("`-` of a boolean".to_string()),
+            },
+            Pred::BitNot(e) => match go(ctx, e, names)? {
+                W::Int(x) => W::Int(x.bitnot()),
+                W::Bool(_) => return Err("`~` of a boolean".to_string()),
+            },
+            Pred::Binary(op, a, b) => match (go(ctx, a, names)?, go(ctx, b, names)?) {
+                (W::Bool(x), W::Bool(y)) => W::Bool(match op {
+                    PredOp::And => x.and(y),
+                    PredOp::Or => x.or(y),
+                    PredOp::Eq => x.iff(y),
+                    PredOp::Ne => x.xor(y),
+                    _ => return Err("an arithmetic operator on booleans".to_string()),
+                }),
+                (W::Int(x), W::Int(y)) => match op {
+                    PredOp::Add => W::Int(x.add(y)),
+                    PredOp::Sub => W::Int(x.sub(y)),
+                    PredOp::Mul => W::Int(x.mul(y)),
+                    PredOp::Div => W::Int(x.sdiv(y)),
+                    PredOp::Rem => W::Int(x.srem(y)),
+                    PredOp::BitAnd => W::Int(x.bitand(y)),
+                    PredOp::BitOr => W::Int(x.bitor(y)),
+                    PredOp::BitXor => W::Int(x.bitxor(y)),
+                    PredOp::Shl => W::Int(x.shl(y)),
+                    PredOp::Shr => W::Int(x.ashr(y)),
+                    PredOp::Eq => W::Bool(x.eq(y)),
+                    PredOp::Ne => W::Bool(x.eq(y).not()),
+                    PredOp::Lt => W::Bool(x.slt(y)),
+                    PredOp::Le => W::Bool(x.sle(y)),
+                    PredOp::Gt => W::Bool(x.sgt(y)),
+                    PredOp::Ge => W::Bool(x.sge(y)),
+                    PredOp::And | PredOp::Or => return Err("`&&`/`||` on integers".to_string()),
+                },
+                _ => return Err("an operator on a boolean and an integer".to_string()),
+            },
+        })
+    }
+    match go(ctx, pred, names)? {
+        W::Bool(b) => Ok(b),
+        W::Int(_) => Err("the relation is not a boolean".to_string()),
+    }
+}
+
 /// The goal that both versions leave the same heap: every component either
 /// side touched holds the same array in both final states. A component a
 /// side never touched is its entry array there.
@@ -2254,6 +2603,7 @@ fn same_heap<'ctx>(
     new: &Side<'_, 'ctx>,
     new_heap: &HeapState<'ctx>,
     new_result: Sym<'ctx>,
+    exclude: &BTreeSet<String>,
 ) -> Result<Vec<(String, BoolExpr<'ctx>)>, String> {
     let mut roots: Vec<BvExpr<'ctx>> = old.stored_refs.clone();
     roots.extend(new.stored_refs.iter().copied());
@@ -2285,6 +2635,9 @@ fn same_heap<'ctx>(
     };
     let mut out = Vec::new();
     for (name, (o, n)) in by_name {
+        if exclude.contains(&name) {
+            continue;
+        }
         let (a, b) = match (o, n) {
             (Some(o), Some(n)) => {
                 if o.sort != n.sort {
@@ -2470,6 +2823,7 @@ pub fn prove_equivalence(
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
     let mut heap_goals = Vec::new();
+    let mut relied: Vec<String> = Vec::new();
     match (&old_out, &new_out) {
         (Some((a, old_heap)), Some((b, new_heap))) => {
             if !same_scalar(*a, *b)
@@ -2484,8 +2838,24 @@ pub fn prove_equivalence(
             if let Some(eq) = sym_eq(*a, *b) {
                 goal = goal.and(eq);
             }
-            match same_heap(&ctx, &old, old_heap, *a, &new, new_heap, *b) {
+            let related = match related_fields(old_db, &old, new_db, &new, env) {
+                Ok(r) => r,
+                Err(construct) => return Equivalence::Unsupported { construct },
+            };
+            let exclude: BTreeSet<String> =
+                related.iter().flat_map(|r| r.one_sided.clone()).collect();
+            match same_heap(&ctx, &old, old_heap, *a, &new, new_heap, *b, &exclude) {
                 Ok(eqs) => heap_goals = eqs,
+                Err(construct) => return Equivalence::Unsupported { construct },
+            }
+            // What the relation assumes is the migration obligation's
+            // conclusion: the query rests on it.
+            relied.extend(related.iter().map(|r| format!("migration:{}", r.class)));
+            match relation_goals(&ctx, &old, old_heap, &new, new_heap, &related) {
+                Ok((assumed, kept)) => {
+                    premise = premise.and(assumed);
+                    heap_goals.extend(kept);
+                }
                 Err(construct) => return Equivalence::Unsupported { construct },
             }
             for (_, eq) in &heap_goals {
@@ -2508,10 +2878,13 @@ pub fn prove_equivalence(
             .map(|n| format!("{n}: {}", show(model, names[n])))
             .collect();
         let call = format!("{func_name}({})", args.join(", "));
-        let differs: Vec<&str> = heap_goals
+        let differs: Vec<String> = heap_goals
             .iter()
             .filter(|(_, eq)| model.eval_bool(*eq) == Some(false))
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| match name.strip_prefix("relation:") {
+                Some(class) => format!("the objects `{class}`'s declared relation relates"),
+                None => format!("`{name}`"),
+            })
             .collect();
         match (old_result, new_result) {
             (Some(a), Some(b)) => {
@@ -2521,11 +2894,7 @@ pub fn prove_equivalence(
                 } else if !differs.is_empty() {
                     format!(
                         "{call}: both return {va}, but they leave different values in {}",
-                        differs
-                            .iter()
-                            .map(|d| format!("`{d}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        differs.join(", ")
                     )
                 } else {
                     format!("{call}: both return {va}, but a division or an index in one version traps or a `when` of a callee fails")
@@ -2538,6 +2907,28 @@ pub fn prove_equivalence(
         Ok(pairs) => pairs,
         Err(construct) => return Equivalence::Unsupported { construct },
     };
+    // Invariants for the top-level loop pairs, proven here where each body
+    // reaches its loop (and assumed and re-established by the coupling).
+    let mut invariants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (o, n) in &work {
+        let entries: Vec<(BoolExpr<'_>, Vec<Sym<'_>>)> = old
+            .loop_entries
+            .iter()
+            .chain(&new.loop_entries)
+            .filter(|(id, _, _)| *id == o.id)
+            .map(|(_, pc, values)| (*pc, values.clone()))
+            .collect();
+        let clauses = infer_coupling(
+            &ctx, old_db, old_fn, new_db, new_fn, env, premise, &entries, o, n,
+        );
+        if clauses.is_empty() {
+            continue;
+        }
+        for (pc, values) in &entries {
+            goal = goal.and(pc.implies(invariant_over(&ctx, o, values, &clauses)));
+        }
+        invariants.insert(o.id.clone(), clauses);
+    }
     let decided = match decide(&ctx, premise, goal, rlimit, exact, explain) {
         Ok(d) => d,
         Err(refuted) => return refuted,
@@ -2548,6 +2939,7 @@ pub fn prove_equivalence(
     let mut level = old.level.max(new.level);
     let mut assumes = old.assumes.clone();
     assumes.extend(new.assumes.iter().cloned());
+    assumes.extend(relied);
     let mut queries = vec![ProvenQuery {
         loop_id: None,
         smtlib2: decided.smtlib2,
@@ -2557,7 +2949,10 @@ pub fn prove_equivalence(
     // The loop pairs, inner ones included (paired before the main query is
     // decided: two summaries of one name must have one signature).
     while let Some((o, n)) = work.pop() {
-        match couple(old_db, old_fn, new_db, new_fn, env, &o, &n, rlimit) {
+        let invariant = invariants.get(&o.id).cloned().unwrap_or_default();
+        match couple(
+            old_db, old_fn, new_db, new_fn, env, &o, &n, &invariant, rlimit,
+        ) {
             Ok((query, inner)) => {
                 level = level.max(query.1);
                 queries.push(query.0);
@@ -2614,11 +3009,23 @@ fn pair_loops(old: &[LoopSite], new: &[LoopSite]) -> Result<Vec<(LoopSite, LoopS
 /// One iteration of a loop followed by the loop's summary: the value each
 /// assigned local has when the loop is entered with `reads` bound to the
 /// shared loop inputs.
+/// One iteration of a loop pair's side (see [`iterate`]).
+struct Iteration<'ctx> {
+    /// The value each assigned local has at the exit.
+    out: Vec<Sym<'ctx>>,
+    /// The value each written heap component has at the exit, by name.
+    heap_out: Vec<(String, ArrExpr<'ctx>)>,
+    /// The path condition at the end of the body (the loop condition held).
+    body_pc: BoolExpr<'ctx>,
+    /// The values of the locals the loop reads, after the body.
+    next: Vec<Sym<'ctx>>,
+}
+
 fn iterate<'ctx>(
     side: &mut Side<'_, 'ctx>,
     site: &LoopSite,
     inputs: &[Sym<'ctx>],
-) -> Result<(Vec<Sym<'ctx>>, Vec<(String, ArrExpr<'ctx>)>), String> {
+) -> Result<Iteration<'ctx>, String> {
     // The loop starts from the same arbitrary heap on both sides: the
     // entry arrays, shared by name.
     let mut st = St::entry(side.ctx);
@@ -2680,7 +3087,166 @@ fn iterate<'ctx>(
         };
         heap_out.push((comp.name.clone(), merged));
     }
-    Ok((out, heap_out))
+    Ok(Iteration {
+        out,
+        heap_out,
+        body_pc: body_st.pc,
+        next: site
+            .reads
+            .iter()
+            .map(|(_, pat)| body_st.vars[pat])
+            .collect(),
+    })
+}
+
+/// The shared inputs of a loop pair's iteration: one constant per local
+/// the loop reads, `loopin!<id>!<name>`.
+fn loop_inputs<'ctx>(
+    ctx: &'ctx Context,
+    db: &dyn HirDatabase,
+    func: Function,
+    site: &LoopSite,
+) -> Vec<Sym<'ctx>> {
+    let frame = Frame::new(db, func);
+    let mut inputs = Vec::new();
+    for ((name, pat), ty) in site.reads.iter().zip(&site.types) {
+        let var = format!("loopin!{}!{name}", site.id);
+        inputs.push(match ty {
+            LoopTy::Int(..) => match kind_of(db, &frame.infer[*pat]) {
+                Kind::Int(int) => Sym::Int(ctx.bv_var(&var, exec::int_width(int)), int),
+                _ => unreachable!("an integer loop local"),
+            },
+            LoopTy::Bool => Sym::Bool(ctx.bool_var(&var)),
+            // The type index is the side's own, set by `iterate`.
+            LoopTy::Ref(_) => Sym::Ref(ctx.bv_var(&var, REF_WIDTH), 0),
+        });
+    }
+    inputs
+}
+
+/// The columns an invariant of loop `site` ranges over: its integer and
+/// `bool` locals, each standing for the matching value of `values`.
+fn invariant_columns<'ctx>(site: &LoopSite, values: &[Sym<'ctx>]) -> Vec<Column<'ctx>> {
+    site.reads
+        .iter()
+        .zip(values)
+        .filter_map(|((name, _), value)| {
+            Some(Column {
+                name: Some(name.clone()),
+                ty: ColumnTy::of(value)?,
+                arg: term_of(*value)?,
+            })
+        })
+        .collect()
+}
+
+/// The invariant (clauses in source form) over `values`, the values of the
+/// loop's locals. A clause that does not parse is dropped: it is then
+/// neither assumed nor proven.
+fn invariant_over<'ctx>(
+    ctx: &'ctx Context,
+    site: &LoopSite,
+    values: &[Sym<'ctx>],
+    clauses: &[String],
+) -> BoolExpr<'ctx> {
+    let columns = invariant_columns(site, values);
+    let parsed: Vec<BoolExpr<'ctx>> = clauses
+        .iter()
+        .filter_map(|c| infer::parse_clause(ctx, c, &columns))
+        .collect();
+    BoolExpr::conjunction(ctx, &parsed)
+}
+
+/// An invariant for a top-level loop pair, from the compiler's own
+/// inference ([`infer`]): the candidates it makes for the loop's integer
+/// and `bool` locals, filtered by Houdini against the entry states of both
+/// bodies (the main query's paths to the loop) and one iteration of each
+/// side from a shared arbitrary state. Nothing here is trusted: the result
+/// is proven at the entries by the main query and re-established by the
+/// coupling query, so a wrong candidate costs a missed proof only.
+#[allow(clippy::too_many_arguments)]
+fn infer_coupling<'ctx>(
+    ctx: &'ctx Context,
+    old_db: &dyn HirDatabase,
+    old_fn: Function,
+    new_db: &dyn HirDatabase,
+    new_fn: Function,
+    env: &CallEnv,
+    premise: BoolExpr<'ctx>,
+    entries: &[(BoolExpr<'ctx>, Vec<Sym<'ctx>>)],
+    o: &LoopSite,
+    n: &LoopSite,
+) -> Vec<String> {
+    let inputs = loop_inputs(ctx, old_db, old_fn, o);
+    let head_columns = invariant_columns(o, &inputs);
+    if head_columns.is_empty() {
+        return Vec::new();
+    }
+    let head: Vec<Term<'ctx>> = head_columns.iter().map(|c| c.arg).collect();
+    let columns: Vec<Column<'ctx>> = head_columns
+        .into_iter()
+        .map(|c| Column {
+            arg: ctx.var(
+                &format!("inv!col!{}!{}", o.id, c.name.as_deref().unwrap_or("")),
+                &c.ty.sort(),
+            ),
+            ..c
+        })
+        .collect();
+    let sorts: Vec<Sort> = columns.iter().map(|c| c.ty.sort()).collect();
+    let rel = ctx.func("inv!0", &sorts, &Sort::Bool);
+    let apply = |values: &[Sym<'ctx>]| -> Option<BoolExpr<'ctx>> {
+        let args: Vec<Term<'ctx>> = invariant_columns(o, values).iter().map(|c| c.arg).collect();
+        (args.len() == sorts.len()).then(|| rel.atom(&args))
+    };
+    let mut old = Side::new(old_db, ctx, old_fn, "old~", env);
+    let mut new = Side::new(new_db, ctx, new_fn, "new~", env);
+    let (Ok(old_it), Ok(new_it)) = (iterate(&mut old, o, &inputs), iterate(&mut new, n, &inputs))
+    else {
+        return Vec::new();
+    };
+    let Some(at_head) = apply(&inputs) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for (pc, values) in entries {
+        if let Some(head) = apply(values) {
+            rules.push((premise.and(*pc), head));
+        }
+    }
+    for (side, it) in [(&old, &old_it), (&new, &new_it)] {
+        let facts = BoolExpr::conjunction(ctx, &side.assumptions);
+        if let Some(next) = apply(&it.next) {
+            rules.push((at_head.and(facts).and(it.body_pc), next));
+        }
+    }
+    let goal = BoolExpr::conjunction(ctx, &old.goals).and(BoolExpr::conjunction(ctx, &new.goals));
+    let facts = BoolExpr::conjunction(ctx, &old.assumptions)
+        .and(BoolExpr::conjunction(ctx, &new.assumptions));
+    let problem = Problem {
+        ctx,
+        loops: vec![LoopPredicate {
+            rel,
+            columns,
+            head,
+            cond: Some(old_it.body_pc),
+        }],
+        rules,
+        goals: vec![(at_head.and(facts), goal)],
+        goal_text: vec![String::new()],
+        loop_text: vec![String::new()],
+        function_text: String::new(),
+    };
+    let (survivors, _) = problem.houdini(&[]);
+    survivors
+        .first()
+        .map(|clauses| {
+            clauses
+                .iter()
+                .filter_map(|c| infer::to_source(*c, &problem.loops[0].columns))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2692,41 +3258,40 @@ fn couple(
     env: &CallEnv,
     o: &LoopSite,
     n: &LoopSite,
+    invariant: &[String],
     rlimit: u32,
 ) -> Result<((ProvenQuery, u8), Vec<(LoopSite, LoopSite)>), Equivalence> {
     let ctx = Context::new();
-    let mut inputs = Vec::new();
-    let old_frame = Frame::new(old_db, old_fn);
-    for ((name, pat), ty) in o.reads.iter().zip(&o.types) {
-        let var = format!("loopin!{}!{name}", o.id);
-        inputs.push(match ty {
-            LoopTy::Int(..) => match kind_of(old_db, &old_frame.infer[*pat]) {
-                Kind::Int(int) => Sym::Int(ctx.bv_var(&var, exec::int_width(int)), int),
-                _ => unreachable!("an integer loop local"),
-            },
-            LoopTy::Bool => Sym::Bool(ctx.bool_var(&var)),
-            // The type index is the side's own, set by `iterate`.
-            LoopTy::Ref(_) => Sym::Ref(ctx.bv_var(&var, REF_WIDTH), 0),
-        });
-    }
+    let inputs = loop_inputs(&ctx, old_db, old_fn, o);
     let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
     let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
-    let (old_out, old_heap) =
+    let old_it =
         iterate(&mut old, o, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
-    let (new_out, new_heap) =
+    let new_it =
         iterate(&mut new, n, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
-    for (a, b) in old_out.iter().zip(&new_out) {
+    for (a, b) in old_it.out.iter().zip(&new_it.out) {
         if let Some(eq) = sym_eq(*a, *b) {
             goal = goal.and(eq);
         }
     }
     // `pair_loops` checked that the two write the same components.
-    for ((_, a), (_, b)) in old_heap.iter().zip(&new_heap) {
+    for ((_, a), (_, b)) in old_it.heap_out.iter().zip(&new_it.heap_out) {
         goal = goal.and(a.eq(*b));
     }
+    // The invariant: assumed of the shared state the iteration starts from
+    // (the main query proved it where each body reaches the loop), and
+    // re-established by each side's body -- the states the summary is
+    // applied to again.
     let mut premise = ctx.bool_true();
+    if !invariant.is_empty() {
+        premise = premise.and(invariant_over(&ctx, o, &inputs, invariant));
+        for it in [&old_it, &new_it] {
+            let again = invariant_over(&ctx, o, &it.next, invariant);
+            goal = goal.and(it.body_pc.implies(again));
+        }
+    }
     for assumption in old.assumptions.iter().chain(&new.assumptions) {
         premise = premise.and(*assumption);
     }
