@@ -5,7 +5,7 @@
 //! Functionality:
 //! - The storage of a channel: a bounded multi-producer, multi-consumer ring of
 //!   fixed-size elements with no lock (Dmitry Vyukov's bounded MPMC queue, with
-//!   the slot found by `position % capacity` so that any capacity works).
+//!   crossbeam's lap-stamped positions so that any capacity works).
 //!   Waiting for room or for an element is the channel's business (`tasks`);
 //!   the ring only tries.
 //!
