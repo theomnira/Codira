@@ -112,7 +112,8 @@ The runner runs `gc_stress`, `gc_threads`, `fault_injection`,
 (`CODIRA_GC_ROOTS=conservative`), without minor collections
 (`CODIRA_GC_MINOR=0`) and in GC stress mode
 (`CODIRA_GC_STRESS=200`, a collection at every 200th safepoint, three in
-four of them minor). In stress
+four of them minor unless relocation is on, so that relocation tests still
+see collections that evacuate). In stress
 mode the tests that wait for the heap limit or pacing to collect are
 skipped: stress mode collects first, so their trigger assertions cannot
 hold; every shadow-model and content check still runs. The conservative
