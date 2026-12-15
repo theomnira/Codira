@@ -12,7 +12,7 @@
 use std::{ops::Bound, sync::Arc};
 
 use codira_db::{
-    table::{Column, ColumnType, Migration, ScanOrder, Schema, Table, Value},
+    table::{Agg, Column, ColumnType, Migration, ScanOrder, Schema, Step, Table, Value},
     Db, Error, FaultStorage, FsyncPolicy, Options,
 };
 
@@ -1025,4 +1025,471 @@ fn scans_can_run_in_reverse_and_stop_at_a_limit() {
     assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![2, 4]);
     assert_eq!(index(&t, order(false, 3), all.0, all.1), forward[..3].to_vec());
     assert_eq!(key(&t, order(true, 2), Bound::Unbounded, Bound::Unbounded), vec![6, 5]);
+}
+
+/// `pairs_schema` as a later program declares it: a new column with a
+/// default after the old ones, a new single-column index and a new composite
+/// one, and `by_tag_city` dropped.
+fn evolved_pairs_schema() -> Schema {
+    let mut columns = pairs_schema().columns().to_vec();
+    columns.push(Column::with_default("score", ColumnType::I64, Value::I64(7)));
+    Schema::new("pairs", columns, "id")
+        .unwrap()
+        .with_composite_indexes(&[
+            ("by_city_age", vec!["city", "age"]),
+            ("by_age", vec!["age"]),
+            ("by_score_city", vec!["score", "city"]),
+        ])
+        .unwrap()
+}
+
+#[test]
+fn evolving_a_table_adds_columns_and_builds_and_drops_indexes() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let mut t = db.begin();
+    let (pairs, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    assert_eq!((change.from_version, change.to_version), (1, 2));
+    assert_eq!(change.added_columns, vec!["score".to_string()]);
+    assert_eq!(change.added_indexes, vec!["by_age".to_string(), "by_score_city".to_string()]);
+    assert_eq!(change.dropped_indexes, vec!["by_tag_city".to_string()]);
+    // Rows written before the column read its default.
+    let row = pairs.get(&t, &Value::I64(2)).unwrap().unwrap();
+    assert_eq!(row[4], Value::I64(7));
+    // The new indexes were built from the existing rows.
+    let all = |t: &codira_db::Txn<'_>, index: &str| {
+        ids(&pairs
+            .index_scan_prefix(t, index, Bound::Unbounded, Bound::Unbounded)
+            .unwrap())
+    };
+    assert_eq!(all(&t, "by_age"), vec![4, 2, 1, 5, 3]);
+    assert_eq!(all(&t, "by_score_city"), vec![3, 1, 2, 5, 4]);
+    assert_eq!(all(&t, "by_city_age"), vec![3, 2, 1, 5, 4]);
+    // The dropped index has no entries left and is no longer an index.
+    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
+    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+    // New writes use the new schema, and reopening shows it.
+    pairs
+        .insert(&mut t, &[Value::I64(9), Value::Text("oslo".into()), Value::I64(1), Value::Null, Value::I64(3)])
+        .unwrap();
+    assert_eq!(all(&t, "by_age"), vec![4, 9, 2, 1, 5, 3]);
+    t.commit().unwrap();
+    let t = db.begin();
+    let reopened = Table::open(&t, "pairs").unwrap();
+    assert_eq!(reopened.schema().version(), 2);
+    assert_eq!(reopened.schema().columns().len(), 5);
+    assert_eq!(reopened.get(&t, &Value::I64(1)).unwrap().unwrap()[4], Value::I64(7));
+    // Evolving to the same declaration again changes nothing.
+    let mut t = db.begin();
+    let (_, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    assert!(change.is_empty());
+    assert_eq!(change.to_version, 2);
+}
+
+#[test]
+fn evolving_refuses_what_needs_a_migration_and_names_the_column() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let refused = |schema: Schema| -> String {
+        let mut t = db.begin();
+        match Table::evolve(&mut t, &schema) {
+            Err(Error::Schema(message)) => message,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    };
+    let base = pairs_schema().columns().to_vec();
+    let with = |columns: Vec<Column>| Schema::new("pairs", columns, "id").unwrap();
+    // A type change.
+    let mut changed = base.clone();
+    changed[2] = Column::new("age", ColumnType::Text);
+    let message = refused(with(changed));
+    assert!(message.contains("column `age`") && message.contains("changing a column's type needs a migration"), "{message}");
+    // Nullability counts as a type.
+    let mut changed = base.clone();
+    changed[3] = Column::new("tag", ColumnType::Text);
+    assert!(refused(with(changed)).contains("column `tag`"));
+    // A removed column.
+    let mut changed = base.clone();
+    changed.remove(2);
+    let message = refused(with(changed));
+    assert!(message.contains("column `age`") && message.contains("removing a column needs a migration"), "{message}");
+    // A column inserted before an old one (so the old ones moved).
+    let mut changed = base.clone();
+    changed.insert(1, Column::with_default("extra", ColumnType::I64, Value::I64(0)));
+    let message = refused(with(changed));
+    assert!(message.contains("column `city`") && message.contains("original order"), "{message}");
+    // A new column that is neither nullable nor defaulted.
+    let mut changed = base.clone();
+    changed.push(Column::new("score", ColumnType::I64));
+    let message = refused(with(changed));
+    assert!(message.contains("new column `score` has no default"), "{message}");
+    // A different primary key.
+    let message = refused(Schema::new("pairs", base.clone(), "city").unwrap());
+    assert!(message.contains("primary key"), "{message}");
+    // A table that does not exist is a schema error too.
+    let mut t = db.begin();
+    assert!(Table::evolve(&mut t, &Schema::new("nope", base, "id").unwrap()).is_err());
+    // Nothing was changed by the refusals.
+    let t = db.begin();
+    let pairs = Table::open(&t, "pairs").unwrap();
+    assert_eq!(pairs.schema().version(), 1);
+    assert_eq!(pairs.schema().columns().len(), 4);
+}
+
+/// A crash at any point of an evolution, then recovery: the table is the old
+/// one or the new one, with its indexes agreeing with its rows, never a mix.
+#[test]
+fn a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one() {
+    let setup = || {
+        let storage = Arc::new(FaultStorage::new());
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_pairs(&db);
+        (storage, db)
+    };
+    // How many storage operations the evolution takes.
+    let (storage, db) = setup();
+    let before = storage.ops();
+    let mut t = db.begin();
+    Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    t.commit().unwrap();
+    let steps = storage.ops() - before;
+    assert!(steps > 0);
+    let (mut old, mut new) = (0, 0);
+    for k in 0..=steps {
+        for seed in [1u64, 2, 3] {
+            let (storage, db) = setup();
+            storage.set_crash_at(Some(storage.ops() + k), seed);
+            let mut t = db.begin();
+            let evolved = Table::evolve(&mut t, &evolved_pairs_schema());
+            if evolved.is_ok() {
+                let _ = t.commit();
+            } else {
+                drop(t);
+            }
+            drop(db);
+            let image = Arc::new(storage.crash_image(seed));
+            let db = Db::open(image, opts()).unwrap();
+            let t = db.begin();
+            let pairs = Table::open(&t, "pairs").unwrap();
+            let scan = |index: &str| {
+                ids(&pairs
+                    .index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded)
+                    .unwrap())
+            };
+            match pairs.schema().version() {
+                1 => {
+                    old += 1;
+                    assert_eq!(pairs.schema().columns().len(), 4);
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(scan("by_tag_city").len(), 5);
+                    assert!(pairs.index_scan_prefix(&t, "by_age", Bound::Unbounded, Bound::Unbounded).is_err());
+                }
+                2 => {
+                    new += 1;
+                    assert_eq!(pairs.schema().columns().len(), 5);
+                    assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
+                    assert_eq!(scan("by_score_city"), vec![3, 1, 2, 5, 4]);
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(pairs.get(&t, &Value::I64(3)).unwrap().unwrap()[4], Value::I64(7));
+                    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
+                }
+                v => panic!("schema version {v}"),
+            }
+        }
+    }
+    // Both outcomes happen across the crash points.
+    assert!(old > 0 && new > 0, "old {old}, new {new}");
+}
+
+/// `pairs_schema` after a migration: `city` renamed `town` (and the composite
+/// index on it kept under its name), `age` retyped to text, `tag` dropped,
+/// `score` added.
+fn migrated_pairs_schema() -> Schema {
+    Schema::new(
+        "pairs",
+        vec![
+            Column::new("id", ColumnType::I64),
+            Column::new("town", ColumnType::Text),
+            Column::new("age", ColumnType::Text),
+            Column::with_default("score", ColumnType::I64, Value::I64(7)),
+        ],
+        "id",
+    )
+    .unwrap()
+    .with_composite_indexes(&[("by_city_age", vec!["town", "age"]), ("by_age", vec!["age"])])
+    .unwrap()
+}
+
+fn pair_steps() -> Vec<Step> {
+    vec![
+        Step::Rename { from: "city".into(), to: "town".into() },
+        Step::Retype { column: "age".into() },
+        Step::Drop { column: "tag".into() },
+    ]
+}
+
+/// Plans `migrated_pairs_schema`, converts `age` to text, applies it.
+fn migrate_pairs(t: &mut codira_db::Txn<'_>) -> Result<(), Error> {
+    let mut plan = Table::plan_rewrite(t, &migrated_pairs_schema(), &pair_steps())?.expect("a rewrite");
+    assert!(plan.is_active(0) && !plan.is_active(1));
+    for row in 0..plan.rows() {
+        let Some(Value::I64(age)) = plan.old_cell(row, 0).cloned() else { panic!("not an age") };
+        plan.set_cell(row, 0, Value::Text(format!("{age:03}")))?;
+    }
+    plan.commit(t).map(|_| ())
+}
+
+#[test]
+fn a_migration_renames_retypes_and_drops_and_rebuilds_every_index() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let mut t = db.begin();
+    migrate_pairs(&mut t).unwrap();
+    t.commit().unwrap();
+    let t = db.begin();
+    let pairs = Table::open(&t, "pairs").unwrap();
+    assert_eq!(pairs.schema().version(), 2);
+    assert_eq!(pairs.schema().columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "town", "age", "score"]);
+    // Values: renamed column as it was, retyped converted, added defaulted.
+    let row = pairs.get(&t, &Value::I64(3)).unwrap().unwrap();
+    assert_eq!(row, vec![Value::I64(3), Value::Text("os".into()), Value::Text("099".into()), Value::I64(7)]);
+    // The composite index on the renamed column was rebuilt (same name, the
+    // new column) and the index on the retyped column orders as text.
+    let scan = |index: &str| ids(&pairs.index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap());
+    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+    assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
+    let oslo = [Value::Text("oslo".into())];
+    assert_eq!(
+        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Included(&oslo), Bound::Included(&oslo)).unwrap()),
+        vec![2, 1, 5]
+    );
+    // No entry of the dropped index survives.
+    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+    // Writing uses the new layout.
+    drop(t);
+    let mut t = db.begin();
+    pairs
+        .insert(&mut t, &[Value::I64(8), Value::Text("oslo".into()), Value::Text("010".into()), Value::I64(1)])
+        .unwrap();
+    assert_eq!(
+        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Included(&oslo), Bound::Included(&oslo)).unwrap()),
+        vec![8, 2, 1, 5]
+    );
+    t.abort();
+
+    // Running it again changes nothing: the plan finds nothing to rewrite,
+    // evolve finds nothing to do, and the version stays.
+    let mut t = db.begin();
+    assert!(Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps()).unwrap().is_none());
+    let (_, change) = Table::evolve(&mut t, &migrated_pairs_schema()).unwrap();
+    assert!(change.is_empty());
+    assert_eq!(change.to_version, 2);
+}
+
+#[test]
+fn a_migration_refuses_what_it_does_not_say_and_writes_nothing_when_incomplete() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let plan_err = |schema: Schema, steps: &[Step]| -> String {
+        let t = db.begin();
+        match Table::plan_rewrite(&t, &schema, steps) {
+            Err(Error::Schema(message)) => message,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    };
+    // A type change without a `retype`, a removal without a `drop`: the
+    // message shows the syntax to write.
+    let message = plan_err(migrated_pairs_schema(), &[Step::Rename { from: "city".into(), to: "town".into() }, Step::Drop { column: "tag".into() }]);
+    assert!(message.contains("column `age` is i64 in the database and String") && message.contains("migrate { retype age: i64 via"), "{message}");
+    let message = plan_err(migrated_pairs_schema(), &[Step::Rename { from: "city".into(), to: "town".into() }, Step::Retype { column: "age".into() }]);
+    assert!(message.contains("column `tag`") && message.contains("migrate { drop tag }"), "{message}");
+    let message = plan_err(migrated_pairs_schema(), &[Step::Retype { column: "age".into() }, Step::Drop { column: "tag".into() }]);
+    assert!(message.contains("column `city`") && message.contains("migrate { rename city -> <new name> }"), "{message}");
+    // A retype of a column that is not declared, of a key column.
+    assert!(plan_err(migrated_pairs_schema(), &[Step::Retype { column: "nope".into() }]).contains("`retype nope`"));
+    let mut keyed = pairs_schema().columns().to_vec();
+    keyed[0] = Column::new("id", ColumnType::Text);
+    let message = plan_err(Schema::new("pairs", keyed, "id").unwrap(), &[Step::Retype { column: "id".into() }]);
+    assert!(message.contains("key column `id` cannot be retyped"), "{message}");
+    // The plain evolution's refusal names the syntax too.
+    let mut t = db.begin();
+    let mut retyped = pairs_schema().columns().to_vec();
+    retyped[2] = Column::new("age", ColumnType::Text);
+    let Err(Error::Schema(message)) = Table::evolve(&mut t, &Schema::new("pairs", retyped, "id").unwrap()) else { panic!() };
+    assert!(message.contains("migrate { retype age: i64 via <function> }"), "{message}");
+    // A conversion that was not given for every row writes nothing.
+    let mut t = db.begin();
+    let mut plan = Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps()).unwrap().unwrap();
+    plan.set_cell(0, 0, Value::Text("x".into())).unwrap();
+    // The wrong type of value is refused at the cell.
+    assert!(plan.set_cell(1, 0, Value::I64(1)).is_err());
+    assert!(plan.commit(&mut t).is_err());
+    t.commit().unwrap();
+    let t = db.begin();
+    assert_eq!(Table::open(&t, "pairs").unwrap().schema().version(), 1);
+}
+
+/// A crash at any point of a migration that rewrites every row: the table is
+/// the old one or the new one, never a mix of layouts.
+#[test]
+fn a_crash_during_a_migration_leaves_the_old_table_or_the_new_one() {
+    let setup = || {
+        let storage = Arc::new(FaultStorage::new());
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_pairs(&db);
+        (storage, db)
+    };
+    let (storage, db) = setup();
+    let before = storage.ops();
+    let mut t = db.begin();
+    migrate_pairs(&mut t).unwrap();
+    t.commit().unwrap();
+    let steps = storage.ops() - before;
+    assert!(steps > 0);
+    let (mut old, mut new) = (0, 0);
+    for k in 0..=steps {
+        for seed in [1u64, 2, 3] {
+            let (storage, db) = setup();
+            storage.set_crash_at(Some(storage.ops() + k), seed);
+            let mut t = db.begin();
+            if migrate_pairs(&mut t).is_ok() {
+                let _ = t.commit();
+            } else {
+                drop(t);
+            }
+            drop(db);
+            let db = Db::open(Arc::new(storage.crash_image(seed)), opts()).unwrap();
+            let t = db.begin();
+            let pairs = Table::open(&t, "pairs").unwrap();
+            let scan = |index: &str| ids(&pairs.index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap());
+            let all: Vec<Vec<Value>> = pairs.scan(&t, Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert_eq!(all.len(), 5);
+            match pairs.schema().version() {
+                1 => {
+                    old += 1;
+                    assert!(all.iter().all(|r| r.len() == 4 && matches!(r[2], Value::I64(_))));
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(scan("by_tag_city").len(), 5);
+                }
+                2 => {
+                    new += 1;
+                    assert!(all.iter().all(|r| r.len() == 4 && matches!(r[2], Value::Text(_)) && r[3] == Value::I64(7)));
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
+                    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+                }
+                v => panic!("schema version {v}"),
+            }
+        }
+    }
+    assert!(old > 0 && new > 0, "old {old}, new {new}");
+}
+
+fn scores_schema() -> Schema {
+    Schema::new(
+        "scores",
+        vec![
+            Column::new("id", ColumnType::I64),
+            Column::new("grp", ColumnType::Text),
+            Column::nullable("x", ColumnType::F64),
+            Column::new("n", ColumnType::I64),
+        ],
+        "id",
+    )
+    .unwrap()
+    .with_composite_indexes(&[("by_grp", vec!["grp"]), ("by_grp_n", vec!["grp", "n"])])
+    .unwrap()
+}
+
+fn score(id: i64, grp: &str, x: Option<f64>, n: i64) -> Vec<Value> {
+    vec![Value::I64(id), Value::Text(grp.into()), x.map_or(Value::Null, Value::F64), Value::I64(n)]
+}
+
+#[test]
+fn aggregates_fold_a_range_without_collecting_rows() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let mut t = db.begin();
+    let scores = Table::create(&mut t, scores_schema()).unwrap();
+    for row in [
+        score(1, "a", Some(1.5), 10),
+        score(2, "a", None, 20),
+        score(3, "b", Some(-2.0), 30),
+        score(4, "a", Some(4.0), -5),
+        score(5, "c", None, 7),
+    ] {
+        scores.insert(&mut t, &row).unwrap();
+    }
+    t.commit().unwrap();
+    let mut t = db.begin();
+    let (x, n) = (Some(2), Some(3));
+    let key_all = |t: &codira_db::Txn<'_>, agg, column| scores.aggregate_scan(t, Bound::Unbounded, Bound::Unbounded, agg, column).unwrap();
+    // Over the whole table: counts rows, skips NULLs for sum, min and max.
+    assert_eq!(key_all(&t, Agg::Count, None).value, Value::I64(5));
+    assert_eq!(key_all(&t, Agg::Sum, x).value, Value::F64(3.5));
+    assert_eq!(key_all(&t, Agg::Min, x).value, Value::F64(-2.0));
+    assert_eq!(key_all(&t, Agg::Max, x).value, Value::F64(4.0));
+    assert_eq!(key_all(&t, Agg::Sum, n).value, Value::I64(62));
+    assert_eq!(key_all(&t, Agg::Min, n).value, Value::I64(-5));
+    assert_eq!(key_all(&t, Agg::Max, n).value, Value::I64(30));
+    assert_eq!(key_all(&t, Agg::Sum, x).rows, 5);
+    // A key range.
+    let (two, four) = (Value::I64(2), Value::I64(4));
+    let range = scores.aggregate_scan(&t, Bound::Included(&two), Bound::Excluded(&four), Agg::Sum, n).unwrap();
+    assert_eq!((range.rows, range.value), (2, Value::I64(50)));
+    // An index prefix, and a range of an index: no row is read for a count.
+    let a = [Value::Text("a".into())];
+    let by = |t: &codira_db::Txn<'_>, index: &str, lo: &[Value], hi: &[Value], agg, column| {
+        scores.aggregate_index(t, index, Bound::Included(lo), Bound::Included(hi), agg, column).unwrap()
+    };
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Count, None).value, Value::I64(3));
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, n).value, Value::I64(25));
+    assert_eq!(by(&t, "by_grp_n", &a, &a, Agg::Min, n).value, Value::I64(-5));
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Max, x).value, Value::F64(4.0));
+    let (lo, hi) = ([Value::Text("a".into()), Value::I64(10)], [Value::Text("b".into()), Value::I64(30)]);
+    assert_eq!(by(&t, "by_grp_n", &lo, &hi, Agg::Count, None).value, Value::I64(3));
+    // Nothing in the range: count 0, sum 0, min and max NULL.
+    let none = [Value::Text("zzz".into())];
+    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Count, None).value, Value::I64(0));
+    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Sum, n).value, Value::I64(0));
+    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Sum, x).value, Value::F64(0.0));
+    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Min, n).value, Value::Null);
+    // Only NULLs: sum 0, min NULL.
+    let c = [Value::Text("c".into())];
+    assert_eq!(by(&t, "by_grp", &c, &c, Agg::Sum, x).value, Value::F64(0.0));
+    assert_eq!(by(&t, "by_grp", &c, &c, Agg::Max, x).value, Value::Null);
+    // A composite key's prefix, and the whole table through it.
+    // The transaction's own writes are in the aggregate.
+    scores.insert(&mut t, &score(6, "a", Some(10.0), 100)).unwrap();
+    assert!(scores.delete(&mut t, &Value::I64(1)).unwrap());
+    scores.upsert(&mut t, &score(4, "b", Some(0.5), 1)).unwrap();
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Count, None).value, Value::I64(2));
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, n).value, Value::I64(120));
+    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, x).value, Value::F64(10.0));
+    assert_eq!(key_all(&t, Agg::Count, None).value, Value::I64(5));
+    // Every aggregate equals what the materialised rows give.
+    let rows = scores.scan(&t, Bound::Unbounded, Bound::Unbounded).unwrap();
+    let total: i64 = rows.iter().map(|r| if let Value::I64(v) = r[3] { v } else { 0 }).sum();
+    assert_eq!(key_all(&t, Agg::Sum, n).value, Value::I64(total));
+    // Misuse is an error: a text column, a column for count, none for sum.
+    let g = Some(1);
+    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, g).is_err());
+    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Count, n).is_err());
+    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, None).is_err());
+    assert!(scores.aggregate_index(&t, "nope", Bound::Unbounded, Bound::Unbounded, Agg::Count, None).is_err());
+}
+
+#[test]
+fn an_integer_sum_that_overflows_is_an_error_not_a_wrapped_number() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let mut t = db.begin();
+    let scores = Table::create(&mut t, scores_schema()).unwrap();
+    scores.insert(&mut t, &score(1, "a", None, i64::MAX)).unwrap();
+    scores.insert(&mut t, &score(2, "a", None, 1)).unwrap();
+    let sum = scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, Some(3));
+    assert!(matches!(sum, Err(Error::TooLarge(_))), "{sum:?}");
+    // Min and max do not overflow.
+    let max = scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Max, Some(3)).unwrap();
+    assert_eq!(max.value, Value::I64(i64::MAX));
 }

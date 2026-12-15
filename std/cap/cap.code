@@ -1,0 +1,90 @@
+// =============================================================================
+// std/cap/cap.code — The capability types of the runtime's outside-world services
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - The six `@capability` types a package built with
+//   `[capabilities] mode = "enforce"` (codira.toml) passes down to reach the
+//   outside world: `Fs` (files and directories), `Clock` (the wall and
+//   monotonic clocks, sleeping), `Process` (other processes, exiting),
+//   `Env` (environment variables, the current directory), `Net` (sockets) and
+//   `Ffi` (foreign code).
+//
+// How they are used. In enforce mode every function that calls a standard
+// library function that reaches a service, or calls a runtime service itself,
+// must hold the matching capability as a parameter, and a function holds one
+// only because its caller passed it:
+//
+//     import std.cap.cap.{Net}
+//     import std.net.socket.*
+//
+//     func fetch(net: Net, host: str) -> Result[TcpStream, NetError] {
+//         tcp_connect(host, 80)          // fine: `fetch` holds a `Net`
+//     }
+//     func sneaky(host: str) {
+//         tcp_connect(host, 80)          // error: holds no `Net` capability
+//     }
+//
+// The signature of `tcp_connect` is the same in every package: the capability
+// is not an argument of the standard-library function, it is a parameter of
+// the function that calls it, so a package that is not in enforce mode writes
+// exactly what it always wrote and needs none of these types.
+//
+// For a call of a standard-library function the capability must be THESE types:
+// a `Net` of the program's own does not count, so that a lookalike cannot stand
+// in. (For a runtime service the program calls itself through its own `extern`,
+// the check goes by the name, and the program may declare the types.) Naming a
+// standard-library function as a value, or making a value into a `dyn Trait`
+// whose vtable runs a standard-library method that reaches a service, needs the
+// capability just as a call does.
+//
+// A capability cannot be made out of nothing (a record literal of one is an
+// error in every package), and a `@mints` function derives a smaller one from
+// one already held. The first one of each comes from outside the program: the
+// host that starts it passes it to the entry point. The standard library is
+// trusted and is not itself checked; which standard-library function needs
+// which capability is worked out from the services it reaches, so nothing in
+// the library has to be annotated.
+// =============================================================================
+
+
+// The file system: opening, reading, writing, listing and removing files and
+// directories, temporary files.
+@capability
+public struct Fs {
+    token: i64,
+}
+
+// The clock: wall-clock time, the monotonic clock, sleeping, zones.
+@capability
+public struct Clock {
+    token: i64,
+}
+
+// Other processes, and ending this one: spawning, waiting, exiting, aborting.
+@capability
+public struct Process {
+    token: i64,
+}
+
+// The environment: variables, the current directory, the executable's path.
+@capability
+public struct Env {
+    token: i64,
+}
+
+// The network: sockets and name resolution.
+@capability
+public struct Net {
+    token: i64,
+}
+
+// Foreign code: C functions and libraries.
+@capability
+public struct Ffi {
+    token: i64,
+}

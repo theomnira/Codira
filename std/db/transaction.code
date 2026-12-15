@@ -77,3 +77,24 @@ public func db_check(code: i64) -> Result[i64, i64] {
     if code < 0 { return Result.Err(code) }
     Result.Ok(code)
 }
+
+// `transact`, run again (with a new transaction and so a new snapshot) while
+// it ends in `TxError.Conflict`, up to `attempts` runs in all (at least one).
+// Any other outcome, an `Ok` included, is returned at once. `body` runs once
+// per attempt, so it must do nothing but read and write the database, or be
+// safe to repeat: whatever it did to anything else on an attempt that
+// conflicted stays done.
+public func transact_retry[T, E](db: i64, attempts: i64, body: func(i64) -> Result[T, E]) -> Result[T, TxError[E]] {
+    var tries: i64 = 1
+    var result = transact(db, body)
+    while tries < attempts {
+        match result {
+            Result.Err(TxError.Conflict) -> {
+                result = transact(db, body)
+                tries += 1
+            },
+            _ -> { return result },
+        }
+    }
+    result
+}

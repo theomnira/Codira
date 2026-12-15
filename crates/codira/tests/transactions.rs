@@ -46,8 +46,10 @@ fn run(source: &str) -> Output {
 
 const TRANSACT: &str = r#"
 import std.db.db.{db_open, db_begin, db_commit, db_close, db_abort}
-import std.db.transaction.{transact, TxError, db_check}
+import std.db.transaction.{transact, transact_retry, TxError, db_check}
 import std.result.result.{Result}
+
+class Tries { n: i64 }
 
 table Items {
     key id: i64,
@@ -154,6 +156,45 @@ public func transactions() -> i64 {
         Result.Ok(3) -> {},
         _ -> { return 20; },
     }
+    // A conflict is retried: the first attempt loses to another transaction,
+    // the second reads the new row and wins.
+    let tries = Tries { n: 0 };
+    let r = transact_retry(db, 3, func(txn: i64) -> Result[i64, i64] {
+        tries.n += 1;
+        let seen = Items.get(txn, 1)!.qty;
+        if tries.n == 1 {
+            let other = db_begin(db);
+            if item(1, "a", 100).upsert(other) != 0 { return Result.Err(9); }
+            if db_commit(other) < 0 { return Result.Err(8); }
+        }
+        db_check(item(1, "a", seen + 1).upsert(txn))?;
+        Result.Ok(seen)
+    });
+    match r { Result.Ok(100) -> {}, _ -> { return 21; } }
+    if tries.n != 2 { return 22; }
+    let check = db_begin(db);
+    if Items.get(check, 1)!.qty != 101 { return 23; }
+    db_abort(check);
+    // Out of attempts: the conflict is returned; an `Err` is not retried.
+    let again = Tries { n: 0 };
+    let r = transact_retry(db, 2, func(txn: i64) -> Result[i64, i64] {
+        again.n += 1;
+        let _ = Items.get(txn, 1);
+        let other = db_begin(db);
+        if item(1, "a", 200 + again.n).upsert(other) != 0 { return Result.Err(9); }
+        if db_commit(other) < 0 { return Result.Err(8); }
+        db_check(item(1, "a", 0).upsert(txn))?;
+        Result.Ok(0)
+    });
+    match r { Result.Err(TxError.Conflict) -> {}, _ -> { return 24; } }
+    if again.n != 2 { return 25; }
+    let stop = Tries { n: 0 };
+    let r = transact_retry(db, 5, func(txn: i64) -> Result[i64, i64] {
+        stop.n += 1;
+        Result.Err(3)
+    });
+    match r { Result.Err(TxError.Aborted(3)) -> {}, _ -> { return 26; } }
+    if stop.n != 1 { return 27; }
     if db_close(db) != 0 { return 17; }
     0
 }

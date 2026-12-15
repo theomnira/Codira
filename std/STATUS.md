@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (109 files, the prelude included)
+its way. One row per module that exists (112 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 56 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 59 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 47 | The module's own file has diagnostics. |
-| planned | 49 | No file yet; part of the target layout. |
+| planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 56 importable modules, 50 are run end to end by a program against
+Of the 59 importable modules, 53 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -81,6 +81,7 @@ path is given.
 | `std.bit.bit` | importable | counts, reversal, byte swap, rotations, widths, floor/ceil powers of two on `u64`/`u32` (`std_bit_operations_are_exact`) | — | `bit_ceil` above 2^63 returns 1. | L+CI |
 | `std.bit.mask` | importable | masks, field extract/insert, bit select, single-bit ops (`std_bit_operations_are_exact`) | — | A bit position >= 64 is taken modulo 64 (shifts are masked). | L+CI |
 | `std.builtin.type_aliases` | importable | `Never` = `never` | — | — | L+CI (imported) |
+| `std.cap.cap` | importable | The six `@capability` types of `[capabilities] mode = "enforce"`: `Fs`, `Clock`, `Process`, `Env`, `Net`, `Ffi`. In enforce mode the standard library is trusted and a call of a standard-library function needs the capability of every service it reaches, worked out by the compiler, so no library function is annotated (`crates/codira/tests/capability_std.rs`; `codira_hir::capability` unit tests) | — | For a std call the capability must be these types (a lookalike of the same name does not count); for a service the program calls itself it is matched by name. Naming a std function as a value and `dyn` coercions are checked. Not followed: a trait method called through a generic parameter. Not enforced at run time. | L+CI |
 | `std.cmp.cmp` | importable | traits `Eq` and `Ord` for every integer and float type, `bool` and `str`, `Eq` for `String` (bytes compared inline, eight at a time); `min_of`, `max_of`, `str_equal`, `str_compare` (`std_collections_map_set_deque_heap_and_counter`; `std_collections_map_matches_rust_hash_map`) | — | IEEE floats: a NaN is not equal to itself, so a NaN key is never found again. | L+CI |
 | `std.core.prelude` | importable | the program prelude: `Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`, `Into`, `Iterator` in scope in every program without an import, after the program's own names (`crates/codira/tests/std_imports.rs`: `the_program_prelude_needs_no_import_and_yields_to_the_program`) | — | Loaded only when a program mentions one of its names. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |
@@ -118,6 +119,8 @@ path is given.
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
 | `std.memory.region` | importable | arenas with quotas, alloc, used, free (`a_program_uses_std_memory_region_and_its_value_struct`) | — | Untraced memory: GC references stored there are invisible to the collector; stale addresses are not caught. Passing `Region` across modules allocates (value structs are boxed across modules). | L+CI |
+| `std.net.net` | importable | Raw TCP and UDP over integer handles: connect (with timeout), listen, accept, read, write, `net_write_all`, shutdown, timeouts, `TCP_NODELAY`, local port and addresses, datagram send and receive, close, `NET_ERR_*` codes (runtime: `tcp_echoes_and_reports_end_of_file` (1 MB both ways), `errors_are_distinguished`, `closing_a_listener_wakes_a_blocked_accept`, `udp_sends_and_receives_datagrams`; `tcp_and_udp_through_std_net`, `crates/codira/tests/net_services.rs`) | — | Every wait goes through the blocking-I/O pool. No encryption (TLS not built). IPv4 and IPv6 by the system resolver, which blocks. Linux tested; macOS and Windows use the same `std::net` calls (the runtime type-checks for Windows, nothing ran there). | L+CI |
+| `std.net.socket` | importable | `TcpStream`, `TcpListener`, `UdpSocket` with `Result` errors (`NetError` implements `Error`): `tcp_connect`, `tcp_listen`, `accept`, `read_bytes`, `read_to_end`, `write_all_bytes`, `write_all_string`, `shutdown_write`, `udp_bind`, `send_to`, `recv_from`, timeouts, close (`tcp_and_udp_through_std_net`; `a_codira_client_talks_to_a_rust_server`, which checks the wire bytes against a Rust server) | — | Sockets are not closed for you. An empty read is end-of-file. No TLS. | L+CI |
 | `std.process.process` | importable | `Command` (program, args, env, `clear_env`, `current_dir`, stdin/stdout/stderr inherit, pipe or null), `start`, `wait`, `try_wait`, `kill`, `detach`, `write_stdin`, `close_stdin`, `read_to_end`, `run`, `output`; `ExitStatus` (code or signal); `ProcessError` implements `Error` (runtime: four tests in `native_spawn`; `std_process_runs_and_controls_children`, `crates/codira/tests/process_services.rs`) | — | No shell: the program is started directly and arguments are passed as given. Pipes are `std.fs.fs` file handles; read output to the end before `wait` (a full pipe deadlocks); `output` captures stdout only. A child never waited for is a zombie. Tested on Linux. The runtime type-checks for `x86_64-pc-windows-gnu` but nothing here ran on Windows; there, `kill` while another task is waiting for the same child returns an error. | L+CI |
 | `std.random.rng` | importable | xoshiro256** seeded by SplitMix64, against a Rust reference implementation (`std_random_rng_is_xoshiro256_starstar`); `os_random_u64`, `os_random_bytes`, `rng_from_entropy` from the runtime's entropy service (`the_entropy_service_gives_fresh_bytes`) | — | The generator is **not cryptographic**; the `os_random_*` bytes are (the operating system's generator). | L+CI |
 | `std.result.result` | importable | `Result[T, E]` with `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`, `expect`, `unwrap`, `from_optional`; `?` on it (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `crates/codira/tests/generic_enums.rs`) | — | `unwrap`, `expect` and `expect_err` panic. Cranelift `--jit` refuses `?`. A postcondition about a returned `Result` comes back Unknown from the verifier. | L+CI |
@@ -236,8 +239,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.regex` | planned | application: linear-time regular expressions (no backtracking) | `String`, collections | Linear time: no catastrophic backtracking | — |
 | `std.crypto` | planned | application: hashes (today's `std.crypto.hash`), HMAC, HKDF, AEAD, CSPRNG, constant-time compare, over audited runtime crates | runtime services; secret types | Cryptographic; secrets `secret`-typed | — |
 | `std.compress` | planned | application: deflate/gzip/zlib, zstd, over runtime crates | runtime services | Output size limits (zip bombs) | — |
-| `std.net` | planned | application: TCP, UDP, DNS resolution | runtime socket services that park for the GC | — | — |
-| `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net`, `std.io` | TLS verified by default | — |
+| `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net.socket`, `std.io` | TLS verified by default | — |
 | `std.cli` | planned | application: command-line argument parsing | `std.env`, derive (optional) | — | — |
 | `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | task payloads (strings, arrays, frozen classes across `spawn`: done, with `std.task.send`) | — | — |
 | `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | richer channel element types | — | — |
@@ -326,6 +328,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | signatures, key exchange | `codira_ed25519_public_key`, `_sign`, `_verify`, `codira_x25519_public_key`, `_shared` | `std.crypto.ed25519`, `std.crypto.x25519` |
 | child processes | `codira_process_spawn`, `_id`, `_wait`, `_try_wait`, `_kill`, `_free` | `std.process.process` |
 | environment | `codira_env_get`, `_set`, `_remove`, `_var_count`, `_var_at`, `_cwd`, `_set_cwd`, `_exe`, `_temp_dir`, `_pid` | `std.env.env` |
+| sockets | `codira_net_tcp_connect`, `_tcp_listen`, `_tcp_accept`, `_read`, `_write`, `_shutdown`, `_set_timeout`, `_set_nodelay`, `_local_port`, `_local_addr`, `_peer_addr`, `_udp_bind`, `_udp_send_to`, `_udp_recv_from`, `_close`, `_last_os_error` | `std.net.net`, `std.net.socket` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
 | calendar and zones | `codira_time_zone_fields`, `_abbreviation`, `_timestamp`, `_system`, `_exists`, `_format`, `_parse` | `std.time.date` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |

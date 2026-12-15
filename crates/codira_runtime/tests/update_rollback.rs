@@ -8,8 +8,25 @@
 //!   back the old code and every migrated object with its old layout and the
 //!   contents it had at the swap, also across a collection; a commit makes the
 //!   swap final, and the next swap commits the previous one.
-use codira_runtime::StructRef;
+use std::time::{Duration, Instant};
+
+use codira_runtime::{RollbackError, StructRef};
 use codira_test::CompileAndRunTestDriver;
+
+/// `rollback_update`, retried while it is [`RollbackError::Busy`]: the
+/// safepoint is process-wide, so another test's runtime running Codira code
+/// in parallel holds it up (as `update_file` retries a reload).
+fn rollback(driver: &mut CompileAndRunTestDriver) -> Result<usize, RollbackError> {
+    let started = Instant::now();
+    loop {
+        match unsafe { driver.runtime.rollback_update() } {
+            Err(RollbackError::Busy) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => return other,
+        }
+    }
+}
 
 const V1: &str = r#"
     public class Account {
@@ -86,7 +103,7 @@ fn a_rollback_restores_the_old_code_and_the_migrated_objects() {
         assert_eq!(ledger.get::<i64>("count").unwrap(), 2);
     }
 
-    let restored = unsafe { driver.runtime.rollback_update() }.unwrap();
+    let restored = rollback(&mut driver).unwrap();
     assert!(restored >= 1, "the migrated account is restored");
     assert!(!driver.runtime.has_pending_rollback());
     assert_eq!(driver.runtime.invoke::<i64, _>("version", ()).unwrap(), 1);
@@ -116,7 +133,48 @@ fn a_commit_makes_the_swap_final() {
     driver.update_file("mod.code", V2);
     driver.runtime.commit_update();
     assert!(!driver.runtime.has_pending_rollback());
-    assert!(unsafe { driver.runtime.rollback_update() }.is_err());
+    assert_eq!(rollback(&mut driver), Err(RollbackError::NothingPending));
+    driver.runtime.collect_blocking().unwrap();
+    let account: StructRef<'_> = ledger.as_ref(&driver.runtime).get("main").unwrap();
+    assert_eq!(account.get::<i64>("cents").unwrap(), 100);
+}
+
+#[test]
+fn a_commit_is_final_while_another_thread_runs_codira_code() {
+    // The safepoint is process-wide: a thread of any runtime inside Codira
+    // code (here one parked in a blocking region, as another test's runtime
+    // can be) keeps the world from being stopped exclusively. The commit
+    // must still be final at once; only the release waits.
+    let mut driver =
+        CompileAndRunTestDriver::new(V1, |builder| builder.update_rollback(true)).unwrap();
+    let ledger: StructRef<'_> = driver.runtime.invoke("open", (11i64,)).unwrap();
+    let ledger = ledger.root();
+    driver.update_file("mod.code", V2);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (leave_tx, leave_rx) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let _guard = codira_memory::gc::safepoint::enter();
+        codira_memory::gc::safepoint::blocking(|| {
+            entered_tx.send(()).unwrap();
+            leave_rx.recv().unwrap();
+        });
+    });
+    entered_rx.recv().unwrap();
+
+    driver.runtime.commit_update();
+    assert!(!driver.runtime.has_pending_rollback());
+    // Not `rollback`: with the other thread parked inside Codira code the
+    // attempt would be busy; a committed swap is not pending either way.
+    assert_eq!(
+        unsafe { driver.runtime.rollback_update() },
+        Err(RollbackError::NothingPending)
+    );
+
+    leave_tx.send(()).unwrap();
+    other.join().unwrap();
+    // Now the release can run; the migrated data is the new version's.
+    driver.runtime.commit_update();
     driver.runtime.collect_blocking().unwrap();
     let account: StructRef<'_> = ledger.as_ref(&driver.runtime).get("main").unwrap();
     assert_eq!(account.get::<i64>("cents").unwrap(), 100);
@@ -136,7 +194,7 @@ fn the_next_swap_commits_the_previous_one() {
     driver.update_file("mod.code", &v3);
     assert_eq!(driver.runtime.invoke::<i64, _>("version", ()).unwrap(), 3);
     // Rolling back now returns to version 2, not 1.
-    unsafe { driver.runtime.rollback_update() }.unwrap();
+    rollback(&mut driver).unwrap();
     assert_eq!(driver.runtime.invoke::<i64, _>("version", ()).unwrap(), 2);
     let account: StructRef<'_> = ledger.as_ref(&driver.runtime).get("main").unwrap();
     assert_eq!(account.get::<i64>("cents").unwrap(), 100);
@@ -147,7 +205,7 @@ fn without_the_option_nothing_is_kept() {
     let mut driver = CompileAndRunTestDriver::new(V1, |builder| builder).unwrap();
     driver.update_file("mod.code", V2);
     assert!(!driver.runtime.has_pending_rollback());
-    assert!(unsafe { driver.runtime.rollback_update() }.is_err());
+    assert_eq!(rollback(&mut driver), Err(RollbackError::NothingPending));
 }
 
 #[test]
@@ -178,15 +236,21 @@ fn a_rollback_is_refused_while_objects_of_a_new_layout_are_reachable() {
         .runtime
         .invoke("replace_account", (ledger.as_ref(&driver.runtime),))
         .unwrap();
-    let refused = unsafe { driver.runtime.rollback_update() }.unwrap_err();
-    assert!(refused.contains("new layout"), "{refused}");
+    let refused = rollback(&mut driver).unwrap_err();
+    assert!(
+        matches!(&refused, RollbackError::Refused(why) if why.contains("new layout")),
+        "{refused}"
+    );
     // Nothing changed: still the new version, still pending.
     assert!(driver.runtime.has_pending_rollback());
     assert_eq!(driver.runtime.invoke::<i64, _>("version", ()).unwrap(), 2);
 
     // The ledger still holds the new-layout account, so a retry is refused
     // too; committing is the way forward.
-    assert!(unsafe { driver.runtime.rollback_update() }.is_err());
+    assert!(matches!(
+        rollback(&mut driver),
+        Err(RollbackError::Refused(_))
+    ));
     drop(fresh);
     driver.runtime.commit_update();
     assert!(!driver.runtime.has_pending_rollback());
@@ -204,7 +268,7 @@ fn objects_of_unchanged_types_created_by_the_new_code_survive_a_rollback() {
     driver.update_file("mod.code", &v2);
     let counter: StructRef<'_> = driver.runtime.invoke("counter", (41i64,)).unwrap();
     let counter = counter.root();
-    unsafe { driver.runtime.rollback_update() }.unwrap();
+    rollback(&mut driver).unwrap();
     driver.runtime.collect_blocking().unwrap();
     assert_eq!(counter.as_ref(&driver.runtime).get::<i64>("n").unwrap(), 41);
     // The object is of the type the restored code knows.

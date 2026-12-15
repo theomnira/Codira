@@ -11,7 +11,7 @@ use codira_syntax::{ast, AstPtr, SmolStr, SyntaxNode, SyntaxNodePtr, TextRange};
 
 use crate::{
     code_model::StructKind, ids::FunctionId, in_file::InFile, ty::cast::InvalidCastReason,
-    HirDatabase, IntTy, Name, Ty,
+    HirDatabase, Name, Ty,
 };
 
 /// Diagnostic defines `codira_hir` API for errors and warnings.
@@ -1215,16 +1215,18 @@ impl Diagnostic for IntLiteralTooLarge {
     }
 }
 
-/// An error that is emitted if a literal is too large for its suffix
+/// An error that is emitted if a literal does not fit its type: an integer
+/// beyond the type's range, or a finite float beyond `f32`'s.
 #[derive(Debug)]
 pub struct LiteralOutOfRange {
     pub literal: InFile<AstPtr<ast::Literal>>,
-    pub int_ty: IntTy,
+    /// The literal's type, as written (`u8`, `f32`).
+    pub ty: &'static str,
 }
 
 impl Diagnostic for LiteralOutOfRange {
     fn message(&self) -> String {
-        format!("literal out of range for `{}`", self.int_ty.as_str())
+        format!("literal out of range for `{}`", self.ty)
     }
 
     fn source(&self) -> InFile<SyntaxNodePtr> {

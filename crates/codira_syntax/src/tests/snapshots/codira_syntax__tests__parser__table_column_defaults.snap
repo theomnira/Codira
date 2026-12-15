@@ -1,0 +1,80 @@
+---
+source: crates/codira_syntax/src/tests/parser.rs
+expression: "SourceFile::parse(r#\"\n        table Items {\n            key id: i64,\n            qty: i64 default -1,\n            label: String default \"none\",\n            default: bool\n        }\n        \"#,).debug_dump()"
+snapshot_kind: text
+---
+SOURCE_FILE@0..167
+  WHITESPACE@0..9 "\n        "
+  TABLE_DEF@9..158
+    TABLE_KW@9..14 "table"
+    WHITESPACE@14..15 " "
+    NAME@15..20
+      IDENT@15..20 "Items"
+    WHITESPACE@20..21 " "
+    TABLE_ITEM_LIST@21..158
+      L_CURLY@21..22 "{"
+      WHITESPACE@22..35 "\n            "
+      TABLE_COLUMN@35..46
+        KEY_KW@35..38 "key"
+        WHITESPACE@38..39 " "
+        NAME@39..41
+          IDENT@39..41 "id"
+        COLON@41..42 ":"
+        WHITESPACE@42..43 " "
+        PATH_TYPE@43..46
+          PATH@43..46
+            PATH_SEGMENT@43..46
+              NAME_REF@43..46
+                IDENT@43..46 "i64"
+      COMMA@46..47 ","
+      WHITESPACE@47..60 "\n            "
+      TABLE_COLUMN@60..79
+        NAME@60..63
+          IDENT@60..63 "qty"
+        COLON@63..64 ":"
+        WHITESPACE@64..65 " "
+        PATH_TYPE@65..68
+          PATH@65..68
+            PATH_SEGMENT@65..68
+              NAME_REF@65..68
+                IDENT@65..68 "i64"
+        WHITESPACE@68..69 " "
+        TABLE_DEFAULT@69..79
+          DEFAULT_KW@69..76 "default"
+          WHITESPACE@76..77 " "
+          MINUS@77..78 "-"
+          LITERAL@78..79
+            INT_NUMBER@78..79 "1"
+      COMMA@79..80 ","
+      WHITESPACE@80..93 "\n            "
+      TABLE_COLUMN@93..121
+        NAME@93..98
+          IDENT@93..98 "label"
+        COLON@98..99 ":"
+        WHITESPACE@99..100 " "
+        PATH_TYPE@100..106
+          PATH@100..106
+            PATH_SEGMENT@100..106
+              NAME_REF@100..106
+                IDENT@100..106 "String"
+        WHITESPACE@106..107 " "
+        TABLE_DEFAULT@107..121
+          DEFAULT_KW@107..114 "default"
+          WHITESPACE@114..115 " "
+          LITERAL@115..121
+            STRING@115..121 "\"none\""
+      COMMA@121..122 ","
+      WHITESPACE@122..135 "\n            "
+      TABLE_COLUMN@135..148
+        NAME@135..142
+          IDENT@135..142 "default"
+        COLON@142..143 ":"
+        WHITESPACE@143..144 " "
+        PATH_TYPE@144..148
+          PATH@144..148
+            PATH_SEGMENT@144..148
+              NAME_REF@144..148
+                IDENT@144..148 "bool"
+      WHITESPACE@148..157 "\n        "
+      R_CURLY@157..158 "}"
+  WHITESPACE@158..167 "\n        "

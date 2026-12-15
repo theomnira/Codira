@@ -54,6 +54,9 @@ pub struct TraitData {
     /// The trait's own type parameters (`T` of `trait From[T]`), which
     /// follow `Self` in its generic environment.
     pub generic_params: Vec<Name>,
+    /// The trait's associated types (`type Item;`), which follow its own
+    /// parameters in its generic environment.
+    pub assoc_types: Vec<Name>,
     /// Every method, in declaration order.
     pub items: Vec<crate::ids::FunctionId>,
     /// Which marker trait for crossing values this is, if one
@@ -82,6 +85,7 @@ impl TraitData {
             name: trait_def.name.clone(),
             visibility: item_tree[trait_def.visibility].clone(),
             generic_params: trait_def.generic_params.to_vec(),
+            assoc_types: trait_def.assoc_types.to_vec(),
             items,
             marker: trait_def.marker,
         })
@@ -146,17 +150,53 @@ impl Trait {
             .collect()
     }
 
-    /// The trait's generic environment: `Self`, then its own parameters.
-    /// Its methods are written in terms of these.
-    pub fn environment(self, db: &dyn DefDatabase) -> Vec<TypeParamId> {
-        std::iter::once(self.self_param())
-            .chain(self.own_params(db))
+    /// The trait's associated types (`Item` of `type Item;`) as
+    /// parameters: they follow its own in its environment.
+    pub fn assoc_params(self, db: &dyn DefDatabase) -> Vec<TypeParamId> {
+        let own = self.data(db).generic_params.len();
+        (0..self.data(db).assoc_types.len())
+            .map(|index| TypeParamId {
+                owner: GenericDefId::TraitId(self.id),
+                index: (1 + own + index) as u32,
+            })
             .collect()
     }
 
-    /// Whether the trait takes type parameters (`trait From[T]`).
+    /// The associated type named `name`, as a parameter, if the trait has
+    /// one.
+    pub fn assoc_param(self, db: &dyn DefDatabase, name: &Name) -> Option<TypeParamId> {
+        let index = self.data(db).assoc_types.iter().position(|n| n == name)?;
+        self.assoc_params(db).get(index).copied()
+    }
+
+    /// Every argument a reference to the trait carries, as the trait's own
+    /// parameters: its own, then its associated types. What `Self:
+    /// ThisTrait` is at inside the trait.
+    pub fn param_tys(self, db: &dyn DefDatabase) -> Vec<Ty> {
+        let data = self.data(db);
+        let names = data.generic_params.iter().chain(&data.assoc_types).cloned();
+        self.own_params(db)
+            .into_iter()
+            .chain(self.assoc_params(db))
+            .zip(names)
+            .map(|(param, name)| TyKind::TypeParam(param, name).intern())
+            .collect()
+    }
+
+    /// The trait's generic environment: `Self`, its own parameters, then
+    /// its associated types. Its methods are written in terms of these.
+    pub fn environment(self, db: &dyn DefDatabase) -> Vec<TypeParamId> {
+        std::iter::once(self.self_param())
+            .chain(self.own_params(db))
+            .chain(self.assoc_params(db))
+            .collect()
+    }
+
+    /// Whether a reference to the trait carries arguments: type parameters
+    /// (`trait From[T]`) or associated types (`type Item;`).
     pub fn is_generic(self, db: &dyn DefDatabase) -> bool {
-        !self.data(db).generic_params.is_empty()
+        let data = self.data(db);
+        !data.generic_params.is_empty() || !data.assoc_types.is_empty()
     }
 
     /// Every method the trait declares, in declaration order.
@@ -221,7 +261,20 @@ impl Trait {
             .into_iter()
             .flat_map(|list| list.bounds())
             .map(|type_ref| {
-                let resolved = crate::traits::resolve_trait_ref(db, &resolver, &type_ref);
+                let resolved = crate::traits::resolve_trait_ref(db, &resolver, &type_ref).map(
+                    |r| {
+                        r.and_then(|t| {
+                            if t.trait_.data(db).assoc_types.is_empty() {
+                                Ok(t)
+                            } else {
+                                Err(format!(
+                                    "`{}` has associated types, so it cannot be a supertrait yet",
+                                    t.trait_.name(db)
+                                ))
+                            }
+                        })
+                    },
+                );
                 (type_ref, resolved)
             })
             .collect()
@@ -293,6 +346,27 @@ impl Trait {
             );
         }
 
+        // `type Item;` only: an implementation gives the type.
+        for item in source
+            .extend_item_list()
+            .into_iter()
+            .flat_map(|list| list.extend_items())
+        {
+            if let ast::ExtendItemKind::TypeAliasDef(alias) = item.kind() {
+                if alias.type_ref().is_some() {
+                    error(
+                        sink,
+                        SyntaxNodePtr::new(alias.syntax()),
+                        format!(
+                            "an associated type of a trait has no default yet: write `type {};` \
+                             and give the type in each implementation",
+                            codira_syntax::ast::NameOwner::name(&alias).map_or_else(String::new, |n| n.text().to_string())
+                        ),
+                    );
+                }
+            }
+        }
+
         let mut seen: Vec<Name> = Vec::new();
         for method in self.methods(db) {
             let method_name = method.name(db);
@@ -306,16 +380,6 @@ impl Trait {
                 );
             }
             seen.push(method_name.clone());
-            if method_src.generic_param_list().is_some() {
-                error(
-                    sink,
-                    method_ptr.clone(),
-                    format!(
-                        "generic trait methods are not supported yet: `{method_name}` of \
-                         `{name}` cannot take type parameters"
-                    ),
-                );
-            }
             // A call through a bound reaches the implementation, which the
             // verifier never checks against the trait's clauses; assuming
             // them at the call would be unsound.

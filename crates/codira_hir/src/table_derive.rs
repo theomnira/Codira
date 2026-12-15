@@ -78,7 +78,7 @@
 use codira_hir_input::FileId;
 use codira_syntax::{
     ast::{self, AstNode, ModuleItemOwner, NameOwner, TypeAscriptionOwner, VisibilityOwner},
-    SourceFile, SyntaxNodePtr,
+    SourceFile, SyntaxKind, SyntaxNodePtr,
 };
 
 use crate::{diagnostics::InvalidTable, DiagnosticSink, HirDatabase};
@@ -157,6 +157,7 @@ const RESERVED: &[&str] = &[
     "between",
     "all_ordered",
     "between_ordered",
+    "schema_version",
     "self",
 ];
 
@@ -166,6 +167,67 @@ struct Column {
     ty: ColumnTy,
     /// Written `T?`: the column may be NULL (`nil`).
     nullable: bool,
+    /// Written `default <literal>`: what rows stored before the column
+    /// existed read as, in the schema descriptor's encoding.
+    default: Option<String>,
+}
+
+/// The descriptor encoding of the `default` clause `def` of a column of type
+/// `ty`, or what is wrong with it.
+fn default_text(def: &ast::TableDefault, ty: ColumnTy) -> Result<String, String> {
+    let negative = def
+        .syntax()
+        .children_with_tokens()
+        .any(|t| t.kind() == SyntaxKind::MINUS);
+    let literal = def.literal().ok_or("`default` takes a literal")?;
+    let token = literal
+        .syntax()
+        .first_token()
+        .ok_or("`default` takes a literal")?;
+    let text = token.text().to_string();
+    let wrong = |found: &str| {
+        Err(format!(
+            "a default of type {found} for a column of type `{}`: write a literal of that type",
+            ty.codira()
+        ))
+    };
+    match (ty, token.kind()) {
+        (ColumnTy::I64, SyntaxKind::INT_NUMBER) => {
+            let digits = text.replace('_', "");
+            let value: i64 = format!("{}{digits}", if negative { "-" } else { "" })
+                .parse()
+                .map_err(|_| format!("`{text}` is not an `i64` (decimal digits, within range)"))?;
+            Ok(value.to_string())
+        }
+        (ColumnTy::F64, SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER) => {
+            let digits = text.replace('_', "");
+            let value: f64 = format!("{}{digits}", if negative { "-" } else { "" })
+                .parse()
+                .map_err(|_| format!("`{text}` is not an `f64`"))?;
+            if !value.is_finite() {
+                return Err(format!("`{text}` is not a finite `f64`"));
+            }
+            Ok(format!("{value:?}"))
+        }
+        (ColumnTy::Bool, SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) if !negative => {
+            Ok(if token.kind() == SyntaxKind::TRUE_KW { "1" } else { "0" }.to_string())
+        }
+        (ColumnTy::Text, SyntaxKind::STRING) if !negative => {
+            let inner = text
+                .strip_prefix('"')
+                .and_then(|t| t.strip_suffix('"'))
+                .ok_or("a string default is written in double quotes")?;
+            if inner.contains('\\') || inner.contains('{') {
+                return Err("a string default has no escapes or interpolation".to_string());
+            }
+            Ok(inner.bytes().map(|b| format!("{b:02x}")).collect())
+        }
+        (_, SyntaxKind::INT_NUMBER) => wrong("`i64`"),
+        (_, SyntaxKind::FLOAT_NUMBER) => wrong("`f64`"),
+        (_, SyntaxKind::STRING) => wrong("`String`"),
+        (_, SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => wrong("`bool`"),
+        _ => Err("a default is an integer, float, string or `true`/`false`".to_string()),
+    }
 }
 
 #[derive(Debug)]
@@ -186,6 +248,16 @@ struct Reference {
 }
 
 /// A table declaration that passed every check.
+/// A step of a `migrate` block.
+#[derive(Debug)]
+enum Step {
+    Rename { from: String, to: String },
+    Drop { column: String },
+    /// The declared column `column` was `old` (optional when `nullable`) and
+    /// `func` converts a stored value to the declared type.
+    Retype { column: String, old: ColumnTy, nullable: bool, func: String },
+}
+
 #[derive(Debug)]
 struct Table {
     name: String,
@@ -195,6 +267,8 @@ struct Table {
     keys: Vec<usize>,
     indexes: Vec<Index>,
     references: Vec<Reference>,
+    /// The steps of the `migrate` block, in order.
+    steps: Vec<Step>,
 }
 
 /// What reading one `table` declaration found: the table when it is valid,
@@ -228,6 +302,8 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<usize> = Vec::new();
     let mut raw_indexes: Vec<(String, Vec<String>, SyntaxNodePtr)> = Vec::new();
+    let mut raw_steps: Vec<(Step, SyntaxNodePtr)> = Vec::new();
+    let mut saw_migrate = false;
     let mut references: Vec<Reference> = Vec::new();
     if let Some(list) = def.table_item_list() {
         for item in list.items() {
@@ -296,11 +372,93 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                             );
                         }
                     }
+                    let mut default = None;
+                    if let Some(def) = column.table_default() {
+                        if column.is_key() {
+                            problem(
+                                &site,
+                                format!("key column `{cname}` of `{name}` cannot have a default"),
+                            );
+                        } else {
+                            match default_text(&def, ty) {
+                                Ok(text) => default = Some(text),
+                                Err(why) => problem(
+                                    &|| SyntaxNodePtr::new(def.syntax()),
+                                    format!("column `{cname}` of `{name}`: {why}"),
+                                ),
+                            }
+                        }
+                    }
                     columns.push(Column {
                         name: cname,
                         ty,
                         nullable,
+                        default,
                     });
+                }
+                ast::TableItemKind::TableMigrate(block) => {
+                    if saw_migrate {
+                        problem(
+                            &|| SyntaxNodePtr::new(block.syntax()),
+                            format!("table `{name}` has two `migrate` blocks: write the steps in one"),
+                        );
+                    }
+                    saw_migrate = true;
+                    for step in block.steps() {
+                        let site = || SyntaxNodePtr::new(step.syntax());
+                        let word = step
+                            .syntax()
+                            .first_token()
+                            .map(|t| t.text().to_string())
+                            .unwrap_or_default();
+                        let names: Vec<String> = step
+                            .names()
+                            .map(|n| n.syntax().text().to_string())
+                            .collect();
+                        match (word.as_str(), names.as_slice()) {
+                            ("rename", [from, to]) => {
+                                raw_steps.push((Step::Rename { from: from.clone(), to: to.clone() }, SyntaxNodePtr::new(step.syntax())));
+                            }
+                            ("drop", [column]) => {
+                                raw_steps.push((Step::Drop { column: column.clone() }, SyntaxNodePtr::new(step.syntax())));
+                            }
+                            ("retype", [column, func]) => {
+                                let ty_text = step
+                                    .ascribed_type()
+                                    .map(|t| t.syntax().text().to_string().trim().to_string())
+                                    .unwrap_or_default();
+                                let (base, nullable) = match ty_text.strip_suffix('?') {
+                                    Some(base) => (base.trim().to_string(), true),
+                                    None => (ty_text.clone(), false),
+                                };
+                                match ColumnTy::from_text(&base) {
+                                    Some(old) => raw_steps.push((
+                                        Step::Retype {
+                                            column: column.clone(),
+                                            old,
+                                            nullable,
+                                            func: func.clone(),
+                                        },
+                                        SyntaxNodePtr::new(step.syntax()),
+                                    )),
+                                    None => problem(
+                                        &site,
+                                        format!(
+                                            "`retype {column}: {ty_text}`: the old type must be one of \
+                                             `i64`, `f64`, `bool` and `String`, optionally with `?`"
+                                        ),
+                                    ),
+                                }
+                            }
+                            _ => problem(
+                                &site,
+                                format!(
+                                    "a `migrate` step is `rename old -> new`, `drop column` or \
+                                     `retype column: OldType via function`"
+                                ),
+                            ),
+                        }
+                    }
                 }
                 ast::TableItemKind::TableIndex(index) => {
                     let Some(iname) = index.name().map(|n| n.text().to_string()) else {
@@ -426,6 +584,65 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
         });
     }
 
+    // The steps of a `migrate` block name columns the declaration has (the
+    // new names), or no longer has (the old names).
+    let mut steps: Vec<Step> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (step, site) in raw_steps {
+        let here = || site.clone();
+        let declared = |c: &str| columns.iter().position(|d| d.name == c);
+        let (touched, ok): (String, Option<String>) = match &step {
+            Step::Rename { from, to } => (
+                from.clone(),
+                if from == to {
+                    Some(format!("`rename {from} -> {to}` renames a column to itself"))
+                } else if declared(to).is_none() {
+                    Some(format!("`rename {from} -> {to}`: table `{name}` declares no column `{to}`"))
+                } else if declared(from).is_some() {
+                    Some(format!(
+                        "`rename {from} -> {to}`: `{from}` is still a column of `{name}`; \
+                         a renamed column is declared under its new name only"
+                    ))
+                } else {
+                    None
+                },
+            ),
+            Step::Drop { column } => (
+                column.clone(),
+                declared(column).map(|_| {
+                    format!("`drop {column}`: `{column}` is still a column of `{name}`")
+                }),
+            ),
+            Step::Retype { column, .. } => (
+                column.clone(),
+                match declared(column) {
+                    None => Some(format!("`retype {column}`: table `{name}` declares no column `{column}`")),
+                    Some(at) if keys.contains(&at) => Some(format!(
+                        "`retype {column}`: a key column cannot be retyped (keys are stored in the \
+                         order of their type)"
+                    )),
+                    Some(_) => None,
+                },
+            ),
+        };
+        if let Some(message) = ok {
+            problem(&here, message);
+            continue;
+        }
+        // One step per column (the new name of a rename, the column of the others).
+        let key = match &step {
+            Step::Rename { to, .. } => format!("rename:{to}"),
+            Step::Drop { column } => format!("drop:{column}"),
+            Step::Retype { column, .. } => format!("retype:{column}"),
+        };
+        if seen.contains(&key) {
+            problem(&here, format!("`{touched}` has two `{}` steps", key.split(':').next().unwrap_or("")));
+            continue;
+        }
+        seen.push(key);
+        steps.push(step);
+    }
+
     let table = problems.is_empty().then(|| Table {
         name,
         visibility: if visibility { "public " } else { "" },
@@ -433,6 +650,7 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
         keys,
         indexes,
         references,
+        steps,
     });
     Parsed { table, problems }
 }
@@ -515,6 +733,58 @@ fn resolve_references(parsed: &mut [Parsed]) {
     }
 }
 
+/// The aggregate methods of one query form `form` (`all`, `between`,
+/// `by_x_prefix1`, ..): `{form}_count`, and for every `i64` and `f64`
+/// column that is not a key `{form}_sum_{c}`, `{form}_min_{c}` and
+/// `{form}_max_{c}`. `params` is the form's arguments after `txn`, and `call`
+/// the expression (in terms of them) of the aggregate's result row for a kind
+/// (0 count, 1 sum, 2 min, 3 max) and a column position.
+fn emit_aggregates(
+    out: &mut String,
+    t: &Table,
+    wanted: &Wanted,
+    form: &str,
+    params: &str,
+    call: &dyn Fn(i32, i64) -> String,
+) {
+    use std::fmt::Write as _;
+    let vis = t.visibility;
+    let sig = if params.is_empty() { "txn: i64".to_string() } else { format!("txn: i64, {params}") };
+    if wanted.has(&format!("{form}_count")) {
+        let _ = writeln!(out, "    {vis}func {form}_count({sig}) -> i64 {{");
+        let _ = writeln!(out, "        let r = {};", call(0, 0));
+        let _ = writeln!(out, "        let n = codira_dbt_row_i64(r, 0);");
+        let _ = writeln!(out, "        codira_dbt_row_free(r);");
+        let _ = writeln!(out, "        n\n    }}");
+    }
+    for (at, c) in t.columns.iter().enumerate() {
+        if t.keys.contains(&at) || !matches!(c.ty, ColumnTy::I64 | ColumnTy::F64) {
+            continue;
+        }
+        let ty = c.ty.codira();
+        let read = c.ty.get("r", 1);
+        let cname = &c.name;
+        if wanted.has(&format!("{form}_sum_{cname}")) {
+            let _ = writeln!(out, "    {vis}func {form}_sum_{cname}({sig}) -> {ty} {{");
+            let _ = writeln!(out, "        let r = {};", call(1, at as i64));
+            let _ = writeln!(out, "        let v = {read};");
+            let _ = writeln!(out, "        codira_dbt_row_free(r);");
+            let _ = writeln!(out, "        v\n    }}");
+        }
+        for (kind, word) in [(2, "min"), (3, "max")] {
+            if !wanted.has(&format!("{form}_{word}_{cname}")) {
+                continue;
+            }
+            let _ = writeln!(out, "    {vis}func {form}_{word}_{cname}({sig}) -> {ty}? {{");
+            let _ = writeln!(out, "        let r = {};", call(kind, at as i64));
+            let _ = writeln!(out, "        var v: {ty}? = nil;");
+            let _ = writeln!(out, "        if codira_dbt_row_is_null(r, 1) == 0 {{ v = {read}; }}");
+            let _ = writeln!(out, "        codira_dbt_row_free(r);");
+            let _ = writeln!(out, "        v\n    }}");
+        }
+    }
+}
+
 /// Pushes a diagnostic for everything wrong with a `table` declaration of
 /// `file_id`.
 pub(crate) fn table_diagnostics(db: &dyn HirDatabase, file_id: FileId, sink: &mut DiagnosticSink<'_>) {
@@ -529,9 +799,95 @@ pub(crate) fn table_diagnostics(db: &dyn HirDatabase, file_id: FileId, sink: &mu
     }
 }
 
+/// What to tell a program that calls `method` on the table type `table_struct`
+/// (`Users.age(..)`, `Users.age_ordered(..)`) where `method` names a column
+/// and not an index: the reason, and what to write. `None` when `table_struct`
+/// is not a table or `method` is not a column's name (with or without
+/// `_ordered`), so the ordinary "method does not exist" stands.
+pub(crate) fn unindexed_column_message(
+    db: &dyn HirDatabase,
+    table_struct: crate::Struct,
+    method: &str,
+) -> Option<String> {
+    let table_name = table_struct.name(db).to_string();
+    let file = db.parse(table_struct.file_id(db)).tree();
+    let table = tables_of(&file)
+        .into_iter()
+        .filter_map(|parsed| parsed.table)
+        .find(|t| t.name == table_name)?;
+    let column_name = method.strip_suffix("_ordered").unwrap_or(method);
+    let at = table.columns.iter().position(|c| c.name == column_name)?;
+    let in_indexes: Vec<&str> = table
+        .indexes
+        .iter()
+        .filter(|i| i.columns.contains(&at))
+        .map(|i| i.name.as_str())
+        .collect();
+    if table.keys.contains(&at) {
+        return Some(format!(
+            "field `{column_name}` is a key column of `{table_name}`, not an index: look rows \
+             up with `{table_name}.get(..)`, and scan them in key order with \
+             `{table_name}.all()`, `{table_name}.between(..)` or their `_ordered` forms"
+        ));
+    }
+    Some(if in_indexes.is_empty() {
+        format!(
+            "field `{column_name}` is not indexed; add `index by_{column_name}({column_name})` \
+             to `table {table_name}` to look rows up or order them by it"
+        )
+    } else {
+        format!(
+            "`{column_name}` is a field of `{table_name}`, not an index; query it through the \
+             index that covers it: {}",
+            in_indexes.join(", ")
+        )
+    })
+}
+
 /// The source text a file's valid `table` declarations expand to, to be
 /// appended to the file's own text; `None` when it has none.
 pub(crate) fn synthesize(text: &str) -> Option<String> {
+    synthesize_with(text, &|| None)
+}
+
+/// Which of the derived query methods (the `_ordered` and the aggregate
+/// forms) to generate: all of them, or only those whose name some source file
+/// of the program mentions. Their number grows with the columns and indexes of
+/// a table, and each is a function to parse and check, so a program that
+/// never names one does not pay for it.
+pub(crate) struct Wanted(Option<std::sync::Arc<std::collections::BTreeSet<String>>>);
+
+impl Wanted {
+    fn has(&self, method: &str) -> bool {
+        self.0.as_ref().map_or(true, |names| names.contains(method))
+    }
+}
+
+/// Whether `word` could be the name of a derived query method; the words of
+/// a program that could are what [`mentioned_names`] collects.
+fn could_be_derived(word: &str) -> bool {
+    word.ends_with("_ordered")
+        || word.ends_with("_count")
+        || word.contains("_sum_")
+        || word.contains("_min_")
+        || word.contains("_max_")
+}
+
+/// The words of `text` that could name a derived query method.
+pub(crate) fn mentioned_names(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty() && could_be_derived(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`synthesize`] generating the derived query methods only for the names
+/// `mentioned` returns (called when `text` declares a table; `None` means all
+/// of them).
+pub(crate) fn synthesize_with(
+    text: &str,
+    mentioned: &dyn Fn() -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+) -> Option<String> {
     if !text.contains("table") {
         return None;
     }
@@ -543,10 +899,11 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
     if tables.is_empty() {
         return None;
     }
+    let wanted = Wanted(mentioned());
     let mut out = String::new();
     out.push_str(&prelude(text));
     for table in &tables {
-        expand(table, &mut out);
+        expand(table, &mut out, &wanted);
     }
     Some(out)
 }
@@ -577,6 +934,15 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i64;\n\
          \x20   func codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i32;\n\
          \x20   func codira_dbt_query(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32, limit: i64) -> i64;\n\
+         \x20   func codira_dbt_aggregate(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32, column: i64) -> i64;\n\
+         \x20   func codira_dbt_aggregate_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64, kind: i32, column: i64) -> i64;\n\
+         \x20   func codira_dbt_version(txn: i64, schema_addr: usize, schema_len: usize) -> i64;\n\
+         \x20   func codira_dbt_migrate_plan(txn: i64, schema_addr: usize, schema_len: usize, steps_addr: usize, steps_len: usize) -> i64;\n\
+         \x20   func codira_dbt_migrate_rows(plan: i64) -> i64;\n\
+         \x20   func codira_dbt_migrate_active(plan: i64, k: i64) -> i32;\n\
+         \x20   func codira_dbt_migrate_old_cell(plan: i64, row: i64, k: i64) -> i64;\n\
+         \x20   func codira_dbt_migrate_set_cell(plan: i64, row: i64, k: i64, cell: i64) -> i32;\n\
+         \x20   func codira_dbt_migrate_commit(txn: i64, plan: i64) -> i32;\n\
          \x20   func codira_dbt_rows_len(rows: i64) -> i64;\n\
          \x20   func codira_dbt_rows_row(rows: i64, index: i64) -> i64;\n\
          \x20   func codira_dbt_rows_free(rows: i64) -> i32;\n\
@@ -626,7 +992,7 @@ fn literal(text: &str) -> String {
     format!("\"{text}\"")
 }
 
-fn expand(t: &Table, out: &mut String) {
+fn expand(t: &Table, out: &mut String, wanted: &Wanted) {
     use std::fmt::Write;
     let name = &t.name;
     let vis = t.visibility;
@@ -638,9 +1004,10 @@ fn expand(t: &Table, out: &mut String) {
             .map(|c| {
                 let tag = c.ty.tag();
                 format!(
-                    "{}:{}",
+                    "{}:{}{}",
                     c.name,
-                    if c.nullable { tag.to_ascii_uppercase() } else { tag }
+                    if c.nullable { tag.to_ascii_uppercase() } else { tag },
+                    c.default.as_ref().map_or(String::new(), |d| format!("={d}"))
                 )
             })
             .collect();
@@ -748,6 +1115,30 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
     let _ = writeln!(out, "    if prefix != 0 {{ codira_dbt_row_free(prefix); }}");
     let _ = writeln!(out, "    result\n}}");
+    // Aggregates: the result row of `count`, `sum`, `min` or `max` (kind 0..3)
+    // over a range or a key prefix, built by the engine without the rows.
+    let _ = writeln!(
+        out,
+        "func __dbt_{name}_agg(txn: i64, index: str, lo: i64, hi: i64, flags: i32, column: i64) -> i64 {{"
+    );
+    let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
+    let _ = writeln!(
+        out,
+        "    let result = codira_dbt_aggregate(txn, str_data(schema), str_len(schema), str_data(index), str_len(index), lo, hi, flags, column);"
+    );
+    let _ = writeln!(out, "    if lo != 0 {{ codira_dbt_row_free(lo); }}");
+    let _ = writeln!(out, "    if hi != 0 {{ codira_dbt_row_free(hi); }}");
+    let _ = writeln!(out, "    __dbt_check(result, {});", literal(&format!("table `{name}`: the aggregate failed (a bad transaction, the stored table is not the declared one, or an integer sum overflowed)")));
+    let _ = writeln!(out, "    result\n}}");
+    let _ = writeln!(out, "func __dbt_{name}_aggp(txn: i64, prefix: i64, kind: i32, column: i64) -> i64 {{");
+    let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
+    let _ = writeln!(
+        out,
+        "    let result = codira_dbt_aggregate_prefix(txn, str_data(schema), str_len(schema), prefix, kind, column);"
+    );
+    let _ = writeln!(out, "    if prefix != 0 {{ codira_dbt_row_free(prefix); }}");
+    let _ = writeln!(out, "    __dbt_check(result, {});", literal(&format!("table `{name}`: the aggregate failed (a bad transaction, the stored table is not the declared one, or an integer sum overflowed)")));
+    let _ = writeln!(out, "    result\n}}");
 
     // A row of the first `n` key columns, for a key or a key prefix.
     for n in 1..=key_columns.len() {
@@ -805,7 +1196,77 @@ fn expand(t: &Table, out: &mut String) {
     let key_args: Vec<&str> = key_columns.iter().map(|c| c.name.as_str()).collect();
     let _ = writeln!(out, "    {vis}func create_table(txn: i64) -> i64 {{");
     let _ = writeln!(out, "        {schema}");
+    if !t.steps.is_empty() {
+        // A `migrate` block: plan the rewrite it asks for; when the stored
+        // table needs one, convert every row's retyped values with the
+        // program's functions and apply it, then bring the rest (new columns,
+        // indexes) to the declaration as usual.
+        let text: Vec<String> = t
+            .steps
+            .iter()
+            .map(|step| match step {
+                Step::Rename { from, to } => format!("rename:{from}>{to}"),
+                Step::Drop { column } => format!("drop:{column}"),
+                Step::Retype { column, .. } => format!("retype:{column}"),
+            })
+            .collect();
+        let _ = writeln!(out, "        let steps = {};", literal(&text.join(";")));
+        let _ = writeln!(
+            out,
+            "        let plan = codira_dbt_migrate_plan(txn, {sd}, str_data(steps), str_len(steps));"
+        );
+        let _ = writeln!(out, "        if plan < 0 {{ return plan; }}");
+        let _ = writeln!(out, "        if plan > 0 {{");
+        let _ = writeln!(out, "            let rows = codira_dbt_migrate_rows(plan);");
+        let retypes = t.steps.iter().filter_map(|step| match step {
+            Step::Retype { column, old, nullable, func } => Some((column, old, nullable, func)),
+            _ => None,
+        });
+        for (k, (column, old, old_nullable, func)) in retypes.enumerate() {
+            let new = t.columns.iter().find(|c| &c.name == column).expect("validated");
+            let old_ty = format!("{}{}", old.codira(), if *old_nullable { "?" } else { "" });
+            let _ = writeln!(out, "            if codira_dbt_migrate_active(plan, {k}) != 0 {{");
+            let _ = writeln!(out, "                var i: i64 = 0;");
+            let _ = writeln!(out, "                while i < rows {{");
+            let _ = writeln!(out, "                    let was = codira_dbt_migrate_old_cell(plan, i, {k});");
+            let _ = writeln!(out, "                    if was < 0 {{ return was; }}");
+            if *old_nullable {
+                let _ = writeln!(out, "                    var old: {old_ty} = nil;");
+                let _ = writeln!(
+                    out,
+                    "                    if codira_dbt_row_is_null(was, 0) == 0 {{ old = {}; }}",
+                    old.get("was", 0)
+                );
+            } else {
+                let _ = writeln!(out, "                    let old: {old_ty} = {};", old.get("was", 0));
+            }
+            let _ = writeln!(out, "                    codira_dbt_row_free(was);");
+            let _ = writeln!(out, "                    let new = {func}(old);");
+            let _ = writeln!(out, "                    let cell = codira_dbt_row_new(1);");
+            if new.nullable {
+                let _ = writeln!(
+                    out,
+                    "                    if new == nil {{ codira_dbt_row_set_null(cell, 0); }} else {{ {} }}",
+                    new.ty.set("cell", 0, "new!")
+                );
+            } else {
+                let _ = writeln!(out, "                    {}", new.ty.set("cell", 0, "new"));
+            }
+            let _ = writeln!(out, "                    let code = codira_dbt_migrate_set_cell(plan, i, {k}, cell);");
+            let _ = writeln!(out, "                    codira_dbt_row_free(cell);");
+            let _ = writeln!(out, "                    if code != 0 {{ return code as i64; }}");
+            let _ = writeln!(out, "                    i += 1;");
+            let _ = writeln!(out, "                }}");
+            let _ = writeln!(out, "            }}");
+        }
+        let _ = writeln!(out, "            let done = codira_dbt_migrate_commit(txn, plan);");
+        let _ = writeln!(out, "            if done != 0 {{ return done as i64; }}");
+        let _ = writeln!(out, "        }}");
+    }
     let _ = writeln!(out, "        codira_dbt_ensure(txn, {sd}) as i64\n    }}");
+    let _ = writeln!(out, "    {vis}func schema_version(txn: i64) -> i64 {{");
+    let _ = writeln!(out, "        {schema}");
+    let _ = writeln!(out, "        codira_dbt_version(txn, {sd})\n    }}");
     for (method, call) in [("insert", "codira_dbt_insert"), ("upsert", "codira_dbt_upsert")] {
         let _ = writeln!(out, "    {vis}func {method}(self, txn: i64) -> i64 {{");
         let _ = writeln!(out, "        {schema}");
@@ -834,8 +1295,11 @@ fn expand(t: &Table, out: &mut String) {
     // `limit: i64` (negative: no limit) after its other arguments.
     let _ = writeln!(out, "    {vis}func all(txn: i64) -> [{name}] {{");
     let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, 0, -1)\n    }}");
-    let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
-    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
+    if wanted.has("all_ordered") {
+        let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
+        let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
+    }
+    emit_aggregates(out, t, wanted, "all", "", &|kind, col| format!("__dbt_{name}_aggp(txn, 0, {kind}, {col})"));
     if n_keys == 1 {
         let c = key_columns[0];
         let ty = c.ty.codira();
@@ -847,14 +1311,19 @@ fn expand(t: &Table, out: &mut String) {
             out,
             "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5, -1)\n    }}"
         );
-        let _ = writeln!(
-            out,
-            "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
-        );
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
-        );
+        if wanted.has("between_ordered") {
+            let _ = writeln!(
+                out,
+                "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
+            );
+        }
+        emit_aggregates(out, t, wanted, "between", &format!("lo: {ty}, hi: {ty}"), &|kind, col| {
+            format!("__dbt_{name}_agg(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), {}, {col})", 5 + (kind << 8))
+        });
     } else {
         // `with_a(txn, a)`, `with_a_b(txn, a, b)`, ..: the rows whose first
         // key columns are these.
@@ -876,16 +1345,27 @@ fn expand(t: &Table, out: &mut String) {
                 "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), 0, -1)\n    }}",
                 args.join(", ")
             );
-            let _ = writeln!(
+            if wanted.has(&format!("with_{}_ordered", names.join("_"))) {
+                let _ = writeln!(
+                    out,
+                    "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
+                    names.join("_"),
+                    params.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
+                    args.join(", ")
+                );
+            }
+            let key_call = format!("__dbt_{name}_key{n}({})", args.join(", "));
+            emit_aggregates(
                 out,
-                "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
-                names.join("_"),
-                params.join(", ")
-            );
-            let _ = writeln!(
-                out,
-                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
-                args.join(", ")
+                t,
+                wanted,
+                &format!("with_{}", names.join("_")),
+                &params.join(", "),
+                &|kind, col| format!("__dbt_{name}_aggp(txn, {key_call}, {kind}, {col})"),
             );
         }
     }
@@ -921,14 +1401,19 @@ fn expand(t: &Table, out: &mut String) {
             bound(n, ""),
             bound(n, "")
         );
-        let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-            literal(iname),
-            bound(n, ""),
-            bound(n, "")
-        );
+        if wanted.has(&format!("{iname}_ordered")) {
+            let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                literal(iname),
+                bound(n, ""),
+                bound(n, "")
+            );
+        }
+        emit_aggregates(out, t, wanted, iname, &params(n, ""), &|kind, col| {
+            format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(n, ""), bound(n, ""), 5 + (kind << 8))
+        });
         // Every row whose first `k` indexed columns are these.
         for k in 1..n {
             let _ = writeln!(
@@ -943,18 +1428,23 @@ fn expand(t: &Table, out: &mut String) {
                 bound(k, ""),
                 bound(k, "")
             );
-            let _ = writeln!(
-                out,
-                "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
-                extra(params(k, ""))
-            );
-            let _ = writeln!(
-                out,
-                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-                literal(iname),
-                bound(k, ""),
-                bound(k, "")
-            );
+            if wanted.has(&format!("{iname}_prefix{k}_ordered")) {
+                let _ = writeln!(
+                    out,
+                    "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
+                    extra(params(k, ""))
+                );
+                let _ = writeln!(
+                    out,
+                    "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                    literal(iname),
+                    bound(k, ""),
+                    bound(k, "")
+                );
+            }
+            emit_aggregates(out, t, wanted, &format!("{iname}_prefix{k}"), &params(k, ""), &|kind, col| {
+                format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(k, ""), bound(k, ""), 5 + (kind << 8))
+            });
         }
         // Every row from one tuple to another, both included, in index order.
         let both = format!("{}, {}", params(n, "lo_"), params(n, "hi_"));
@@ -966,14 +1456,19 @@ fn expand(t: &Table, out: &mut String) {
             bound(n, "lo_"),
             bound(n, "hi_")
         );
-        let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both));
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-            literal(iname),
-            bound(n, "lo_"),
-            bound(n, "hi_")
-        );
+        if wanted.has(&format!("{iname}_between_ordered")) {
+            let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both.clone()));
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                literal(iname),
+                bound(n, "lo_"),
+                bound(n, "hi_")
+            );
+        }
+        emit_aggregates(out, t, wanted, &format!("{iname}_between"), &both, &|kind, col| {
+            format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(n, "lo_"), bound(n, "hi_"), 5 + (kind << 8))
+        });
     }
     // Joins: for `c: T references U.k`, the row `c` points at, and every row
     // of this table paired with it.
@@ -1157,6 +1652,28 @@ mod tests {
     }}"
         );
         assert_eq!(diagnostics(&ordered), "");
+        let aggregates = format!(
+            "{SHOP}
+    func demo3(txn: i64) -> i64 {{
+        let a: i64 = Orders.all_count(txn);
+        let b: i64 = Orders.all_sum_total(txn);
+        let c: i64? = Orders.all_min_total(txn);
+        let d: i64? = Orders.between_max_total(txn, 1, 9);
+        let e: i64 = Orders.between_count(txn, 1, 9);
+        let f: i64 = Orders.by_city_total_count(txn, \"oslo\", 3);
+        let g: i64? = Orders.by_city_total_prefix1_max_total(txn, \"oslo\");
+        let h: i64 = Orders.by_city_total_between_sum_total(txn, \"a\", 1, \"b\", 2);
+        a + b + e + f + h + c! + d! + g!
+    }}"
+        );
+        assert_eq!(diagnostics(&aggregates), "");
+        let bad = |body: &str| diagnostics(&format!("{SHOP}\nfunc demo(txn: i64) {{ {body} }}"));
+        // A text column has no sum, a sum is a number and not an optional, and
+        // the arguments are the query's.
+        assert_ne!(bad("let r = Orders.all_sum_city(txn);"), "");
+        assert_ne!(bad("let r: i64? = Orders.all_sum_total(txn); let s: i64 = Orders.all_min_total(txn);"), "");
+        assert_ne!(bad("let r = Orders.by_city_total_prefix1_count(txn);"), "");
+        assert_ne!(bad("let r = Orders.all_sum_id(txn);"), "");
         let wrong = |body: &str| diagnostics(&format!("{EVENTS}\nfunc demo(txn: i64) {{ {body} }}"));
         // The whole key, in order and of the right types.
         assert_ne!(wrong("let r = Events.get(txn, 1);"), "");
@@ -1255,11 +1772,127 @@ mod tests {
         assert_ne!(wrong("let r = Users.by_score(txn, \"x\");"), "");
         // An index or a method that does not exist.
         assert_ne!(wrong("let r = Users.by_age(txn, 3);"), "");
+        // A column that is not an index says so, and what to write.
+        let d = wrong("let r = Users.active(txn, true);");
+        assert!(d.contains("field `active` is not indexed; add `index by_active(active)`"), "{d}");
+        let d = wrong("let r = Users.active_ordered(txn, true, false, 3);");
+        assert!(d.contains("field `active` is not indexed"), "{d}");
+        let d = wrong("let r = Users.score(txn, 1.0);");
+        assert!(d.contains("`score` is a field of `Users`, not an index") && d.contains("by_score"), "{d}");
+        let d = wrong("let r = Users.id(txn, 1);");
+        assert!(d.contains("`id` is a key column of `Users`") && d.contains("get"), "{d}");
+        // A name that is no column keeps the ordinary error.
+        assert!(wrong("let r = Users.by_age_ordered(txn, 3, true, 1);").contains("does not exist"));
         // A row with a column of the wrong type, a missing column.
         assert_ne!(wrong("let r = Users { id: 1, name: 2, score: 1.0, active: true };"), "");
         assert_ne!(wrong("let r = Users { id: 1, name: \"a\" };"), "");
         // The result is a row, not a count.
         assert_ne!(wrong("let n: i64 = Users.get(txn, 1);"), "");
+    }
+
+    #[test]
+    fn defaults_are_checked_and_enter_the_descriptor() {
+        let source = "table T { key id: i64, n: i64 default -3, f: f64 default 2, ok: bool default true, \
+                      s: String default \"hi\", z: String? default \"x\", w: i64? }";
+        assert_eq!(diagnostics(source), "");
+        let expansion = synthesize(source).unwrap();
+        assert!(
+            expansion.contains("id:i,n:i=-3,f:f=2.0,ok:b=1,s:t=6869,z:T=78,w:I"),
+            "{expansion}"
+        );
+        for (text, needle) in [
+            ("table T { key id: i64, n: i64 default \"a\" }", "a default of type `String` for a column of type `i64`"),
+            ("table T { key id: i64, n: String default 1 }", "a default of type `i64` for a column of type `String`"),
+            ("table T { key id: i64, n: bool default 1.5 }", "a default of type `f64`"),
+            ("table T { key id: i64, n: i64 default true }", "a default of type `bool`"),
+            ("table T { key id: i64 default 1, n: i64 }", "key column `id` of `T` cannot have a default"),
+            ("table T { key id: i64, n: String default \"a{b}\" }", "no escapes or interpolation"),
+            ("table T { key id: i64, n: i64 default 99999999999999999999 }", "is not an `i64`"),
+        ] {
+            let found = problems(text);
+            assert!(found.iter().any(|m| m.contains(needle)), "{text}: wanted `{needle}`, got {found:?}");
+        }
+    }
+
+    const MIGRATING: &str = "
+    table T {
+        key id: i64,
+        name: String,
+        age: String,
+        note: String?,
+        migrate { rename full -> name, retype age: i64 via age_text, retype note: f64? via note_text, drop nick }
+    }
+    func age_text(v: i64) -> String { f\"{v}\" }
+    func note_text(v: f64?) -> String? { nil }
+    ";
+
+    #[test]
+    fn a_migrate_block_expands_to_the_conversions_and_type_checks() {
+        assert_eq!(diagnostics(MIGRATING), "");
+        let expansion = synthesize(MIGRATING).unwrap();
+        assert!(expansion.contains("rename:full>name;retype:age;retype:note;drop:nick"), "{expansion}");
+        assert!(expansion.contains("age_text(old)") && expansion.contains("note_text(old)"), "{expansion}");
+        assert!(expansion.contains("func schema_version(txn: i64) -> i64"), "{expansion}");
+        // The conversions are ordinary calls, so their types are checked: a
+        // function of another type is an error.
+        let wrong = MIGRATING.replace("func age_text(v: i64)", "func age_text(v: String)");
+        assert_ne!(diagnostics(&wrong), "");
+        let wrong = MIGRATING.replace("-> String { f", "-> i64 { 0 } func other(v: i64) -> String { f");
+        assert_ne!(diagnostics(&wrong), "");
+        // A table without a block has none of it.
+        let plain = synthesize("table T { key id: i64, n: i64 }").unwrap();
+        assert!(!plain.contains("migrate_plan(txn, str_data(schema), str_len(schema), str_data(steps)"), "{plain}");
+    }
+
+    #[test]
+    fn migrate_steps_are_checked() {
+        let table = |steps: &str| format!("table T {{ key id: i64, name: String, age: String, migrate {{ {steps} }} }}");
+        for (steps, needle) in [
+            ("rename a -> a", "renames a column to itself"),
+            ("rename a -> nope", "declares no column `nope`"),
+            ("rename name -> age", "`name` is still a column"),
+            ("drop age", "`drop age`: `age` is still a column"),
+            ("retype nope: i64 via f", "declares no column `nope`"),
+            ("retype id: String via f", "a key column cannot be retyped"),
+            ("retype age: Vec3 via f", "the old type must be one of"),
+            ("drop a, drop a", "has two `drop` steps"),
+            ("retype age: i64 via f, retype age: f64 via g", "has two `retype` steps"),
+        ] {
+            let found = problems(&table(steps));
+            assert!(found.iter().any(|m| m.contains(needle)), "{steps}: wanted `{needle}`, got {found:?}");
+        }
+        let two = "table T { key id: i64, a: i64, migrate { drop x }, migrate { drop y } }";
+        assert!(problems(two).iter().any(|m| m.contains("two `migrate` blocks")));
+        // `migrate` is a name everywhere but before `{` in a table.
+        assert_eq!(diagnostics("table T { key id: i64, migrate: bool }"), "");
+    }
+
+    #[test]
+    fn derived_methods_are_generated_only_for_the_names_a_program_mentions() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        let all = synthesize(SHOP).unwrap();
+        let names = |words: &[&str]| -> Option<Arc<BTreeSet<String>>> {
+            Some(Arc::new(words.iter().map(|w| w.to_string()).collect()))
+        };
+        let some = synthesize_with(SHOP, &|| names(&["all_count", "by_city_total_prefix1_ordered", "all_sum_total"])).unwrap();
+        // The plain methods are always there; only the derived ones are chosen.
+        for plain in ["func all(", "func by_city_total(", "func by_city_total_prefix1(", "func by_city_total_between("] {
+            assert!(some.contains(plain), "{plain}");
+        }
+        for wanted in ["func all_count(", "func by_city_total_prefix1_ordered(", "func all_sum_total("] {
+            assert!(some.contains(wanted), "{wanted}");
+        }
+        for unwanted in ["func all_ordered(", "func all_min_total(", "func by_city_total_ordered(", "func by_city_total_between_ordered(", "func between_count("] {
+            assert!(!some.contains(unwanted), "{unwanted}");
+        }
+        assert!(some.len() * 3 < all.len() * 2, "{} vs {}", some.len(), all.len());
+        // Nothing mentioned: none of them.
+        let none = synthesize_with(SHOP, &|| names(&[])).unwrap();
+        assert!(!none.contains("_ordered(") && !none.contains("_count(") && !none.contains("_sum_"));
+        // The words a file mentions are those that could name one.
+        let words = mentioned_names("let a = Orders.all_count(txn) + Orders.by_x_sum_total(txn); let b = other(1);");
+        assert_eq!(words.into_iter().collect::<Vec<_>>(), ["all_count", "by_x_sum_total"]);
     }
 
     #[test]

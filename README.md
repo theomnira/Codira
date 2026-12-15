@@ -71,9 +71,10 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
   declared invariants. A runtime built with
   `UpdatePolicy::RequireCertificate` re-checks it with Z3 and swaps only
   then. The prover covers integer and `bool` code and reads and writes of
-  class fields and array elements, including allocation. It does not cover
-  loops or calls that touch the heap. A swapped update can be rolled back until it is
-  committed.
+  class fields and array elements, including allocation, calls to unchanged
+  heap functions and loops over the heap, with inferred loop invariants and
+  renamed fields related through the declared migration relation. A swapped
+  update can be rolled back until it is committed.
 
 - **A verifying optimizer** - Eidos optimizes with equality saturation and
   checks its transformations by translation validation; library authors can

@@ -214,6 +214,10 @@ Grammar(
         // gives the table a join. Promoted only after a column type, before
         // a table name.
         "references",
+        // `migrate { rename a -> b, retype c: i64 via f, drop d }` in a table:
+        // how a stored table becomes the declared one. Promoted only when
+        // `{` follows, at the start of a table item.
+        "migrate",
         // Tensor shapes (see `codira_hir`'s `verify::shapes`): `T shape(N, K)`
         // after a type. Promoted only when `(` follows.
         "shape",
@@ -365,6 +369,9 @@ Grammar(
         "TABLE_COLUMN",
         "TABLE_INDEX",
         "TABLE_REFERENCE",
+        "TABLE_MIGRATE",
+        "TABLE_STEP",
+        "TABLE_DEFAULT",
         "SESSION_DEF",
         "SESSION_PROTOCOL",
         "SESSION_STEP",
@@ -888,10 +895,17 @@ Grammar(
             options: ["TableItemList"],
         ),
         "TableItemList": (collections: [("items", "TableItem")]),
-        "TableItem": (enum: ["TableColumn", "TableIndex"]),
-        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"], options: ["TableReference"]),
+        "TableItem": (enum: ["TableColumn", "TableIndex", "TableMigrate"]),
+        // `migrate { rename a -> b, retype c: i64 via f, drop d }`. Each step
+        // is `rename`, `retype` or `drop` (plain names, read by text), then
+        // its names (`a`, `b`; `c`, `f`; `d`) and, for `retype`, the old type.
+        "TableMigrate": (collections: [("steps", "TableStep")]),
+        "TableStep": (traits: ["TypeAscriptionOwner"], collections: [("names", "NameRef")]),
+        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"], options: ["TableReference", "TableDefault"]),
         // `references Users.id`: the table and its key column.
         "TableReference": (collections: [("parts", "NameRef")]),
+        // `default 0`, `default -1.5`, `default "x"`, `default true`.
+        "TableDefault": (options: ["Literal"]),
         // `index by_city_age(city, age)`: one or more columns.
         "TableIndex": (traits: ["NameOwner"], collections: [("columns", "NameRef")]),
         "SupervisorDef": (
@@ -997,7 +1011,7 @@ Grammar(
             collections: [ ("extend_items", "ExtendItem") ]
         ),
         "ExtendItem": (
-            enum: ["FunctionDef"]
+            enum: ["FunctionDef", "TypeAliasDef"]
         ),
 
         "ExternBlock": (
