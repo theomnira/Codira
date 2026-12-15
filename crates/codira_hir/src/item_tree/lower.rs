@@ -606,6 +606,18 @@ impl Context {
             .flat_map(|it| it.extend_items())
             .filter_map(|item| self.lower_associated_item(&item))
             .collect();
+        let assoc_types = impl_def
+            .extend_item_list()
+            .into_iter()
+            .flat_map(|it| it.extend_items())
+            .filter_map(|item| match item.kind() {
+                ast::ExtendItemKind::TypeAliasDef(alias) => Some((
+                    alias.name()?.as_name(),
+                    alias.type_ref().map(|ty| types.alloc_from_node(&ty)),
+                )),
+                ast::ExtendItemKind::FunctionDef(_) => None,
+            })
+            .collect();
 
         let (types, _types_source_map) = types.finish();
 
@@ -613,6 +625,7 @@ impl Context {
             types,
             self_ty,
             items,
+            assoc_types,
             ast_id,
         };
 
@@ -638,6 +651,15 @@ impl Context {
             .flat_map(|it| it.extend_items())
             .filter_map(|item| self.lower_associated_item(&item))
             .collect();
+        let assoc_types = trait_def
+            .extend_item_list()
+            .into_iter()
+            .flat_map(|it| it.extend_items())
+            .filter_map(|item| match item.kind() {
+                ast::ExtendItemKind::TypeAliasDef(alias) => Some(alias.name()?.as_name()),
+                ast::ExtendItemKind::FunctionDef(_) => None,
+            })
+            .collect();
         let marker = crate::send::CrossingMarker::of(trait_def);
         Some(
             self.data
@@ -646,6 +668,7 @@ impl Context {
                     name,
                     visibility,
                     generic_params,
+                    assoc_types,
                     items,
                     ast_id,
                     marker,
@@ -657,6 +680,8 @@ impl Context {
     fn lower_associated_item(&mut self, item: &ast::ExtendItem) -> Option<AssociatedItem> {
         let item: AssociatedItem = match item.kind() {
             ast::ExtendItemKind::FunctionDef(ast) => self.lower_function(&ast).map(Into::into),
+            // Associated types are recorded on the trait or the block.
+            ast::ExtendItemKind::TypeAliasDef(_) => None,
         }?;
         Some(item)
     }

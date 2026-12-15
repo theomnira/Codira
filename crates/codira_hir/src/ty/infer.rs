@@ -2436,9 +2436,11 @@ impl InferenceResultBuilder<'_> {
             (self.call_trait_args.get(&tgt_expr).cloned(), callable)
         {
             if let Some(trait_) = f.trait_container(self.db) {
+                // Its own parameters, then its associated types.
                 for (param, arg) in trait_
-                    .own_params(self.db)
+                    .environment(self.db)
                     .into_iter()
+                    .skip(1)
                     .zip(trait_args.iter())
                 {
                     let var = fresh
@@ -2497,6 +2499,11 @@ impl InferenceResultBuilder<'_> {
                 self.improve_call_from_impls(tgt_expr);
             }
             self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
+        }
+        // And after the last: the result (`S.Item?` for `[S: Source]`) is
+        // then known where the call's value is used.
+        if improve {
+            self.improve_call_from_impls(tgt_expr);
         }
         if let CallableDef::Function(f) = callable {
             self.check_inout_args(tgt_expr, f, receiver_expr, args);
@@ -2571,6 +2578,9 @@ impl InferenceResultBuilder<'_> {
                         self.improve_call_from_impls(tgt_expr);
                     }
                     self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
+                }
+                if improve {
+                    self.improve_call_from_impls(tgt_expr);
                 }
                 if let CallableDef::Function(f) = *def {
                     self.check_inout_args(tgt_expr, f, None, args);
@@ -3325,7 +3335,7 @@ impl InferenceResultBuilder<'_> {
                         args: args
                             .iter()
                             .skip(1)
-                            .take(trait_.own_params(self.db).len())
+                            .take(trait_.environment(self.db).len() - 1)
                             .cloned()
                             .collect(),
                     };

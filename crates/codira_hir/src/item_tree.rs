@@ -428,6 +428,10 @@ pub struct Impl {
     pub types: TypeRefMap,
     pub self_ty: LocalTypeRefId,
     pub items: Box<[AssociatedItem]>,
+    /// `type Item = i64`: the associated types the block gives the trait it
+    /// implements, each with its type in `types` (`None` when written
+    /// without `= T`, which is reported).
+    pub assoc_types: Box<[(Name, Option<LocalTypeRefId>)]>,
     pub ast_id: FileAstId<ast::Extend>,
 }
 
@@ -442,6 +446,10 @@ pub struct Trait {
     /// From[T]`. `Self` is not among them: it is always parameter 0, and
     /// these follow it (see `GenericDefId::TraitId`).
     pub generic_params: Box<[Name]>,
+    /// `type Item;`: the trait's associated types, in order. Each is a
+    /// parameter of the trait's environment after its own (see
+    /// `code_model::Trait::environment`).
+    pub assoc_types: Box<[Name]>,
     pub items: Box<[AssociatedItem]>,
     pub ast_id: FileAstId<ast::TraitDef>,
     /// `@marker(send)` or `@marker(share)`: one of the standard library's
