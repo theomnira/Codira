@@ -413,7 +413,7 @@ pub(crate) fn elem_of(ty: &Ty) -> Option<Ty> {
 
 /// An element type as a write-set key: a type that mentions a type
 /// parameter may be any type at all.
-fn elem_key(elem: &Ty) -> Option<Ty> {
+pub(crate) fn elem_key(elem: &Ty) -> Option<Ty> {
     let mut generic = false;
     use crate::ty::TypeWalk;
     elem.walk(&mut |t| {
@@ -539,18 +539,27 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
     out
 }
 
-fn builtin_writes(out: &mut LocalWrites, builtin: crate::BuiltinFn, receiver: Option<&Ty>) {
+/// Whether the builtin writes its array receiver's elements, and its length.
+pub(crate) fn builtin_array_writes(builtin: crate::BuiltinFn) -> (bool, bool) {
     use crate::builtin::ArrayMethod as M;
     match builtin {
-        crate::BuiltinFn::Array(method) => {
-            let (elems, len) = match method {
-                M::Push | M::Pop | M::Insert | M::Remove | M::Clear | M::Append | M::PushStr => {
-                    (true, true)
-                }
-                M::Reverse | M::Sort => (true, false),
-                M::Reserve => (false, false),
-                _ => (false, false),
-            };
+        crate::BuiltinFn::Array(method) => match method {
+            M::Push | M::Pop | M::Insert | M::Remove | M::Clear | M::Append | M::PushStr => {
+                (true, true)
+            }
+            M::Reverse | M::Sort => (true, false),
+            _ => (false, false),
+        },
+        // Pipelines and the other builtins write no modelled heap; the
+        // closures they call are `Expr::Closure`s.
+        _ => (false, false),
+    }
+}
+
+fn builtin_writes(out: &mut LocalWrites, builtin: crate::BuiltinFn, receiver: Option<&Ty>) {
+    match builtin {
+        crate::BuiltinFn::Array(_) => {
+            let (elems, len) = builtin_array_writes(builtin);
             if elems || len {
                 let elem = receiver.and_then(elem_of);
                 let key = elem.as_ref().and_then(elem_key);

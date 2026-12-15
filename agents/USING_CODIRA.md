@@ -3369,26 +3369,27 @@ all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 120.1 | 469.5 | 95.1 |
-| | 4 | 104.9 | 434.4 | 87.8 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 733.0 | |
-| | 4 | | 803.6 | |
-| producer/consumer: 1M `i64`s, the same channel (`pipeline_1m`) | 1 | 27.2 | 62.6 | 39.9 |
-| | 4 | 25.9 | 25.9 | 40.2 |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 2.6 | 2.6 | 3.1 |
-| | 4 | 1.9 | 1.6 | 3.5 |
-| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.3 | 1.7 | 3.2 |
-| | 4 | 1.7 | 1.1 | 4.4 |
-| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 120.5 | 93.9 | 26.0 |
-| | 4 | 117.6 | 94.7 | 41.7 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 165.3 | 78.4 | 119.6 |
-| | 4 | 98.5 | 58.2 | 51.1 |
-| building the 1M objects alone | 1 | 32.1 | 47.9 | 33.5 |
-| | 4 | 32.8 | 40.8 | 17.0 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 96.5 | 355.6 | 99.4 |
+| | 4 | 76.2 | 427.8 | 98.4 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 646.0 | |
+| | 4 | | 762.2 | |
+| producer/consumer: 1M `i64`s, the same channel (`pipeline_1m`) | 1 | 26.3 | 50.6 | 41.8 |
+| | 4 | 25.1 | 31.0 | 42.5 |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 2.6 | 2.7 | 3.2 |
+| | 4 | 2.1 | 2.0 | 4.2 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.9 | 1.6 | 3.0 |
+| | 4 | 2.1 | 1.1 | 6.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 94.1 | 87.5 | 25.9 |
+| | 4 | 112.7 | 94.4 | 46.5 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 166.5 | 75.7 | 143.7 |
+| | 4 | 120.2 | 62.0 | 65.5 |
+| building the 1M objects alone | 1 | 32.2 | 46.5 | 34.6 |
+| | 4 | 35.0 | 48.8 | 20.2 |
 
 The channels in these runs are the lock-free ring: a slot holds its stamp
-and its element, a power of two of words on a 128-byte-aligned buffer, and
-only a ring the collector scans is zeroed after a receive. Against the
+and its element, a power of two of words on a 128-byte-aligned buffer,
+only a ring the collector scans is zeroed after a receive, and a waiting
+operation polls a hint that reads only what its partner writes anyway. Against the
 mutex-guarded queue it replaced, the three channel workloads, run
 alternately with the two runtimes on the same day (9 runs each, median,
 milliseconds, 1 / 4 workers, with minimum and maximum):
@@ -3411,31 +3412,37 @@ within a table, not across.
 
 What the numbers say, losses first:
 
-- **A pipeline of mutable objects: 1.2-1.3x Rust, 2.8-4.6x Go.** Every job
+- **A pipeline of mutable objects: 1.1-1.2x Rust, 2.4-3.6x Go.** Every job
   is moved, never copied. The ring halved it (251 to 116 ms, medians
-  above); three hand-overs per job are not the whole of it any more --
-  the scalar pipeline moves 1M values in 26-27 ms -- and where the rest
-  goes (two `Job` field writes per stage, the allocation, the conservative
-  scan of the ring) is not profiled.
-- **Strings through a channel: 1.2-1.3x Go**, 0.24-0.26x crossbeam and
-  0.13-0.15x tokio (Rust allocates and frees a `String` per message on two
-  threads; where its time goes is not profiled).
-- **Scalars through a channel: 0.64-0.68x Go, 0.44x crossbeam with one
-  worker and 1.0x with four.**
-- **Parallel map over objects: 1.7-2.1x Rust, 1.4-1.9x Go.** The crossing
+  above). What is left is the chain: four threads, each stage waiting on
+  both sides, so every hand-over is a cache-line round trip between cores
+  -- three hops of plain `i64`s through the same chain take 58-63 ms for
+  200,000 values where one hop takes 5-9. A stage that waits for each
+  element used to make it worse by reading the other end's position on
+  every poll; a waiting operation now polls a hint instead (a source that
+  allocates an object per element: 59 to 30-32 ms for 200,000). Go runs
+  the readied receiver on the sender's core, so the value and the job stay
+  in one cache; a task here is a thread blocked in place, and that
+  scheduling is not done.
+- **Parallel map over objects: 1.9-2.2x Rust, 1.2-1.8x Go.** The crossing
   is not the cost (the objects are shared, each slice is made once and,
   fresh, not copied again). Measured earlier with one worker on the
   collector before main's December 15 changes: 3 paced collections per
   call, each marking the million live objects, were about 190 of 340 ms.
   Go paces on the live heap (`GOGC`).
-- **Arrays moved into tasks: 0.8x Rust with one worker, 1.5x with four;
-  0.4x Go.** The move is what makes it cheap: the same program with
+- **Strings through a channel: 0.77-0.97x Go**, 0.18-0.27x crossbeam and
+  0.12-0.15x tokio (Rust allocates and frees a `String` per message on two
+  threads; where its time goes is not profiled).
+- **Scalars through a channel: 0.59-0.63x Go, 0.52x crossbeam with one
+  worker and 0.81x with four.**
+- **Arrays moved into tasks: 1.1x Rust with one worker, 1.9x with four;
+  0.3-0.6x Go.** The move is what makes it cheap: the same program with
   each array read again after its `spawn` (so it is copied, not moved)
   took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
   5, measured separately). With four workers Codira does not get faster:
   the spawner builds every array on one thread, and the tasks are too
   short to overlap with it.
-- **Fan-out/fan-in returning arrays: 1.0-1.2x rayon, 0.6-0.9x Go.**
+- **Fan-out/fan-in returning arrays: 1.0-1.1x rayon, 0.5-0.8x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks of scalars cost what they did** before this work. Against `main`
@@ -3604,8 +3611,8 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   place, in parallel.
 - **Channels** were 2.6-5.2x slower than crossbeam's and 3.7x Go's in
   this table, measured with a mutex-guarded queue. A channel is now a
-  lock-free ring, and the same workload took 27.2 / 25.9 ms on December
-  15 against crossbeam's 62.6 / 25.9 and Go's 39.9 / 40.2 ("What crosses
+  lock-free ring, and the same workload took 26.3 / 25.1 ms on December
+  15 against crossbeam's 50.6 / 31.0 and Go's 41.8 / 42.5 ("What crosses
   between tasks" has the comparison). A send or receive tries for a few
   microseconds before it sleeps (before that change the queue took 534 ms
   and 400,000 futex calls; then 68).
@@ -3993,15 +4000,28 @@ func zero(a: [i64])
   Every write in the body -- assignments, `push`/`pop`/`clear`/`insert`/...,
   and the writes of the functions it calls -- must be to a named object or
   to one the function allocated itself (obligation *write within
-  `modifies`*). A call to a function without `modifies` is accepted there
-  only if that function writes no heap at all.
+  `modifies`*). A call to a function without `modifies` is checked there
+  against the frame inferred for it (below): the objects it names must be
+  in this function's frame, and the components it cannot name must be
+  empty.
 - **Calls.** A call to a function with `modifies` keeps every fact about
-  objects it does not name. A call to one without `modifies` makes unknown
-  every field, element array and length of the *types* it may write,
-  transitively through the functions it calls (its inferred write set); a
-  call the verifier cannot follow -- through a function value, to an
-  `extern` function, or a builtin that takes a function -- makes the whole
-  heap unknown. Every call may allocate.
+  objects it does not name. For one without `modifies` the verifier infers
+  the frame from its body: the objects it writes, named from its
+  parameters -- a parameter, or one reached from it through up to three
+  fields nothing the function reaches writes (`p.a.items`) -- and, for
+  writes it cannot name that way (an element of an array of objects, an
+  object read from a field that is written), the field, element array or
+  length of the *type*. The call makes unknown exactly those. Writes into
+  objects the function allocated itself are not in it, nor are the writes
+  of the functions it calls into objects it allocated; a callee's frame
+  moves onto the arguments it is given. Recursion, mutual included, is
+  handled (the frame is a least fixpoint). An array's length is in the
+  frame only if something may change it (`push`, `pop`, `clear`, ...), not
+  for `a[i] = ..`. A call the verifier cannot follow -- through a function
+  value or a trait object, to an `extern` function, into code with a
+  closure, an effect or a `spawn` -- gets no inferred frame: every field,
+  element array and length of the types it may write becomes unknown, or
+  the whole heap. Every call may allocate.
 - **Loops** make unknown, at their head, what their body may write: per
   object when it is written through a local the loop does not reassign
   (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an
