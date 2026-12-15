@@ -286,6 +286,28 @@ impl Ring {
         head.wrapping_add(self.one_lap) == tail
     }
 
+    /// Whether the slot at the tail is free for this lap: a send would
+    /// probably succeed. A hint that reads one slot's stamp and the tail,
+    /// which senders write anyway -- nothing a receiver is writing -- so a
+    /// sender waiting on it does not take cache lines from the receivers
+    /// it is waiting for.
+    pub(super) fn may_push(&self) -> bool {
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        self.stamp(tail & (self.one_lap - 1))
+            .load(Ordering::Relaxed)
+            == tail
+    }
+
+    /// Whether the slot at the head holds this lap's element: a receive
+    /// would probably succeed. A hint, as `may_push`: it reads the head
+    /// and one slot's stamp, not the tail the senders are moving.
+    pub(super) fn may_pop(&self) -> bool {
+        let head = self.head.0.load(Ordering::Relaxed);
+        self.stamp(head & (self.one_lap - 1))
+            .load(Ordering::Relaxed)
+            == head + 1
+    }
+
     /// Whether a receive would find nothing now (a hint).
     pub(super) fn looks_empty(&self) -> bool {
         let head = self.head.0.load(Ordering::SeqCst);
@@ -312,6 +334,31 @@ mod tests {
                 let start = ring.stamp(index).as_ptr() as usize;
                 assert_eq!(start % bytes.min(128), 0, "stride {stride}, slot {index}");
                 assert_eq!(ring.slot(index) as usize, start + 8);
+            }
+        }
+    }
+
+    /// The waiting hints follow the ring: a receive may succeed exactly
+    /// when there is an element, a send exactly when there is room.
+    #[test]
+    fn the_hints_say_when_an_operation_may_succeed() {
+        for capacity in [1usize, 3, 4] {
+            let ring = Ring::new(capacity, 1, false);
+            for lap in 0..3u64 {
+                assert!(!ring.may_pop() && ring.may_push(), "lap {lap}");
+                for k in 0..capacity as u64 {
+                    // SAFETY: an 8-byte value into 8-byte elements.
+                    assert!(unsafe { ring.try_push((&raw const k).cast(), 8) });
+                    assert!(ring.may_pop());
+                }
+                assert!(!ring.may_push(), "full at capacity {capacity}");
+                for _ in 0..capacity {
+                    let mut out = 0u64;
+                    assert!(ring.may_pop());
+                    // SAFETY: as above.
+                    assert!(unsafe { ring.try_pop((&raw mut out).cast(), 8) });
+                    assert!(ring.may_push());
+                }
             }
         }
     }
