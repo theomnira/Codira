@@ -44,29 +44,29 @@
 //!
 //! Elements are values of any size that may cross between tasks
 //! (`codira_hir::send`), copied in and out by value; the compiler has already
-//! copied the arrays in them, so tasks share nothing mutable. A channel whose
-//! elements hold references keeps its queue in a root region (`in_flight`).
-//! A channel whose senders and receivers do not
+//! copied the arrays in them, so tasks share nothing mutable. The elements
+//! live in a lock-free bounded ring (`ring`); a send or receive takes no lock
+//! unless it has to sleep. A channel whose elements hold references
+//! registers the ring's words, once, as a root span the collector scans in
+//! place. A channel whose senders and receivers do not
 //! match up blocks forever, as in any language with blocking channels: a
 //! `scope` waiting for such a task never ends.
 //!
 //! # `select`
 //!
 //! `codira.channel_select` waits on several channel operations at once and
-//! performs exactly one. It locks every channel involved, in address order
-//! (so two selects over the same channels cannot deadlock each other), and
-//! collects the operations that can proceed. If there are any it performs
-//! one chosen uniformly at random -- so a select that keeps finding several
-//! ready arms serves each of them, and none starves. If there are none it
-//! returns "default" when the select has a `default` arm; otherwise it
-//! registers one waiter on every channel and sleeps. Every change to a
-//! channel's queue (a send or receive, plain or by a select) wakes the
-//! select waiters registered on it, so the select sleeps until something it
-//! waits on changes -- it never polls. Woken, it relocks the channels,
-//! removes its registration from all of them (the ones that did not wake it
-//! included) and tries again; another task may have taken the value first,
-//! in which case it registers and sleeps again. A sleeping select counts as
-//! blocked for the scheduler, exactly like a blocked send or receive.
+//! performs exactly one. It tries them, lock-free, starting from one chosen
+//! uniformly at random -- so a select that keeps finding several ready arms
+//! serves each of them, and none starves. If none can proceed it returns
+//! "default" when the select has a `default` arm; otherwise it registers one
+//! waiter on every channel, tries once more, and sleeps. Every change to a
+//! channel's ring (a send or receive, plain or by a select) wakes the select
+//! waiters registered on it (`Channel::wake` says why no wake-up is lost),
+//! so the select sleeps until something it waits on changes -- it never
+//! polls. Woken, it tries again; another task may have taken the value
+//! first, in which case it sleeps again. Before it returns it removes its
+//! registration from every channel. A sleeping select counts as blocked for
+//! the scheduler, exactly like a blocked send or receive.
 //!
 //! # Collections
 //!
@@ -76,14 +76,14 @@
 //! wait here -- a channel operation, a `select`, a scope join -- runs inside a
 //! blocking region, so a waiting task is already parked and never holds up a
 //! collection (nor can a collection deadlock with it). The *transfer* of an
-//! element -- from the sender's stack slot into the queue, from the queue into
+//! element -- from the sender's stack slot into the ring, from the ring into
 //! the receiver's -- always runs on a running thread, outside the blocking
 //! region (see `transfer`): an element may hold references, and a collection
-//! must never look at the slot and the queue while one of them is being
-//! written, or it could miss the value in both. A channel's lock is only ever
-//! held for a few instructions -- never across a wait, an allocation or a
-//! safepoint -- so a running thread that takes it delays a collection by no
-//! more than that. A task's arguments that hold references are kept in a
+//! must never look at the slot and the ring while one of them is being
+//! written, or it could miss the value in both. A channel's lock (taken only
+//! to sleep or to wake sleepers) is only ever held for a few instructions --
+//! never across an allocation or a safepoint -- so a running thread that
+//! takes it delays a collection by no more than that. A task's arguments that hold references are kept in a
 //! root region from `spawn` until the task has finished.
 //!
 //! # Sessions
@@ -482,10 +482,13 @@ struct Channel {
     sleepers: Mutex<Vec<Arc<SelectWaiter>>>,
     not_empty: Condvar,
     not_full: Condvar,
-    /// Sends, receives and `select`s that are (about to be) asleep on this
-    /// channel; an operation that changes the ring wakes them only if there
-    /// are any.
-    waiters: AtomicUsize,
+    /// Sends and receives that are (about to be) asleep on this channel. A
+    /// waker clears it as it notifies them all; one that must sleep again
+    /// raises it again. So a burst of operations after one sleeper went to
+    /// sleep notifies once, not once per operation.
+    sleeping: AtomicUsize,
+    /// `select`s registered on this channel (exact: each removes itself).
+    selecting: AtomicUsize,
 }
 
 /// One sleeping `select`, registered on every channel it waits on.
@@ -498,19 +501,25 @@ impl Channel {
     /// Wakes one thread sleeping on `condvar`, and every registered
     /// `select`, after a change to the ring.
     ///
-    /// No wake-up is lost: a sleeper raises `waiters` and then looks at the
-    /// ring (with a sequentially consistent fence between), all under
-    /// `sleepers`; this side changes the ring and then reads `waiters` (with
-    /// a fence between) and takes `sleepers` to notify. Either the sleeper's
-    /// look sees the change, or this side sees the sleeper and notifies it
-    /// once it waits.
+    /// No wake-up is lost: a sleeper raises `sleeping` (or a `select`
+    /// `selecting`) and then looks at the ring's positions, under
+    /// `sleepers`; this side moved a position (a sequentially consistent
+    /// compare-and-swap in the ring) and then reads the counts. All of these
+    /// are sequentially consistent, so in their single total order either
+    /// the sleeper's look follows the move and sees it, or its raise precedes
+    /// this read, which then sees the sleeper -- and takes `sleepers` to
+    /// notify it once it waits. No fence is needed on the common path, where
+    /// nobody sleeps.
     fn wake(&self, condvar: &Condvar) {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Relaxed) == 0 {
+        // A load first: the common path, nobody asleep, writes nothing.
+        if self.sleeping.load(Ordering::SeqCst) == 0 && self.selecting.load(Ordering::SeqCst) == 0 {
             return;
         }
+        let sleepers = self.sleeping.swap(0, Ordering::SeqCst);
         let selects = self.sleepers.lock();
-        condvar.notify_one();
+        if sleepers > 0 {
+            condvar.notify_all();
+        }
         for waiter in selects.iter() {
             *waiter.woken.lock() = true;
             waiter.wake.notify_one();
@@ -549,14 +558,22 @@ impl Channel {
     /// empty). Called inside a blocking region; moves no element.
     fn sleep_while(&self, condvar: &Condvar, blocked: impl Fn(&ring::Ring) -> bool) {
         let mut guard = self.sleepers.lock();
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        while blocked(&self.ring) {
+        loop {
+            self.sleeping.fetch_add(1, Ordering::SeqCst);
+            if !blocked(&self.ring) {
+                // Not asleep after all; a waker may have cleared the count
+                // already, so never take it below zero.
+                let _ = self
+                    .sleeping
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                return;
+            }
             scheduler().block_begin();
             condvar.wait(&mut guard);
             scheduler().block_end();
+            // Woken (the waker cleared the count) or spuriously: look again,
+            // raising the count again if it must sleep on.
         }
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -655,7 +672,8 @@ fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool)
         sleepers: Mutex::new(Vec::new()),
         not_empty: Condvar::new(),
         not_full: Condvar::new(),
-        waiters: AtomicUsize::new(0),
+        sleeping: AtomicUsize::new(0),
+        selecting: AtomicUsize::new(0),
     });
     let handle = std::ptr::from_ref::<Channel>(&channel) as usize;
     // SAFETY: the compiler creates channels only inside an open scope.
@@ -903,11 +921,8 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     let deregister = |registered: bool| {
         if registered {
             for channel in &channels {
-                channel
-                    .sleepers
-                    .lock()
-                    .retain(|w| !Arc::ptr_eq(w, &waiter));
-                channel.waiters.fetch_sub(1, Ordering::SeqCst);
+                channel.sleepers.lock().retain(|w| !Arc::ptr_eq(w, &waiter));
+                channel.selecting.fetch_sub(1, Ordering::SeqCst);
             }
         }
     };
@@ -945,7 +960,7 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             // (see `Channel::wake` for why no wake-up is lost).
             for channel in &channels {
                 channel.sleepers.lock().push(Arc::clone(&waiter));
-                channel.waiters.fetch_add(1, Ordering::SeqCst);
+                channel.selecting.fetch_add(1, Ordering::SeqCst);
             }
             std::sync::atomic::fence(Ordering::SeqCst);
             registered = true;
@@ -1196,8 +1211,12 @@ mod tests {
             assert_eq!((chosen, b), (1, 7));
             // SAFETY: the scope, and with it the channel, is still open.
             let quiet = unsafe { channel_ref(quiet) };
-            assert_eq!(quiet.sleepers.lock().len(), 0, "the cancelled registration was removed");
-            assert_eq!(quiet.waiters.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                quiet.sleepers.lock().len(),
+                0,
+                "the cancelled registration was removed"
+            );
+            assert_eq!(quiet.selecting.load(Ordering::SeqCst), 0);
             scope_end(scope);
         });
     }
