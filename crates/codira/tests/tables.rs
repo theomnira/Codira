@@ -301,6 +301,15 @@ public func shop_read() -> i64 {
     if who == nil || who!.name != "ann" { return 15; }
     let lost = Orders.get(txn, 5)!.customer_target(txn);
     if lost != nil { return 16; }
+    // The same queries, descending and limited: ORDER BY .. DESC LIMIT n.
+    if ids(Orders.all_ordered(txn, true, 2)) != 54 { return 19; }
+    if ids(Orders.all_ordered(txn, false, -1)) != 12345 { return 20; }
+    if ids(Orders.between_ordered(txn, 2, 4, true, 2)) != 43 { return 21; }
+    if ids(Orders.by_city_total_ordered(txn, "oslo", 20, false, -1)) != 3 { return 22; }
+    if ids(Orders.by_city_total_prefix1_ordered(txn, "oslo", true, 2)) != 13 { return 23; }
+    if ids(Orders.by_city_total_prefix1_ordered(txn, "oslo", false, 0)) != 0 { return 24; }
+    if ids(Orders.by_city_total_between_ordered(txn, "oslo", 15, "rome", 20, true, 2)) != 45 { return 25; }
+    if ids(Orders.by_city_total_between_ordered(txn, "oslo", 15, "rome", 20, false, 1)) != 3 { return 26; }
     if codira_db_commit(txn) <= 0 { return 17; }
     if codira_db_close(db) != 0 { return 18; }
     0

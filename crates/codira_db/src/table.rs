@@ -620,6 +620,22 @@ fn index_prefix(table: &str, index: &str) -> Vec<u8> {
     k
 }
 
+/// The order a scan returns rows in, and how many: ascending key (or
+/// index) order and no limit by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOrder {
+    /// Descending instead of ascending.
+    pub reverse: bool,
+    /// At most this many rows; the scan stops reading there.
+    pub limit: usize,
+}
+
+impl Default for ScanOrder {
+    fn default() -> Self {
+        Self { reverse: false, limit: usize::MAX }
+    }
+}
+
 /// A handle on a table, valid for transactions that see the same schema
 /// version it was opened with (otherwise operations return
 /// [`Error::SchemaChanged`]).
@@ -977,6 +993,19 @@ impl Table {
         start: Bound<&[Value]>,
         end: Bound<&[Value]>,
     ) -> Result<Vec<Vec<Value>>> {
+        self.index_scan_ordered(txn, index, start, end, ScanOrder::default())
+    }
+
+    /// [`Table::index_scan_prefix`] in the given order, stopping after
+    /// `order.limit` rows (the scan reads that many entries, not the range).
+    pub fn index_scan_ordered(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        start: Bound<&[Value]>,
+        end: Bound<&[Value]>,
+        order: ScanOrder,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
         let def = self
             .schema
@@ -1027,7 +1056,12 @@ impl Table {
             },
         };
         let mut rows = Vec::new();
-        for (_, row_key) in txn.scan(lo.as_ref().map(Vec::as_slice), hi.as_ref().map(Vec::as_slice)) {
+        for (_, row_key) in txn.scan_ordered(
+            lo.as_ref().map(Vec::as_slice),
+            hi.as_ref().map(Vec::as_slice),
+            order.reverse,
+            order.limit,
+        ) {
             let data = txn.get(&row_key).ok_or_else(|| {
                 Error::Schema(format!(
                     "index `{index}` of `{}` has an entry without a row",
@@ -1059,6 +1093,16 @@ impl Table {
     /// The rows of a composite key whose first `prefix.len()` key columns are
     /// `prefix`, in key order (all of them when `prefix` is empty).
     pub fn scan_prefix(&self, txn: &Txn<'_>, prefix: &[Value]) -> Result<Vec<Vec<Value>>> {
+        self.scan_prefix_ordered(txn, prefix, ScanOrder::default())
+    }
+
+    /// [`Table::scan_prefix`] in the given order, at most `order.limit` rows.
+    pub fn scan_prefix_ordered(
+        &self,
+        txn: &Txn<'_>,
+        prefix: &[Value],
+        order: ScanOrder,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
         let columns = &self.schema.primary_key;
         if prefix.len() > columns.len() {
@@ -1079,9 +1123,11 @@ impl Table {
             });
         }
         let end = prefix_end(&start);
-        txn.scan(
+        txn.scan_ordered(
             Bound::Included(start.as_slice()),
             end.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            order.reverse,
+            order.limit,
         )
         .into_iter()
         .map(|(_, v)| self.decode_row(&v))
@@ -1094,6 +1140,17 @@ impl Table {
         txn: &Txn<'_>,
         start: Bound<&Value>,
         end: Bound<&Value>,
+    ) -> Result<Vec<Vec<Value>>> {
+        self.scan_ordered(txn, start, end, ScanOrder::default())
+    }
+
+    /// [`Table::scan`] in the given order, at most `order.limit` rows.
+    pub fn scan_ordered(
+        &self,
+        txn: &Txn<'_>,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        order: ScanOrder,
     ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
         let map = |b: Bound<&Value>| -> Result<Bound<Vec<u8>>> {
@@ -1114,9 +1171,11 @@ impl Table {
             },
             b => b,
         };
-        txn.scan(
+        txn.scan_ordered(
             start.as_ref().map(Vec::as_slice),
             end.as_ref().map(Vec::as_slice),
+            order.reverse,
+            order.limit,
         )
         .into_iter()
         .map(|(_, v)| self.decode_row(&v))
