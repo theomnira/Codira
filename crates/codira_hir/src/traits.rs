@@ -49,8 +49,14 @@
 //!
 //! # Limits of this version
 //!
-//! Each reported where it is written: generic trait methods, contracts on
-//! trait methods, bounds on a struct's or a trait's own parameters, and a
+//! A trait method may have type parameters of its own (`func map[U](..)`):
+//! they follow the trait's environment in the declaration's, and the
+//! implementation's (after its `extend` block's) by position
+//! (`resolve_method`); an implementation matches them by position and may
+//! bound them by nothing the declaration does not (`signature_mismatch`).
+//! A trait object cannot call such a method.
+//!
+//! Each reported where it is written: contracts on trait methods, bounds on a struct's or a trait's own parameters, and a
 //! `where` clause on a trait. There are no associated types. Trait objects
 //! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
 //! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
@@ -769,9 +775,13 @@ pub fn resolve_method(
         return None;
     }
     let name = method.name(db);
+    // `args` is the declaration's environment: `Self`, the trait's own
+    // parameters, then the method's own (`U` of `func apply[U](..)`).
+    let trait_len = trait_.environment(db).len().min(args.len());
+    let own = &args[trait_len..];
     let trait_ref = TraitRef {
         trait_,
-        args: args.iter().skip(1).cloned().collect(),
+        args: args[1..trait_len].iter().cloned().collect(),
     };
     if let Some((impl_id, map)) = find_impl(db, &trait_ref, self_ty, &GenericBounds::default()) {
         let implementation = Impl::from(impl_id).items(db).into_iter().find_map(|item| {
@@ -779,10 +789,19 @@ pub fn resolve_method(
             (f.name(db) == name).then_some(f)
         });
         if let Some(f) = implementation {
+            // The implementation's environment: the `extend` block's
+            // parameters, matched from the type, then the method's own,
+            // which take the call's in order.
             let args = f
                 .generic_environment(db)
                 .iter()
                 .map(|p| {
+                    if p.owner == GenericDefId::FunctionId(f.id.into()) {
+                        return own
+                            .get(p.index as usize)
+                            .cloned()
+                            .unwrap_or_else(|| TyKind::Unknown.intern());
+                    }
                     map.get(p)
                         .cloned()
                         .unwrap_or_else(|| TyKind::Unknown.intern())
@@ -1119,12 +1138,10 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
             }
             continue;
         };
-        if f.data(db).generic_params().is_empty() {
-            if let Some(message) =
-                signature_mismatch(db, &trait_ref, declaration, *f, &self_ty, &self_name)
-            {
-                error(sink, node, message);
-            }
+        if let Some(message) =
+            signature_mismatch(db, &trait_ref, declaration, *f, &self_ty, &self_name)
+        {
+            error(sink, node, message);
         }
     }
 }
@@ -1151,8 +1168,59 @@ fn signature_mismatch(
             format!("`{name}` of trait `{trait_name}` does not take `self`, and this one does")
         });
     }
-    let environment = trait_.environment(db);
-    let args = trait_ref.environment_args(self_ty);
+    // A generic method's own parameters correspond by position: the
+    // declaration's are written as the implementation's.
+    let expected_own = declaration.data(db).generic_params().len();
+    let found_own = implementation.data(db).generic_params().len();
+    if expected_own != found_own {
+        return Some(format!(
+            "`{name}` of trait `{trait_name}` takes {expected_own} type parameter(s) of its own, \
+             and this one takes {found_own}"
+        ));
+    }
+    let own_param = |f: Function, index: usize| TypeParamId {
+        owner: GenericDefId::FunctionId(f.id),
+        index: index as u32,
+    };
+    let mut environment = trait_.environment(db);
+    let mut args: Vec<Ty> = trait_ref.environment_args(self_ty).iter().cloned().collect();
+    for (index, name) in implementation.data(db).generic_params().iter().enumerate() {
+        environment.push(own_param(declaration, index));
+        args.push(TyKind::TypeParam(own_param(implementation, index), name.clone()).intern());
+    }
+    let args: Substitution = args.into_iter().collect();
+    // A call through the trait checks only the declaration's bounds on
+    // them, so the implementation may require nothing more.
+    let declared = db.function_bounds(declaration.id);
+    let required = db.function_bounds(implementation.id);
+    for index in 0..found_own {
+        let allowed: Vec<TraitRef> = declared
+            .trait_refs_of(db, own_param(declaration, index))
+            .into_iter()
+            .map(|t| TraitRef {
+                trait_: t.trait_,
+                args: t
+                    .args
+                    .iter()
+                    .map(|a| mono::substitute(a, &environment, &args))
+                    .collect(),
+            })
+            .collect();
+        for bound in required
+            .bounds
+            .iter()
+            .filter(|b| b.param == own_param(implementation, index))
+        {
+            if !allowed.contains(&bound.trait_ref()) {
+                let param = implementation.data(db).generic_params()[index].clone();
+                return Some(format!(
+                    "`{name}` requires `{param}: {}`, which its declaration in trait \
+                     `{trait_name}` does not: a call through the trait would not check it",
+                    bound.trait_ref().display(db)
+                ));
+            }
+        }
+    }
     let expected = db.callable_sig(declaration.into());
     let expected_params: Vec<Ty> = expected
         .params()

@@ -2447,7 +2447,26 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   promise-keeping function must call the implementation directly
   (`r.area()`), not through a bound. The verifier likewise knows nothing
   about the result of a call through a bound.
-- Not supported, each a clear error: generic methods in a trait; bounds
+- **Generic trait methods.** A trait method may take type parameters of
+  its own, with bounds, required or with a default body:
+
+  ```codira
+  trait Holder {
+      func hold[U](self, f: func(i64) -> U) -> U;
+      func pair[U, V](self, u: U, v: V) -> (U, V) { (u, v) }
+  }
+  extend Cell: Holder { func hold[R](self, f: func(i64) -> R) -> R { f(self.v) } }
+  func twice_via[H: Holder](h: H) -> String { h.hold(func(x) { f"{x}{x}" }) }
+  ```
+
+  Each call is instantiated at its type arguments, through a bound too
+  (static dispatch). An implementation takes as many type parameters as
+  the declaration -- matched by position, so names are free -- with the
+  same signature in them, and may bound them by nothing the declaration
+  does not (a call through the trait checks only the declaration's
+  bounds); fewer bounds are fine. A trait with a generic method cannot be
+  a trait object.
+- Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
   implementations); a `where` clause on a trait; bounds on a struct's own
