@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 63 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 47 | The module's own file has diagnostics. |
+| importable | 69 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 5 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 43 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 63 importable modules, 57 are run end to end by a program against
+Of the 69 importable modules, 63 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -146,7 +146,7 @@ path is given.
 |---|---|---|---|---|---|
 | `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
 | `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
-| `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
+| `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
 | `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
 | `std.math.sequence` | checks-but-not-importable | — | `std.collections.list` (`Pointer[T]`); *needs: `List` (std.collections.list)* | — | — |
 | `std.prelude` | checks-but-not-importable | — | imports all of `std/` (1051 diagnostics); programs have no prelude by design | — | — |
@@ -155,10 +155,10 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.ai.algorithm.reduction` | fails | — | access of private type `src.shape` (its module-level `let`s now check) | — | — |
-| `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
-| `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
-| `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
+| `std.ai.algorithm.reduction` | importable | sums, means, variance, min/max, arg-extremes and row-wise reductions of an `f32` view (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses. | CI |
+| `std.ai.linalg.matmul` | importable | `matmul`, `gemm`, `transpose`, `matvec`, `outer` on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses, caller-owned memory. | CI |
+| `std.ai.nn.activation` | importable | `relu`, `sigmoid`, `tanh`, `gelu`, `softmax`, `softmax_rows`, .. on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
+| `std.ai.nn.layer` | importable | `linear`, `layer_norm`, `rms_norm`, attention scores on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
 | `std.atomic.atomic` | fails | — | its orderings are module-level `let`s of a struct type (`RELAXED: MemoryOrder`), which are not constants; *needs: struct-typed constants (or orderings as integer constants), `String`, and in-place parameters (`mut`)* | No atomic intrinsics are declared to the compiler yet. | — |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
