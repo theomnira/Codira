@@ -717,3 +717,34 @@ fn a_loop_that_starts_mid_array_gets_a_stretch_invariant() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_usize_and_a_u64_are_never_compared_in_an_inferred_clause() {
+    // Same width, different source types: `a == b` would not type-check.
+    let r = run(
+        r#"
+    func two_kinds(n: usize) -> u64
+        requires n <= 1000
+        ensures result <= 1000
+    {
+        var a: usize = 0
+        var b: u64 = 0
+        while a < n {
+            a += 1
+            b += 1
+        }
+        b
+    }"#,
+        "two_kinds",
+    );
+    let diags = crate::utils::tests::diagnostics(&r.text);
+    assert!(!diags.contains("mismatch"), "{}\n{diags}", r.text);
+    for l in &r.outcome.loops {
+        for c in &l.clauses {
+            assert!(
+                !(c.contains('a') && c.contains('b') && (c.contains("a ==") || c.contains("a <="))),
+                "{c}"
+            );
+        }
+    }
+}
