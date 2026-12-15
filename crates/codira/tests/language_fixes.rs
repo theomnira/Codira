@@ -466,9 +466,9 @@ fn lost_writes_to_a_receiver_are_errors() {
 struct S { x: i64, xs: [i64] }
 extend S {
     func reset(self) { self.x = 0 }
-    func bump(mut self) { self.x = self.x + 1 }
-    func replace(var self) { self = S { x: 0, xs: [] } }
-    func next(var self) -> i64 {
+    func bump(self) { self.x = self.x + 1 }
+    func replace(self) { self = S { x: 0, xs: [] } }
+    func next(self) -> i64 {
         let v = self.x
         self.x += 1
         v
@@ -496,10 +496,10 @@ struct S { x: i64, xs: [i64] }
 class C { n: i64 }
 struct H { c: C }
 extend S {
-    func bumped(var self) -> S { self.x += 1; self }
-    func scaled_sum(var self, k: i64) -> i64 { self.x = self.x * k; self.x + 1 }
+    func bumped(self) -> S { self.x += 1; self }
+    func scaled_sum(self, k: i64) -> i64 { self.x = self.x * k; self.x + 1 }
     func set_first(self) { self.xs[0] = 7 }
-    func drain(var self) -> i64 {
+    func drain(self) -> i64 {
         var total = 0
         while self.x > 0 { total += self.x; self.x -= 1 }
         total
@@ -733,14 +733,14 @@ public func main() { println(caller()) }
     assert!(stdout.contains("in `caller`: class `Box`: moved to the stack"), "{stdout}");
 }
 
-/// What a copy implements is still accepted: a mutable receiver is a
-/// mutable local copy, and returning the new value is how to update one.
+/// What a copy implements is still accepted: a receiver is a local copy,
+/// and returning the new value is how to update one by copy.
 #[test]
 fn by_copy_updates_still_work() {
     let program = r"
 struct S { v: i64 }
 extend S {
-    func bumped(var self) -> S { self.v = self.v + 1; self }
+    func bumped(self) -> S { self.v = self.v + 1; self }
 }
 func bump(s: S) -> S { S { v: s.v + 1 } }
 public func main() {

@@ -158,9 +158,11 @@ this reason). Instead:
 → Codira `struct`. A Rust type wrapped in `Rc<RefCell<T>>`, `Arc<Mutex<T>>`,
 or anything relying on shared mutable state → Codira `class`. If a Rust
 function takes `&mut self` to mutate through a shared reference, the direct
-translation is a `class` method (`func f(var self, ...)`); if it takes
-`&self`, translate to an ordinary `class` or `struct` method with a
-non-`var` `self`.
+translation is a `class` method (`func f(self, ...)`: a class's `self` is
+the shared instance); a `&mut self` method of a plain value `struct` is a
+`struct` method taking its receiver in place (`func f(inout self, ...)`); if
+it takes `&self`, translate to an ordinary `class` or `struct` method taking
+`self`.
 
 ---
 
@@ -231,10 +233,11 @@ Key differences from Rust's `impl` block:
      the Tier-1-verified path, and treat `extend`-block `init`/methods as
      verified for **instance methods on an already-constructed value**
      (`p.distance_squared(other)`), not for construction itself.
-- Mutability of `self` in a method mirrors Rust's `&self` vs `&mut self`
-  split, but spelled as a keyword on the parameter itself:
-  `func take_damage(var self, amount: f64)` (mutating) vs.
-  `func area(self) -> f64` (read-only) — no `&`/`&mut` prefix, ever.
+- Rust's `&self` vs `&mut self` split: on a `class` every method takes
+  `self` (the shared instance) and may change it; on a value `struct`,
+  `func bump(inout self)` changes the caller's variable and
+  `func area(self) -> f64` reads a copy — no `&`/`&mut` prefix, ever.
+  `var self` and `mut self` are rejected.
 
 ---
 
