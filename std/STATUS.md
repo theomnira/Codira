@@ -203,7 +203,7 @@ path is given.
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
-| `std.testing.suite` | fails | — | undefined type `String` | — | — |
+| `std.testing.suite` | importable | `TestSuite`: `test_suite_new`, `_add_test`, `_run` (results in order, timed with `std.time.time`), `_run_and_print`, `_run_and_exit`; `SuiteResults` with `suite_results_all_passed`, `_failures`, `_report` (`std_testing.rs`: `a_suite_runs_its_tests_in_order_and_reports_each_outcome`) | — | A test returns `nil` (pass) or a message (fail); a panic is not caught, because the language cannot recover from one. | CI |
 | `std.testing.testing` | fails | — | undefined type `String` | — | — |
 
 ## Planned
