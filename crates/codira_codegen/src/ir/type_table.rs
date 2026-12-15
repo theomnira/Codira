@@ -195,7 +195,12 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
                 Some(codira_hir::CallableDef::Function(hir_fn)) => {
                     self.maybe_collect_fn_signature(hir_fn);
                 }
-                Some(codira_hir::CallableDef::Struct(_)) => (),
+                // `Point(1, 2)` allocates a `Point`: possibly another
+                // module's type, which this group's declarations do not
+                // collect.
+                Some(codira_hir::CallableDef::Struct(_)) => {
+                    self.collect_struct(&infer[expr_id]);
+                }
                 // A call through a function value: no callee signature.
                 None if infer.is_indirect_call(expr_id) => (),
                 None => panic!("expected a callable expression"),
@@ -211,6 +216,11 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
         {
             if let Some(hir_fn) = infer.method_resolution(expr_id) {
                 self.maybe_collect_fn_signature(hir_fn.into());
+            }
+        } else if let codira_hir::Expr::RecordLit { .. } = expr {
+            // `Counter { n: 0 }` of another module's type allocates one too.
+            if infer[expr_id].as_struct().is_some() {
+                self.collect_struct(&infer[expr_id]);
             }
         } else if let codira_hir::Expr::Array(..) = expr {
             self.collect_type(self.hir_types.type_id(&infer[expr_id]));
