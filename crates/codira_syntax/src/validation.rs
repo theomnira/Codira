@@ -60,7 +60,10 @@ fn validate_extend_items(node: ast::Extend, errors: &mut Vec<SyntaxError>) {
         match_ast! {
             match item {
                 ast::FunctionDef(_it) => (),
-                _ => errors.push(SyntaxError::parse_error("only functions are allowed in extend blocks", item.text_range())),
+                // `type Item = i64`: an associated type of the trait the
+                // block implements (checked against the trait in HIR).
+                ast::TypeAliasDef(_it) => (),
+                _ => errors.push(SyntaxError::parse_error("only functions and associated types (`type Item = T`) are allowed in extend blocks", item.text_range())),
             }
         }
     }
