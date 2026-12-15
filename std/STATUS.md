@@ -187,7 +187,7 @@ path is given.
 | `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
 | `std.gpu.intrinsics` | fails | — | 638 diagnostics (undefined type `StringLiteral` first) | — | — |
-| `std.gpu.profiler` | fails | — | undefined type `String` | — | — |
+| `std.gpu.profiler` | importable | `ProfileBlock` (`new`, `from_start`, `name`, `start_time`, `elapsed_ns`, `finish`, `report`), `time_block`, `perf_counter_ns` (`std_gpu.rs`: `a_profile_block_times_a_block_and_reports_on_stderr`) | — | Times on the CPU's monotonic clock, not on a device. | CI |
 | `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
 | `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
 | `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |

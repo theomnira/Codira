@@ -16,7 +16,27 @@
 // allocation beyond the formatted message.
 // =============================================================================
 
-import root.time.time.*;
+extern "C" {
+    func codira_time_monotonic_ns() -> u64;
+    func codira_write_stderr(buf: usize, count: usize);
+}
+
+extern "codira-intrinsic" {
+    func string_data(s: String) -> usize;
+}
+
+// Nanoseconds by the runtime's monotonic clock (from the first call in the
+// process): the counter every timestamp here comes from.
+public func perf_counter_ns() -> u64 {
+    return codira_time_monotonic_ns();
+}
+
+// Writes `message` to standard error.
+func write_stderr_text(message: String) {
+    if message.len() > 0 {
+        codira_write_stderr(string_data(message), message.len());
+    }
+}
 
 // =============================================================================
 // ProfileBlock
@@ -37,12 +57,12 @@ public struct ProfileBlock {
 // performance counter as the start time.
 extend ProfileBlock {
     public func new(name: String) -> ProfileBlock {
-        return ProfileBlock { _name: name, _start_time: time.perf_counter_ns() };
+        return ProfileBlock { _name: name, _start_time: perf_counter_ns() };
     }
 }
 
 // Initialize a ProfileBlock from an explicit start timestamp (nanoseconds
-// from `std.time.perf_counter_ns`).
+// from `perf_counter_ns`).
 extend ProfileBlock {
     public func from_start(name: String, start_time: u64) -> ProfileBlock {
         return ProfileBlock { _name: name, _start_time: start_time };
@@ -66,7 +86,7 @@ extend ProfileBlock {
 // Returns the elapsed time since the block was started, in nanoseconds.
 extend ProfileBlock {
     public func elapsed_ns(self) -> u64 {
-        let now = time.perf_counter_ns();
+        let now = perf_counter_ns();
         if now >= self._start_time {
             return now - self._start_time;
         }
@@ -81,7 +101,7 @@ extend ProfileBlock {
     public func finish(self) {
         let elapsed = self.elapsed_ns();
         let msg = "@ " + self._name + " " + (elapsed as i64).to_string() + " ns\n";
-        __intrinsic_write_stderr(msg);
+        write_stderr_text(msg);
     }
 }
 
@@ -99,9 +119,9 @@ extend ProfileBlock {
 // Times the callable `body` and returns the elapsed nanoseconds.  The result
 // is discarded; use `time_function` for a value-returning callable.
 public func time_block(body: func()) -> u64 {
-    let start = time.perf_counter_ns();
+    let start = perf_counter_ns();
     body();
-    let end = time.perf_counter_ns();
+    let end = perf_counter_ns();
     if end >= start {
         return end - start;
     }
