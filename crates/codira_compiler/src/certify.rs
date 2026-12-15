@@ -48,6 +48,7 @@ fn kind_text(kind: &ObligationKind) -> String {
         ObligationKind::Termination { callee } => {
             format!("termination measure decreases at the call to `{callee}`")
         }
+        ObligationKind::StructInvariant { strukt } => format!("invariant of `{strukt}`"),
     }
 }
 
