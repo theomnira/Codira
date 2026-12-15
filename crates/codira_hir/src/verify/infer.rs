@@ -232,7 +232,7 @@ const HOUDINI_RLIMIT: u32 = 2_000_000;
 /// Spacer's iteration bound: the deterministic limit on one query.
 const MAX_LEVEL: u32 = 40;
 /// The wall-clock safety net for one query, in milliseconds.
-const SAFETY_TIMEOUT_MS: u32 = 2_000;
+const SAFETY_TIMEOUT_MS: u32 = 500;
 
 impl<'ctx> Problem<'ctx> {
     fn horn(&self) -> Horn<'ctx> {
@@ -293,6 +293,10 @@ impl<'ctx> Problem<'ctx> {
                 notes.push(
                     "an obligation fails however the loops are summarised".to_string(),
                 );
+            }
+            Err(first) if self.goals.len() == 1 => {
+                // One goal: the retry would be the same query.
+                notes.push(format!("obligation 1: {first}"));
             }
             Err(first) => {
                 notes.push(format!("all obligations together: {first}"));
