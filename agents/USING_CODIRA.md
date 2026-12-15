@@ -5523,11 +5523,22 @@ anyway: its rejections record why, and no checker admits it.
     result mentions is garbage and is not compared, so a temporary only one
     version makes is no difference. After branches that allocate different
     numbers of a type, a further allocation of it is unsupported.
+  - Calls over the heap: a call to an unchanged (or `equal`) function that
+    takes references or touches the heap is one shared uninterpreted
+    function of its arguments and of every component it may touch, and it
+    gives each component it may write an unknown new value. The callee must
+    be in the heap fragment and must not trap: no division by a non-constant,
+    and no indexing, unless its own verified contract proves them safe.
+  - Loops over the heap: a `while` loop's summary also takes the components
+    the loop may touch and gives those it may write their exit values. The
+    two loops must touch the same components. The coupling query has no
+    invariant, so the loop condition must imply every index's bounds:
+    `while i >= 0 && i < a.len() as i64 { ... a[i] ... }`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, a `while`
-    loop that touches the heap, and a reference passed to a call (callees
-    must be pure and heap-free). These are reported as unsupported and the
-    update is refused.
+    `match`, methods, closures, `for`, builtins other than `len`, an
+    allocation inside a `while` loop, and a heap call to a callee declared
+    `refines`/`replaces` or `equal` only under `when`. These are reported as
+    unsupported and the update is refused.
   - A counterexample is printed when the query used no call or loop
     abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
@@ -5607,7 +5618,7 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-touching loops and calls in the relational proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
