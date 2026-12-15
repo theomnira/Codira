@@ -1821,3 +1821,46 @@ fn an_inferred_frame_is_checked_against_the_callers() {
         "{outside:?}"
     );
 }
+
+/// `spawn f(args)` counts as the call `f(args)` (see `frame_infer`'s
+/// docs): a function that spawns tasks gets a frame, so its caller keeps
+/// what the tasks cannot reach -- here an object the caller allocated, and
+/// one the spawner moved into the task.
+#[test]
+fn a_spawning_function_gets_a_frame() {
+    let source = "
+    func tick(x: i64) -> i64 { x }
+    func bump(c: Cell) { c.v = c.v + 1 }
+    func run(p: Pair) {
+        scope {
+            let mine = Cell { v: 0 }
+            spawn tick(1)
+            spawn bump(mine)
+        }
+        p.n = 1
+    }
+    func keep(p: Pair) -> i64 ensures result == 5 {
+        let k = Pair { a: Cell { v: 1 }, b: Cell { v: 2 }, n: 5 }
+        run(p)
+        k.n
+    }";
+    assert_eq!(post(source, "keep"), Verdict::Proven);
+}
+
+/// What a task writes through what it was given counts at the spawn, for
+/// the spawner's caller: an array the task writes is in the spawner's
+/// frame (the task writes a copy, but the verifier does not rely on the
+/// copy). Dropping a spawned call's writes would prove this.
+#[test]
+fn a_spawned_tasks_writes_count_for_the_spawners_caller() {
+    let source = "
+    func fill(a: [i64]) requires a.len() > 0 { a[0] = 1 }
+    func run(a: [i64]) requires a.len() > 0 {
+        scope { spawn fill(a) }
+    }
+    func lost(a: [i64]) -> i64 requires a.len() > 0 && a[0] == 5 ensures result == 5 {
+        run(a)
+        a[0]
+    }";
+    assert_ne!(post(source, "lost"), Verdict::Proven);
+}

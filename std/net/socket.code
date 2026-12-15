@@ -136,12 +136,12 @@ func code_result(code: i64) -> Result[i64, NetError] {
 }
 
 // Connects to `host:port`, waiting as long as the system does.
-public func tcp_connect(host: str, port: u32) -> Result[TcpStream, NetError] {
+public func tcp_connect(host: String, port: u32) -> Result[TcpStream, NetError] {
     tcp_connect_timeout(host, port, 0)
 }
 
 // Connects, giving up after `timeout_ms` milliseconds (per address tried).
-public func tcp_connect_timeout(host: str, port: u32, timeout_ms: i64) -> Result[TcpStream, NetError] {
+public func tcp_connect_timeout(host: String, port: u32, timeout_ms: i64) -> Result[TcpStream, NetError] {
     let fd = net_tcp_connect(host, port, timeout_ms)
     if fd < 0 {
         Result.Err(net_error(fd))
@@ -152,7 +152,7 @@ public func tcp_connect_timeout(host: str, port: u32, timeout_ms: i64) -> Result
 
 // Listens on `host:port` ("127.0.0.1" for this machine only, "0.0.0.0" for
 // every interface; port 0 picks a free one: `listener_port`).
-public func tcp_listen(host: str, port: u32) -> Result[TcpListener, NetError] {
+public func tcp_listen(host: String, port: u32) -> Result[TcpListener, NetError] {
     let fd = net_tcp_listen(host, port)
     if fd < 0 {
         Result.Err(net_error(fd))
@@ -311,7 +311,7 @@ public func close_listener(listener: TcpListener) -> Result[i64, NetError] {
 }
 
 // Binds a datagram socket to `host:port` (port 0 picks a free one).
-public func udp_bind(host: str, port: u32) -> Result[UdpSocket, NetError] {
+public func udp_bind(host: String, port: u32) -> Result[UdpSocket, NetError] {
     let fd = net_udp_bind(host, port)
     if fd < 0 {
         Result.Err(net_error(fd))
@@ -326,7 +326,7 @@ public func udp_port(sock: UdpSocket) -> Result[i64, NetError] {
 }
 
 // Sends one datagram to `host:port`.
-public func send_to(sock: UdpSocket, host: str, port: u32, bytes: [u8]) -> Result[i64, NetError] {
+public func send_to(sock: UdpSocket, host: String, port: u32, bytes: [u8]) -> Result[i64, NetError] {
     let size = bytes.len()
     let buf = stack_alloc(size + 1, 8)
     var i: usize = 0

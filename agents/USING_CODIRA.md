@@ -4027,9 +4027,12 @@ func zero(a: [i64])
   frame only if something may change it (`push`, `pop`, `clear`, ...), not
   for `a[i] = ..`. A call the verifier cannot follow -- through a function
   value or a trait object, to an `extern` function, into code with a
-  closure, an effect or a `spawn` -- gets no inferred frame: every field,
-  element array and length of the types it may write becomes unknown, or
-  the whole heap. Every call may allocate.
+  closure or an effect -- gets no inferred frame: every field, element
+  array and length of the types it may write becomes unknown, or the whole
+  heap. `spawn f(args)` counts as the call `f(args)`: the task ends before
+  its `scope` does, and nothing mutable the caller can reach crosses into
+  it except through a raw address, whose every use is an `extern`
+  intrinsic (see "What crosses between tasks"). Every call may allocate.
 - **Loops** make unknown, at their head, what their body may write: per
   object when it is written through a local the loop does not reassign
   (`a[i] = ..`, `c.n = ..`, `a.push(..)`), per type otherwise. Restate in an
