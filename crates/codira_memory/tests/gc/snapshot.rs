@@ -73,6 +73,7 @@ fn resolver(types: &Types) -> impl Fn(&codira_abi::Guid) -> Option<Type> {
 
 #[test]
 fn a_graph_round_trips_into_a_fresh_heap() {
+    let _serial = crate::serial();
     let types = types();
     let gc = Arc::new(Gc::default());
 
@@ -153,6 +154,7 @@ fn a_graph_round_trips_into_a_fresh_heap() {
 
 #[test]
 fn unknown_types_and_garbage_are_refused() {
+    let _serial = crate::serial();
     let types = types();
     let gc = Gc::default();
     gc.alloc(&types.node);
@@ -179,6 +181,7 @@ fn unknown_types_and_garbage_are_refused() {
 
 #[test]
 fn types_with_raw_pointers_are_refused() {
+    let _serial = crate::serial();
     let with_pointer = StructTypeBuilder::new("WithPointer")
         .add_field("p", <*const u8>::type_info().clone())
         .finish();
