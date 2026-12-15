@@ -233,6 +233,8 @@ pub(crate) struct HeapModel<'ctx> {
     /// so that two models in one context (the old and the new version of a
     /// function, in the update prover's product) start from the same heap.
     shared_entry: bool,
+    /// The components read in a named heap: (tag, name, sort).
+    named_reads: RefCell<Vec<(Rc<str>, String, Sort)>>,
 }
 
 impl<'ctx> HeapModel<'ctx> {
@@ -243,6 +245,7 @@ impl<'ctx> HeapModel<'ctx> {
             memo: RefCell::default(),
             fresh: std::cell::Cell::new(0),
             shared_entry: false,
+            named_reads: RefCell::default(),
         }
     }
 
@@ -277,6 +280,10 @@ impl<'ctx> HeapModel<'ctx> {
             _ => None,
         };
         if let Some(tag) = named {
+            let read = (Rc::clone(&tag), name.to_string(), sort.clone());
+            if !self.named_reads.borrow().contains(&read) {
+                self.named_reads.borrow_mut().push(read);
+            }
             let value = match self.ctx.var(&format!("{name}@{tag}"), sort) {
                 Term::Array(a) => a,
                 _ => unreachable!("a component's sort is an array sort"),
@@ -328,6 +335,17 @@ impl<'ctx> HeapModel<'ctx> {
             gen: u32::try_from(gens.len() - 1).expect("fewer than 2^32 generations"),
             overrides: FxHashMap::default(),
         }
+    }
+
+    /// The components read so far in the named heap `tag` (see
+    /// [`HeapModel::named`]), each with its sort, in the order first read.
+    pub(crate) fn named_reads(&self, tag: &str) -> Vec<(String, Sort)> {
+        self.named_reads
+            .borrow()
+            .iter()
+            .filter(|(t, _, _)| &**t == tag)
+            .map(|(_, name, sort)| (name.clone(), sort.clone()))
+            .collect()
     }
 
     /// The component's array in `state`.

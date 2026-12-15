@@ -394,8 +394,10 @@ fn goal_from<'ctx>(
 /// first extra write. A version with `modifies` clauses is not compared.
 /// Clauses that read the heap are encoded over two heaps both versions
 /// share: `requires` reads the one the call is made in, `ensures` the one
-/// it returns to, `old(e)` the first; nothing relates the two, so `post`
-/// assumes no frame. That needs every class to keep its layout, since the
+/// it returns to, `old(e)` the first. `post` assumes the new version's
+/// frame between the two ([`frame_axiom`]): what it cannot write keeps its
+/// value, so an old `ensures d.n == old(d.n)` follows where the new frame
+/// leaves `d.n` alone. That needs every class to keep its layout, since the
 /// old clauses read the new heap by field name; a layout change makes both
 /// queries undecided.
 pub fn contract_refinement(
@@ -504,8 +506,20 @@ pub fn contract_refinement(
         goal_from(&ctx, &new.requires),
         false,
     );
+    // What the new version leaves alone holds what it held before: the
+    // frame, as an axiom over the components either contract reads after
+    // the call.
+    let mut reads = old.post_reads.clone();
+    for read in &new.post_reads {
+        if !reads.contains(read) {
+            reads.push(read.clone());
+        }
+    }
+    let post_frame = frame_axiom(&ctx, new_db, new_fn, &reads);
     let post = decide(
-        premise_from(&ctx, &old.requires).and(premise_from(&ctx, &new.ensures)),
+        premise_from(&ctx, &old.requires)
+            .and(premise_from(&ctx, &new.ensures))
+            .and(post_frame),
         goal_from(&ctx, &old.ensures),
         true,
     );
@@ -530,6 +544,9 @@ enum NamedWrite {
 /// else its type-level write set, as a caller sees it.
 struct NamedFrame {
     items: Vec<((Option<u32>, Option<Vec<String>>), NamedWrite)>,
+    /// Per item, the heap components that name its object from its
+    /// parameter: each step's class (as the heap names it) and field.
+    steps: Vec<Option<Vec<(String, String)>>>,
     rest: Option<Vec<NamedWrite>>,
 }
 
@@ -564,18 +581,20 @@ fn named_frame(db: &dyn HirDatabase, func: Function) -> NamedFrame {
         let set = crate::verify::heap::write_set(db, func, &mut FxHashMap::default());
         return NamedFrame {
             items: Vec::new(),
+            steps: Vec::new(),
             rest: rest(&set),
         };
     };
-    // The field names along a root's path, from its parameter's type.
+    // Along a root's path, from its parameter's type: each step's class as
+    // the heap names it (its type, displayed) and the field read there.
     let frame = Frame::new(db, func);
-    let path_names = |root: &frame_infer::Root| -> Option<Vec<String>> {
+    let path_steps = |root: &frame_infer::Root| -> Option<Vec<(String, String)>> {
         let pat = match root.param {
             Some(idx) => frame.body.params().get(idx as usize)?.0,
             None => frame.body.self_param()?.0,
         };
         let mut ty = frame.infer[pat].clone();
-        let mut names = Vec::new();
+        let mut steps = Vec::new();
         for idx in &root.path {
             let TyKind::Struct(strukt, _) = ty.interned() else {
                 return None;
@@ -584,28 +603,42 @@ fn named_frame(db: &dyn HirDatabase, func: Function) -> NamedFrame {
                 .fields(db)
                 .into_iter()
                 .nth(*idx as usize)?;
-            names.push(field.name(db).to_string());
+            steps.push((ty.display(db).to_string(), field.name(db).to_string()));
             ty = field.ty(db);
         }
-        Some(names)
+        Some(steps)
+    };
+    let names = |steps: &Option<Vec<(String, String)>>| {
+        steps
+            .as_ref()
+            .map(|s| s.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>())
     };
     let mut items = Vec::new();
+    let mut steps = Vec::new();
     for item in &inferred.items {
         match item {
             frame_infer::Item::Field(root, strukt, idx) => {
-                items.push(((root.param, path_names(root)), class_field(*strukt, *idx)));
+                let at = path_steps(root);
+                items.push(((root.param, names(&at)), class_field(*strukt, *idx)));
+                steps.push(at);
             }
             frame_infer::Item::Array(root, key, len) => {
-                let at = (root.param, path_names(root));
-                items.push((at.clone(), NamedWrite::Array(elem(key), false)));
+                let at = path_steps(root);
+                items.push((
+                    (root.param, names(&at)),
+                    NamedWrite::Array(elem(key), false),
+                ));
+                steps.push(at.clone());
                 if *len {
-                    items.push((at, NamedWrite::Array(elem(key), true)));
+                    items.push(((root.param, names(&at)), NamedWrite::Array(elem(key), true)));
+                    steps.push(at);
                 }
             }
         }
     }
     NamedFrame {
         items,
+        steps,
         rest: rest(&inferred.rest),
     }
 }
@@ -689,6 +722,147 @@ fn frame_within(
         }
     }
     Ok(())
+}
+
+/// A heap component, as [`frame_axiom`] reads its name: the field `.field`
+/// of a class, or the elements or lengths of arrays of an element type.
+enum NamedComponent {
+    Field(String, String),
+    Array(String, bool),
+}
+
+/// The bare name of a class as a component names it: without type
+/// arguments or a module path.
+fn bare_class(name: &str) -> &str {
+    let name = name.split('[').next().unwrap_or(name);
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// What a component name (`Counter.n`, `Box[i64].v.x`, `elems[i64]`,
+/// `len[i64]`) is a part of; `None` for anything else.
+fn named_component(name: &str) -> Option<NamedComponent> {
+    for (prefix, len) in [("elems[", false), ("len[", true)] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            // The element type, up to its matching bracket.
+            let mut depth = 1usize;
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(NamedComponent::Array(rest[..i].to_string(), len));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    }
+    // The class, up to the first `.` outside brackets, then the field.
+    let mut depth = 0usize;
+    for (i, c) in name.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.checked_sub(1)?,
+            '.' if depth == 0 => {
+                let field = name[i + 1..].split('.').next()?;
+                return Some(NamedComponent::Field(
+                    bare_class(&name[..i]).to_string(),
+                    field.to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The frame of `func`'s new version as an axiom over the two heaps of
+/// [`exec::contract_terms_over_heap`]: every component a clause reads after
+/// the call (`reads`) that the frame cannot write holds what it held
+/// before, and one the frame writes only at objects it names from the
+/// parameters holds what it held before everywhere else. Nothing is assumed
+/// of a component the frame may write anywhere, or whose name or objects
+/// cannot be placed for certain: an axiom only where the frame surely
+/// leaves the component alone.
+fn frame_axiom<'ctx>(
+    ctx: &'ctx Context,
+    db: &dyn HirDatabase,
+    func: Function,
+    reads: &[(String, codira_smt::Sort)],
+) -> codira_smt::BoolExpr<'ctx> {
+    use codira_smt::{Sort, Term};
+    let frame = named_frame(db, func);
+    let Some(rest) = &frame.rest else {
+        return ctx.bool_true();
+    };
+    let class_matches = |class: &str, other: &str| bare_class(class) == bare_class(other);
+    let covers = |write: &NamedWrite, comp: &NamedComponent| match (write, comp) {
+        (NamedWrite::Field(c, f), NamedComponent::Field(class, field)) => {
+            class_matches(c, class) && f == field
+        }
+        (NamedWrite::Array(key, l), NamedComponent::Array(elem, len)) => {
+            l == len && key.as_ref().is_none_or(|k| k == elem)
+        }
+        _ => false,
+    };
+    let array = |name: &str, tag: &str, sort: &Sort| match ctx.var(&format!("{name}@{tag}"), sort) {
+        Term::Array(a) => Some(a),
+        _ => None,
+    };
+    let ref_sort = Sort::Array(
+        Box::new(Sort::Bv(crate::verify::heap::REF_WIDTH)),
+        Box::new(Sort::Bv(crate::verify::heap::REF_WIDTH)),
+    );
+    // The object an item names: its parameter, then each field read in the
+    // heap before the call (the fields of a path are ones nothing the
+    // function reaches writes, so they mean the same before and after).
+    let object = |param: Option<u32>, steps: &Option<Vec<(String, String)>>| {
+        let param = param?;
+        let mut obj = ctx.bv_var(&format!("p{param}"), crate::verify::heap::REF_WIDTH);
+        for (class, field) in steps.as_ref()? {
+            let Term::Bv(next) =
+                array(&format!("{class}.{field}"), "pre", &ref_sort)?.select(Term::Bv(obj))
+            else {
+                return None;
+            };
+            obj = next;
+        }
+        Some(obj)
+    };
+    let mut axiom = ctx.bool_true();
+    for (name, sort) in reads {
+        let Some(comp) = named_component(name) else {
+            continue;
+        };
+        if rest.iter().any(|w| covers(w, &comp)) {
+            continue;
+        }
+        let mut objects = Vec::new();
+        let mut placed = true;
+        for (((param, _), write), steps) in frame.items.iter().zip(&frame.steps) {
+            if covers(write, &comp) {
+                match object(*param, steps) {
+                    Some(obj) => objects.push(obj),
+                    None => placed = false,
+                }
+            }
+        }
+        let (Some(pre), Some(post)) = (array(name, "pre", sort), array(name, "post", sort)) else {
+            continue;
+        };
+        if !placed {
+            continue;
+        }
+        let mut kept = pre;
+        for obj in objects {
+            kept = kept.store(Term::Bv(obj), post.select(Term::Bv(obj)));
+        }
+        axiom = axiom.and(post.eq(kept));
+    }
+    axiom
 }
 
 fn relational_show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
