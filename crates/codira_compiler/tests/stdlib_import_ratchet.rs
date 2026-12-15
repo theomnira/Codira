@@ -89,11 +89,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     ),
     ("math.sequence", "`List` (std.collections.list)"),
     ("math.polynomial", "`List` (std.collections.list)"),
-    (
-        "atomic.atomic",
-        "module-level `let` (its orderings), `String`, and in-place parameters (`mut`), \
-         none of which the compiler has: it rejects the first and the last",
-    ),
 ];
 
 /// The repository root, derived from this crate's manifest directory.

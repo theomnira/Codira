@@ -419,6 +419,42 @@ public func main() {
     assert_eq!(stdout, "true\ntrue\ntrue\ntrue\ntrue\n");
 }
 
+/// `std.atomic.atomic`: an atomic is a handle to a cell of a region, so
+/// the copies spawned tasks receive share it: eight tasks adding 1000 each
+/// leave 8000, and compare-exchange stores only on the expected value.
+#[test]
+fn std_atomics_are_shared_by_tasks() {
+    let main = r#"
+import std.atomic.atomic.{AtomicU64, AtomicI64, AtomicBool, MemoryOrder, atomic_fence, memory_order_name}
+import std.memory.region.{region_new, region_free}
+func add_many(counter: AtomicU64, n: i64) {
+    for i in 0..n { let _ = counter.fetch_add(1, MemoryOrder.Relaxed) }
+}
+public func main() {
+    let region = region_new()
+    let counter = AtomicU64.new_in(region, 0)
+    scope {
+        for t in 0..8 { spawn add_many(counter, 1000) }
+    }
+    atomic_fence(MemoryOrder.SeqCst)
+    println(counter.load(MemoryOrder.SeqCst))
+    let signed = AtomicI64.new_in(region, -5)
+    let missed = signed.compare_exchange(3, 9, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+    let won = signed.compare_exchange(-5, 9, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+    println(f"{missed.success} {won.success} {won.old_value}")
+    println(signed.fetch_sub(10, MemoryOrder.SeqCst) + signed.load(MemoryOrder.SeqCst))
+    let flag = AtomicBool.new_in(region, false)
+    println(flag.exchange(true, MemoryOrder.SeqCst))
+    println(flag.load(MemoryOrder.SeqCst))
+    println(memory_order_name(MemoryOrder.AcqRel))
+    let _ = region_free(region)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "8000\nfalse true -5\n8\nfalse\ntrue\nAcqRel\n");
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the
