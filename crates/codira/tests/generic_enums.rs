@@ -192,8 +192,8 @@ public func checked_div(a: i64, b: i64) -> Outcome[i64, str] {
 
 // A recursive generic enum, through a class.
 public class Node[T] {
-    value: T,
-    next: Link[T]
+    public value: T,
+    public next: Link[T]
 }
 
 public enum Link[T] { End, More(Node[T]) }

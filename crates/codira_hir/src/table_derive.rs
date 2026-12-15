@@ -1028,11 +1028,13 @@ fn expand(t: &Table, out: &mut String, wanted: &Wanted) {
         format!("{}{}", c.ty.codira(), if c.nullable { "?" } else { "" })
     };
 
-    // The row type.
+    // The row type. Its columns are as visible as the table: rows of a
+    // `public table` are built and read by other modules (a literal of a
+    // struct needs every field visible).
     let fields: Vec<String> = t
         .columns
         .iter()
-        .map(|c| format!("{}: {}", c.name, written(c)))
+        .map(|c| format!("{vis}{}: {}", c.name, written(c)))
         .collect();
     let _ = writeln!(out, "\n{vis}struct {name} {{ {} }}", fields.join(", "));
 
@@ -1525,7 +1527,9 @@ mod tests {
             })
             .collect();
         assert!(parse.errors().is_empty(), "{shown:#?}");
-        assert!(expansion.contains("public struct Users { id: i64, name: String, ok: bool }"));
+        assert!(expansion.contains(
+            "public struct Users { public id: i64, public name: String, public ok: bool }"
+        ));
         assert!(expansion.contains("\"Users;id:i,name:t,ok:b;id;by_name:name\""));
         assert!(expansion.contains("func by_name_between(txn: i64, lo_name: String, hi_name: String)"));
     }

@@ -3035,6 +3035,27 @@ impl InferenceResultBuilder<'_> {
                 names: missed_fields,
             });
         }
+
+        // A literal sets every field, so every field must be visible here:
+        // a struct whose fields are private to its module is built only by
+        // that module (as in Rust), which is what lets the module keep a
+        // promise about them -- a `StringLiteral`-like view built from an
+        // address, or a struct invariant the verifier trusts.
+        let visibilities = self.db.field_visibilities(expected.id.into());
+        let hidden: Vec<Name> = struct_data
+            .fields
+            .iter()
+            .filter(|(idx, _)| !visibilities[*idx].is_visible_from(self.db, self.module()))
+            .map(|(_, d)| d.name.clone())
+            .collect();
+        if !hidden.is_empty() {
+            self.diagnostics
+                .push(InferenceDiagnostic::PrivateFieldsInLiteral {
+                    id: tgt_expr,
+                    struct_ty: ty.clone(),
+                    names: hidden,
+                });
+        }
     }
 
     fn resolve_assoc_item(
@@ -4521,8 +4542,8 @@ mod diagnostics {
             FieldCountMismatch, IncompatibleBranch, InvalidCast, InvalidLhs,
             InvalidTupleDestructure, LiteralOutOfRange, MethodNotFound, MethodNotInScope,
             MismatchedStructLit, MismatchedType, MissingElseBranch, MissingFields, NoFields,
-            NoSuchField, ParameterCountMismatch, PrivateAccess, ReturnMissingExpression,
-            TypeAnnotationNeeded, UnresolvedType, UnresolvedValue,
+            NoSuchField, ParameterCountMismatch, PrivateAccess, PrivateFieldsInLiteral,
+            ReturnMissingExpression, TypeAnnotationNeeded, UnresolvedType, UnresolvedValue,
         },
         ids::FunctionId,
         ty::{cast::InvalidCastReason, infer::ExprOrPatId},
@@ -4624,6 +4645,11 @@ mod diagnostics {
             expected: usize,
         },
         MissingFields {
+            id: ExprId,
+            struct_ty: Ty,
+            names: Vec<Name>,
+        },
+        PrivateFieldsInLiteral {
             id: ExprId,
             struct_ty: Ty,
             names: Vec<Name>,
@@ -5072,6 +5098,18 @@ mod diagnostics {
                         method_name: method_name.clone(),
                         field_with_same_name: field_with_same_name.clone(),
                         associated_function_with_same_name: *associated_function_with_same_name,
+                    });
+                }
+                InferenceDiagnostic::PrivateFieldsInLiteral {
+                    id,
+                    struct_ty,
+                    names,
+                } => {
+                    sink.push(PrivateFieldsInLiteral {
+                        file,
+                        expr: expr_node(*id),
+                        struct_ty: struct_ty.clone(),
+                        field_names: names.clone(),
                     });
                 }
                 InferenceDiagnostic::AccessPrivateField { id, .. } => {

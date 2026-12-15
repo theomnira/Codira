@@ -580,6 +580,36 @@ impl Diagnostic for MissingFields {
     }
 }
 
+/// A record literal of a struct some of whose fields are private to
+/// another module: only that module may build one.
+#[derive(Debug)]
+pub struct PrivateFieldsInLiteral {
+    pub file: FileId,
+    pub expr: SyntaxNodePtr,
+    pub struct_ty: Ty,
+    pub field_names: Vec<Name>,
+}
+
+impl Diagnostic for PrivateFieldsInLiteral {
+    fn message(&self) -> String {
+        let names: Vec<String> = self.field_names.iter().map(|n| format!("`{n}`")).collect();
+        format!(
+            "only the struct's own module can build it with a literal: {} {} private to it; \
+             call a function of that module that returns one",
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        )
+    }
+
+    fn source(&self) -> InFile<SyntaxNodePtr> {
+        InFile::new(self.file, self.expr.clone())
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + 'static) {
+        self
+    }
+}
+
 #[derive(Debug)]
 pub struct MismatchedStructLit {
     pub file: FileId,
