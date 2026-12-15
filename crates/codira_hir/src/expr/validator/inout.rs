@@ -4,9 +4,7 @@
 //!
 //! Functionality:
 //! - The declaration-level rules of in-place parameters (`inout`/`mut`): a
-//!   function with one is not `public` (the host and other modules call
-//!   through a convention that has no form for a place), is not used as a
-//!   function value (a function type cannot say which parameters are in
+//!   function with one is not used as a function value (a function type cannot say which parameters are in
 //!   place), and is not called by `spawn` (the spawning code keeps running
 //!   and could use the variable while the task changes it). The call-site
 //!   rules -- and the aliasing rule that makes in-place parameters sound --
@@ -16,7 +14,7 @@ use super::ExprValidator;
 use crate::{
     diagnostics::ExprError,
     expr::{Expr, ExprId},
-    ids::Lookup, CallableDef, DiagnosticSink, Function, HasSource, HasVisibility, Visibility,
+    ids::Lookup, CallableDef, DiagnosticSink, Function, HasSource,
 };
 
 impl ExprValidator<'_> {
@@ -29,25 +27,6 @@ impl ExprValidator<'_> {
                 message,
             });
         };
-
-        if self.func.data(self.db).has_inout_params()
-            && matches!(self.func.visibility(self.db), Visibility::Public)
-        {
-            let source = self.func.source(self.db).value;
-            let node = codira_syntax::ast::NameOwner::name(&source).map_or_else(
-                || codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&source)),
-                |n| codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&n)),
-            );
-            push(
-                sink,
-                node,
-                format!(
-                    "`{}` takes a parameter in place, so it cannot be `public` yet: the host and \
-                     other modules call through a convention that has no form for a place",
-                    self.func.name(self.db)
-                ),
-            );
-        }
 
         if self.func.data(self.db).has_inout_params()
             && (self.func.is_extern(self.db) || self.func.is_inline_asm(self.db))

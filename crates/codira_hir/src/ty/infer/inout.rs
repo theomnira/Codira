@@ -43,11 +43,12 @@
 //! nothing about the new value), the escape analysis lets whatever the
 //! callee stores there flow back to the caller's variable.
 //!
-//! A call of a function with in-place parameters must also be made from the
-//! function's own module (the cross-module calling convention boxes
-//! arguments for the host and has no form for a place), and cannot be
-//! `spawn`ed; such a function cannot be `public` or used as a value
-//! (`expr::validator`).
+//! A call of a function with in-place parameters may be made from another
+//! module: the exported convention passes the place's address, and the
+//! signature records the parameter as a mutable pointer to its type, so a
+//! reload that changes whether it is in place is a signature change. Such
+//! a call cannot be `spawn`ed, and such a function cannot be used as a
+//! value, be a trait method, or be `extern` or `@asm` (`expr::validator`).
 
 use super::InferenceResultBuilder;
 use crate::{
@@ -62,7 +63,7 @@ impl InferenceResultBuilder<'_> {
     /// module documentation). `receiver` is a method call's receiver.
     pub(super) fn check_inout_args(
         &mut self,
-        call: ExprId,
+        _call: ExprId,
         callee: Function,
         receiver: Option<ExprId>,
         args: &[ExprId],
@@ -72,16 +73,6 @@ impl InferenceResultBuilder<'_> {
             return;
         }
         let name = callee.name(self.db);
-        if callee.module(self.db).id != self.module() {
-            self.diagnostics.push(InferenceDiagnostic::ExprError {
-                id: call.into(),
-                message: format!(
-                    "`{name}` takes a parameter in place, so it can be called only from its own \
-                     module: passing a place to another module is not supported yet"
-                ),
-            });
-            return;
-        }
         let flags = data.inout_params().to_vec();
         for (index, (&arg, &inout)) in args.iter().zip(flags.iter()).enumerate() {
             if !inout {

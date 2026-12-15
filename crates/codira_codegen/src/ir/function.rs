@@ -150,11 +150,6 @@ pub(crate) fn needs_host_wrapper(
     db: &dyn codira_hir::HirDatabase,
     f: codira_hir::Function,
 ) -> bool {
-    // Never exported (see `ModuleGroup::should_export_fn`), so nothing on
-    // the host side calls it.
-    if f.data(db).has_inout_params() {
-        return false;
-    }
     let fn_sig = f.ty(db).callable_sig(db).unwrap();
     let boxed_receiver = f.self_param_ty(db).is_some_and(|ty| {
         ty.is_string()

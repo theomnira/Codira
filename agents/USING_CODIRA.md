@@ -165,10 +165,14 @@ secret, directly or through a branch; the escape analysis counts what is
 written into one as escaping. Code generation passes the address of the
 caller's storage.
 
-A function with an in-place parameter is, for now, called directly and
-only from its own module: it cannot be `public`, a trait method,
-`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
---jit` falls back to LLVM for it ("an in-place parameter"). `out`
+A function with an in-place parameter can be `public` and called from
+other modules: the aliasing rule is checked at each call site, in the
+caller's module, and the exported signature (and the dispatch-table slot a
+hot reload checks) gives the parameter as a pointer to its type, so
+adding or removing `inout` changes the function's signature. It is called directly: it
+cannot be a trait method, `extern`, `@asm`, used as a function value, or
+`spawn`ed, and `codira run --jit` falls back to LLVM for it ("an in-place
+parameter"). `out`
 parameters and the mutable reference types `mut T` and `&mut T` are
 rejected: return the new value or use `inout`.
 
