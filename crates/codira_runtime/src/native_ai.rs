@@ -327,6 +327,17 @@ pub extern "C" fn codira_ai_sub(a: i64, b: i64) -> i64 {
     elementwise(a, b, "sub", Tensor::sub)
 }
 
+/// `a / b` element-wise, broadcasting; as [`codira_ai_add`]. Division by zero
+/// follows IEEE 754 (`inf`, `-inf`, NaN): there is no error for it.
+pub extern "C" fn codira_ai_div(a: i64, b: i64) -> i64 {
+    elementwise(a, b, "div", Tensor::div)
+}
+
+/// `-x` element-wise. Returns a new tensor handle or [`AI_ERR_BAD_HANDLE`].
+pub extern "C" fn codira_ai_neg(tensor: i64) -> i64 {
+    guarded(|| publish(tensor_for(tensor).map(|tensor| tensor.neg())))
+}
+
 /// `a * b` element-wise, broadcasting; as [`codira_ai_add`].
 pub extern "C" fn codira_ai_mul(a: i64, b: i64) -> i64 {
     elementwise(a, b, "mul", Tensor::mul)
@@ -641,6 +652,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_mul as extern "C" fn(i64, i64) -> i64,
             "codira_ai_mul",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_div as extern "C" fn(i64, i64) -> i64,
+            "codira_ai_div",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_neg as extern "C" fn(i64) -> i64,
+            "codira_ai_neg",
         ),
         IntoFunctionDefinition::into(
             codira_ai_sum as extern "C" fn(i64, usize, usize) -> i64,
