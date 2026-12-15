@@ -21,7 +21,6 @@
 // already has.
 // =============================================================================
 
-import root.builtin.types.*;
 import root.ai.tensor.raw.*;
 
 // Region predicates: they exist only inside `requires`, where they name the
@@ -48,12 +47,16 @@ public struct StringLiteral {
 // address is mapped or that it stays alive. It exists so a caller holding a
 // static buffer -- from the host runtime, or from an `extern` constant -- can
 // hand it to code that expects a literal.
-public func string_literal_from_raw(data: usize, length: usize) -> StringLiteral {
+public func string_literal_from_raw(data: usize, length: usize) -> StringLiteral
+    ensures result.data == data && result.length == length
+{
     return StringLiteral { data: data, length: length };
 }
 
 // The empty literal.
-public func string_literal_empty() -> StringLiteral {
+public func string_literal_empty() -> StringLiteral
+    ensures result.length == 0
+{
     return StringLiteral { data: 0, length: 0 };
 }
 
