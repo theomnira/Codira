@@ -626,6 +626,37 @@ pub const FUEL_EXHAUSTED: RuntimeFunction = RuntimeFunction {
     )
 };
 
+/// `codira.lazy_enter`.
+pub const LAZY_ENTER: RuntimeFunction = RuntimeFunction {
+    panics: Panics::Always,
+    shared: &[Shared::Stderr, Shared::Process],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.lazy_enter",
+        Group::Fuel,
+        &[("cell", MutBytes)],
+        U32,
+        "The first step of a read of a lazily initialised module-level `let` whose cell is not \
+         yet done: returns 1 when this reader must run the initializer (and then call \
+         `codira.lazy_done`), or 0 when the value is in the cell, after waiting for the task \
+         that is computing it. Ends the program with a panic naming an initialisation cycle.",
+    )
+};
+
+/// `codira.lazy_done`.
+pub const LAZY_DONE: RuntimeFunction = RuntimeFunction {
+    shared: &[],
+    realtime_safe: false,
+    ..RuntimeFunction::pure(
+        "codira.lazy_done",
+        Group::Fuel,
+        &[("cell", MutBytes)],
+        Unit,
+        "Publishes the value the initializer stored in a lazy cell and wakes the readers \
+         waiting for it.",
+    )
+};
+
 /// `codira.budget_enter`.
 pub const BUDGET_ENTER: RuntimeFunction = RuntimeFunction {
     shared: &[Shared::Fuel],
@@ -1500,6 +1531,8 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     BUDGET_ENTER,
     BUDGET_EXIT,
     BUDGET_ALLOC,
+    LAZY_ENTER,
+    LAZY_DONE,
     REGION_OPEN,
     REGION_ALLOC,
     REGION_CLOSE,
