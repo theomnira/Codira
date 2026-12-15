@@ -289,6 +289,40 @@ fn region_clause(
     }
 }
 
+/// `text` with each whole identifier `name` replaced by `with` (not a field
+/// access `.name`, not part of a longer name).
+pub(super) fn replace_identifier(text: &str, name: &str, with: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let target: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let matches_here = chars[i..].starts_with(&target)
+            && (i == 0 || (!is_word(chars[i - 1]) && chars[i - 1] != '.'))
+            && chars.get(i + target.len()).map_or(true, |c| !is_word(*c));
+        if matches_here {
+            out.push_str(with);
+            i += target.len();
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// What replaces one binder of the next quantifier while inferring (see
+/// `quantifier_templates`): another lower or upper bound for its range, or,
+/// with `fixed`, a value in place of the binder, which then ranges over
+/// nothing.
+#[derive(Clone, Copy, Default)]
+struct QuantOverride<'ctx> {
+    lo: Option<BvExpr<'ctx>>,
+    hi: Option<BvExpr<'ctx>>,
+    fixed: Option<BvExpr<'ctx>>,
+}
+
 /// A region of memory the function's caller owns, from a `requires`.
 #[derive(Clone, Copy)]
 struct Region<'ctx> {
@@ -452,7 +486,7 @@ struct Exec<'a, 'ctx> {
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
     /// While inferring: the lower and upper bounds to put in place of the
     /// next quantifier's own (see `quantifier_templates`).
-    quant_bounds: Cell<(Option<BvExpr<'ctx>>, Option<BvExpr<'ctx>>)>,
+    quant_bounds: RefCell<Vec<QuantOverride<'ctx>>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -948,7 +982,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             receiver: None,
             infer: None,
-            quant_bounds: Cell::new((None, None)),
+            quant_bounds: RefCell::default(),
             regions: Vec::new(),
             texts: RefCell::default(),
             region_escapes,
@@ -1479,12 +1513,14 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
-        let (override_lo, override_hi) = self.quant_bounds.take();
+        let overrides = std::mem::take(&mut *self.quant_bounds.borrow_mut());
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
         let mut ints = Vec::new();
-        for (binder, ..) in &binders {
+        // Which binders are quantified: one with a fixed value is not.
+        let mut live: Vec<usize> = Vec::new();
+        for (pos, (binder, ..)) in binders.iter().enumerate() {
             let name = match &frame.body[*binder] {
                 Pat::Bind { name } => name.to_string(),
                 _ => "_".to_string(),
@@ -1495,13 +1531,18 @@ impl<'ctx> Exec<'_, 'ctx> {
                     frame.text(self.db, expr)
                 ));
             };
+            ints.push(int);
+            if let Some(value) = overrides.get(pos).and_then(|o| o.fixed) {
+                vars.insert(*binder, Sym::Int(value, int));
+                continue;
+            }
             let b = self
                 .ctx
                 .bv_var(&self.fresh_name(&format!("{name}!q")), int_width(int));
             vars.insert(*binder, Sym::Int(b, int));
             bound.push(b);
             names.push(name);
-            ints.push(int);
+            live.push(pos);
         }
         let inner = Env {
             vars: &vars,
@@ -1514,14 +1555,16 @@ impl<'ctx> Exec<'_, 'ctx> {
             &names,
             || {
                 let mut guard = self.ctx.bool_true();
-                for (pos, (_, start, end, inclusive)) in binders.iter().enumerate() {
-                    let upper = match (pos, override_hi) {
-                        (0, Some(hi)) => Sym::Int(hi, ints[0]),
-                        _ => self.pure(frame, inner, *end)?,
+                for (slot, &pos) in live.iter().enumerate() {
+                    let (_, start, end, inclusive) = &binders[pos];
+                    let o = overrides.get(pos).copied().unwrap_or_default();
+                    let upper = match o.hi {
+                        Some(hi) => Sym::Int(hi, ints[pos]),
+                        None => self.pure(frame, inner, *end)?,
                     };
-                    let lower = match (pos, override_lo) {
-                        (0, Some(lo)) => Sym::Int(lo, ints[0]),
-                        _ => self.pure(frame, inner, *start)?,
+                    let lower = match o.lo {
+                        Some(lo) => Sym::Int(lo, ints[pos]),
+                        None => self.pure(frame, inner, *start)?,
                     };
                     let (Sym::Int(lo, _), Sym::Int(hi, _)) = (lower, upper) else {
                         return Err(format!(
@@ -1529,7 +1572,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                             frame.text(self.db, expr)
                         ));
                     };
-                    let b = bound[pos];
+                    let b = bound[slot];
                     if lo.width() != b.width() || hi.width() != b.width() {
                         return Err("a quantifier's bounds must have one type".to_string());
                     }
@@ -2642,6 +2685,9 @@ impl<'ctx> Exec<'_, 'ctx> {
             .chain(contracts.ensures.iter())
             .copied()
             .collect();
+        // The inner quantifiers of a chain `forall i: forall j: ..` are part
+        // of the chain's first, not templates of their own.
+        let mut inner: Vec<ExprId> = Vec::new();
         while let Some(expr) = stack.pop() {
             let node = &self.frame.body[expr];
             if let Expr::Quantifier {
@@ -2650,12 +2696,22 @@ impl<'ctx> Exec<'_, 'ctx> {
                 ..
             } = node
             {
-                if !matches!(self.frame.body[*body], Expr::Quantifier { .. }) {
+                if matches!(
+                    self.frame.body[*body],
+                    Expr::Quantifier {
+                        kind: crate::expr::QuantifierKind::Forall,
+                        ..
+                    }
+                ) {
+                    inner.push(*body);
+                }
+                if !inner.contains(&expr) {
                     out.push(expr);
                 }
             }
             node.walk_child_exprs(|child| stack.push(child));
         }
+        out.retain(|e| !inner.contains(e));
         out.sort_by_key(|e| u32::from(e.into_raw()));
         out
     }
@@ -2704,27 +2760,51 @@ impl<'ctx> Exec<'_, 'ctx> {
             old: None,
         };
         for &template in templates {
-            let Expr::Quantifier {
+            // The chain of binders (`forall i in ..: forall j in ..: p`) and
+            // its predicate.
+            let mut chain: Vec<(PatId, ExprId, ExprId, bool)> = Vec::new();
+            let mut cur = template;
+            while let Expr::Quantifier {
+                kind: crate::expr::QuantifierKind::Forall,
                 binder,
                 start,
-                end: end_expr,
+                end,
                 inclusive,
                 body,
-                ..
-            } = &self.frame.body[template]
-            else {
+            } = &self.frame.body[cur]
+            {
+                chain.push((*binder, *start, *end, *inclusive));
+                cur = *body;
+            }
+            let predicate = cur;
+            let Some(&(first, ..)) = chain.first() else {
                 continue;
             };
-            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[*binder]) else {
+            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[first]) else {
                 continue;
             };
-            let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
+            let binder_is_size = self.is_pointer_sized(&self.frame.infer[first]);
+            // Every binder has the first one's type, so one set of columns
+            // serves them all.
+            let same_type = chain.iter().all(|(b, ..)| {
+                matches!(kind_of(self.db, &self.frame.infer[*b]), Kind::Int(i) if i == int)
+                    && self.is_pointer_sized(&self.frame.infer[*b]) == binder_is_size
+            });
+            let names: Vec<String> = chain
+                .iter()
+                .filter_map(|(b, ..)| match &self.frame.body[*b] {
+                    Pat::Bind { name } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !same_type || names.len() != chain.len() {
                 continue;
-            };
-            let binder_is_size = self.is_pointer_sized(&self.frame.infer[*binder]);
-            // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
-            // the stretch `c..d`, for named integer columns `c`, `d` of the
-            // binder's type.
+            }
+            // The ranges to try for one binder: the prefix `lo..c`, the
+            // suffix `c..hi` and the stretch `c..d`, for named integer
+            // columns `c`, `d` of the binder's type. For a chain, each
+            // binder takes a prefix `lo..c` or keeps its own range, and at
+            // least one is replaced.
             let usable: Vec<(&str, BvExpr<'ctx>)> = columns
                 .iter()
                 .filter_map(|column| match (&column.name, column.ty, column.arg) {
@@ -2738,26 +2818,79 @@ impl<'ctx> Exec<'_, 'ctx> {
                     _ => None,
                 })
                 .collect();
-            let hi_text = self.frame.text(self.db, *end_expr);
-            let mut shapes: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-            for c in 0..usable.len() {
-                shapes.push((None, Some(c)));
-                shapes.push((Some(c), None));
-                for d in 0..usable.len() {
-                    if c != d && usable.len() <= 4 {
-                        shapes.push((Some(c), Some(d)));
+            // How one binder of the chain is replaced.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Level {
+                Own,
+                Prefix(usize),
+                Suffix(usize),
+                Stretch(usize, usize),
+                Fixed(usize),
+            }
+            let mut shapes: Vec<Vec<Level>> = Vec::new();
+            if chain.len() == 1 {
+                for c in 0..usable.len() {
+                    shapes.push(vec![Level::Prefix(c)]);
+                    shapes.push(vec![Level::Suffix(c)]);
+                    for d in 0..usable.len() {
+                        if c != d && usable.len() <= 4 {
+                            shapes.push(vec![Level::Stretch(c, d)]);
+                        }
+                    }
+                }
+            } else if chain.len() <= 2 && usable.len() <= 6 {
+                // Each binder keeps its range, takes the prefix `lo..c`, or
+                // (the first one only) is fixed to a column: a whole row
+                // done, a prefix of the current one.
+                let options = |first: bool| -> Vec<Level> {
+                    let mut o = vec![Level::Own];
+                    o.extend((0..usable.len()).map(Level::Prefix));
+                    if first {
+                        o.extend((0..usable.len()).map(Level::Fixed));
+                    }
+                    o
+                };
+                for l0 in options(true) {
+                    for l1 in options(false) {
+                        let live_changed = [l0, l1]
+                            .iter()
+                            .any(|l| matches!(l, Level::Prefix(_) | Level::Fixed(_)));
+                        if live_changed {
+                            shapes.push(vec![l0, l1]);
+                        }
                     }
                 }
             }
-            for (low, high) in shapes {
+            for shape in shapes {
                 let (defs_before, named_before) = (
                     self.defs.borrow().len(),
                     self.named_arrays.borrow().len(),
                 );
-                self.quant_bounds
-                    .set((low.map(|c| usable[c].1), high.map(|d| usable[d].1)));
+                *self.quant_bounds.borrow_mut() = shape
+                    .iter()
+                    .map(|level| match *level {
+                        Level::Own => QuantOverride::default(),
+                        Level::Prefix(c) => QuantOverride {
+                            hi: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                        Level::Suffix(c) => QuantOverride {
+                            lo: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                        Level::Stretch(c, d) => QuantOverride {
+                            lo: Some(usable[c].1),
+                            hi: Some(usable[d].1),
+                            fixed: None,
+                        },
+                        Level::Fixed(c) => QuantOverride {
+                            fixed: Some(usable[c].1),
+                            ..Default::default()
+                        },
+                    })
+                    .collect();
                 let formula = self.pure(&self.frame, env, template);
-                self.quant_bounds.set((None, None));
+                self.quant_bounds.borrow_mut().clear();
                 // The element arrays the quantifier named belong to the
                 // candidate, not to every premise after it.
                 let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
@@ -2770,19 +2903,48 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.defs.borrow_mut().truncate(defs_before);
                 self.named_arrays.borrow_mut().truncate(named_before);
                 if let Ok(Sym::Bool(formula)) = formula {
-                    let lo_text = match low {
-                        Some(c) => usable[c].0.to_string(),
-                        None => self.frame.text(self.db, *start),
-                    };
-                    let hi_name = match high {
-                        Some(d) => usable[d].0.to_string(),
-                        None => hi_text.clone(),
-                    };
-                    let text = format!(
-                        "forall {binder_name} in {lo_text}..{}{hi_name}: {}",
-                        if *inclusive { "=" } else { "" },
-                        self.frame.text(self.db, *body),
+                    // The source text: a fixed binder's name stands for its
+                    // column everywhere after it.
+                    let mut fixed: Vec<(&str, &str)> = Vec::new();
+                    let mut text = String::new();
+                    for (pos, (_, start, end, inclusive)) in chain.iter().enumerate() {
+                        let replaced = |t: String| {
+                            fixed
+                                .iter()
+                                .fold(t, |t, (name, with)| replace_identifier(&t, name, with))
+                        };
+                        let (lo_text, hi_text) = match shape[pos] {
+                            Level::Own => (
+                                replaced(self.frame.text(self.db, *start)),
+                                replaced(self.frame.text(self.db, *end)),
+                            ),
+                            Level::Prefix(c) => (
+                                replaced(self.frame.text(self.db, *start)),
+                                usable[c].0.to_string(),
+                            ),
+                            Level::Suffix(c) => (
+                                usable[c].0.to_string(),
+                                replaced(self.frame.text(self.db, *end)),
+                            ),
+                            Level::Stretch(c, d) => {
+                                (usable[c].0.to_string(), usable[d].0.to_string())
+                            }
+                            Level::Fixed(c) => {
+                                fixed.push((names[pos].as_str(), usable[c].0));
+                                continue;
+                            }
+                        };
+                        text.push_str(&format!(
+                            "forall {} in {lo_text}..{}{hi_text}: ",
+                            names[pos],
+                            if *inclusive { "=" } else { "" },
+                        ));
+                    }
+                    let predicate_text = fixed.iter().fold(
+                        self.frame.text(self.db, predicate),
+                        |t, (name, with)| replace_identifier(&t, name, with),
                     );
+                    text.push_str(&predicate_text);
                     out.push(infer::Templated {
                         formula,
                         text,

@@ -748,3 +748,70 @@ fn a_usize_and_a_u64_are_never_compared_in_an_inferred_clause() {
         }
     }
 }
+
+// ---- nested quantifiers -------------------------------------------------------
+
+#[test]
+fn a_loop_whose_postcondition_has_two_binders_gets_a_prefix_of_the_outer() {
+    // `a` is written and `b` is not (their element types differ, so the
+    // heap model keeps them apart): the invariant is the contract's own
+    // nested clause over the prefix of the outer binder.
+    let r = run(
+        r#"
+    func lower(a: [i64], b: [i32])
+        modifies a
+        requires forall j in 0..b.len(): b[j] >= 0
+        ensures forall i in 0..a.len(): forall j in 0..b.len(): a[i] <= b[j] as i64
+    {
+        var k: usize = 0
+        while k < a.len() {
+            a[k] = 0
+            k += 1
+        }
+    }"#,
+        "lower",
+    );
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        r.text.contains("forall i in 0..k: forall j in 0..b.len()"),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn a_nested_postcondition_that_does_not_hold_gets_no_proof() {
+    // The elements are set above what `b` allows.
+    let r = run(
+        r#"
+    func lower(a: [i64], b: [i32])
+        modifies a
+        requires forall j in 0..b.len(): b[j] >= 0
+        ensures forall i in 0..a.len(): forall j in 0..b.len(): a[i] <= b[j] as i64
+    {
+        var k: usize = 0
+        while k < a.len() {
+            a[k] = 1 << 40
+            k += 1
+        }
+    }"#,
+        "lower",
+    );
+    assert!(!proven(&r.after), "{}", r.text);
+}
+
+#[test]
+fn identifiers_are_replaced_whole() {
+    use super::exec::replace_identifier as r;
+    assert_eq!(r("a[i] + i * ii + p.i", "i", "k"), "a[k] + k * ii + p.i");
+}
