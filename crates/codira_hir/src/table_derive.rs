@@ -78,7 +78,7 @@
 use codira_hir_input::FileId;
 use codira_syntax::{
     ast::{self, AstNode, ModuleItemOwner, NameOwner, TypeAscriptionOwner, VisibilityOwner},
-    SourceFile, SyntaxNodePtr,
+    SourceFile, SyntaxKind, SyntaxNodePtr,
 };
 
 use crate::{diagnostics::InvalidTable, DiagnosticSink, HirDatabase};
@@ -155,6 +155,8 @@ const RESERVED: &[&str] = &[
     "delete",
     "all",
     "between",
+    "all_ordered",
+    "between_ordered",
     "self",
 ];
 
@@ -164,6 +166,67 @@ struct Column {
     ty: ColumnTy,
     /// Written `T?`: the column may be NULL (`nil`).
     nullable: bool,
+    /// Written `default <literal>`: what rows stored before the column
+    /// existed read as, in the schema descriptor's encoding.
+    default: Option<String>,
+}
+
+/// The descriptor encoding of the `default` clause `def` of a column of type
+/// `ty`, or what is wrong with it.
+fn default_text(def: &ast::TableDefault, ty: ColumnTy) -> Result<String, String> {
+    let negative = def
+        .syntax()
+        .children_with_tokens()
+        .any(|t| t.kind() == SyntaxKind::MINUS);
+    let literal = def.literal().ok_or("`default` takes a literal")?;
+    let token = literal
+        .syntax()
+        .first_token()
+        .ok_or("`default` takes a literal")?;
+    let text = token.text().to_string();
+    let wrong = |found: &str| {
+        Err(format!(
+            "a default of type {found} for a column of type `{}`: write a literal of that type",
+            ty.codira()
+        ))
+    };
+    match (ty, token.kind()) {
+        (ColumnTy::I64, SyntaxKind::INT_NUMBER) => {
+            let digits = text.replace('_', "");
+            let value: i64 = format!("{}{digits}", if negative { "-" } else { "" })
+                .parse()
+                .map_err(|_| format!("`{text}` is not an `i64` (decimal digits, within range)"))?;
+            Ok(value.to_string())
+        }
+        (ColumnTy::F64, SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER) => {
+            let digits = text.replace('_', "");
+            let value: f64 = format!("{}{digits}", if negative { "-" } else { "" })
+                .parse()
+                .map_err(|_| format!("`{text}` is not an `f64`"))?;
+            if !value.is_finite() {
+                return Err(format!("`{text}` is not a finite `f64`"));
+            }
+            Ok(format!("{value:?}"))
+        }
+        (ColumnTy::Bool, SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) if !negative => {
+            Ok(if token.kind() == SyntaxKind::TRUE_KW { "1" } else { "0" }.to_string())
+        }
+        (ColumnTy::Text, SyntaxKind::STRING) if !negative => {
+            let inner = text
+                .strip_prefix('"')
+                .and_then(|t| t.strip_suffix('"'))
+                .ok_or("a string default is written in double quotes")?;
+            if inner.contains('\\') || inner.contains('{') {
+                return Err("a string default has no escapes or interpolation".to_string());
+            }
+            Ok(inner.bytes().map(|b| format!("{b:02x}")).collect())
+        }
+        (_, SyntaxKind::INT_NUMBER) => wrong("`i64`"),
+        (_, SyntaxKind::FLOAT_NUMBER) => wrong("`f64`"),
+        (_, SyntaxKind::STRING) => wrong("`String`"),
+        (_, SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => wrong("`bool`"),
+        _ => Err("a default is an integer, float, string or `true`/`false`".to_string()),
+    }
 }
 
 #[derive(Debug)]
@@ -294,10 +357,28 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                             );
                         }
                     }
+                    let mut default = None;
+                    if let Some(def) = column.table_default() {
+                        if column.is_key() {
+                            problem(
+                                &site,
+                                format!("key column `{cname}` of `{name}` cannot have a default"),
+                            );
+                        } else {
+                            match default_text(&def, ty) {
+                                Ok(text) => default = Some(text),
+                                Err(why) => problem(
+                                    &|| SyntaxNodePtr::new(def.syntax()),
+                                    format!("column `{cname}` of `{name}`: {why}"),
+                                ),
+                            }
+                        }
+                    }
                     columns.push(Column {
                         name: cname,
                         ty,
                         nullable,
+                        default,
                     });
                 }
                 ast::TableItemKind::TableIndex(index) => {
@@ -527,6 +608,51 @@ pub(crate) fn table_diagnostics(db: &dyn HirDatabase, file_id: FileId, sink: &mu
     }
 }
 
+/// What to tell a program that calls `method` on the table type `table_struct`
+/// (`Users.age(..)`, `Users.age_ordered(..)`) where `method` names a column
+/// and not an index: the reason, and what to write. `None` when `table_struct`
+/// is not a table or `method` is not a column's name (with or without
+/// `_ordered`), so the ordinary "method does not exist" stands.
+pub(crate) fn unindexed_column_message(
+    db: &dyn HirDatabase,
+    table_struct: crate::Struct,
+    method: &str,
+) -> Option<String> {
+    let table_name = table_struct.name(db).to_string();
+    let file = db.parse(table_struct.file_id(db)).tree();
+    let table = tables_of(&file)
+        .into_iter()
+        .filter_map(|parsed| parsed.table)
+        .find(|t| t.name == table_name)?;
+    let column_name = method.strip_suffix("_ordered").unwrap_or(method);
+    let at = table.columns.iter().position(|c| c.name == column_name)?;
+    let in_indexes: Vec<&str> = table
+        .indexes
+        .iter()
+        .filter(|i| i.columns.contains(&at))
+        .map(|i| i.name.as_str())
+        .collect();
+    if table.keys.contains(&at) {
+        return Some(format!(
+            "field `{column_name}` is a key column of `{table_name}`, not an index: look rows \
+             up with `{table_name}.get(..)`, and scan them in key order with \
+             `{table_name}.all()`, `{table_name}.between(..)` or their `_ordered` forms"
+        ));
+    }
+    Some(if in_indexes.is_empty() {
+        format!(
+            "field `{column_name}` is not indexed; add `index by_{column_name}({column_name})` \
+             to `table {table_name}` to look rows up or order them by it"
+        )
+    } else {
+        format!(
+            "`{column_name}` is a field of `{table_name}`, not an index; query it through the \
+             index that covers it: {}",
+            in_indexes.join(", ")
+        )
+    })
+}
+
 /// The source text a file's valid `table` declarations expand to, to be
 /// appended to the file's own text; `None` when it has none.
 pub(crate) fn synthesize(text: &str) -> Option<String> {
@@ -563,7 +689,7 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_row_text_push(row: i64, column: i64, byte: i32) -> i32;\n\
          \x20   func codira_dbt_row_set_null(row: i64, column: i64) -> i32;\n\
          \x20   func codira_dbt_row_is_null(row: i64, column: i64) -> i32;\n\
-         \x20   func codira_dbt_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64) -> i64;\n\
+         \x20   func codira_dbt_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64, flags: i32, limit: i64) -> i64;\n\
          \x20   func codira_dbt_row_i64(row: i64, column: i64) -> i64;\n\
          \x20   func codira_dbt_row_f64(row: i64, column: i64) -> f64;\n\
          \x20   func codira_dbt_row_bool(row: i64, column: i64) -> i32;\n\
@@ -574,7 +700,7 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_upsert(txn: i64, schema_addr: usize, schema_len: usize, row: i64) -> i32;\n\
          \x20   func codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i64;\n\
          \x20   func codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i32;\n\
-         \x20   func codira_dbt_query(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32) -> i64;\n\
+         \x20   func codira_dbt_query(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32, limit: i64) -> i64;\n\
          \x20   func codira_dbt_rows_len(rows: i64) -> i64;\n\
          \x20   func codira_dbt_rows_row(rows: i64, index: i64) -> i64;\n\
          \x20   func codira_dbt_rows_free(rows: i64) -> i32;\n\
@@ -636,9 +762,10 @@ fn expand(t: &Table, out: &mut String) {
             .map(|c| {
                 let tag = c.ty.tag();
                 format!(
-                    "{}:{}",
+                    "{}:{}{}",
                     c.name,
-                    if c.nullable { tag.to_ascii_uppercase() } else { tag }
+                    if c.nullable { tag.to_ascii_uppercase() } else { tag },
+                    c.default.as_ref().map_or(String::new(), |d| format!("={d}"))
                 )
             })
             .collect();
@@ -710,6 +837,7 @@ fn expand(t: &Table, out: &mut String) {
         })
         .collect();
     let _ = writeln!(out, "    {name} {{ {} }}\n}}", values.join(", "));
+    let _ = writeln!(out, "func __dbt_{name}_dir(desc: bool) -> i32 {{ if desc {{ 16 }} else {{ 0 }} }}");
     let _ = writeln!(out, "func __dbt_{name}_collect(rows: i64) -> [{name}] {{");
     let _ = writeln!(out, "    __dbt_check(rows, {});", literal(&format!("table `{name}`: the query failed (a bad transaction, or the stored table is not the declared one)")));
     let _ = writeln!(out, "    var items: [{name}] = [];");
@@ -725,22 +853,22 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "    items\n}}");
     let _ = writeln!(
         out,
-        "func __dbt_{name}_query(txn: i64, index: str, lo: i64, hi: i64, flags: i32) -> [{name}] {{"
+        "func __dbt_{name}_query(txn: i64, index: str, lo: i64, hi: i64, flags: i32, limit: i64) -> [{name}] {{"
     );
     let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
     let _ = writeln!(
         out,
-        "    let rows = codira_dbt_query(txn, str_data(schema), str_len(schema), str_data(index), str_len(index), lo, hi, flags);"
+        "    let rows = codira_dbt_query(txn, str_data(schema), str_len(schema), str_data(index), str_len(index), lo, hi, flags, limit);"
     );
     let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
     let _ = writeln!(out, "    if lo != 0 {{ codira_dbt_row_free(lo); }}");
     let _ = writeln!(out, "    if hi != 0 {{ codira_dbt_row_free(hi); }}");
     let _ = writeln!(out, "    result\n}}");
-    let _ = writeln!(out, "func __dbt_{name}_prefix(txn: i64, prefix: i64) -> [{name}] {{");
+    let _ = writeln!(out, "func __dbt_{name}_prefix(txn: i64, prefix: i64, flags: i32, limit: i64) -> [{name}] {{");
     let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
     let _ = writeln!(
         out,
-        "    let rows = codira_dbt_prefix(txn, str_data(schema), str_len(schema), prefix);"
+        "    let rows = codira_dbt_prefix(txn, str_data(schema), str_len(schema), prefix, flags, limit);"
     );
     let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
     let _ = writeln!(out, "    if prefix != 0 {{ codira_dbt_row_free(prefix); }}");
@@ -827,8 +955,12 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "        let code = codira_dbt_delete(txn, {sd}, key) as i64;");
     let _ = writeln!(out, "        codira_dbt_row_free(key);");
     let _ = writeln!(out, "        code\n    }}");
+    // Each query method also has an `_ordered` form taking `desc: bool` and
+    // `limit: i64` (negative: no limit) after its other arguments.
     let _ = writeln!(out, "    {vis}func all(txn: i64) -> [{name}] {{");
-    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0)\n    }}");
+    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, 0, -1)\n    }}");
+    let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
+    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
     if n_keys == 1 {
         let c = key_columns[0];
         let ty = c.ty.codira();
@@ -838,7 +970,15 @@ fn expand(t: &Table, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5)\n    }}"
+            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5, -1)\n    }}"
+        );
+        let _ = writeln!(
+            out,
+            "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
+        );
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
         );
     } else {
         // `with_a(txn, a)`, `with_a_b(txn, a, b)`, ..: the rows whose first
@@ -858,7 +998,18 @@ fn expand(t: &Table, out: &mut String) {
             );
             let _ = writeln!(
                 out,
-                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}))\n    }}",
+                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), 0, -1)\n    }}",
+                args.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
+                names.join("_"),
+                params.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
                 args.join(", ")
             );
         }
@@ -882,11 +1033,23 @@ fn expand(t: &Table, out: &mut String) {
                 .join(", ")
         };
         let bound = |k: usize, prefix: &str| format!("__dbt_{name}_{iname}_bound{k}({})", args(k, prefix));
+        let extra = |sig: String| -> String {
+            if sig.is_empty() { "desc: bool, limit: i64".to_string() } else { format!("{sig}, desc: bool, limit: i64") }
+        };
+        let dir = format!("5 + __dbt_{name}_dir(desc)");
         // Every row whose indexed columns are these.
         let _ = writeln!(out, "    {vis}func {iname}(txn: i64, {}) -> [{name}] {{", params(n, ""));
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+            literal(iname),
+            bound(n, ""),
+            bound(n, "")
+        );
+        let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
             literal(iname),
             bound(n, ""),
             bound(n, "")
@@ -900,7 +1063,19 @@ fn expand(t: &Table, out: &mut String) {
             );
             let _ = writeln!(
                 out,
-                "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+                "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+                literal(iname),
+                bound(k, ""),
+                bound(k, "")
+            );
+            let _ = writeln!(
+                out,
+                "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
+                extra(params(k, ""))
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
                 literal(iname),
                 bound(k, ""),
                 bound(k, "")
@@ -911,7 +1086,15 @@ fn expand(t: &Table, out: &mut String) {
         let _ = writeln!(out, "    {vis}func {iname}_between(txn: i64, {both}) -> [{name}] {{");
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+            literal(iname),
+            bound(n, "lo_"),
+            bound(n, "hi_")
+        );
+        let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both));
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
             literal(iname),
             bound(n, "lo_"),
             bound(n, "hi_")
@@ -1088,6 +1271,17 @@ mod tests {
     }}"
         );
         assert_eq!(diagnostics(&uses), "");
+        let ordered = format!(
+            "{SHOP}
+    func demo2(txn: i64) -> i64 {{
+        let a: [Orders] = Orders.all_ordered(txn, true, 3);
+        let b: [Orders] = Orders.by_city_total_ordered(txn, \"oslo\", 30, false, -1);
+        let c: [Orders] = Orders.by_city_total_prefix1_ordered(txn, \"oslo\", true, 2);
+        let d: [Orders] = Orders.by_city_total_between_ordered(txn, \"a\", 1, \"b\", 2, true, 5);
+        a.len() as i64 + b.len() as i64 + c.len() as i64 + d.len() as i64
+    }}"
+        );
+        assert_eq!(diagnostics(&ordered), "");
         let wrong = |body: &str| diagnostics(&format!("{EVENTS}\nfunc demo(txn: i64) {{ {body} }}"));
         // The whole key, in order and of the right types.
         assert_ne!(wrong("let r = Events.get(txn, 1);"), "");
@@ -1139,6 +1333,8 @@ mod tests {
         // A join is typed: the pair is (Orders, Users), not (Users, Orders).
         assert_ne!(wrong("let r: [(Users, Orders)] = Orders.join_user_id(txn);"), "");
         assert_ne!(wrong("let r = Orders.join_city(txn);"), "");
+        assert_ne!(wrong("let r = Orders.all_ordered(txn, 1, 2);"), "");
+        assert_ne!(wrong("let r = Orders.by_city_total_ordered(txn, \"oslo\", 30, true);"), "");
     }
 
     #[test]
@@ -1184,11 +1380,46 @@ mod tests {
         assert_ne!(wrong("let r = Users.by_score(txn, \"x\");"), "");
         // An index or a method that does not exist.
         assert_ne!(wrong("let r = Users.by_age(txn, 3);"), "");
+        // A column that is not an index says so, and what to write.
+        let d = wrong("let r = Users.active(txn, true);");
+        assert!(d.contains("field `active` is not indexed; add `index by_active(active)`"), "{d}");
+        let d = wrong("let r = Users.active_ordered(txn, true, false, 3);");
+        assert!(d.contains("field `active` is not indexed"), "{d}");
+        let d = wrong("let r = Users.score(txn, 1.0);");
+        assert!(d.contains("`score` is a field of `Users`, not an index") && d.contains("by_score"), "{d}");
+        let d = wrong("let r = Users.id(txn, 1);");
+        assert!(d.contains("`id` is a key column of `Users`") && d.contains("get"), "{d}");
+        // A name that is no column keeps the ordinary error.
+        assert!(wrong("let r = Users.by_age_ordered(txn, 3, true, 1);").contains("does not exist"));
         // A row with a column of the wrong type, a missing column.
         assert_ne!(wrong("let r = Users { id: 1, name: 2, score: 1.0, active: true };"), "");
         assert_ne!(wrong("let r = Users { id: 1, name: \"a\" };"), "");
         // The result is a row, not a count.
         assert_ne!(wrong("let n: i64 = Users.get(txn, 1);"), "");
+    }
+
+    #[test]
+    fn defaults_are_checked_and_enter_the_descriptor() {
+        let source = "table T { key id: i64, n: i64 default -3, f: f64 default 2, ok: bool default true, \
+                      s: String default \"hi\", z: String? default \"x\", w: i64? }";
+        assert_eq!(diagnostics(source), "");
+        let expansion = synthesize(source).unwrap();
+        assert!(
+            expansion.contains("id:i,n:i=-3,f:f=2.0,ok:b=1,s:t=6869,z:T=78,w:I"),
+            "{expansion}"
+        );
+        for (text, needle) in [
+            ("table T { key id: i64, n: i64 default \"a\" }", "a default of type `String` for a column of type `i64`"),
+            ("table T { key id: i64, n: String default 1 }", "a default of type `i64` for a column of type `String`"),
+            ("table T { key id: i64, n: bool default 1.5 }", "a default of type `f64`"),
+            ("table T { key id: i64, n: i64 default true }", "a default of type `bool`"),
+            ("table T { key id: i64 default 1, n: i64 }", "key column `id` of `T` cannot have a default"),
+            ("table T { key id: i64, n: String default \"a{b}\" }", "no escapes or interpolation"),
+            ("table T { key id: i64, n: i64 default 99999999999999999999 }", "is not an `i64`"),
+        ] {
+            let found = problems(text);
+            assert!(found.iter().any(|m| m.contains(needle)), "{text}: wanted `{needle}`, got {found:?}");
+        }
     }
 
     #[test]

@@ -111,6 +111,44 @@ pub const DB_ERR_PATH_NOT_UTF8: i32 = -15;
 /// unknown index or a value of the wrong column type. The key-value
 /// services of this module never return it.
 pub const DB_ERR_SCHEMA: i32 = -16;
+/// `std.db.transaction.transact` was called inside a `transact` of the same
+/// database on the same thread. Returned by [`codira_db_scope_enter`] only.
+pub const DB_ERR_NESTED: i32 = -18;
+
+thread_local! {
+    /// The databases this thread is inside a `transact` of.
+    static SCOPES: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks this thread as inside a `transact` of database `db`. Returns `0`, or
+/// [`DB_ERR_NESTED`] when it already is (nothing is marked then): a nested
+/// `transact` would be a second, independent transaction, which is never what
+/// the nesting suggests.
+pub extern "C" fn codira_db_scope_enter(db: i64) -> i32 {
+    SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        if scopes.contains(&db) {
+            return refuse(DB_ERR_NESTED);
+        }
+        scopes.push(db);
+        0
+    })
+}
+
+/// Ends the mark [`codira_db_scope_enter`] made. Returns `0`, or
+/// [`DB_ERR_INVALID_ARGUMENT`] when there is none.
+pub extern "C" fn codira_db_scope_leave(db: i64) -> i32 {
+    SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        match scopes.iter().rposition(|&d| d == db) {
+            Some(at) => {
+                scopes.remove(at);
+                0
+            }
+            None => refuse(DB_ERR_INVALID_ARGUMENT),
+        }
+    })
+}
 
 /// An open database and the claim on its directory.
 struct OpenDb {
@@ -574,6 +612,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_db_abort as extern "C" fn(i64) -> i32,
             "codira_db_abort",
+        ),
+        IntoFunctionDefinition::into(
+            codira_db_scope_enter as extern "C" fn(i64) -> i32,
+            "codira_db_scope_enter",
+        ),
+        IntoFunctionDefinition::into(
+            codira_db_scope_leave as extern "C" fn(i64) -> i32,
+            "codira_db_scope_leave",
         ),
         IntoFunctionDefinition::into(
             codira_db_checkpoint as extern "C" fn(i64) -> i32,

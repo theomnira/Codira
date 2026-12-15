@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (108 files, the prelude included)
+its way. One row per module that exists (111 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 54 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 58 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 48 | The module's own file has diagnostics. |
-| planned | 49 | No file yet; part of the target layout. |
+| fails | 47 | The module's own file has diagnostics. |
+| planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 54 importable modules, 48 are run end to end by a program against
+Of the 58 importable modules, 52 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -85,6 +85,7 @@ path is given.
 | `std.core.prelude` | importable | the program prelude: `Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`, `Into`, `Iterator` in scope in every program without an import, after the program's own names (`crates/codira/tests/std_imports.rs`: `the_program_prelude_needs_no_import_and_yields_to_the_program`) | — | Loaded only when a program mentions one of its names. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |
 | `std.env.env` | importable | `get_var`, `var_or`, `has_var`, `set_var`, `remove_var`, `vars` (live environment), `current_dir`, `set_current_dir`, `current_exe`, `temp_dir`, `process_id`, `args`, `program_name`, errors as `EnvError` (implements `Error`) (runtime: `variables_round_trip`, `directories_and_identity`; `std_env_reads_and_changes_the_process_environment`, `crates/codira/tests/env_services.rs`, in a process of its own) | — | `set_var`, `remove_var` and `set_current_dir` change the whole process: a C library reading the environment or directory at the same moment races (documented; do it at start-up). Values and paths that are not UTF-8 are errors. Linux tested. | L+CI |
+| `std.format.repr` | importable | `Representable` and `repr(dyn Representable)`: `bool`, every integer width, `f32`, `f64` and `String` implement it; `repr_string` (quotes, escapes `\" \\ \n \r \t \0`, `\xNN`), `repr_array([dyn Representable])` over mixed types, `repr_optional`; rewritten from a module that did not check (`repr_describes_values_of_different_types`, `crates/codira/tests/std_repr.rs`) | — | Making a `dyn` value allocates. A bare number literal is not converted to a `dyn` (`repr(42)` is an error; write `repr(42 as i64)`). Conflicts in name, not in use, with the `Representable` of `std.builtin.traits` (which does not check). | L+CI |
 | `std.iter.iter` | importable | the generic trait `Iterator[T]` and adapter classes (`Counter`, `Mapped`, `Filtered`, `Taken`, `Elements`): lazy sequences that can be passed and returned, and pipeline and `for` sources through a bound (`crates/codira/tests/pipelines.rs`: `iterator_trait_sources_and_returned_adapters`) | — | An adapter pulls through a function value per element; a loop through a bound counts as every effect. | L+CI |
 | `std.collections.binary_heap` | importable | `BinaryHeap[T: Ord]`, a max-heap: `push`, `pop`, `peek`, `to_sorted_array` (`std_collections_map_set_deque_heap_and_counter`) | — | A class: copies share the heap. | L+CI |
 | `std.collections.counter` | importable | `Counter[T]` on `Map`: `add`, `subtract`, `count`, `total`, `most_common`; `unkeyed` (`std_collections_map_set_deque_heap_and_counter`; `custom_key_types_bring_their_own_hash`) | — | Keyed like `Map` (SipHash-1-3, a key per counter): DoS-resistant; `unkeyed()` is not. | L+CI |
@@ -103,6 +104,7 @@ path is given.
 | `std.crypto.stream` | importable | Incremental SHA-256, SHA-512, BLAKE3 and HMAC behind generation-checked handles (`streaming_matches_the_published_digests`, `handles_are_checked`; `streams_macs_and_kdfs_match_the_published_vectors`) | — | Not `@noalloc`/`@noblock`. A finished or freed handle is refused. The runtime does not wipe key material when a stream ends. | L+CI |
 | `std.crypto.x25519` | importable | X25519 public key and shared secret, `x25519-dalek` in the runtime, against RFC 7748 section 6.1 (`x25519_matches_rfc_7748`; `ed25519_and_x25519_match_the_rfcs`) | — | The shared secret is not a key (use `std.crypto.kdf`); unauthenticated; an all-zero result is refused. Raw memory, not `secret`-typed. | L+CI |
 | `std.db.db` | importable | snapshot-isolation transactions, commit, conflict, reopen (`db_and_ai.rs`: `the_std_wrappers_compile_and_work`, `a_codira_program_commits_reopens_and_reads_back`, `a_codira_program_observes_a_write_write_conflict`) | — | Experimental. Snapshot isolation, not serializable (write skew). One process per directory, no lock file. Whole data set in memory. | L+CI |
+| `std.db.transaction` | importable | `transact(db, body)`: runs `body` in one transaction, commits on `Ok`, aborts on `Err`, `?` or early return (rows and every index entry, composite ones included); `TxError` (`Begin`, `Conflict`, `Commit`, `Aborted`, `Nested`); `db_check` turns a table write's code into a `Result` (`crates/codira/tests/transactions.rs`) | — | One transaction per database and thread: a nested `transact` is `TxError.Nested` at run time. No retry on conflict yet. | L+CI |
 | `std.error.error` | importable | the `Error` trait (`message`, `source`, `into_any`), `AnyError` (a root cause, contexts, the original error's type name; `to_string` writes `outer: inner: root`), `context`/`with_context` on `Result[T, E: Error]`, and `?` converting any `E: Error` to `AnyError` through its `@error_conversion`; `FileError` and `ParseError` implement `Error` (`crates/codira/tests/error_context.rs`: `a_three_level_context_chain_through_question_mark_and_read_file`, `question_mark_converts_every_error_type_and_passes_any_error_on`, `main_returning_an_err_prints_the_chain_and_exits_with_status_1`) | — | An `AnyError` keeps the original error as a `dyn Error`, recovered by `downcast()` (`any_error_keeps_the_original_and_downcasts`). Adding a context copies the context array. | L+CI |
 | `std.format.format` | importable | `format(template, [args])` with `{}` and `{0}`, `format_int`/`format_uint` in a base, `hex`/`bin`/`oct`, `pad_left`/`pad_right`/`center` (`std_string_modules_work`) | — | A template is read at run time: an unmatched placeholder is kept as written, not an error (`f".."` is checked at compile time). | L+CI |
 | `std.fs.dir` | importable | mkdir, mkdir -p, rmdir, `stat`/`lstat` into a 32-byte record, directory listing by handle, uniquely named temporary file (`O_CREAT\|O_EXCL`, 0600) (runtime: `directories_are_made_listed_and_removed`, `stat_reports_kind_size_time_and_permissions`, `temp_files_are_new_private_and_open`; `files_directories_and_metadata_work_through_std_fs`) | — | Raw addresses and negative codes, like `std.fs.fs`. Listing order is the OS's. A temporary file is not removed for you. Linux tested; macOS and Windows build the same calls but are not run in CI here. | L+CI |
@@ -116,6 +118,8 @@ path is given.
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
 | `std.memory.region` | importable | arenas with quotas, alloc, used, free (`a_program_uses_std_memory_region_and_its_value_struct`) | — | Untraced memory: GC references stored there are invisible to the collector; stale addresses are not caught. Passing `Region` across modules allocates (value structs are boxed across modules). | L+CI |
+| `std.net.net` | importable | Raw TCP and UDP over integer handles: connect (with timeout), listen, accept, read, write, `net_write_all`, shutdown, timeouts, `TCP_NODELAY`, local port and addresses, datagram send and receive, close, `NET_ERR_*` codes (runtime: `tcp_echoes_and_reports_end_of_file` (1 MB both ways), `errors_are_distinguished`, `closing_a_listener_wakes_a_blocked_accept`, `udp_sends_and_receives_datagrams`; `tcp_and_udp_through_std_net`, `crates/codira/tests/net_services.rs`) | — | Every wait goes through the blocking-I/O pool. No encryption (TLS not built). IPv4 and IPv6 by the system resolver, which blocks. Linux tested; macOS and Windows use the same `std::net` calls (the runtime type-checks for Windows, nothing ran there). | L+CI |
+| `std.net.socket` | importable | `TcpStream`, `TcpListener`, `UdpSocket` with `Result` errors (`NetError` implements `Error`): `tcp_connect`, `tcp_listen`, `accept`, `read_bytes`, `read_to_end`, `write_all_bytes`, `write_all_string`, `shutdown_write`, `udp_bind`, `send_to`, `recv_from`, timeouts, close (`tcp_and_udp_through_std_net`; `a_codira_client_talks_to_a_rust_server`, which checks the wire bytes against a Rust server) | — | Sockets are not closed for you. An empty read is end-of-file. No TLS. | L+CI |
 | `std.process.process` | importable | `Command` (program, args, env, `clear_env`, `current_dir`, stdin/stdout/stderr inherit, pipe or null), `start`, `wait`, `try_wait`, `kill`, `detach`, `write_stdin`, `close_stdin`, `read_to_end`, `run`, `output`; `ExitStatus` (code or signal); `ProcessError` implements `Error` (runtime: four tests in `native_spawn`; `std_process_runs_and_controls_children`, `crates/codira/tests/process_services.rs`) | — | No shell: the program is started directly and arguments are passed as given. Pipes are `std.fs.fs` file handles; read output to the end before `wait` (a full pipe deadlocks); `output` captures stdout only. A child never waited for is a zombie. Tested on Linux. The runtime type-checks for `x86_64-pc-windows-gnu` but nothing here ran on Windows; there, `kill` while another task is waiting for the same child returns an error. | L+CI |
 | `std.random.rng` | importable | xoshiro256** seeded by SplitMix64, against a Rust reference implementation (`std_random_rng_is_xoshiro256_starstar`); `os_random_u64`, `os_random_bytes`, `rng_from_entropy` from the runtime's entropy service (`the_entropy_service_gives_fresh_bytes`) | — | The generator is **not cryptographic**; the `os_random_*` bytes are (the operating system's generator). | L+CI |
 | `std.result.result` | importable | `Result[T, E]` with `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`, `expect`, `unwrap`, `from_optional`; `?` on it (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `crates/codira/tests/generic_enums.rs`) | — | `unwrap`, `expect` and `expect_err` panic. Cranelift `--jit` refuses `?`. A postcondition about a returned `Result` comes back Unknown from the verifier. | L+CI |
@@ -170,7 +174,6 @@ path is given.
 | `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
 | `std.ffi.cstring` | fails | — | undefined type `Array[u8]` | — | — |
 | `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
-| `std.format.repr` | fails | — | *needs: `String`* | — | — |
 | `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
 | `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
@@ -235,8 +238,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.regex` | planned | application: linear-time regular expressions (no backtracking) | `String`, collections | Linear time: no catastrophic backtracking | — |
 | `std.crypto` | planned | application: hashes (today's `std.crypto.hash`), HMAC, HKDF, AEAD, CSPRNG, constant-time compare, over audited runtime crates | runtime services; secret types | Cryptographic; secrets `secret`-typed | — |
 | `std.compress` | planned | application: deflate/gzip/zlib, zstd, over runtime crates | runtime services | Output size limits (zip bombs) | — |
-| `std.net` | planned | application: TCP, UDP, DNS resolution | runtime socket services that park for the GC | — | — |
-| `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net`, `std.io` | TLS verified by default | — |
+| `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net.socket`, `std.io` | TLS verified by default | — |
 | `std.cli` | planned | application: command-line argument parsing | `std.env`, derive (optional) | — | — |
 | `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | task payloads (strings, arrays, frozen classes across `spawn`: done, with `std.task.send`) | — | — |
 | `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | channel elements beyond scalars (done: any type that is `Send`) | — | — |
@@ -325,6 +327,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | signatures, key exchange | `codira_ed25519_public_key`, `_sign`, `_verify`, `codira_x25519_public_key`, `_shared` | `std.crypto.ed25519`, `std.crypto.x25519` |
 | child processes | `codira_process_spawn`, `_id`, `_wait`, `_try_wait`, `_kill`, `_free` | `std.process.process` |
 | environment | `codira_env_get`, `_set`, `_remove`, `_var_count`, `_var_at`, `_cwd`, `_set_cwd`, `_exe`, `_temp_dir`, `_pid` | `std.env.env` |
+| sockets | `codira_net_tcp_connect`, `_tcp_listen`, `_tcp_accept`, `_read`, `_write`, `_shutdown`, `_set_timeout`, `_set_nodelay`, `_local_port`, `_local_addr`, `_peer_addr`, `_udp_bind`, `_udp_send_to`, `_udp_recv_from`, `_close`, `_last_os_error` | `std.net.net`, `std.net.socket` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
 | calendar and zones | `codira_time_zone_fields`, `_abbreviation`, `_timestamp`, `_system`, `_exists`, `_format`, `_parse` | `std.time.date` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |

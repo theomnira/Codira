@@ -12,7 +12,7 @@
 use std::{ops::Bound, sync::Arc};
 
 use codira_db::{
-    table::{Column, ColumnType, Migration, Schema, Table, Value},
+    table::{Column, ColumnType, Migration, ScanOrder, Schema, Table, Value},
     Db, Error, FaultStorage, FsyncPolicy, Options,
 };
 
@@ -978,4 +978,226 @@ fn composite_indexes_survive_reopen() {
             .unwrap()),
         vec![2, 1, 5]
     );
+}
+
+#[test]
+fn scans_can_run_in_reverse_and_stop_at_a_limit() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let pairs = with_pairs(&db);
+    let mut t = db.begin();
+    let city = |s: &str| Value::Text(s.into());
+    let order = |reverse: bool, limit: usize| ScanOrder { reverse, limit };
+    let index = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&[Value]>, hi: Bound<&[Value]>| {
+        ids(&pairs.index_scan_ordered(t, "by_city_age", lo, hi, o).unwrap())
+    };
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    // Ascending is the default; descending is its exact reverse.
+    assert_eq!(index(&t, order(false, usize::MAX), all.0, all.1), vec![3, 2, 1, 5, 4]);
+    assert_eq!(index(&t, order(true, usize::MAX), all.0, all.1), vec![4, 5, 1, 2, 3]);
+    // A limit takes the first (or last) rows; zero takes none.
+    assert_eq!(index(&t, order(false, 2), all.0, all.1), vec![3, 2]);
+    assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![4, 5]);
+    assert_eq!(index(&t, order(true, 0), all.0, all.1), Vec::<i64>::new());
+    assert_eq!(index(&t, order(false, 99), all.0, all.1).len(), 5);
+    // Bounded ranges obey the order and the limit.
+    let oslo = [city("oslo")];
+    let range = (Bound::Included(&oslo[..]), Bound::Included(&oslo[..]));
+    assert_eq!(index(&t, order(true, usize::MAX), range.0, range.1), vec![5, 1, 2]);
+    assert_eq!(index(&t, order(true, 1), range.0, range.1), vec![5]);
+    // The primary key, whole and by range.
+    let key = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&Value>, hi: Bound<&Value>| {
+        ids(&pairs.scan_ordered(t, lo, hi, o).unwrap())
+    };
+    assert_eq!(key(&t, order(true, 3), Bound::Unbounded, Bound::Unbounded), vec![5, 4, 3]);
+    let (two, four) = (Value::I64(2), Value::I64(4));
+    assert_eq!(key(&t, order(true, usize::MAX), Bound::Included(&two), Bound::Excluded(&four)), vec![3, 2]);
+    // The transaction's own writes merge in at their place, a delete hides a
+    // committed row, and an update moves a row to its new index position.
+    pairs.upsert(&mut t, &pair(6, "oslo", 27, None)).unwrap();
+    assert!(pairs.delete(&mut t, &Value::I64(1)).unwrap());
+    pairs.upsert(&mut t, &pair(2, "zzz", 1, None)).unwrap();
+    let forward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(false, usize::MAX)).unwrap());
+    let mut backward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(true, usize::MAX)).unwrap());
+    backward.reverse();
+    assert_eq!(forward, backward);
+    assert!(!forward.contains(&1));
+    assert_eq!(*forward.last().unwrap(), 2);
+    assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![2, 4]);
+    assert_eq!(index(&t, order(false, 3), all.0, all.1), forward[..3].to_vec());
+    assert_eq!(key(&t, order(true, 2), Bound::Unbounded, Bound::Unbounded), vec![6, 5]);
+}
+
+/// `pairs_schema` as a later program declares it: a new column with a
+/// default after the old ones, a new single-column index and a new composite
+/// one, and `by_tag_city` dropped.
+fn evolved_pairs_schema() -> Schema {
+    let mut columns = pairs_schema().columns().to_vec();
+    columns.push(Column::with_default("score", ColumnType::I64, Value::I64(7)));
+    Schema::new("pairs", columns, "id")
+        .unwrap()
+        .with_composite_indexes(&[
+            ("by_city_age", vec!["city", "age"]),
+            ("by_age", vec!["age"]),
+            ("by_score_city", vec!["score", "city"]),
+        ])
+        .unwrap()
+}
+
+#[test]
+fn evolving_a_table_adds_columns_and_builds_and_drops_indexes() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let mut t = db.begin();
+    let (pairs, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    assert_eq!((change.from_version, change.to_version), (1, 2));
+    assert_eq!(change.added_columns, vec!["score".to_string()]);
+    assert_eq!(change.added_indexes, vec!["by_age".to_string(), "by_score_city".to_string()]);
+    assert_eq!(change.dropped_indexes, vec!["by_tag_city".to_string()]);
+    // Rows written before the column read its default.
+    let row = pairs.get(&t, &Value::I64(2)).unwrap().unwrap();
+    assert_eq!(row[4], Value::I64(7));
+    // The new indexes were built from the existing rows.
+    let all = |t: &codira_db::Txn<'_>, index: &str| {
+        ids(&pairs
+            .index_scan_prefix(t, index, Bound::Unbounded, Bound::Unbounded)
+            .unwrap())
+    };
+    assert_eq!(all(&t, "by_age"), vec![4, 2, 1, 5, 3]);
+    assert_eq!(all(&t, "by_score_city"), vec![3, 1, 2, 5, 4]);
+    assert_eq!(all(&t, "by_city_age"), vec![3, 2, 1, 5, 4]);
+    // The dropped index has no entries left and is no longer an index.
+    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
+    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+    // New writes use the new schema, and reopening shows it.
+    pairs
+        .insert(&mut t, &[Value::I64(9), Value::Text("oslo".into()), Value::I64(1), Value::Null, Value::I64(3)])
+        .unwrap();
+    assert_eq!(all(&t, "by_age"), vec![4, 9, 2, 1, 5, 3]);
+    t.commit().unwrap();
+    let t = db.begin();
+    let reopened = Table::open(&t, "pairs").unwrap();
+    assert_eq!(reopened.schema().version(), 2);
+    assert_eq!(reopened.schema().columns().len(), 5);
+    assert_eq!(reopened.get(&t, &Value::I64(1)).unwrap().unwrap()[4], Value::I64(7));
+    // Evolving to the same declaration again changes nothing.
+    let mut t = db.begin();
+    let (_, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    assert!(change.is_empty());
+    assert_eq!(change.to_version, 2);
+}
+
+#[test]
+fn evolving_refuses_what_needs_a_migration_and_names_the_column() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    with_pairs(&db);
+    let refused = |schema: Schema| -> String {
+        let mut t = db.begin();
+        match Table::evolve(&mut t, &schema) {
+            Err(Error::Schema(message)) => message,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted"),
+        }
+    };
+    let base = pairs_schema().columns().to_vec();
+    let with = |columns: Vec<Column>| Schema::new("pairs", columns, "id").unwrap();
+    // A type change.
+    let mut changed = base.clone();
+    changed[2] = Column::new("age", ColumnType::Text);
+    let message = refused(with(changed));
+    assert!(message.contains("column `age`") && message.contains("changing a column's type needs a migration"), "{message}");
+    // Nullability counts as a type.
+    let mut changed = base.clone();
+    changed[3] = Column::new("tag", ColumnType::Text);
+    assert!(refused(with(changed)).contains("column `tag`"));
+    // A removed column.
+    let mut changed = base.clone();
+    changed.remove(2);
+    let message = refused(with(changed));
+    assert!(message.contains("column `age`") && message.contains("removing a column needs a migration"), "{message}");
+    // A column inserted before an old one (so the old ones moved).
+    let mut changed = base.clone();
+    changed.insert(1, Column::with_default("extra", ColumnType::I64, Value::I64(0)));
+    let message = refused(with(changed));
+    assert!(message.contains("column `city`") && message.contains("original order"), "{message}");
+    // A new column that is neither nullable nor defaulted.
+    let mut changed = base.clone();
+    changed.push(Column::new("score", ColumnType::I64));
+    let message = refused(with(changed));
+    assert!(message.contains("new column `score` has no default"), "{message}");
+    // A different primary key.
+    let message = refused(Schema::new("pairs", base.clone(), "city").unwrap());
+    assert!(message.contains("primary key"), "{message}");
+    // A table that does not exist is a schema error too.
+    let mut t = db.begin();
+    assert!(Table::evolve(&mut t, &Schema::new("nope", base, "id").unwrap()).is_err());
+    // Nothing was changed by the refusals.
+    let t = db.begin();
+    let pairs = Table::open(&t, "pairs").unwrap();
+    assert_eq!(pairs.schema().version(), 1);
+    assert_eq!(pairs.schema().columns().len(), 4);
+}
+
+/// A crash at any point of an evolution, then recovery: the table is the old
+/// one or the new one, with its indexes agreeing with its rows, never a mix.
+#[test]
+fn a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one() {
+    let setup = || {
+        let storage = Arc::new(FaultStorage::new());
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_pairs(&db);
+        (storage, db)
+    };
+    // How many storage operations the evolution takes.
+    let (storage, db) = setup();
+    let before = storage.ops();
+    let mut t = db.begin();
+    Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
+    t.commit().unwrap();
+    let steps = storage.ops() - before;
+    assert!(steps > 0);
+    let (mut old, mut new) = (0, 0);
+    for k in 0..=steps {
+        for seed in [1u64, 2, 3] {
+            let (storage, db) = setup();
+            storage.set_crash_at(Some(storage.ops() + k), seed);
+            let mut t = db.begin();
+            let evolved = Table::evolve(&mut t, &evolved_pairs_schema());
+            if evolved.is_ok() {
+                let _ = t.commit();
+            } else {
+                drop(t);
+            }
+            drop(db);
+            let image = Arc::new(storage.crash_image(seed));
+            let db = Db::open(image, opts()).unwrap();
+            let t = db.begin();
+            let pairs = Table::open(&t, "pairs").unwrap();
+            let scan = |index: &str| {
+                ids(&pairs
+                    .index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded)
+                    .unwrap())
+            };
+            match pairs.schema().version() {
+                1 => {
+                    old += 1;
+                    assert_eq!(pairs.schema().columns().len(), 4);
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(scan("by_tag_city").len(), 5);
+                    assert!(pairs.index_scan_prefix(&t, "by_age", Bound::Unbounded, Bound::Unbounded).is_err());
+                }
+                2 => {
+                    new += 1;
+                    assert_eq!(pairs.schema().columns().len(), 5);
+                    assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
+                    assert_eq!(scan("by_score_city"), vec![3, 1, 2, 5, 4]);
+                    assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
+                    assert_eq!(pairs.get(&t, &Value::I64(3)).unwrap().unwrap()[4], Value::I64(7));
+                    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
+                }
+                v => panic!("schema version {v}"),
+            }
+        }
+    }
+    // Both outcomes happen across the crash points.
+    assert!(old > 0 && new > 0, "old {old}, new {new}");
 }

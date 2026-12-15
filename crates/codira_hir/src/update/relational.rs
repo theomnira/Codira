@@ -19,9 +19,9 @@
 //! functions, and -- the heap level -- reads and writes of class fields and
 //! array elements, `a.len()`, and class and array literals (allocation).
 //! Anything else -- a value-struct literal, a spread, a string, a `match`, a
-//! closure, a method call, another builtin, a function value, a `while` loop
-//! that touches the heap, a reference passed to a call -- is *unsupported*,
-//! with the construct named, and the update is refused.
+//! closure, a method call, another builtin, a function value, an allocation
+//! inside a `while` loop, a heap-touching call to a callee declared changed
+//! -- is *unsupported*, with the construct named, and the update is refused.
 //!
 //! # The heap level
 //!
@@ -46,11 +46,36 @@
 //! bounds, on both sides, like every divisor non-zero. A length is any
 //! 64-bit value, more than a real array can have, so a model of a query
 //! that reads a length is not reported as a counterexample (it may be
-//! spurious). Callees and loops stay heap-free (a callee must be pure in the
-//! sense of [`purity`]; a loop that touches the heap is unsupported), so a
-//! call or a loop summary never has to havoc the heap. A function that may
-//! write the heap is never admitted by its contract: the update does not
-//! compare frames (`modifies`) across versions.
+//! spurious). A function that may write the heap is never admitted by its
+//! contract: the update does not compare frames (`modifies`) across
+//! versions.
+//!
+//! # Calls and loops over the heap
+//!
+//! A call to a function that touches the heap is modelled only when the
+//! callee is shared (unchanged, or `equal` without `when`), and the callee
+//! must pass [`purity::check_heap`]: in the heap fragment, no trapping
+//! division, and an index only where its own verified contract proves it in
+//! bounds. Its *footprint* -- the components it and everything it calls may
+//! touch, and those it may write -- is collected syntactically (the fragment
+//! has no indirect call). Its result and every component it may write are
+//! uninterpreted functions, shared by both sides, of its arguments and of
+//! the arrays of its whole footprint: the regression-verification rule with
+//! the heap as input and output. The footprint is part of the functions'
+//! names, so two versions of a callee that touch different components are
+//! not shared. A reference passed to such a call escapes.
+//!
+//! A `while` loop's summary is extended the same way: the loop's footprint
+//! (its condition and body, and everything they call) joins the locals it
+//! reads as arguments, and each component it may write gets an exit value.
+//! The loop pair's coupling query starts both sides from the same arbitrary
+//! heap (the shared entry arrays) and requires one iteration followed by the
+//! summary to leave the same locals and the same written components. Two
+//! loops are paired only if their footprints and write sets agree by name.
+//! Loop locals may be references (each one read escapes). The coupling query
+//! has no invariant: an index's bounds must follow from the loop condition.
+//! An allocation inside a loop is unsupported (the allocation order no
+//! longer pairs objects).
 //!
 //! # Allocation
 //!
@@ -249,18 +274,12 @@ fn modelled(db: &dyn HirDatabase, ty: &crate::Ty, heap: bool) -> bool {
     scalar(db, ty) || (heap && heap_ref(db, ty))
 }
 
-fn touches_heap(frame: &Frame, root: ExprId) -> bool {
+/// Whether `[root]` allocates (a class or array literal) directly.
+fn allocates(frame: &Frame, root: ExprId) -> bool {
     let mut stack = vec![root];
     while let Some(e) = stack.pop() {
         let node = &frame.body[e];
-        if matches!(
-            node,
-            Expr::Field { .. }
-                | Expr::Index { .. }
-                | Expr::MethodCall { .. }
-                | Expr::RecordLit { .. }
-                | Expr::Array(_)
-        ) {
+        if matches!(node, Expr::RecordLit { .. } | Expr::Array(_)) {
             return true;
         }
         node.walk_child_exprs(|c| stack.push(c));
@@ -419,8 +438,8 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             if contains_exit(&frame, *body) {
                 return Some("a `return` inside a `while` loop".to_string());
             }
-            if touches_heap(&frame, *condition) || touches_heap(&frame, *body) {
-                return Some("a `while` loop that reads or writes the heap".to_string());
+            if allocates(&frame, *condition) || allocates(&frame, *body) {
+                return Some("an allocation inside a `while` loop".to_string());
             }
         }
     }
@@ -478,12 +497,23 @@ pub mod purity {
     /// `Err(why)` when `func` is not pure in that sense.
     pub fn check(db: &dyn HirDatabase, func: Function) -> Result<(), String> {
         let mut seen = FxHashSet::default();
-        check_in(db, func, &mut seen)
+        check_in(db, func, false, &mut seen)
+    }
+
+    /// As [`check`], at the heap level: the function (and everything it
+    /// calls) may read and write fields and elements and allocate, and its
+    /// only effect besides its result is on those heap components. An index
+    /// may panic, so one is allowed only in a function whose own contract
+    /// verification (which must pass) proves it in bounds, as for a divisor.
+    pub fn check_heap(db: &dyn HirDatabase, func: Function) -> Result<(), String> {
+        let mut seen = FxHashSet::default();
+        check_in(db, func, true, &mut seen)
     }
 
     fn check_in(
         db: &dyn HirDatabase,
         func: Function,
+        heap: bool,
         seen: &mut FxHashSet<Function>,
     ) -> Result<(), String> {
         // A function already on the way is assumed pure: the greatest fixed
@@ -492,12 +522,23 @@ pub mod purity {
             return Ok(());
         }
         let name = func.full_name(db);
-        if let Some(why) = fragment_violation_in(db, func, false) {
+        if let Some(why) = fragment_violation_in(db, func, heap) {
             return Err(format!("`{name}` contains {why}"));
         }
         let frame = Frame::new(db, func);
         let verified = crate::verify::is_participating(db, func)
             && db.verify_function(func).failures().next().is_none();
+        if !verified
+            && frame
+                .body
+                .exprs()
+                .any(|(_, e)| matches!(e, Expr::Index { .. }))
+        {
+            return Err(format!(
+                "`{name}` indexes an array, and has no verified contract proving the index in \
+                 bounds"
+            ));
+        }
         for (_, expr) in frame.body.exprs() {
             let Expr::BinaryOp {
                 rhs,
@@ -527,7 +568,7 @@ pub mod purity {
             }
         }
         for callee in direct_callees(db, func) {
-            check_in(db, callee, seen)?;
+            check_in(db, callee, heap, seen)?;
         }
         Ok(())
     }
@@ -650,8 +691,43 @@ struct LoopSite {
     reads: Vec<(String, PatId)>,
     /// The locals it assigns, by name.
     writes: Vec<(String, PatId)>,
-    /// The type of each read local: an integer type, or `None` for `bool`.
-    types: Vec<Option<IntTy>>,
+    /// The type of each read local.
+    types: Vec<LoopTy>,
+    /// The heap components the loop (and what it calls) may touch, by name,
+    /// and those it may write.
+    footprint: Vec<String>,
+    heap_writes: Vec<String>,
+}
+
+/// The type of a local a loop reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoopTy {
+    Int(u32, bool),
+    Bool,
+    /// A reference, by its type's [`ty_key`].
+    Ref(String),
+}
+
+/// A loop local as an argument of a summary: scalars and references.
+fn loop_sort(v: Sym<'_>) -> Option<Sort> {
+    match v {
+        Sym::Ref(..) => Some(Sort::Bv(REF_WIDTH)),
+        v => sort_of(v),
+    }
+}
+
+fn loop_term(v: Sym<'_>) -> Option<Term<'_>> {
+    match v {
+        Sym::Ref(r, _) => Some(Term::Bv(r)),
+        v => term_of(v),
+    }
+}
+
+fn loop_like<'ctx>(term: Term<'ctx>, like: Sym<'ctx>) -> Sym<'ctx> {
+    match (term, like) {
+        (Term::Bv(bv), Sym::Ref(_, ty)) => Sym::Ref(bv, ty),
+        _ => sym_like(term, like),
+    }
 }
 
 struct Side<'a, 'ctx> {
@@ -1484,6 +1560,226 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         })
     }
 
+    /// The heap components the expressions `ids` of `frame` touch, added to
+    /// `touched`, and the names of those they write, added to `written`.
+    fn footprint_exprs(
+        &mut self,
+        frame: &Frame,
+        ids: &[ExprId],
+        touched: &mut BTreeMap<String, Comp>,
+        written: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let db = self.db;
+        let class_of = |ty: &crate::Ty| match ty.interned() {
+            TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(db) => Some(*s),
+            _ => None,
+        };
+        for &id in ids {
+            let expr = &frame.body[id];
+            let mut comps = Vec::new();
+            let mut writes = false;
+            match expr {
+                Expr::Field { expr: base, name } => {
+                    let class = class_of(&frame.infer[*base])
+                        .ok_or("a field of a value that is not a class instance")?;
+                    comps.push(self.field_comp(class, name)?.0);
+                }
+                Expr::Index { base, .. } => {
+                    let elem = elem_of(&frame.infer[*base]).ok_or("indexing a non-array")?;
+                    comps.push(self.elems_comp(&elem)?);
+                    comps.push(self.len_comp(&elem));
+                }
+                Expr::MethodCall { receiver, .. } => {
+                    let elem = elem_of(&frame.infer[*receiver]).ok_or("a method call")?;
+                    comps.push(self.len_comp(&elem));
+                }
+                Expr::RecordLit { fields, .. } => {
+                    let class = class_of(&frame.infer[id]).ok_or("a literal of a non-class")?;
+                    for field in fields {
+                        comps.push(self.field_comp(class, &field.name)?.0);
+                    }
+                    writes = true;
+                }
+                Expr::Array(_) => {
+                    let elem = elem_of(&frame.infer[id]).ok_or("an array literal")?;
+                    comps.push(self.elems_comp(&elem)?);
+                    comps.push(self.len_comp(&elem));
+                    writes = true;
+                }
+                _ => {}
+            }
+            for comp in comps {
+                if writes {
+                    written.insert(comp.name.clone());
+                }
+                touched.insert(comp.name.clone(), comp);
+            }
+            // An assignment writes the component of its place.
+            if let Expr::BinaryOp {
+                lhs,
+                op: Some(BinaryOp::Assignment { .. }),
+                ..
+            } = expr
+            {
+                match &frame.body[*lhs] {
+                    Expr::Field { expr: base, name } => {
+                        let class = class_of(&frame.infer[*base])
+                            .ok_or("a field of a value that is not a class instance")?;
+                        written.insert(self.field_comp(class, name)?.0.name);
+                    }
+                    Expr::Index { base, .. } => {
+                        let elem = elem_of(&frame.infer[*base]).ok_or("indexing a non-array")?;
+                        written.insert(self.elems_comp(&elem)?.name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The footprint of `funcs` and everything they call, transitively.
+    fn footprint_funcs(
+        &mut self,
+        funcs: Vec<Function>,
+        touched: &mut BTreeMap<String, Comp>,
+        written: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let mut seen = FxHashSet::default();
+        let mut stack = funcs;
+        while let Some(f) = stack.pop() {
+            if !seen.insert(f) {
+                continue;
+            }
+            stack.extend(direct_callees(self.db, f));
+            let frame = Frame::new(self.db, f);
+            let ids: Vec<ExprId> = frame.body.exprs().map(|(id, _)| id).collect();
+            self.footprint_exprs(&frame, &ids, touched, written)?;
+        }
+        Ok(())
+    }
+
+    /// The heap components `func` and everything it calls may touch, and
+    /// the names of those it may write. The functions are in the heap
+    /// fragment ([`purity::check_heap`]), which has no indirect call, so
+    /// this syntactic walk sees every access.
+    fn footprint(&mut self, func: Function) -> Result<(Vec<Comp>, BTreeSet<String>), String> {
+        let mut touched = BTreeMap::new();
+        let mut written = BTreeSet::new();
+        self.footprint_funcs(vec![func], &mut touched, &mut written)?;
+        Ok((touched.into_values().collect(), written))
+    }
+
+    /// The footprint of a loop: its condition and body, and every function
+    /// they call.
+    fn loop_footprint(
+        &mut self,
+        condition: ExprId,
+        body: ExprId,
+    ) -> Result<(Vec<Comp>, BTreeSet<String>), String> {
+        let frame = Frame::new(self.db, self.frame.func);
+        let mut ids = Vec::new();
+        let mut stack = vec![condition, body];
+        let mut callees = Vec::new();
+        while let Some(e) = stack.pop() {
+            ids.push(e);
+            if let Expr::Call { callee, .. } = &frame.body[e] {
+                if let Some(f) = frame.callee(*callee) {
+                    callees.push(f);
+                }
+            }
+            frame.body[e].walk_child_exprs(|c| stack.push(c));
+        }
+        let mut touched = BTreeMap::new();
+        let mut written = BTreeSet::new();
+        self.footprint_exprs(&frame, &ids, &mut touched, &mut written)?;
+        self.footprint_funcs(callees, &mut touched, &mut written)?;
+        Ok((touched.into_values().collect(), written))
+    }
+
+    /// A call to a function that touches the heap. Only a *shared* callee
+    /// (unchanged, or `equal`) is modelled: its result and each component it
+    /// may write are uninterpreted functions of its arguments and of every
+    /// component it may touch, shared by both sides -- the regression
+    /// verification rule with the heap as part of the input and output. Two
+    /// versions of the callee that touch different components are different
+    /// functions (the footprint is part of the name), so they are not
+    /// shared. A reference passed to it may be stored by it: it escapes.
+    fn heap_call(
+        &mut self,
+        st: &mut St<'ctx>,
+        callee: Function,
+        name: &str,
+        model: CalleeModel,
+        args: &[Sym<'ctx>],
+    ) -> Result<Sym<'ctx>, String> {
+        let CalleeModel::Shared { when } = model else {
+            return Err(format!(
+                "a call to `{name}`, which touches the heap and is declared changed (only an \
+                 unchanged or `equal` callee is modelled at the heap level)"
+            ));
+        };
+        if when.is_some() {
+            return Err(format!(
+                "a call to `{name}`, which touches the heap and is `equal` only under `when`"
+            ));
+        }
+        self.abstracted = true;
+        self.level = self.level.max(2);
+        self.assumes.insert(format!("equivalence:{name}"));
+        let (footprint, written) = self.footprint(callee)?;
+        let mut domain = Vec::new();
+        let mut terms = Vec::new();
+        for arg in args {
+            match arg {
+                Sym::Ref(r, _) => {
+                    self.stored_refs.push(*r);
+                    domain.push(Sort::Bv(REF_WIDTH));
+                    terms.push(Term::Bv(*r));
+                }
+                v => {
+                    domain.push(sort_of(*v).ok_or("an argument that is not modelled")?);
+                    terms.push(term_of(*v).ok_or("an argument that is not modelled")?);
+                }
+            }
+        }
+        for comp in &footprint {
+            domain.push(comp.sort.clone());
+            terms.push(Term::Array(self.read_comp(&st.heap, comp)));
+        }
+        let signature: Vec<&str> = footprint.iter().map(|c| c.name.as_str()).collect();
+        let tag = {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            signature.hash(&mut h);
+            format!("{:016x}", h.finish())
+        };
+        for comp in footprint.iter().filter(|c| written.contains(&c.name)) {
+            let f = self.ctx.func(
+                &format!("call!{name}!{tag}!{}", comp.name),
+                &domain,
+                &comp.sort,
+            );
+            let Term::Array(after) = f.apply(&terms) else {
+                unreachable!("a component is an array")
+            };
+            self.heap.write(&mut st.heap, comp.loc.clone(), after);
+        }
+        let ret_ty = callee.ret_type(self.db);
+        let range = match kind_of(self.db, &ret_ty) {
+            Kind::Unit => return Ok(Sym::Unit),
+            Kind::Int(int) => Sort::Bv(exec::int_width(int)),
+            Kind::Bool => Sort::Bool,
+            Kind::Class | Kind::Array if heap_ref(self.db, &ret_ty) => Sort::Bv(REF_WIDTH),
+            _ => return Err("a call with a result that is not modelled".to_string()),
+        };
+        let f = self
+            .ctx
+            .func(&format!("call!{name}!{tag}"), &domain, &range);
+        let result = f.apply(&terms);
+        self.sym_of(result, &ret_ty)
+    }
+
     fn call(
         &mut self,
         st: &mut St<'ctx>,
@@ -1494,8 +1790,12 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         let model = self.env.callees.get(&name).cloned().ok_or_else(|| {
             format!("a call to `{name}`, which the update neither keeps unchanged nor declares")
         })?;
-        purity::check(self.db, callee)
-            .map_err(|why| format!("a call to an impure function: {why}"))?;
+        if let Err(why) = purity::check(self.db, callee) {
+            if purity::check_heap(self.db, callee).is_err() {
+                return Err(format!("a call to an impure function: {why}"));
+            }
+            return self.heap_call(st, callee, &name, model, args);
+        }
         self.abstracted = true;
         self.level = self.level.max(2);
         let ret_ty = callee.ret_type(self.db);
@@ -1628,25 +1928,48 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         self.level = self.level.max(3);
         self.assumes
             .insert(format!("equivalence:{}:loop{id}", self.func_name));
+        let (footprint, heap_writes) = self.loop_footprint(condition, body)?;
         let mut domain = Vec::new();
         let mut args = Vec::new();
         let mut types = Vec::new();
         for (_, pat) in &reads {
             let v = st.vars[pat];
-            domain.push(sort_of(v).ok_or("a loop over a local that is not a scalar")?);
-            args.push(term_of(v).ok_or("a loop over a local that is not a scalar")?);
+            domain.push(loop_sort(v).ok_or("a loop over a local that is not modelled")?);
+            args.push(loop_term(v).ok_or("a loop over a local that is not modelled")?);
             types.push(match v {
-                Sym::Int(_, ty) => Some(ty),
-                _ => None,
+                Sym::Int(bv, ty) => LoopTy::Int(bv.width(), ty.signedness.is_signed()),
+                Sym::Ref(r, idx) => {
+                    // The loop may store it anywhere: it escapes.
+                    self.stored_refs.push(r);
+                    LoopTy::Ref(ty_key(self.db, &self.tys[idx as usize]))
+                }
+                _ => LoopTy::Bool,
             });
+        }
+        // The loop's summary also reads the heap it may touch, and gives the
+        // components it may write their values at the exit.
+        for comp in &footprint {
+            domain.push(comp.sort.clone());
+            args.push(Term::Array(self.read_comp(&st.heap, comp)));
         }
         for (local, pat) in &writes {
             let v = st.vars[pat];
-            let range = sort_of(v).ok_or("a loop assigning a local that is not a scalar")?;
+            let range = loop_sort(v).ok_or("a loop assigning a local that is not modelled")?;
             let f = self
                 .ctx
                 .func(&self.loop_function(&id, local), &domain, &range);
-            st.vars.insert(*pat, sym_like(f.apply(&args), v));
+            st.vars.insert(*pat, loop_like(f.apply(&args), v));
+        }
+        for comp in footprint.iter().filter(|c| heap_writes.contains(&c.name)) {
+            let f = self.ctx.func(
+                &self.loop_function(&id, &format!("heap!{}", comp.name)),
+                &domain,
+                &comp.sort,
+            );
+            let Term::Array(after) = f.apply(&args) else {
+                unreachable!("a component is an array")
+            };
+            self.heap.write(&mut st.heap, comp.loc.clone(), after);
         }
         self.loops.push(LoopSite {
             id,
@@ -1655,6 +1978,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             reads,
             writes,
             types,
+            footprint: footprint.iter().map(|c| c.name.clone()).collect(),
+            heap_writes: heap_writes.into_iter().collect(),
         });
         Ok(Some(Sym::Unit))
     }
@@ -2209,6 +2534,10 @@ pub fn prove_equivalence(
             _ => format!("{call}: a division or an index traps or a `when` of a callee fails"),
         }
     };
+    let mut work: Vec<(LoopSite, LoopSite)> = match pair_loops(&old.loops, &new.loops) {
+        Ok(pairs) => pairs,
+        Err(construct) => return Equivalence::Unsupported { construct },
+    };
     let decided = match decide(&ctx, premise, goal, rlimit, exact, explain) {
         Ok(d) => d,
         Err(refuted) => return refuted,
@@ -2225,11 +2554,8 @@ pub fn prove_equivalence(
         assumes,
     }];
 
-    // The loop pairs, inner ones included.
-    let mut work: Vec<(LoopSite, LoopSite)> = match pair_loops(&old.loops, &new.loops) {
-        Ok(pairs) => pairs,
-        Err(construct) => return Equivalence::Unsupported { construct },
-    };
+    // The loop pairs, inner ones included (paired before the main query is
+    // decided: two summaries of one name must have one signature).
     while let Some((o, n)) = work.pop() {
         match couple(old_db, old_fn, new_db, new_fn, env, &o, &n, rlimit) {
             Ok((query, inner)) => {
@@ -2261,13 +2587,7 @@ fn pair_loops(old: &[LoopSite], new: &[LoopSite]) -> Result<Vec<(LoopSite, LoopS
         };
         if names(o, |s| &s.reads) != names(n, |s| &s.reads)
             || names(o, |s| &s.writes) != names(n, |s| &s.writes)
-            || o.types.iter().zip(&n.types).any(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => {
-                    exec::int_width(*a) != exec::int_width(*b) || a.signedness != b.signedness
-                }
-                (None, None) => false,
-                _ => true,
-            })
+            || o.types != n.types
         {
             return Err(format!(
                 "loop {} reads or assigns different locals in the two versions (old: {:?} / {:?}, \
@@ -2277,6 +2597,13 @@ fn pair_loops(old: &[LoopSite], new: &[LoopSite]) -> Result<Vec<(LoopSite, LoopS
                 names(o, |s| &s.writes),
                 names(n, |s| &s.reads),
                 names(n, |s| &s.writes)
+            ));
+        }
+        if o.footprint != n.footprint || o.heap_writes != n.heap_writes {
+            return Err(format!(
+                "loop {} touches different heap components in the two versions (old: {:?} / \
+                 {:?}, new: {:?} / {:?})",
+                o.id, o.footprint, o.heap_writes, n.footprint, n.heap_writes
             ));
         }
         pairs.push((o.clone(), n.clone()));
@@ -2291,11 +2618,21 @@ fn iterate<'ctx>(
     side: &mut Side<'_, 'ctx>,
     site: &LoopSite,
     inputs: &[Sym<'ctx>],
-) -> Result<Vec<Sym<'ctx>>, String> {
+) -> Result<(Vec<Sym<'ctx>>, Vec<(String, ArrExpr<'ctx>)>), String> {
+    // The loop starts from the same arbitrary heap on both sides: the
+    // entry arrays, shared by name.
     let mut st = St::entry(side.ctx);
     for ((_, pat), value) in site.reads.iter().zip(inputs) {
-        st.vars.insert(*pat, *value);
+        let value = match value {
+            Sym::Ref(r, _) => {
+                let ty = side.frame.infer[*pat].clone();
+                Sym::Ref(*r, side.intern(&ty))
+            }
+            v => *v,
+        };
+        st.vars.insert(*pat, value);
     }
+    let (footprint, _) = side.loop_footprint(site.condition, site.body)?;
     side.loop_prefix = format!("{}.", site.id);
     let Some(Sym::Bool(c)) = side.eval(&mut st, site.condition)? else {
         return Err("a loop condition that is not `bool`".to_string());
@@ -2309,20 +2646,41 @@ fn iterate<'ctx>(
     let mut domain = Vec::new();
     for (_, pat) in &site.reads {
         let v = body_st.vars[pat];
-        args.push(term_of(v).ok_or("a loop local that is not a scalar")?);
-        domain.push(sort_of(v).ok_or("a loop local that is not a scalar")?);
+        args.push(loop_term(v).ok_or("a loop local that is not modelled")?);
+        domain.push(loop_sort(v).ok_or("a loop local that is not modelled")?);
+    }
+    for comp in &footprint {
+        domain.push(comp.sort.clone());
+        args.push(Term::Array(side.read_comp(&body_st.heap, comp)));
     }
     let mut out = Vec::new();
     for (local, pat) in &site.writes {
         let before = st.vars[pat];
-        let range = sort_of(before).ok_or("a loop local that is not a scalar")?;
+        let range = loop_sort(before).ok_or("a loop local that is not modelled")?;
         let f = side
             .ctx
             .func(&side.loop_function(&site.id, local), &domain, &range);
-        let again = sym_like(f.apply(&args), before);
-        out.push(exec::merge_sym(c, again, before));
+        let again = loop_like(f.apply(&args), before);
+        out.push(merge_value(c, again, before));
     }
-    Ok(out)
+    let mut heap_out = Vec::new();
+    for comp in footprint
+        .iter()
+        .filter(|c| site.heap_writes.contains(&c.name))
+    {
+        let f = side.ctx.func(
+            &side.loop_function(&site.id, &format!("heap!{}", comp.name)),
+            &domain,
+            &comp.sort,
+        );
+        let before = side.read_comp(&st.heap, comp);
+        let again = f.apply(&args);
+        let Term::Array(merged) = Term::ite(c, again, Term::Array(before)) else {
+            unreachable!("an `ite` of arrays is an array")
+        };
+        heap_out.push((comp.name.clone(), merged));
+    }
+    Ok((out, heap_out))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2338,18 +2696,24 @@ fn couple(
 ) -> Result<((ProvenQuery, u8), Vec<(LoopSite, LoopSite)>), Equivalence> {
     let ctx = Context::new();
     let mut inputs = Vec::new();
-    for ((name, _), ty) in o.reads.iter().zip(&o.types) {
+    let old_frame = Frame::new(old_db, old_fn);
+    for ((name, pat), ty) in o.reads.iter().zip(&o.types) {
         let var = format!("loopin!{}!{name}", o.id);
         inputs.push(match ty {
-            Some(int) => Sym::Int(ctx.bv_var(&var, exec::int_width(*int)), *int),
-            None => Sym::Bool(ctx.bool_var(&var)),
+            LoopTy::Int(..) => match kind_of(old_db, &old_frame.infer[*pat]) {
+                Kind::Int(int) => Sym::Int(ctx.bv_var(&var, exec::int_width(int)), int),
+                _ => unreachable!("an integer loop local"),
+            },
+            LoopTy::Bool => Sym::Bool(ctx.bool_var(&var)),
+            // The type index is the side's own, set by `iterate`.
+            LoopTy::Ref(_) => Sym::Ref(ctx.bv_var(&var, REF_WIDTH), 0),
         });
     }
     let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
     let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
-    let old_out =
+    let (old_out, old_heap) =
         iterate(&mut old, o, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
-    let new_out =
+    let (new_out, new_heap) =
         iterate(&mut new, n, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
@@ -2357,6 +2721,10 @@ fn couple(
         if let Some(eq) = sym_eq(*a, *b) {
             goal = goal.and(eq);
         }
+    }
+    // `pair_loops` checked that the two write the same components.
+    for ((_, a), (_, b)) in old_heap.iter().zip(&new_heap) {
+        goal = goal.and(a.eq(*b));
     }
     let mut premise = ctx.bool_true();
     for assumption in old.assumptions.iter().chain(&new.assumptions) {
