@@ -28,6 +28,8 @@ const V1: &str = r#"
         func codira_time_sleep_ns(nanos: u64);
     }
 
+    extern func nested_callback() -> i64;
+
     extern "codira-intrinsic" {
         func str_data(s: str) -> usize;
         func str_len(s: str) -> usize;
@@ -51,6 +53,10 @@ const V1: &str = r#"
     public func with_task(x: i64) -> i64 { x }
 
     public func with_objects(x: i64) -> i64 { x }
+
+    public func boom(x: i64) -> i64 { x }
+
+    public func through_host() -> i64 { nested_callback() }
 "#;
 
 fn v2() -> String {
@@ -81,6 +87,10 @@ fn v2() -> String {
             }",
     )
     .replace(
+        "public func boom(x: i64) -> i64 { x }",
+        "public func boom(x: i64) -> i64 { 100 / x }",
+    )
+    .replace(
         "public func with_objects(x: i64) -> i64 { x }",
         "func ratio(x: i64) -> i64 {
                 let scratch = Cell { n: x };
@@ -104,7 +114,9 @@ fn source(text: &str, dir: &std::path::Path) -> String {
 /// Starts on version 1, swaps in version 2 on probation.
 fn on_probation(dir: &std::path::Path) -> CompileAndRunTestDriver {
     let mut driver = CompileAndRunTestDriver::new(&source(V1, dir), |builder| {
-        builder.update_probation(Probation::Calls(100))
+        builder
+            .update_probation(Probation::Calls(100))
+            .insert_fn("nested_callback", nested_callback as extern "C" fn() -> i64)
     })
     .unwrap();
     driver.update_file("mod.code", &source(&v2(), dir));
@@ -204,4 +216,57 @@ fn a_collection_after_a_fault_scans_no_abandoned_frame() {
             .unwrap(),
         0
     );
+}
+
+/// The function `nested_callback` calls: the new `boom`.
+static BOOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A host function that calls back into Codira code the way the runtime's
+/// task runner does: under a mutator guard of its own. A panic below it
+/// has a Rust frame between it and the probation guard.
+extern "C" fn nested_callback() -> i64 {
+    let _guard = codira_memory::gc::safepoint::enter();
+    let boom = BOOM.load(std::sync::atomic::Ordering::SeqCst);
+    // Safety: the address of the Codira function `boom(i64) -> i64`.
+    let boom: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(boom) };
+    boom(0)
+}
+
+#[test]
+fn a_panic_under_a_rust_callback_is_not_taken() {
+    if std::env::var("CODIRA_PROBATION_SCENARIO").is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = on_probation(dir.path());
+        let boom = driver
+            .runtime
+            .get_function_definition("boom")
+            .unwrap()
+            .fn_ptr;
+        BOOM.store(boom as usize, std::sync::atomic::Ordering::SeqCst);
+        eprintln!("calling boom(0) under a callback");
+        let _ = driver.runtime.invoke::<i64, _>("through_host", ());
+        // Taken (wrongly): the call returned. A distinct status.
+        std::process::exit(3);
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_panic_under_a_rust_callback_is_not_taken",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("CODIRA_PROBATION_SCENARIO", "callback")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // `boom` is replaced code and the call is in the window, but a Rust
+    // frame holding a mutator guard lies between the guard and the panic:
+    // the panic ends the process, as without probation.
+    // 101 is the panic's own exit; 3 would mean the call returned.
+    assert_eq!(out.status.code(), Some(101), "{stderr}");
+    assert!(
+        stderr.contains("calling boom(0) under a callback"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("panic at"), "{stderr}");
+    assert!(stderr.contains("attempt to divide by zero"), "{stderr}");
 }
