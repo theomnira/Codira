@@ -6148,6 +6148,23 @@ anyway: its rejections record why, and no checker admits it.
       counts as the function before it.
     - A panic in code the update did not replace, or after the window, ends
       the process as always.
+    - What the jump leaves behind is handled (see the `probation` module):
+      - A panic is taken only if no Rust frame that called back into Codira
+        code lies between the guard and the panic. Such frames (a task run
+        inline, a host mutator) hold a mutator guard, so a deeper guard
+        depth means the panic ends the process instead.
+      - Runtime builtins release their locks before they return and never
+        call back into Codira code.
+      - Task scopes and groups the call opened are cancelled and joined
+        before the jump. A running task finishes on the new code, and a
+        panic inside a task is not guarded.
+      - Transactions the call began are aborted before the jump.
+      - After the jump, the safepoint state and the frame-record chain
+        head, the `@budget` and debug-format stacks, the `transact` marks,
+        and the current task and priority are restored.
+    - Hard rule for runtime changes: nothing on the jump path (the guard's
+      thunk, the invoke closure, `InvokeArgs::invoke`) may own a value with
+      a destructor. A compile-time assertion checks the closure.
     - Only Unix targets guard calls (`sigsetjmp` in
       `native/fault_guard.c`). Elsewhere a panic ends the process, and the
       window only delays the commit. Hardware traps (`llvm.trap` from

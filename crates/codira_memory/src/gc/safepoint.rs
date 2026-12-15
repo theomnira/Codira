@@ -816,6 +816,14 @@ pub struct ThreadCheckpoint {
     chain: *const frames::FrameRecord,
 }
 
+impl ThreadCheckpoint {
+    /// How many mutator guards the thread held: a frame between two
+    /// checkpoints that entered Codira code from Rust took one more.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
 /// Saves the current thread's mutator state; see [`ThreadCheckpoint`].
 pub fn checkpoint() -> ThreadCheckpoint {
     ThreadCheckpoint {
