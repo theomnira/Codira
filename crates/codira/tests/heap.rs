@@ -137,12 +137,24 @@ fn a_program_allocating_far_more_than_the_limit_completes() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no collection count in:\n{err}"));
     assert!(collections >= 10, "{collections} collections:\n{err}");
+    // The peak is printed with whatever unit fits (KiB when the heap stays
+    // small, as under GC stress mode).
     let peak_mib: f64 = err
         .lines()
         .find_map(|line| line.trim().strip_prefix("heap         "))
         .and_then(|rest| rest.split(" now, ").nth(1))
-        .and_then(|rest| rest.split(" MiB peak").next())
-        .and_then(|n| n.trim().parse().ok())
+        .and_then(|rest| rest.split(" peak").next())
+        .and_then(|peak| {
+            let (number, unit) = peak.trim().split_once(' ')?;
+            let scale = match unit {
+                "B" => 1.0 / (1024.0 * 1024.0),
+                "KiB" => 1.0 / 1024.0,
+                "MiB" => 1.0,
+                "GiB" => 1024.0,
+                _ => return None,
+            };
+            number.parse::<f64>().ok().map(|n| n * scale)
+        })
         .unwrap_or_else(|| panic!("no peak in:\n{err}"));
     assert!(peak_mib <= 8.0, "peak {peak_mib} MiB:\n{err}");
 }
@@ -304,6 +316,12 @@ fn pacing_collects_before_the_limit_and_off_collects_at_it() {
         paced.contains("gc growth    100%, from the default"),
         "{paced}"
     );
+    // GC stress mode collects first, at safepoints (counted as explicit):
+    // neither pacing nor the limit gets to start a collection, so only the
+    // program's completion and check value are tested there.
+    if std::env::var("CODIRA_GC_STRESS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
     assert!(paced.contains(" 0 at the heap limit"), "{paced}");
     assert!(!paced.contains(": 0 paced, "), "{paced}");
 
