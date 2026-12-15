@@ -6117,9 +6117,43 @@ anyway: its rejections record why, and no checker admits it.
     pending afterwards. What the swap kept is released then if no Codira
     code runs anywhere in the process, and otherwise by a later commit or
     the next swap. The next swap also commits the previous one.
-  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
+  - **Probation (automatic rollback on a fault):**
+    `RuntimeBuilder::update_probation(Probation::Calls(n) | Probation::Duration(d))`
+    (C: `codira_runtime_set_update_probation(runtime, calls, millis)`) puts
+    every swap on probation, and implies `update_rollback`.
+    - During the window, every `invoke` runs behind a guard. The window is
+      the first `n` calls after the swap, or the calls that start within
+      `d` of it.
+    - A panic or trap (division by zero, index out of bounds, `panic`) in a
+      function the update replaced does not end the process. The faulting
+      call returns `Err`, with `InvokeErr::fault()` naming the function and
+      the panic report. It is not retried. Its arguments are not dropped,
+      what it did before the panic stays done, and memory its frames held
+      is leaked.
+    - From the fault until the rollback, `invoke` refuses every call, so no
+      new call runs the faulty code. The next `Runtime::update()` rolls the
+      update back. Calls already running on other threads finish on the new
+      code first, as for any rollback: `update` retries while one runs.
+    - The next call runs the old code. `Runtime::last_fault()` (C:
+      `codira_runtime_last_fault`) and `fault_rollbacks()` (C:
+      `codira_runtime_fault_rollbacks`) report it, and so does the log, at
+      error level.
+    - A window that ends without a fault commits the swap at the next
+      `update`.
+    - A gated update's replaced functions are those its certificate does
+      not prove by identity. An ungated update replaces every function of
+      the reloaded libraries.
+    - A panic is attributed to the nearest preceding function start the
+      dispatch table knows, so code the table does not list (a closure)
+      counts as the function before it.
+    - A panic in code the update did not replace, or after the window, ends
+      the process as always.
+    - Only Unix targets guard calls (`sigsetjmp` in
+      `native/fault_guard.c`). Elsewhere a panic ends the process, and the
+      window only delays the commit. Hardware traps (`llvm.trap` from
+      checked entry conditions) are not caught.
 - **Not built:** invariants over the heap or for inner loops in coupling
-  queries, effect-trace comparison, automatic rollback on a fault, quiescence
+  queries, effect-trace comparison, catching hardware traps during probation, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
