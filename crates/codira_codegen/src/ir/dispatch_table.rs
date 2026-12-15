@@ -63,6 +63,9 @@ pub struct DispatchTable<'ink> {
     // `codira.fn_cell:` entry by key (see `ir::closures`).
     fn_values: FnValueTargets,
     fn_cell_to_idx: HashMap<String, usize>,
+    // The index of each lazily initialised `let`'s `codira.lazy:` entry by
+    // the `let`'s key.
+    lazy_cell_to_idx: HashMap<String, usize>,
 }
 
 /// A `FunctionPrototype` defines a unique signature that can be added to the
@@ -207,6 +210,22 @@ impl<'ink> DispatchTable<'ink> {
             .1
     }
 
+    /// Loads the address of the runtime-owned cell of the lazily initialised
+    /// `let` with this key, from its `codira.lazy:` slot.
+    pub(crate) fn gen_lazy_cell_lookup(
+        &self,
+        table_ref: Option<inkwell::values::GlobalValue<'ink>>,
+        builder: &inkwell::builder::Builder<'ink>,
+        key: &str,
+    ) -> PointerValue<'ink> {
+        let index = *self
+            .lazy_cell_to_idx
+            .get(key)
+            .expect("every lazily initialised `let` read has a cell slot");
+        self.gen_function_lookup_by_index(table_ref, builder, "lazy_cell", index)
+            .1
+    }
+
     /// Returns the value that represents the dispatch table in IR or `None` if
     /// no table was generated.
     pub fn global_value(&self) -> Option<&inkwell::values::GlobalValue<'ink>> {
@@ -247,6 +266,8 @@ pub(crate) struct DispatchTableBuilder<'db, 'ink, 't> {
     // The function-value targets and their cell slots
     fn_values: FnValueTargets,
     fn_cell_to_idx: HashMap<String, usize>,
+    // The `codira.lazy:` slot of each lazily initialised `let` read
+    lazy_cell_to_idx: HashMap<String, usize>,
     // Functions of other modules this group emits a copy of, which are
     // called directly (see `ir::file_group::code_units`)
     local_copies: FxHashSet<codira_hir::Function>,
@@ -283,6 +304,7 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
             referenced_modules: FxHashSet::default(),
             fn_values: FnValueTargets::default(),
             fn_cell_to_idx: HashMap::default(),
+            lazy_cell_to_idx: HashMap::default(),
             local_copies: FxHashSet::default(),
         };
 
@@ -321,6 +343,12 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
     /// Collects call expression from the given expression and sub expressions.
     fn collect_expr(&mut self, expr_id: ExprId, body: &Arc<Body>, infer: &InferenceResult) {
         let expr = &body[expr_id];
+
+        // A read of a lazily initialised `let` needs its cell, and calls its
+        // initializer function.
+        if let Some(read) = infer.const_read(expr_id).filter(|c| c.is_lazy(self.db)) {
+            self.collect_lazy(read);
+        }
 
         // If this expression is a call, store it in the dispatch table. A
         // builtin call has no callee definition: its runtime functions are
@@ -382,6 +410,37 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
 
         // Recurse further
         expr.walk_child_exprs(|expr_id| self.collect_expr(expr_id, body, infer));
+    }
+
+    /// Adds the cell slot of a lazily initialised `let` that is read, and
+    /// the slot of its initializer function.
+    fn collect_lazy(&mut self, read: codira_hir::Const) {
+        let key = read.lazy_key(self.db);
+        if self.lazy_cell_to_idx.contains_key(&key) {
+            return;
+        }
+        let ty = read.ty(self.db);
+        let value_type = self
+            .hir_types
+            .get_basic_type(&ty)
+            .expect("a lazily initialised `let` has a storable type");
+        let size = self.target_data.get_abi_size(&value_type);
+        self.ensure_table_ref();
+        let slot_type = self.context.void_type().fn_type(&[], false);
+        let index = self.entries.len();
+        self.push_named_entry(
+            format!(
+                "{}{:x}|{size}|{key}",
+                codira_abi::LAZY_CELL_PREFIX,
+                read.lazy_hash(self.db)
+            ),
+            slot_type,
+            None,
+        );
+        self.lazy_cell_to_idx.insert(key, index);
+        if let Some(init) = read.lazy_init(self.db) {
+            self.collect_callee(init);
+        }
     }
 
     /// Adds a slot for `def`, a function generated code calls, when it is
@@ -654,6 +713,7 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
                 table_type,
                 fn_values: self.fn_values,
                 fn_cell_to_idx: self.fn_cell_to_idx,
+                lazy_cell_to_idx: self.lazy_cell_to_idx,
                 entries: self
                     .entries
                     .into_iter()

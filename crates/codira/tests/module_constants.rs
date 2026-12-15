@@ -124,14 +124,16 @@ fn module_constants_fold_with_the_run_time_rules() {
 /// time; a module-level `var` is refused, saying why.
 #[test]
 fn what_is_not_a_constant_is_rejected() {
-    let call = run_err(&[(
-        "mod.code",
-        "func f() -> i64 { 3 }\nlet X: i64 = f()\npublic func main() { println(X) }\n",
-    )]);
-    assert!(
-        call.contains("the module-level `let` `X` is not a constant: it calls a function"),
-        "{call}"
+    // A call is no longer an error: the `let` is initialised lazily, at its
+    // first read (see `lazy_globals.rs`).
+    let (stdout, _) = run_ok(
+        &[(
+            "mod.code",
+            "func f() -> i64 { 3 }\nlet X: i64 = f()\npublic func main() { println(X) }\n",
+        )],
+        &[],
     );
+    assert_eq!(stdout, "3\n");
     let zero = run_err(&[(
         "mod.code",
         "let Z: i64 = 0\nlet X: i64 = 1 / Z\npublic func main() { println(X) }\n",
@@ -141,7 +143,10 @@ fn what_is_not_a_constant_is_rejected() {
         "mod.code",
         "let XS: [i64] = [1, 2]\npublic func main() { println(XS[0]) }\n",
     )]);
-    assert!(array.contains("`XS` is not a constant"), "{array}");
+    assert!(
+        array.contains("`XS` is lazily initialised") && array.contains("a shareable type"),
+        "{array}"
+    );
     let var = run_err(&[(
         "mod.code",
         "var COUNT: i64 = 0\npublic func main() { println(1) }\n",

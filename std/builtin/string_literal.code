@@ -24,6 +24,12 @@
 import root.builtin.types.*;
 import root.ai.tensor.raw.*;
 
+// Region predicates: they exist only inside `requires`, where they name the
+// memory a caller promises to own.
+extern "codira-intrinsic" {
+    func readable(base: usize, len: usize) -> bool;
+}
+
 // A string literal: static, immutable UTF-8 bytes in the program image.
 public struct StringLiteral {
     // Address of the first byte.
@@ -71,7 +77,9 @@ public func string_literal_is_empty(lit: StringLiteral) -> bool {
 // yet: `__panic` does not resolve, and a silent out-of-bounds *read* through
 // the load intrinsic would be far worse than a defined answer. This becomes
 // a bounds-check panic once the runtime has one.
-public func string_literal_byte(lit: StringLiteral, index: usize) -> u8 {
+public func string_literal_byte(lit: StringLiteral, index: usize) -> u8
+    requires readable(lit.data, lit.length)
+{
     if index >= lit.length {
         return 0;
     }

@@ -86,6 +86,7 @@ mod refinement_check;
 mod resolve;
 mod source_id;
 mod supervisor_validator;
+mod lazy_derive;
 mod table_derive;
 pub mod capability;
 pub mod traits;

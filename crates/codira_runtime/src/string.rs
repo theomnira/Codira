@@ -99,7 +99,7 @@ use crate::{
     IntoFunctionDefinition, Marshal, ReturnTypeReflection, Runtime,
 };
 
-mod format;
+pub(crate) mod format;
 
 /// The three words of a `String` value, as the compiler lays it out.
 #[repr(C)]

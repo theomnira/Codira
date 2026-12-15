@@ -1105,3 +1105,88 @@ public func main() {
         assert_eq!(stdout, expected, "{args:?}");
     }
 }
+
+/// `check = check ^ <-c` is xor with a received value (it parsed as the
+/// transfer `check^` and a send), and a `<-a` that begins the line after a
+/// `spawn f(a, n)` is its own receive (it parsed as a send continuing the
+/// `spawn`).
+#[test]
+fn xor_with_a_receive_and_a_receive_on_its_own_line() {
+    let program = r#"
+func produce(ch: Channel[i64], n: i64) { for i in 0..n { ch <- i + 1 } }
+public func main() {
+    scope {
+        let c = channel(4)
+        spawn produce(c, 3)
+        var check: i64 = 0
+        check = check ^ <-c
+        check = check ^ <-c
+        check = check ^ <-c
+        println(check)
+    }
+    scope {
+        let a = channel(1)
+        spawn produce(a, 1)
+        <-a
+    }
+    println("done")
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "0\ndone\n");
+}
+
+/// A negative literal pattern matches the negative value: the unary minus
+/// was dropped, so `-4 -> ..` matched `4` (and `E.Net(-4)` matched
+/// `Net(4)`). Every integer width including `MIN`, `i128`, floats, enum
+/// payloads and optionals; `-4` and `4` are different values to
+/// exhaustiveness; a negative pattern on an unsigned type, `-` on a
+/// non-number and an out-of-range pattern are errors; and a verified
+/// function with such patterns checks. `--jit` runs a `match` on LLVM.
+#[test]
+fn negative_literal_patterns_match_negative_values() {
+    let program = r"
+enum E { Net(i64), Other }
+func plain(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2, _ -> 0 } }
+func i32s(x: i32) -> i64 { match x { -1 -> 10, _ -> 0 } }
+func i8s(x: i8) -> i64 { match x { -128 -> 1, 127 -> 2, _ -> 0 } }
+func floats(x: f64) -> i64 { match x { -1.5 -> 1, 1.5 -> 2, _ -> 0 } }
+func payload(e: E) -> i64 { match e { E.Net(-4) -> 1, E.Net(4) -> 2, E.Net(_) -> 3, E.Other -> 4 } }
+func opt(o: i64?) -> i64 { match o { nil -> 0, -7 -> 1, _ -> 2 } }
+func wide(x: i128) -> i64 { match x { -1 -> 1, _ -> 0 } }
+func sign(x: i64) -> i64
+    ensures result >= 0 && result <= 2
+{
+    match x { -1 -> 0, 0 -> 1, _ -> 2 }
+}
+public func main() {
+    println(plain(-4)) println(plain(4)) println(plain(0)) println(i32s(-1)) println(i32s(1))
+    println(i8s(-128)) println(i8s(127)) println(i8s(0))
+    println(floats(-1.5)) println(floats(1.5)) println(floats(0.0))
+    println(payload(E.Net(-4))) println(payload(E.Net(4))) println(payload(E.Net(5))) println(payload(E.Other))
+    println(opt(nil)) println(opt(-7)) println(opt(7))
+    println(wide(-1)) println(wide(1))
+    println(sign(-1)) println(sign(1))
+}
+";
+    let expected = "1\n2\n0\n10\n0\n1\n2\n0\n1\n2\n0\n1\n2\n3\n4\n0\n1\n2\n1\n0\n0\n2\n";
+    for args in [&[][..], &["--jit"][..]] {
+        let (code, stdout, stderr) = run(&[("mod.code", program)], args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+    }
+
+    for (function, message) in [
+        ("func a(x: u8) -> i64 { match x { -1 -> 1, _ -> 0 } }", "a negative pattern cannot match an unsigned `u8`"),
+        ("func b(x: i8) -> i64 { match x { -129 -> 1, _ -> 0 } }", "literal out of range for `i8`"),
+        ("func c(x: u8) -> i64 { match x { 300 -> 1, _ -> 0 } }", "literal out of range for `u8`"),
+        ("func d(x: bool) -> i64 { match x { -true -> 1, _ -> 0 } }", "`-` in a pattern applies only to a number literal"),
+        ("func e(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2 } }", "`match` is not exhaustive"),
+    ] {
+        let program = format!("{function}\npublic func main() {{}}\n");
+        let (ok, stderr) = check(&[("mod.code", &program)]);
+        assert!(!ok, "accepted: {function}");
+        assert!(stderr.contains(message), "{function}\n{stderr}");
+    }
+}

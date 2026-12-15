@@ -73,6 +73,13 @@ pub const FUEL_EXHAUSTED_FN_NAME: &str = "codira.fuel_exhausted";
 /// the cell for that key into the slot, and keeps the cell pointing at the
 /// target's current code across hot reloads.
 pub const FN_VALUE_CELL_PREFIX: &str = "codira.fn_cell:";
+/// Prefix of the dispatch-table entries through which a module receives the
+/// runtime-owned *cell* of a lazily initialised module-level `let`. The rest
+/// of the name is `<hash>|<size>|<key>`: the hexadecimal hash of the type and
+/// of the initializer's call closure, the value's size in bytes and the
+/// `let`'s key. The runtime writes the cell's address into the slot, and keeps
+/// the value across hot reloads while the hash is the same.
+pub const LAZY_CELL_PREFIX: &str = "codira.lazy:";
 /// Prefix of the dispatch-table entries through which a module *offers* the
 /// code of a function-value target (a closure body, or a thunk for a named
 /// function used as a value). The compiler pre-fills the slot with the code's

@@ -73,6 +73,9 @@ pub(crate) enum Sym<'ctx> {
     /// A value struct: an index into the executor's struct values, which
     /// hold one value per field.
     Struct(u32),
+    /// A `str` or `String`: an index into the executor's text values, each
+    /// the address of its bytes and their count (see `new_text`).
+    Text(u32),
     /// A value the verifier does not model.
     Opaque,
 }
@@ -343,6 +346,9 @@ struct QuantFrame<'ctx> {
 enum FrameItem<'ctx> {
     /// An array's elements and length.
     Array(BvExpr<'ctx>, Ty),
+    /// An array's elements, not its length (an inferred frame's element
+    /// writes).
+    Elems(BvExpr<'ctx>, Ty),
     /// One top-level field of one object.
     Field(BvExpr<'ctx>, heap::ClassTy, u32),
     /// Every field of one object.
@@ -437,6 +443,10 @@ struct Exec<'a, 'ctx> {
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
+    /// Frames inferred for callees without `modifies` clauses
+    /// (`frame_infer`), by function.
+    inferred_frames:
+        RefCell<FxHashMap<Function, Option<std::rc::Rc<super::frame_infer::InferredFrame>>>>,
     /// The heap slots the region's invariant ranges over (computed once,
     /// see `region_slots`).
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
@@ -450,6 +460,9 @@ struct Exec<'a, 'ctx> {
     /// `writable`, over its parameters on entry. They hold for the whole
     /// body: parameters are not re-read, only their entry values are named.
     regions: Vec<Region<'ctx>>,
+    /// The `str` and `String` values (`Sym::Text`): the address of the bytes
+    /// and their count. Each is a readable region (see `new_text`).
+    texts: RefCell<Vec<(BvExpr<'ctx>, BvExpr<'ctx>)>>,
 }
 
 /// The index of a `for` loop as its invariants see it: the number of the
@@ -854,6 +867,7 @@ pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -
         (Sym::Bool(x), Sym::Bool(y)) if x.is_identical(y) => Sym::Bool(x),
         (Sym::Bool(x), Sym::Bool(y)) => Sym::Bool(sel.ite_bool(x, y)),
         (Sym::Unit, Sym::Unit) => Sym::Unit,
+        (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
         _ => Sym::Opaque,
     }
 }
@@ -936,8 +950,10 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             infer: None,
             quant_bounds: Cell::new((None, None)),
             regions: Vec::new(),
+            texts: RefCell::default(),
             region_escapes,
             region_slots: RefCell::default(),
+            inferred_frames: RefCell::default(),
         }
     }
 }
@@ -955,6 +971,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty && x.is_identical(y) => Sym::Ref(x, tx),
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty => Sym::Ref(sel.ite_bv(x, y), tx),
             (Sym::Struct(x), Sym::Struct(y)) if x == y => Sym::Struct(x),
+            (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
             (Sym::Struct(x), Sym::Struct(y)) => {
                 let (sx, fx) = self.struct_value(x);
                 let (sy, fy) = self.struct_value(y);
@@ -1053,6 +1070,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let (s, _) = self.struct_value(idx);
                 self.fresh_value(&s.ty(self.db), hint)
             }
+            // A text value that may have been written is a different text.
+            Sym::Text(_) => self.new_text(hint),
             other => other,
         }
     }
@@ -1269,7 +1288,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 .ok_or_else(|| unsupported("a literal of an unmodelled type")),
             Expr::Path(path) => match frame.resolve_local(self.db, expr, path) {
                 Some(pat) => match env.vars.get(&pat) {
-                    Some(Sym::Opaque) | None => Err(format!(
+                    Some(Sym::Opaque | Sym::Text(_)) | None => Err(format!(
                         "`{}` has a type the verifier does not model",
                         frame.text(self.db, expr)
                     )),
@@ -3405,7 +3424,20 @@ impl<'ctx> Exec<'_, 'ctx> {
         write: bool,
     ) -> BoolExpr<'ctx> {
         let mut inside = self.ctx.bool_false();
-        for region in &self.regions {
+        let texts: Vec<Region<'ctx>> = if write {
+            Vec::new()
+        } else {
+            self.texts
+                .borrow()
+                .iter()
+                .map(|&(base, len)| Region {
+                    base,
+                    len,
+                    writable: false,
+                })
+                .collect()
+        };
+        for region in self.regions.iter().chain(texts.iter()) {
             if region.base.width() != addr.width() || (write && !region.writable) {
                 continue;
             }
@@ -3447,6 +3479,21 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let site = self.frame.site(call);
+        // `str_data(s)`, `string_data(s)` and `str_len(s)`: the parts of a
+        // text value (see `new_text`).
+        if callee.is_intrinsic(self.db) {
+            let want_len = match callee_name.as_str() {
+                "str_data" | "string_data" => Some(false),
+                "str_len" => Some(true),
+                _ => None,
+            };
+            if let (Some(want_len), [Sym::Text(idx)]) = (want_len, args) {
+                let ret = callee.ret_type(self.db);
+                if let Some(part) = self.text_part(state, *idx, want_len, &ret) {
+                    return part;
+                }
+            }
+        }
         if let Some(access @ (MemoryIntrinsic::Load { .. } | MemoryIntrinsic::Store { .. })) =
             memory_intrinsic(self.db, callee)
         {
@@ -3573,11 +3620,27 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                     self.havoc_heap(state, WriteSet::default());
                 }
-                None => {
-                    let set = (*self.write_set_of(callee)).clone();
-                    self.oblige_call_frame(state, call, &callee_name, &set);
-                    self.havoc_heap(state, set);
-                }
+                // Without them, the frame inferred from its body, when there
+                // is one (`frame_infer`): the objects it names, read in the
+                // state the call is made in, and the components it cannot
+                // name. Else every component its write set covers.
+                None => match self.inferred_frame_of(callee) {
+                    Some(inferred) => {
+                        let (items, rest) =
+                            self.instantiate_frame(&inferred, args, receiver, state);
+                        self.oblige_items_in_frame(state, call, &items);
+                        self.oblige_call_frame(state, call, &callee_name, &rest);
+                        for item in &items {
+                            self.havoc_item(state, item);
+                        }
+                        self.havoc_heap(state, rest);
+                    }
+                    None => {
+                        let set = (*self.write_set_of(callee)).clone();
+                        self.oblige_call_frame(state, call, &callee_name, &set);
+                        self.havoc_heap(state, set);
+                    }
+                },
             }
         }
 

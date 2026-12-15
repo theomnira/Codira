@@ -83,8 +83,9 @@
 //! written, or it could miss the value in both. A channel's lock (taken only
 //! to sleep or to wake sleepers) is only ever held for a few instructions --
 //! never across an allocation or a safepoint -- so a running thread that
-//! takes it delays a collection by no more than that. A task's arguments that hold references are kept in a
-//! root region from `spawn` until the task has finished.
+//! takes it delays a collection by no more than that. A task's arguments that
+//! hold references are kept in a root region from `spawn` until the task has
+//! finished.
 //!
 //! # Sessions
 //!
@@ -198,6 +199,8 @@ thread_local! {
     /// The task running on this thread, innermost (a joining worker that
     /// runs one of its children replaces it for the duration).
     static CURRENT: RefCell<Option<Arc<TaskCtx>>> = const { RefCell::new(None) };
+    /// The scopes and groups this thread has begun and not ended, in order.
+    static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
 
 impl TaskCtx {
@@ -585,11 +588,89 @@ unsafe fn scope_ref<'a>(scope: usize) -> &'a ScopeState {
 }
 
 extern "C" fn scope_begin() -> usize {
-    Arc::into_raw(Arc::new(ScopeState {
+    let scope = Arc::into_raw(Arc::new(ScopeState {
         set: TaskSet::new(),
         channels: Mutex::new(Vec::new()),
         endpoints: Mutex::new(Vec::new()),
-    })) as usize
+    })) as usize;
+    note_opened(Open::Scope(scope));
+    scope
+}
+
+/// A scope or a group a thread has open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Open {
+    Scope(usize),
+    Group(usize),
+}
+
+fn note_opened(open: Open) {
+    OPEN.with(|o| o.borrow_mut().push(open));
+}
+
+fn note_closed(handle: usize) {
+    OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        if let Some(at) = open
+            .iter()
+            .rposition(|x| matches!(x, Open::Scope(h) | Open::Group(h) if *h == handle))
+        {
+            open.remove(at);
+        }
+    });
+}
+
+/// How many scopes and groups this thread has open.
+pub(crate) fn open_depth() -> usize {
+    OPEN.with(|o| o.borrow().len())
+}
+
+/// Ends, innermost first, the scopes and groups this thread opened after
+/// `depth`: their tasks are cancelled (one not yet started never starts;
+/// one running sees `cancelled()` and finishes on the code it runs) and
+/// joined, then the scope or group is released. For a call a probation
+/// fault abandons (see `probation`), before its frames are gone: a task
+/// may borrow from them until it is joined.
+pub(crate) fn abandon_since(depth: usize) {
+    let opened = OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let at = depth.min(open.len());
+        open.split_off(at)
+    });
+    for open in opened.into_iter().rev() {
+        match open {
+            Open::Scope(scope) => {
+                // SAFETY: open on this thread: begun, not yet ended.
+                unsafe { scope_ref(scope) }
+                    .set
+                    .cancel_from
+                    .fetch_min(0, Ordering::AcqRel);
+                scope_end(scope);
+            }
+            Open::Group(group) => group::abandon(group),
+        }
+    }
+}
+
+/// The task this thread runs and its priority, as saved by
+/// [`task_context`].
+pub(crate) struct TaskContext {
+    current: Option<Arc<TaskCtx>>,
+    priority: scheduler::Priority,
+}
+
+/// Saves which task this thread runs and at what priority.
+pub(crate) fn task_context() -> TaskContext {
+    TaskContext {
+        current: CURRENT.with(|c| c.borrow().clone()),
+        priority: scheduler::current_priority(),
+    }
+}
+
+/// Puts back what [`task_context`] saved.
+pub(crate) fn restore_task_context(context: TaskContext) {
+    scheduler::set_current_priority(context.priority);
+    CURRENT.with(|c| *c.borrow_mut() = context.current);
 }
 
 /// Copies a task's argument bytes.
@@ -639,6 +720,7 @@ fn spawn_into_scope(scope: usize, entry: usize, args: usize, size: usize, rooted
 }
 
 extern "C" fn scope_end(scope: usize) {
+    note_closed(scope);
     // SAFETY: the compiler ends each scope it began exactly once.
     let scope = unsafe { Arc::from_raw(scope as *const ScopeState) };
     scope.set.join();
@@ -695,19 +777,30 @@ unsafe fn channel_ref<'a>(channel: usize) -> &'a Channel {
 /// two system calls and microseconds of latency -- on each side. Returns
 /// whether `attempt` succeeded. The caller is a running thread: the
 /// backoff is bounded, so it delays a collection by microseconds at most.
-fn with_backoff(mut attempt: impl FnMut() -> bool) -> bool {
+///
+/// Between attempts it looks only at `ready`, a hint that reads what the
+/// partner writes anyway (`Ring::may_push`, `Ring::may_pop`), and attempts
+/// again only when the hint says it may succeed. A full attempt reads the
+/// other end's position too, and a waiting receiver that kept reading the
+/// tail took its cache line from the sender on every element: a source
+/// that allocated an object per element and sent its id took 59 ms for
+/// 200,000 elements that way, 30-32 ms with the hint.
+fn with_backoff(ready: impl Fn() -> bool, mut attempt: impl FnMut() -> bool) -> bool {
     const SPIN_STEPS: u32 = 6;
     const YIELD_STEPS: u32 = 4;
+    if attempt() {
+        return true;
+    }
     for step in 0..=SPIN_STEPS + YIELD_STEPS {
-        if attempt() {
-            return true;
-        }
         if step <= SPIN_STEPS {
             for _ in 0..1u32 << step {
                 std::hint::spin_loop();
             }
         } else {
             std::thread::yield_now();
+        }
+        if ready() && attempt() {
+            return true;
         }
     }
     attempt()
@@ -723,10 +816,11 @@ fn with_backoff(mut attempt: impl FnMut() -> bool) -> bool {
 fn transfer(
     channel: &Channel,
     condvar: &Condvar,
+    ready: impl Fn(&ring::Ring) -> bool,
     blocked: impl Fn(&ring::Ring) -> bool,
     mut attempt: impl FnMut() -> bool,
 ) {
-    if with_backoff(&mut attempt) {
+    if with_backoff(|| ready(&channel.ring), &mut attempt) {
         return;
     }
     loop {
@@ -758,10 +852,16 @@ extern "C" fn channel_receive(channel: usize, out: usize) {
 /// # Safety
 /// `value` points to `size` readable bytes, and `size <= element_size`.
 unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
-    transfer(channel, &channel.not_full, ring::Ring::looks_full, || {
-        // SAFETY: guaranteed by the caller.
-        unsafe { channel.try_send(value, size) }
-    });
+    transfer(
+        channel,
+        &channel.not_full,
+        ring::Ring::may_push,
+        ring::Ring::looks_full,
+        || {
+            // SAFETY: guaranteed by the caller.
+            unsafe { channel.try_send(value, size) }
+        },
+    );
 }
 
 /// Receives the first `size` bytes of the next element into `out`.
@@ -769,10 +869,16 @@ unsafe fn send_sized(channel: &Channel, value: usize, size: usize) {
 /// # Safety
 /// `out` points to `size` writable bytes, and `size <= element_size`.
 unsafe fn receive_sized(channel: &Channel, out: usize, size: usize) {
-    transfer(channel, &channel.not_empty, ring::Ring::looks_empty, || {
-        // SAFETY: guaranteed by the caller.
-        unsafe { channel.try_receive(out, size) }
-    });
+    transfer(
+        channel,
+        &channel.not_empty,
+        ring::Ring::may_pop,
+        ring::Ring::looks_empty,
+        || {
+            // SAFETY: guaranteed by the caller.
+            unsafe { channel.try_receive(out, size) }
+        },
+    );
 }
 
 /// Creates the two endpoints of a session in `scope` and writes their

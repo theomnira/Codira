@@ -52,6 +52,21 @@ pub fn certificate_path(library: &Path) -> PathBuf {
 pub(crate) struct Admitted {
     #[cfg(feature = "update-certificates")]
     pub report: codira_update::Report,
+    /// The functions of the new version the certificate does not prove by
+    /// identity: what a probation window watches.
+    #[cfg(feature = "update-certificates")]
+    pub replaced: Vec<String>,
+}
+
+/// The functions an admitted update replaced (see [`Admitted::replaced`]).
+#[cfg(feature = "update-certificates")]
+pub(crate) fn replaced_functions(admitted: &Admitted) -> Vec<String> {
+    admitted.replaced.clone()
+}
+
+#[cfg(not(feature = "update-certificates"))]
+pub(crate) fn replaced_functions(_admitted: &Admitted) -> Vec<String> {
+    Vec::new()
 }
 
 /// Re-checks the certificate of the library at `new_path` against `old`
@@ -75,7 +90,19 @@ pub(crate) fn admit(old: &[u8], new_path: &Path) -> Result<Admitted, Vec<String>
         &codira_update::CheckOptions::default(),
     );
     if report.passed() {
-        Ok(Admitted { report })
+        let identical = |name: &str| {
+            certificate
+                .obligations
+                .iter()
+                .any(|o| o.identical && o.id == format!("equivalence:{name}"))
+        };
+        let replaced = certificate
+            .functions
+            .iter()
+            .filter(|f| f.new.is_some() && !identical(&f.name))
+            .map(|f| f.name.clone())
+            .collect();
+        Ok(Admitted { report, replaced })
     } else {
         let mut reasons = report.failures;
         reasons.extend(report.rejections);

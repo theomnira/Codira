@@ -214,16 +214,9 @@ enum Step {
 // request to begin (an idle connection) just ends it.
 func step_for(e: HttpError, in_request: bool) -> Step {
     match e {
-        // `Network(-4)` would be the natural pattern, but the compiler matches a
-        // negative literal pattern against the positive value (reported); so the
-        // code is tested by hand: -4 is a timeout (NET_ERR_TIMED_OUT).
-        HttpError.Network(code) -> {
-            if code == -4 && in_request {
-                Step.Reject(408)
-            } else {
-                Step.Stop
-            }
-        },
+        // -4 is a timeout (NET_ERR_TIMED_OUT).
+        HttpError.Network(-4) -> if in_request { Step.Reject(408) } else { Step.Stop },
+        HttpError.Network(_) -> Step.Stop,
         // The peer closed between requests, or in the middle of one, or is gone.
         HttpError.Closed -> Step.Stop,
         HttpError.UnexpectedEof -> Step.Stop,

@@ -49,6 +49,7 @@ mod fabric;
 mod format;
 mod frame;
 mod budget;
+mod lazy;
 mod merge;
 mod pipelines;
 mod propagate;
@@ -2030,6 +2031,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             // A module-level `let` is its compile-time value, emitted as the
             // literal it evaluates to (type checking rejected one that does
             // not evaluate).
+            ValueNs::ConstId(c) if codira_hir::Const::from(c).is_lazy(self.db) => {
+                self.gen_lazy_read(codira_hir::Const::from(c), expr)
+            }
             ValueNs::ConstId(c) => {
                 let literal = codira_hir::Const::from(c)
                     .value(self.db)
@@ -2093,7 +2097,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
     /// Generates IR for looking up a certain path expression.
     fn gen_path_place_expr(
-        &self,
+        &mut self,
         path: &Path,
         _expr: ExprId,
         resolver: &Resolver,
@@ -2108,6 +2112,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .pat_to_local
                 .get(&pat)
                 .expect("unresolved local binding"),
+            // A field of a lazily initialised `let` is read in place.
+            ValueNs::ConstId(c) if codira_hir::Const::from(c).is_lazy(self.db) => {
+                self.gen_lazy_place(codira_hir::Const::from(c))
+            }
             ValueNs::FunctionId(_) | ValueNs::StructId(_) | ValueNs::ConstId(_) => {
                 panic!("no support for module definitions")
             }
@@ -3811,7 +3819,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         match &body[pat] {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
-            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value, &ty)),
+            Pat::Literal(literal) => {
+                let negated = self.body.is_negated_pat(pat);
+                Some(self.gen_literal_test(literal, negated, value, &ty))
+            }
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -3893,6 +3904,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn gen_literal_test(
         &mut self,
         literal: &Literal,
+        negated: bool,
         value: BasicValueEnum<'ink>,
         ty: &Ty,
     ) -> IntValue<'ink> {
@@ -3906,13 +3918,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Literal::Int(int) => {
                 let int_value = value.into_int_value();
                 let int_type = int_value.get_type();
-                let constant = if int_type.get_bit_width() > 64 {
-                    int_type.const_int_arbitrary_precision(&[
-                        int.value as u64,
-                        (int.value >> 64) as u64,
-                    ])
+                // `-4`: the literal is the magnitude; its two's complement,
+                // truncated to the type's width, is the value.
+                let bits = if negated {
+                    0u128.wrapping_sub(int.value)
                 } else {
-                    int_type.const_int(int.value as u64, false)
+                    int.value
+                };
+                let constant = if int_type.get_bit_width() > 64 {
+                    int_type.const_int_arbitrary_precision(&[bits as u64, (bits >> 64) as u64])
+                } else {
+                    int_type.const_int(bits as u64, false)
                 };
                 self.builder
                     .build_int_compare(IntPredicate::EQ, int_value, constant, "is_lit")

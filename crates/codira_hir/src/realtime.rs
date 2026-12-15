@@ -318,6 +318,10 @@ pub struct Source {
     pub what: String,
 }
 
+/// What a read of a lazily initialised `let` is, as a source of effects.
+pub(crate) const LAZY_READ: &str = "a read of a lazily initialised `let`, which may wait for \
+                                      another task to initialise it";
+
 /// A call to a named function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallEdge {
@@ -742,7 +746,23 @@ impl Collector<'_> {
                 runtime(&[&rt::NEW]),
                 "a function used as a value allocates its function value object",
             ),
-            Expr::Path(path) => self.unit_struct(expr, path),
+            Expr::Path(path) => {
+                // A read of a lazily initialised `let` runs its initializer
+                // function the first time, and may wait for another task
+                // that is doing so.
+                let resolver = resolver_for_expr(self.db, self.frame.owner, expr);
+                if let Some((ValueNs::ConstId(c), _)) =
+                    resolver.resolve_path_as_value_fully(self.db, path)
+                {
+                    let c = crate::Const::from(c);
+                    if let Some(init) = c.lazy_init(self.db).filter(|_| c.is_lazy(self.db)) {
+                        self.source(expr, EffectSet::of(&[Effect::Block]), LAZY_READ);
+                        self.call(expr, init);
+                    }
+                } else {
+                    self.unit_struct(expr, path)
+                }
+            }
             // The body runs only when the closure is called, and a call
             // through a function value is unknown (below); what the literal
             // itself does is allocate. Its body is still visited, which can

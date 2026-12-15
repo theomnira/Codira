@@ -23,6 +23,7 @@ extern "codira-intrinsic" {
     func load_u64(addr: usize) -> u64;
     func stack_alloc(size: usize, align: usize) -> usize;
     func memcpy(dst: usize, src: usize, len: usize);
+    func readable(base: usize, len: usize) -> bool;
     func string_data(s: String) -> usize;
 }
 
@@ -32,7 +33,11 @@ extern "codira-intrinsic" {
 // are compiled into the module that uses them, inline it rather than call
 // into this library.
 @inline
-func same_bytes(a: usize, b: usize, len: usize) -> bool {
+func same_bytes(a: usize, b: usize, len: usize) -> bool
+    requires readable(a, len)
+    requires readable(b, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
     if a == b {
         return true
     }

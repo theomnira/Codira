@@ -309,7 +309,7 @@ fn a_migration_that_cannot_establish_the_relation_is_refused() {
 
 use std::time::{Duration, Instant};
 
-use codira_runtime::{Runtime, StructRef, UpdatePolicy};
+use codira_runtime::{Probation, Runtime, StructRef, UpdatePolicy};
 
 /// A directory a process runs a library from, and the runtime running it
 /// under the certificate policy.
@@ -320,13 +320,22 @@ struct Deployed {
 
 impl Deployed {
     fn start(library: &Path) -> Deployed {
+        Deployed::start_with(library, None)
+    }
+
+    /// As `start`, with every swap put on `probation`.
+    fn start_with(library: &Path, probation: Option<Probation>) -> Deployed {
         let dir = tempfile::tempdir().unwrap();
         std::fs::copy(library, dir.path().join("mod.codiralib")).unwrap();
         let runtime = unsafe {
-            Runtime::builder(dir.path().join("mod.codiralib"))
-                .update_policy(UpdatePolicy::RequireCertificate)
-                .finish()
-                .unwrap()
+            let builder = Runtime::builder(dir.path().join("mod.codiralib"))
+                .update_policy(UpdatePolicy::RequireCertificate);
+            match probation {
+                Some(window) => builder.update_probation(window),
+                None => builder,
+            }
+            .finish()
+            .unwrap()
         };
         Deployed { dir, runtime }
     }
@@ -478,4 +487,170 @@ fn the_runtime_checks_the_migration_premise_on_the_live_heap() {
     assert_eq!(account.get::<i64>("cents").unwrap(), 1_234);
     assert_eq!(account.get::<i64>("id").unwrap(), 8);
     assert!(!account.get::<bool>("frozen").unwrap());
+}
+
+// ---- probation: automatic rollback on a fault
+// ------------------------------------
+
+/// The probation case study: `scale` is replaced (and faults on 0 in the
+/// new version), `ratio` is proven unchanged by identity (and faults on 0
+/// in both), `version` is 1 then 2.
+fn probation_update() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let (dir, status, certificate) = prove("probation/v1", "probation/v2");
+    assert_eq!(status, ExitStatus::Success, "{:?}", certificate.rejections);
+    let old = dir.path().join("old/mod.codiralib");
+    let new = dir.path().join("new/mod.codiralib");
+    let cert = dir.path().join("update.cert.json");
+    (dir, old, new, cert)
+}
+
+fn on_probation(window: Probation) -> (tempfile::TempDir, Deployed) {
+    let (dir, old, new, cert) = probation_update();
+    let mut process = Deployed::start_with(&old, Some(window));
+    assert_eq!(process.runtime.invoke::<i64, _>("version", ()).unwrap(), 1);
+    process.deploy(&new, Some(&cert)).unwrap();
+    assert!(process.runtime.on_probation());
+    assert_eq!(process.runtime.invoke::<i64, _>("version", ()).unwrap(), 2);
+    (dir, process)
+}
+
+/// Settles the window: what the host's regular `update` poll does.
+fn poll(process: &mut Deployed) {
+    let started = Instant::now();
+    while process.runtime.on_probation() {
+        unsafe { process.runtime.update() };
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the window never settled"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fault_in_replaced_code_during_the_window_rolls_the_update_back() {
+    let (_dir, mut process) = on_probation(Probation::Calls(10));
+    assert_eq!(
+        process.runtime.invoke::<i64, _>("scale", (3i64,)).unwrap(),
+        8
+    );
+
+    // The new `scale` divides by its argument: the call fails, as a fault,
+    // and is not retried.
+    let err = process
+        .runtime
+        .invoke::<i64, _>("scale", (0i64,))
+        .unwrap_err();
+    let fault = err.fault().expect("a fault").clone();
+    assert_eq!(fault.function, "scale");
+    assert!(
+        fault.report.contains("attempt to divide by zero"),
+        "{fault:?}"
+    );
+    // Until the rollback, no call starts on the faulty code.
+    let refused = process.runtime.invoke::<i64, _>("version", ()).unwrap_err();
+    assert!(refused.fault().is_none() && refused.to_string().contains("refused"));
+
+    // The host's next update rolls it back: the next call runs the old code.
+    poll(&mut process);
+    assert_eq!(process.runtime.fault_rollbacks(), 1);
+    assert_eq!(process.runtime.last_fault(), Some(&fault));
+    assert!(!process.runtime.has_pending_rollback());
+    assert_eq!(process.runtime.invoke::<i64, _>("version", ()).unwrap(), 1);
+    assert_eq!(
+        process.runtime.invoke::<i64, _>("scale", (0i64,)).unwrap(),
+        0
+    );
+    assert_eq!(
+        process.runtime.invoke::<i64, _>("scale", (3i64,)).unwrap(),
+        6
+    );
+}
+
+#[test]
+fn a_window_without_a_fault_commits_the_update() {
+    let (_dir, mut process) = on_probation(Probation::Calls(2));
+    assert_eq!(
+        process.runtime.invoke::<i64, _>("scale", (1i64,)).unwrap(),
+        4
+    );
+    assert_eq!(
+        process.runtime.invoke::<i64, _>("scale", (2i64,)).unwrap(),
+        4
+    );
+    poll(&mut process);
+    assert!(!process.runtime.has_pending_rollback());
+    assert_eq!(process.runtime.fault_rollbacks(), 0);
+    assert_eq!(process.runtime.invoke::<i64, _>("version", ()).unwrap(), 2);
+}
+
+/// Runs `scenario` of this test file in a child process (a panic that no
+/// window takes ends the process); its exit status and standard error.
+#[cfg(unix)]
+fn in_child(test: &str, scenario: &str) -> (Option<i32>, String) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("CODIRA_PROBATION_SCENARIO", scenario)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+fn child_scenario() -> Option<String> {
+    std::env::var("CODIRA_PROBATION_SCENARIO").ok()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fault_after_the_window_ends_the_process_without_a_rollback() {
+    if child_scenario().is_some() {
+        let (_dir, mut process) = on_probation(Probation::Calls(1));
+        assert_eq!(
+            process.runtime.invoke::<i64, _>("scale", (1i64,)).unwrap(),
+            4
+        );
+        poll(&mut process);
+        assert!(!process.runtime.has_pending_rollback(), "committed");
+        eprintln!("committed; calling scale(0)");
+        let _ = process.runtime.invoke::<i64, _>("scale", (0i64,));
+        // Taken (wrongly): the call returned. A distinct status.
+        std::process::exit(3);
+    }
+    let (code, stderr) = in_child(
+        "a_fault_after_the_window_ends_the_process_without_a_rollback",
+        "after",
+    );
+    assert_eq!(code, Some(101), "{stderr}");
+    assert!(stderr.contains("committed; calling scale(0)"), "{stderr}");
+    assert!(stderr.contains("attempt to divide by zero"), "{stderr}");
+    assert!(!stderr.contains("rolled back"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fault_in_code_the_update_did_not_replace_is_not_rolled_back() {
+    if child_scenario().is_some() {
+        let (_dir, process) = on_probation(Probation::Calls(10));
+        // `ratio` is the same in both versions (proven by identity): its
+        // panic is the old program's too, and it ends the process.
+        eprintln!("on probation; calling ratio(0)");
+        let _ = process.runtime.invoke::<i64, _>("ratio", (0i64,));
+        // Taken (wrongly): the call returned. A distinct status.
+        std::process::exit(3);
+    }
+    let (code, stderr) = in_child(
+        "a_fault_in_code_the_update_did_not_replace_is_not_rolled_back",
+        "untouched",
+    );
+    assert_eq!(code, Some(101), "{stderr}");
+    assert!(
+        stderr.contains("on probation; calling ratio(0)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("attempt to divide by zero"), "{stderr}");
+    assert!(!stderr.contains("rolled back"), "{stderr}");
 }
