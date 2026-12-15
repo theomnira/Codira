@@ -92,7 +92,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
          data only); superseded by `Map` (std.collections.map)",
     ),
-    ("math.polynomial", "`List` (std.collections.list)"),
 ];
 
 /// The repository root, derived from this crate's manifest directory.

@@ -119,3 +119,58 @@ public func main() {
         "iota 4 8\narange 4 0.5\ndown 2\nzero step 0\nlinspace 5 0.75\none 2.0\nempty 0\n"
     );
 }
+
+#[test]
+fn polynomials_are_evaluated_by_every_scheme_and_built_from_roots() {
+    let out = ok(r#"
+import std.math.polynomial.{polynomial_evaluate, polynomial_evaluate_f32, polynomial_evaluate_fma, polynomial_evaluate_ascending, polynomial_evaluate_with_derivative, polynomial_evaluate_compensated, polynomial_evaluate_estrin, polynomial_from_roots}
+
+public func main() {
+    // x^2 - 3x + 2 at 3, highest degree first.
+    let p: [f64] = [1.0, -3.0, 2.0]
+    let horner = polynomial_evaluate(p, 3.0)
+    let fma = polynomial_evaluate_fma(p, 3.0)
+    let comp = polynomial_evaluate_compensated(p, 3.0)
+    println(f"{horner} {fma} {comp}")
+    let low: [f64] = [2.0, -3.0, 1.0]
+    let asc = polynomial_evaluate_ascending(low, 3.0)
+    let single: [f32] = [1.0, -3.0, 2.0]
+    let f = polynomial_evaluate_f32(single, 3.0)
+    println(f"{asc} {f}")
+    let pd = polynomial_evaluate_with_derivative(p, 3.0)
+    let value = pd.0
+    let slope = pd.1
+    println(f"{value} {slope}")
+    // Estrin takes over above four coefficients: x^5 + x^4 + x^3 + x^2 + x + 1 at 2.
+    let six: [f64] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let e = polynomial_evaluate_estrin(six, 2.0)
+    let h = polynomial_evaluate(six, 2.0)
+    println(f"{e} {h}")
+    // Odd counts too: the same value as Horner for 5 and 7 coefficients.
+    let seven: [f64] = [3.0, -1.0, 4.0, -1.0, 5.0, -9.0, 2.0]
+    let e7 = polynomial_evaluate_estrin(seven, 1.5)
+    let h7 = polynomial_evaluate(seven, 1.5)
+    let same7 = (e7 - h7) < 0.0000001 && (h7 - e7) < 0.0000001
+    let five: [f64] = [1.0, 1.0, 1.0, 1.0, 1.0]
+    let e5 = polynomial_evaluate_estrin(five, 2.0)
+    println(f"{same7} {e5}")
+    let empty: [f64] = []
+    let z = polynomial_evaluate(empty, 5.0)
+    println(f"{z}")
+    // (x - 1)(x - 2)(x - 3) = x^3 - 6x^2 + 11x - 6
+    let roots: [f64] = [1.0, 2.0, 3.0]
+    let c = polynomial_from_roots(roots)
+    let n = c.len()
+    let c1 = c[1]
+    let c2 = c[2]
+    let c3 = c[3]
+    println(f"{n} {c1} {c2} {c3}")
+    let at_root = polynomial_evaluate(c, 2.0)
+    println(f"{at_root}")
+}
+"#);
+    assert_eq!(
+        out,
+        "2.0 2.0 2.0\n2.0 2.0\n2.0 3.0\n63.0 63.0\ntrue 31.0\n0.0\n4 -6.0 11.0 -6.0\n0.0\n"
+    );
+}

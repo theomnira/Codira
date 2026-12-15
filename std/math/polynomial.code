@@ -1,6 +1,10 @@
 // std/math/polynomial.code
 // Polynomial evaluation utilities for Codira.
 // Primary method: Horner's scheme — O(n) multiplications with minimal round-off.
+//
+// Coefficients are the language's growable arrays (`[f64]`, `[f32]`).
+
+import root.math.math.{fma};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Horner's method
@@ -16,28 +20,28 @@
 ///   (...((a_n * x + a_{n-1}) * x + a_{n-2}) * x + ...) * x + a_0
 ///
 /// Complexity: n multiplications and n additions for a degree-n polynomial.
-public func polynomial_evaluate(coeffs: List[f64], x: f64) -> f64 {
-    if coeffs.len == 0 {
+public func polynomial_evaluate(coeffs: [f64], x: f64) -> f64 {
+    if coeffs.len() == 0 {
         return 0.0;
     }
-    var result = get(coeffs, 0);
+    var result = coeffs[0];
     var i: usize = 1;
-    while i < coeffs.len {
-        result = result * x + get(coeffs, i);
+    while i < coeffs.len() {
+        result = result * x + coeffs[i];
         i = i + 1;
     }
     return result;
 }
 
 /// f32 variant.
-public func polynomial_evaluate_f32(coeffs: List[f32], x: f32) -> f32 {
-    if coeffs.len == 0 {
+public func polynomial_evaluate_f32(coeffs: [f32], x: f32) -> f32 {
+    if coeffs.len() == 0 {
         return 0.0 as f32;
     }
-    var result = get(coeffs, 0);
+    var result = coeffs[0];
     var i: usize = 1;
-    while i < coeffs.len {
-        result = result * x + get(coeffs, i);
+    while i < coeffs.len() {
+        result = result * x + coeffs[i];
         i = i + 1;
     }
     return result;
@@ -45,14 +49,14 @@ public func polynomial_evaluate_f32(coeffs: List[f32], x: f32) -> f32 {
 
 /// FMA variant — uses fused multiply-add for each step, reducing round-off.
 /// Requires hardware FMA support for best results.
-public func polynomial_evaluate_fma(coeffs: List[f64], x: f64) -> f64 {
-    if coeffs.len == 0 {
+public func polynomial_evaluate_fma(coeffs: [f64], x: f64) -> f64 {
+    if coeffs.len() == 0 {
         return 0.0;
     }
-    var result = get(coeffs, 0);
+    var result = coeffs[0];
     var i: usize = 1;
-    while i < coeffs.len {
-        result = fma(result, x, get(coeffs, i));
+    while i < coeffs.len() {
+        result = fma(result, x, coeffs[i]);
         i = i + 1;
     }
     return result;
@@ -64,15 +68,15 @@ public func polynomial_evaluate_fma(coeffs: List[f64], x: f64) -> f64 {
 
 /// Same as `polynomial_evaluate`, but coefficients are stored lowest-degree
 /// first: coeffs = [a_0, a_1, ..., a_n].
-public func polynomial_evaluate_ascending(coeffs: List[f64], x: f64) -> f64 {
-    if coeffs.len == 0 {
+public func polynomial_evaluate_ascending(coeffs: [f64], x: f64) -> f64 {
+    if coeffs.len() == 0 {
         return 0.0;
     }
     // Horner from the back
-    var result = get(coeffs, coeffs.len - 1);
-    var i: isize = (coeffs.len as isize) - 2;
+    var result = coeffs[coeffs.len() - 1];
+    var i: isize = (coeffs.len() as isize) - 2;
     while i >= 0 {
-        result = result * x + get(coeffs, i as usize);
+        result = result * x + coeffs[i as usize];
         i = i - 1;
     }
     return result;
@@ -86,16 +90,16 @@ public func polynomial_evaluate_ascending(coeffs: List[f64], x: f64) -> f64 {
 /// coeffs are highest-degree first.
 /// Returns (p(x), p'(x)).
 /// Uses a single Horner pass with the derivative accumulator.
-public func polynomial_evaluate_with_derivative(coeffs: List[f64], x: f64) -> (f64, f64) {
-    if coeffs.len == 0 {
+public func polynomial_evaluate_with_derivative(coeffs: [f64], x: f64) -> (f64, f64) {
+    if coeffs.len() == 0 {
         return (0.0, 0.0);
     }
-    var p  = get(coeffs, 0);
+    var p  = coeffs[0];
     var dp: f64 = 0.0;
     var i: usize = 1;
-    while i < coeffs.len {
+    while i < coeffs.len() {
         dp = dp * x + p;
-        p  = p  * x + get(coeffs, i);
+        p  = p  * x + coeffs[i];
         i = i + 1;
     }
     return (p, dp);
@@ -108,19 +112,19 @@ public func polynomial_evaluate_with_derivative(coeffs: List[f64], x: f64) -> (f
 /// Compensated Horner scheme — evaluates the polynomial with higher accuracy
 /// by computing and compensating for rounding errors at each step.
 /// Approximately doubles the effective precision compared to plain Horner.
-public func polynomial_evaluate_compensated(coeffs: List[f64], x: f64) -> f64 {
-    if coeffs.len == 0 {
+public func polynomial_evaluate_compensated(coeffs: [f64], x: f64) -> f64 {
+    if coeffs.len() == 0 {
         return 0.0;
     }
-    var s = get(coeffs, 0);
+    var s = coeffs[0];
     var c: f64 = 0.0;
     var i: usize = 1;
-    while i < coeffs.len {
+    while i < coeffs.len() {
         // Two-product: s * x = prod + err_prod
         let prod = s * x;
         let err_prod = fma(s, x, -prod);
         // Two-sum: prod + coeffs[i] = sum + err_sum
-        let coeff_i = get(coeffs, i);
+        let coeff_i = coeffs[i];
         let sum = prod + coeff_i;
         let z = sum - prod;
         let err_sum = (prod - (sum - z)) + (coeff_i - z);
@@ -140,8 +144,8 @@ public func polynomial_evaluate_compensated(coeffs: List[f64], x: f64) -> f64 {
 /// Allows instruction-level parallelism for superscalar CPUs.
 /// coeffs are highest-degree first.
 /// Falls back to Horner for <= 4 coefficients.
-public func polynomial_evaluate_estrin(coeffs: List[f64], x: f64) -> f64 {
-    let n = coeffs.len;
+public func polynomial_evaluate_estrin(coeffs: [f64], x: f64) -> f64 {
+    let n = coeffs.len();
     if n == 0 {
         return 0.0;
     }
@@ -149,33 +153,34 @@ public func polynomial_evaluate_estrin(coeffs: List[f64], x: f64) -> f64 {
         return polynomial_evaluate(coeffs, x);
     }
     // Build a mutable copy of values — we reduce pairs iteratively
-    var vals = list_with_capacity(n);
+    var vals: [f64] = [];
     var i: usize = 0;
     while i < n {
-        vals = push(vals, get(coeffs, i));
+        vals.push(coeffs[i]);
         i = i + 1;
     }
     var pow_x = x;
     var count = n;
     while count > 1 {
         let new_count = (count + 1) / 2;
-        var new_vals = list_with_capacity(new_count);
+        var new_vals: [f64] = [];
+        // Pair from the low-degree end: with an odd count, the leading
+        // (highest-degree) coefficient has no partner and goes first as it is.
         var j: usize = 0;
+        if count % 2 == 1 {
+            new_vals.push(vals[0]);
+            j = 1;
+        }
         while j + 1 < count {
             // Pair (j, j+1): result = vals[j] * pow_x + vals[j+1]
-            let combined = get(vals, j) * pow_x + get(vals, j + 1);
-            new_vals = push(new_vals, combined);
+            new_vals.push(vals[j] * pow_x + vals[j + 1]);
             j = j + 2;
-        }
-        if j < count {
-            // Odd element left over
-            new_vals = push(new_vals, get(vals, j));
         }
         vals = new_vals;
         count = new_count;
         pow_x = pow_x * pow_x;
     }
-    return get(vals, 0);
+    return vals[0];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -185,24 +190,23 @@ public func polynomial_evaluate_estrin(coeffs: List[f64], x: f64) -> f64 {
 /// Constructs polynomial coefficients (highest-degree first) from roots.
 /// Given roots [r0, r1, ..., r_{n-1}], the polynomial is
 ///   (x - r0)(x - r1)...(x - r_{n-1})
-public func polynomial_from_roots(roots: List[f64]) -> List[f64] {
+public func polynomial_from_roots(roots: [f64]) -> [f64] {
     // Start with [1.0]  (the constant polynomial "1")
-    let coeffs = list_new();
-    var c = push(coeffs, 1.0);
+    var c: [f64] = [];
+    c.push(1.0);
     var i: usize = 0;
-    while i < roots.len {
-        let r = get(roots, i);
+    while i < roots.len() {
+        let r = roots[i];
         // Multiply current polynomial by (x - r)
-        let new_len = c.len + 1;
-        var new_c = list_with_capacity(new_len);
+        var new_c: [f64] = [];
         // Leading coefficient
-        new_c = push(new_c, get(c, 0));
+        new_c.push(c[0]);
         var j: usize = 1;
-        while j < c.len {
-            new_c = push(new_c, get(c, j) - r * get(c, j - 1));
+        while j < c.len() {
+            new_c.push(c[j] - r * c[j - 1]);
             j = j + 1;
         }
-        new_c = push(new_c, -r * get(c, c.len - 1));
+        new_c.push(-r * c[c.len() - 1]);
         c = new_c;
         i = i + 1;
     }
