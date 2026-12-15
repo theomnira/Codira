@@ -70,14 +70,14 @@ extend ArcPointer[T] {
         let total_size = header_size + padding + payload_size;
 
         let addr = __intrinsic_alloc(total_size, align);
-        let block_ptr = UnsafePointer[_ArcControlBlock] { _addr: addr };
+        let block_ptr: UnsafePointer[_ArcControlBlock] = UnsafePointer.from_address(addr);
 
         // Initialize control block.
         block_ptr.store(_ArcControlBlock { strong_count: 1, weak_count: 0 });
 
         // Initialize payload.
         let payload_addr = addr + header_size + padding;
-        let payload_ptr = UnsafePointer[T] { _addr: payload_addr };
+        let payload_ptr: UnsafePointer[T] = UnsafePointer.from_address(payload_addr);
         payload_ptr.init_pointee_move(value);
 
         return ArcPointer[T] { _block: block_ptr };
@@ -100,7 +100,7 @@ extend ArcPointer[T] {
         }
         let padding = (align - (header_size % align)) % align;
         let payload_addr = self._block.address() + header_size + padding;
-        return UnsafePointer[T] { _addr: payload_addr };
+        return UnsafePointer.from_address(payload_addr);
     }
 }
 
