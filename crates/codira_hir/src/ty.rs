@@ -118,7 +118,12 @@ pub enum TyKind {
     /// object whose first field locates the code (see
     /// `codira_codegen::ir::body::closures`); calls go through a runtime
     /// cell that hot reloading repoints, never through a raw code pointer.
-    Function(Substitution),
+    ///
+    /// The flag is `send func(..)`: a value that may cross to another task
+    /// (`crate::send`). A closure of that type captured only shareable
+    /// values, checked when it was created; a `send func` converts to the
+    /// plain `func` of the same signature, not the reverse.
+    Function(Substitution, bool),
 
     /// `dyn Trait[A..]`: a trait object -- a value of any type that
     /// implements the trait at these arguments, whose methods are called
@@ -277,14 +282,25 @@ impl Ty {
 
     /// Constructs the function-value type `func(params..) -> ret`.
     pub fn function(params: Vec<Ty>, ret: Ty) -> Ty {
-        TyKind::Function(params.into_iter().chain(std::iter::once(ret)).collect()).intern()
+        Ty::function_of(params, ret, false)
+    }
+
+    /// The function-value type `func(params..) -> ret`, or `send func(..)`
+    /// when `send` is set.
+    pub fn function_of(params: Vec<Ty>, ret: Ty, send: bool) -> Ty {
+        TyKind::Function(params.into_iter().chain(std::iter::once(ret)).collect(), send).intern()
+    }
+
+    /// Whether this is a `send func(..)` type.
+    pub fn is_send_function(&self) -> bool {
+        matches!(self.interned(), TyKind::Function(_, true))
     }
 
     /// If this is a function-value type, returns its parameter types and its
     /// return type.
     pub fn as_function(&self) -> Option<(&[Ty], &Ty)> {
         match self.interned() {
-            TyKind::Function(substs) => {
+            TyKind::Function(substs, _) => {
                 let (ret, params) = substs.split_last()?;
                 Some((params, ret))
             }
@@ -442,14 +458,15 @@ impl Ty {
             // Structural: two function types are the same exactly when their
             // signatures are. Elements go through `guid_string` like a
             // tuple's, so a struct parameter's layout is part of the name.
-            TyKind::Function(substs) => {
+            TyKind::Function(substs, send) => {
                 let (ret, params) = substs.split_last()?;
                 let params = params
                     .iter()
                     .map(|ty| ty.guid_string(db))
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!(
-                    "core::fn({}) -> {}",
+                    "core::{}fn({}) -> {}",
+                    if *send { "send " } else { "" },
                     params.join(", "),
                     ret.guid_string(db)?
                 ))
@@ -511,7 +528,7 @@ impl Ty {
             TyKind::Tuple(_, substs)
             | TyKind::FnDef(_, substs)
             | TyKind::Struct(_, substs)
-            | TyKind::Function(substs)
+            | TyKind::Function(substs, _)
             | TyKind::Dyn(_, substs)
             | TyKind::Enum(_, substs) => Some(substs),
             _ => None,
@@ -526,7 +543,7 @@ impl Ty {
             TyKind::Tuple(_, substs)
             | TyKind::FnDef(_, substs)
             | TyKind::Struct(_, substs)
-            | TyKind::Function(substs)
+            | TyKind::Function(substs, _)
             | TyKind::Dyn(_, substs)
             | TyKind::Enum(_, substs) => Some(substs),
             _ => None,
@@ -554,7 +571,9 @@ impl Ty {
             (TyKind::Int(i1), TyKind::Int(i2)) => i1 == i2,
             (TyKind::FnDef(def, _), TyKind::FnDef(def2, _)) => def == def2,
             // Arity only, as for tuples: the caller unifies the elements.
-            (TyKind::Function(a), TyKind::Function(b)) => a.len() == b.len(),
+            // `send func` and `func` are different types (one converts to
+            // the other, see `ty::infer`).
+            (TyKind::Function(a, sa), TyKind::Function(b, sb)) => a.len() == b.len() && sa == sb,
             (TyKind::Dyn(t1, _), TyKind::Dyn(t2, _)) => t1 == t2,
             _ => false,
         }
@@ -726,10 +745,13 @@ impl HirDisplay for Ty {
                 f.write_joined(sig.params(), ", ")?;
                 write!(f, ") -> {}", sig.ret().display(f.db))
             }
-            TyKind::Function(substs) => {
+            TyKind::Function(substs, send) => {
                 let (ret, params) = substs
                     .split_last()
                     .expect("a function type always has a return type");
+                if *send {
+                    write!(f, "send ")?;
+                }
                 write!(f, "func(")?;
                 f.write_joined(params.iter(), ", ")?;
                 write!(f, ")")?;

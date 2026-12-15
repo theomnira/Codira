@@ -402,3 +402,13 @@ impl ast::GenericArgList {
         self.args_with_bounds().into_iter().map(|(arg, _)| arg)
     }
 }
+
+impl ast::FunctionType {
+    /// Whether this is `send func(..)`: a function value that may cross to
+    /// a task.
+    pub fn is_send(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|t| t.kind() == crate::SyntaxKind::SEND_KW)
+    }
+}

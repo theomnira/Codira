@@ -451,7 +451,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // `ir::body::closures`).
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -508,7 +508,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -539,7 +539,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -696,7 +696,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // guid string (`dyn mod::Show[..]`). To the runtime it is a
             // garbage-collected struct of one code cell per method, which
             // every object of it starts with (see `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 {
                     let read_only = self.tuple_ty_to_type_id.borrow();
                     if let Some(id) = read_only.get(ty.interned()) {

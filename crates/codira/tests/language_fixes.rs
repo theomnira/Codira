@@ -1240,3 +1240,74 @@ public func main() {
     );
     assert!(stderr.contains("or unwrap it with `if let`"), "{stderr}");
 }
+
+/// `send func(A) -> R`: a function value that may cross to a task. A
+/// closure gets the type where it is created, when everything it captures
+/// crosses without a copy; a named function converts as it is; a `send
+/// func` converts to the plain `func` of its signature. Handed to a task as
+/// an argument and sent on a channel; refused, each with the reason: a
+/// closure capturing an array or a class with a `var` field, a plain `func`
+/// value where a `send func` is expected, and a plain `func` given to a
+/// task.
+#[test]
+fn send_functions_cross_to_tasks() {
+    let program = r#"
+func double(x: i64) -> i64 { x * 2 }
+func serve(h: send func(i64) -> i64, x: i64, results: Channel[i64]) { results <- h(x) }
+func worker(jobs: Channel[send func(i64) -> i64], results: Channel[i64]) {
+    let f = <-jobs
+    results <- f(10)
+}
+public func main() {
+    let base: i64 = 100
+    let label: String = "x"
+    let add_base: send func(i64) -> i64 = func(x: i64) -> i64 { x + base + label.len() as i64 }
+    scope {
+        let results = channel(4)
+        spawn serve(add_base, 1, results)
+        spawn serve(double, 21, results)
+        let a = <-results
+        let b = <-results
+        println(a + b)
+    }
+    scope {
+        let jobs = channel(1)
+        let results = channel(1)
+        spawn worker(jobs, results)
+        jobs <- add_base
+        println(<-results)
+    }
+    let plain: func(i64) -> i64 = add_base
+    println(plain(0))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "144\n111\n101\n");
+
+    let errors = r#"
+class Counter { var n: i64 }
+func serve_plain(h: func(i64) -> i64, x: i64) {}
+public func main() {
+    let xs: [i64] = [1, 2]
+    let c = Counter { n: 0 }
+    let a: send func(i64) -> i64 = func(x: i64) -> i64 { x + xs[0] }
+    let b: send func(i64) -> i64 = func(x: i64) -> i64 { c.n + x }
+    let p: func(i64) -> i64 = func(x: i64) -> i64 { x }
+    let q: send func(i64) -> i64 = p
+    scope {
+        spawn serve_plain(p, 1)
+    }
+}
+"#;
+    let (ok, stderr) = check(&[("mod.code", errors)]);
+    assert!(!ok);
+    for expected in [
+        "this closure is a `send func`, so it may run in another task, but it captures `xs`, a `[i64]`, which cannot cross to a task",
+        "it captures `c`, a `Counter`, which cannot cross to a task",
+        "a `send func` is expected, and this is a `func(i64) -> i64`",
+        "a task cannot be given a `func(i64) -> i64`",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}

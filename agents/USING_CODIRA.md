@@ -3153,6 +3153,29 @@ public func main() -> i32 {
   program with a message instead.
 - `codira run --jit` (Cranelift) does not compile function values; such a
   program runs on the LLVM backend.
+- **`send func(A) -> R`** is a function value that may cross to a task --
+  a task's argument, or a value sent on a channel:
+
+  ```codira
+  func serve(h: send func(Conn) -> i64, c: Conn, results: Channel[i64]) {
+      results <- h(c)
+  }
+  let limit: i64 = 100
+  let handler: send func(Conn) -> i64 = func(c: Conn) -> i64 { c.id % limit }
+  scope { spawn serve(handler, conn, results) }
+  ```
+
+  A closure gets the type where it is created, when everything it captures
+  crosses without a copy (scalars, `str`, `String`, frozen objects, values
+  of those): it is then shared like a frozen object, since a closure never
+  writes its captures. Capturing an array or a class with a `var` field is
+  an error naming the capture and why. A named function converts to `send
+  func` as it is (it captures nothing); a `send func` converts to the plain
+  `func` of its signature, but a plain `func` value never becomes a `send
+  func` (its captures were not checked). `spawn` still runs a named
+  function: hand the value to it as an argument. A reload repoints the
+  value's code cell as for any function value, so a task calls the new
+  code.
 
 ### Algebraic effects: `effect`, `uses`, `perform`, `handle`, `resume`
 
@@ -3341,7 +3364,8 @@ checker (`codira_hir::send`) decides, per type, how:
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
 | a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
-| function values, `Iter`, generic `T` | rejected | -- |
+| `send func(A) -> R` (below) | shared | 8 bytes |
+| plain `func` values, `Iter`, generic `T` | rejected | -- |
 
 *Shareable* means "crosses without a copy": scalars, `str`, `String`, frozen
 classes, and records, tuples, optionals and enums of those. A frozen class

@@ -47,7 +47,9 @@
 //!
 //! Never sendable: channels and session endpoints (they are scope-bound and
 //! linear; a task gets them as parameters, not as values on a channel),
-//! function values (a closure carries captured references nothing checks),
+//! function values of a plain `func` type (a closure carries captured
+//! references nothing checks; a `send func` crosses, its captures checked
+//! where the closure was made),
 //! lazy pipelines, and unresolved generic parameters.
 use codira_syntax::ast;
 use rustc_hash::FxHashSet;
@@ -328,7 +330,15 @@ impl Judge<'_> {
                 "`{}` is a trait object, which may hold a reference to a mutable object",
                 self.show(ty)
             )),
-            TyKind::Function(_) | TyKind::FnDef(..) => Err(format!(
+            // `send func(..)`: its captures were checked to cross without
+            // a copy where the closure was created (`ty::infer::closures`),
+            // and a closure never writes them, so the value is shared like
+            // a frozen object.
+            TyKind::Function(_, true) => Ok(Crossing {
+                references: true,
+                copies: false,
+            }),
+            TyKind::Function(..) | TyKind::FnDef(..) => Err(format!(
                 "`{}` is a function value, and a closure may carry references to mutable \
                  objects",
                 self.show(ty)

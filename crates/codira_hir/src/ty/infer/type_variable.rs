@@ -158,7 +158,7 @@ impl TypeVariableTable {
                 // unify.
                 (TyKind::Tuple(_, a), TyKind::Tuple(_, b))
                 | (TyKind::Struct(_, a), TyKind::Struct(_, b))
-                | (TyKind::Function(a), TyKind::Function(b))
+                | (TyKind::Function(a, _), TyKind::Function(b, _))
                 | (TyKind::Dyn(_, a), TyKind::Dyn(_, b))
                 | (TyKind::Enum(_, a), TyKind::Enum(_, b)) => self.unify_substitutions(db, a, b),
                 (TyKind::Array(t1), TyKind::Array(t2))

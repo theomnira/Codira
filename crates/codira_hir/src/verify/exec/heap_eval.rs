@@ -205,7 +205,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let takes_fn = arg_exprs.iter().any(|a| {
             matches!(
                 self.frame.infer[*a].interned(),
-                TyKind::Function(_) | TyKind::FnDef(..)
+                TyKind::Function(..) | TyKind::FnDef(..)
             )
         });
         if takes_fn {

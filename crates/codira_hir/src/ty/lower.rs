@@ -258,7 +258,7 @@ impl Ty {
                 ))
                 .intern(),
             ),
-            TypeRef::Function { params, ret } => {
+            TypeRef::Function { params, ret, send } => {
                 let params = params
                     .iter()
                     .map(|tr| {
@@ -273,7 +273,7 @@ impl Ty {
                     .collect();
                 let ret =
                     Self::from_hir_with_diagnostics(db, resolver, type_ref_map, diagnostics, *ret);
-                Some(Ty::function(params, ret))
+                Some(Ty::function_of(params, ret, *send))
             }
             TypeRef::Refinement(inner) => Some(Self::from_hir_with_diagnostics(
                 db,

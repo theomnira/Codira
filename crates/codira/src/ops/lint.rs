@@ -421,7 +421,7 @@ fn value_size(db: &dyn HirDatabase, ty: &Ty, depth: u32) -> Option<u64> {
             total
         }
         TyKind::Optional(inner) => value_size(db, inner, depth + 1)? + 1,
-        TyKind::Array(_) | TyKind::Channel(_) | TyKind::Function(_) | TyKind::Session(..) => 8,
+        TyKind::Array(_) | TyKind::Channel(_) | TyKind::Function(..) | TyKind::Session(..) => 8,
         _ => return None,
     })
 }

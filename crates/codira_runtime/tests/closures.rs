@@ -522,3 +522,55 @@ fn nested_aggregates_in_objects_use_the_targets_layout() {
     let result: i64 = driver.runtime.invoke("main", ()).unwrap();
     assert_eq!(result, 34);
 }
+
+/// `send func` values made before a hot reload -- a closure and a named
+/// function, kept in a frozen class -- are handed to a task after it, which
+/// calls them: they run the reloaded code, with the captures they were
+/// made with, from the task's thread.
+#[test]
+fn send_functions_cross_to_a_task_across_a_reload() {
+    let source = |step: &str, closure: &str| {
+        format!(
+            r"
+    func step(x: i32) -> i32 {{ {step} }}
+
+    public class Holder {{
+        let f: send func(i32) -> i32,
+        let g: send func(i32) -> i32,
+    }}
+
+    public func make() -> Holder {{
+        let k = 10
+        Holder {{ f: func(x: i32) -> i32 {{ {closure} }}, g: step }}
+    }}
+
+    func apply(f: send func(i32) -> i32, g: send func(i32) -> i32, x: i32, results: Channel[i32]) {{
+        results <- f(x) * 1000 + g(x)
+    }}
+
+    public func call_in_task(holder: Holder, x: i32) -> i32 {{
+        scope {{
+            let results = channel(1)
+            spawn apply(holder.f, holder.g, x, results)
+            <-results
+        }}
+    }}
+    "
+        )
+    };
+    let mut driver = build(&source("x + 1", "x + k"));
+    let holder: StructRef<'_> = driver.runtime.invoke("make", ()).unwrap();
+    let holder = holder.root();
+    let before: i32 = driver
+        .runtime
+        .invoke("call_in_task", (holder.as_ref(&driver.runtime), 2i32))
+        .unwrap();
+    assert_eq!(before, 12003);
+
+    driver.update_file("mod.code", &source("x + 5", "x * k"));
+    let after: i32 = driver
+        .runtime
+        .invoke("call_in_task", (holder.as_ref(&driver.runtime), 2i32))
+        .unwrap();
+    assert_eq!(after, 20007);
+}

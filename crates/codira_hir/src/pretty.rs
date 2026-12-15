@@ -82,7 +82,10 @@ pub(crate) fn print_type_ref<W: Write>(
             }
             write!(write, "]")
         }
-        TypeRef::Function { params, ret } => {
+        TypeRef::Function { params, ret, send } => {
+            if *send {
+                write!(write, "send ")?;
+            }
             write!(write, "func(")?;
             for (i, param) in params.iter().enumerate() {
                 if i != 0 {

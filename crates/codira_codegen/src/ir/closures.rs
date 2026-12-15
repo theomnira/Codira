@@ -296,7 +296,7 @@ impl FnValueTargets {
     fn note_fn_types(&mut self, db: &dyn HirDatabase, ty: &Ty) {
         use codira_hir::TypeWalk;
         ty.walk(&mut |inner| match inner.interned() {
-            TyKind::Function(_) => {
+            TyKind::Function(..) => {
                 if let Some(name) = inner.guid_string(db) {
                     self.fn_types.insert(name);
                 }

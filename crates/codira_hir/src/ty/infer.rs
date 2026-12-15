@@ -935,6 +935,9 @@ impl InferenceResultBuilder<'_> {
         if let Some(object) = self.try_coerce_dyn(expr, &ty, &expected.ty) {
             return object;
         }
+        if let Some(function) = self.try_coerce_send_function(expr, &ty, &expected.ty) {
+            return function;
+        }
         if let Some(wrapped) = self.try_wrap_optional(expr, &ty, &expected.ty) {
             return wrapped;
         }
@@ -1027,6 +1030,45 @@ impl InferenceResultBuilder<'_> {
             self.optional_wraps.insert(expr, expected.clone());
         }
         Some(expected)
+    }
+
+    /// Between `send func` and `func` of one signature: a `send func` is
+    /// used where a `func` is expected freely (it is the same value, which
+    /// may also cross), and a named function where a `send func` is (it
+    /// captures nothing). A closure gets its `send func` type where it is
+    /// created (`infer_closure`); a plain `func` value never becomes one.
+    fn try_coerce_send_function(&mut self, expr: ExprId, ty: &Ty, expected: &Ty) -> Option<Ty> {
+        let actual = self.normalize(ty);
+        let expected = self.normalize(expected);
+        let (TyKind::Function(have, have_send), TyKind::Function(want, want_send)) =
+            (actual.interned(), expected.interned())
+        else {
+            return None;
+        };
+        if have_send == want_send || have.len() != want.len() {
+            return None;
+        }
+        if *want_send && !self.fn_values.contains_key(&expr) {
+            // A `func` value may be a closure whose captures nobody checked.
+            self.diagnostics.push(InferenceDiagnostic::ExprError {
+                id: expr.into(),
+                message: format!(
+                    "a `send func` is expected, and this is a `{}`: a function value of a \
+                     plain `func` type may carry captures that cannot cross to a task; make \
+                     the closure a `send func` where it is created (a named function \
+                     converts as it is)",
+                    actual.display(self.db)
+                ),
+            });
+            return Some(expected.clone());
+        }
+        let (have, want) = (have.clone(), want.clone());
+        for (a, b) in have.iter().zip(want.iter()) {
+            if !self.unify(a, b) {
+                return None;
+            }
+        }
+        Some(self.resolve_ty_as_far_as_possible(expected))
     }
 
     /// The implicit `T` to `T?` conversion: a value used where an optional
@@ -1958,7 +2000,7 @@ impl InferenceResultBuilder<'_> {
                 // `self.on_event(x)`.
                 if let Some((field_ty, is_visible)) = field {
                     let field_ty = self.normalize(&field_ty);
-                    if matches!(field_ty.interned(), TyKind::Function(_)) {
+                    if matches!(field_ty.interned(), TyKind::Function(..)) {
                         if !is_visible {
                             self.diagnostics
                                 .push(InferenceDiagnostic::AccessPrivateField {
@@ -2568,7 +2610,7 @@ impl InferenceResultBuilder<'_> {
         let callee_ty = self.normalize(&callee_ty);
 
         match callee_ty.interned() {
-            TyKind::Function(_) => self.infer_indirect_call(tgt_expr, &callee_ty, args),
+            TyKind::Function(..) => self.infer_indirect_call(tgt_expr, &callee_ty, args),
             TyKind::Struct(s, _) => {
                 // Erroneously found either a unit struct or record struct literal. Record
                 // struct literals can never be used as a value so that will

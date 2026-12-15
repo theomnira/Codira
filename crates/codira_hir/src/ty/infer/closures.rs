@@ -131,6 +131,34 @@ impl InferenceResultBuilder<'_> {
         self.active_loop = saved_loop;
         self.active_arm_ret = saved_arm;
 
+        // Where a `send func` is expected, the closure may cross to a task:
+        // what it captured is shared with whoever runs it there, so every
+        // capture must cross without a copy (it cannot be written after the
+        // closure is created: a closure never assigns its captures).
+        let send = expected.is_send_function();
+        if send {
+            for &pat in &frame.captures {
+                let ty = self.resolve_ty_as_far_as_possible(
+                    self.type_of_pat.get(pat).cloned().unwrap_or_else(error_type),
+                );
+                let why = match crate::send::crossing(self.db, &ty) {
+                    Ok(crossing) if !crossing.copies => continue,
+                    Ok(_) => "it holds an array, which the closure would share with the task"
+                        .to_owned(),
+                    Err(why) => why,
+                };
+                self.diagnostics.push(InferenceDiagnostic::ExprError {
+                    id: tgt_expr.into(),
+                    message: format!(
+                        "this closure is a `send func`, so it may run in another task, but it \
+                         captures `{}`, a `{}`, which cannot cross to a task: {why}",
+                        self.binding_name(pat),
+                        ty.display(self.db)
+                    ),
+                });
+            }
+        }
+
         self.closures.insert(
             tgt_expr,
             ClosureInfo {
@@ -140,7 +168,7 @@ impl InferenceResultBuilder<'_> {
             },
         );
 
-        Ty::function(param_tys, ret)
+        Ty::function_of(param_tys, ret, send)
     }
 
     /// Records that `pat` is mentioned: every closure being inferred that
@@ -445,7 +473,7 @@ fn is_capturable(ty: &Ty) -> bool {
             | TyKind::Bool
             | TyKind::Struct(..)
             | TyKind::Array(_)
-            | TyKind::Function(_)
+            | TyKind::Function(..)
             | TyKind::Tuple(..)
             | TyKind::Optional(_)
             | TyKind::Enum(..)

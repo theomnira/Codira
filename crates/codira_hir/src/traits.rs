@@ -786,7 +786,7 @@ pub(crate) fn match_ty(pattern: &Ty, ty: &Ty, map: &mut FxHashMap<TypeParamId, T
         (TyKind::Struct(a, xs), TyKind::Struct(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Enum(a, xs), TyKind::Enum(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Tuple(n, xs), TyKind::Tuple(m, ys)) if n == m => match_all(xs, ys, map),
-        (TyKind::Function(xs), TyKind::Function(ys)) => match_all(xs, ys, map),
+        (TyKind::Function(xs, sx), TyKind::Function(ys, sy)) if sx == sy => match_all(xs, ys, map),
         (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Array(x), TyKind::Array(y))
         | (TyKind::Channel(x), TyKind::Channel(y))

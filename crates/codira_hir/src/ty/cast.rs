@@ -214,7 +214,7 @@ fn classify(ty: &Ty) -> Class {
         | TyKind::Optional(_)
         | TyKind::Enum(..)
         | TyKind::FnDef(..)
-        | TyKind::Function(_)
+        | TyKind::Function(..)
         | TyKind::Dyn(..)
         // A generic parameter is not a numeric type *here*, whatever it is
         // instantiated with later. `Other` rejects the cast, which is the
