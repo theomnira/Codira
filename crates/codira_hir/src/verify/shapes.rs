@@ -348,6 +348,8 @@ enum Op {
     Softmax,
     Reshape,
     Transpose,
+    Reduce,
+    ReduceKeep,
 }
 
 impl Op {
@@ -359,13 +361,15 @@ impl Op {
             "softmax" => Op::Softmax,
             "reshape" => Op::Reshape,
             "transpose" => Op::Transpose,
+            "reduce" => Op::Reduce,
+            "reduce_keep" => Op::ReduceKeep,
             _ => return None,
         })
     }
 
     fn arity_ok(self, args: usize) -> bool {
         match self {
-            Op::Matmul | Op::Broadcast | Op::Softmax => args == 2,
+            Op::Matmul | Op::Broadcast | Op::Softmax | Op::Reduce | Op::ReduceKeep => args == 2,
             Op::Transpose => args == 3,
             Op::Same => args == 1,
             Op::Reshape => args >= 2,
@@ -425,7 +429,7 @@ fn signature(db: &dyn HirDatabase, func: Function) -> Signature {
                         Some(op) => sig.op = Some(op),
                         None => sig.problems.push(format!(
                             "unknown `@shape_op({arg})`; the operations are `matmul`, `broadcast`, \
-                             `same`, `softmax`, `reshape` and `transpose`"
+                             `same`, `softmax`, `reshape`, `transpose`, `reduce` and `reduce_keep`"
                         )),
                     }
                 }
@@ -1195,6 +1199,46 @@ impl Checker<'_> {
                     }
                 }
             }
+            Op::Reduce | Op::ReduceKeep => {
+                let mut shape = shapes.remove(0);
+                let Some(axis) = self.int_literal(args[1]) else {
+                    self.unknown(
+                        args[1],
+                        format!(
+                            "unknown shape: the axis of `{name}` must be an integer literal to \
+                             be checked"
+                        ),
+                    );
+                    return S::Unknown;
+                };
+                if !shape.rank_known() {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the rank of `{shape}` is not known, so axis {axis} \
+                             of `{name}` cannot be placed"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                let rank = shape.dims.len() as i128;
+                if axis < 0 || axis >= rank {
+                    self.error(
+                        expr,
+                        format!(
+                            "shape mismatch: `{name}` axis {axis} is out of range for shape \
+                             `{shape}` of rank {rank}"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                if op == Op::ReduceKeep {
+                    shape.dims[axis as usize] = Dim::int(1);
+                } else {
+                    shape.dims.remove(axis as usize);
+                }
+                S::Known(shape)
+            }
             Op::Transpose => {
                 let mut shape = shapes.remove(0);
                 let (Some(a), Some(b)) = (self.int_literal(args[1]), self.int_literal(args[2]))
@@ -1310,6 +1354,10 @@ mod tests {
     extern func reshape(a: i64, d0: usize, d1: usize) -> i64;
     @shape_op(transpose)
     extern func transpose(a: i64, x: usize, y: usize) -> i64;
+    @shape_op(reduce)
+    extern func rsum(a: i64, axis: usize) -> i64;
+    @shape_op(reduce_keep)
+    extern func rsum_keep(a: i64, axis: usize) -> i64;
     ";
 
     #[test]
@@ -1391,6 +1439,28 @@ mod tests {
             "{}",
             strict(&src)
         );
+    }
+
+    #[test]
+    fn reductions_drop_or_keep_the_axis() {
+        let src = format!(
+            "{PRELUDE}
+        func drop(a: i64 shape(5, 2, 3)) -> i64 shape(5, 3) {{ rsum(a, 1) }}
+        func keep(a: i64 shape(5, 2, 3)) -> i64 shape(5, 1, 3) {{ rsum_keep(a, 1) }}
+        func vector(a: i64 shape(4)) -> i64 shape() {{ rsum(a, 0) }}
+        func symbolic(a: i64 shape(N, K)) -> i64 shape(K) {{ rsum(a, 0) }}
+        func wrong(a: i64 shape(2, 3)) -> i64 shape(2) {{ rsum(a, 0) }}
+        func range(a: i64 shape(2, 3)) -> i64 {{ rsum(a, 2) }}
+        func hidden(a: i64 shape(..S, 3)) -> i64 {{ rsum(a, 0) }}
+        "
+        );
+        let d = check(&src);
+        assert!(d.contains("the result: shape `(3)` does not fit `(2)`"), "{d}");
+        assert!(d.contains("`rsum` axis 2 is out of range for shape `(2, 3)` of rank 2"), "{d}");
+        for ok in ["`drop`", "`keep`", "`vector`", "`symbolic`", "`hidden`"] {
+            assert!(!d.contains(ok), "{ok} in {d}");
+        }
+        assert!(strict(&src).contains("rank of `(..S, 3)` is not known"), "{}", strict(&src));
     }
 
     #[test]

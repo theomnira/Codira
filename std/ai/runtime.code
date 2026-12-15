@@ -36,7 +36,7 @@
 //
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
-// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_relu`, `ai_softmax`,
+// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_sum`/`ai_mean` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
 // `ai_transpose` and `ai_reshape2`/`ai_reshape3` follow the rule of the
 // runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
 // they build, and a Linear layer handle carries the shape of its weight
@@ -80,6 +80,8 @@ extern "C" {
     func codira_ai_sub(a: i64, b: i64) -> i64;
     func codira_ai_mul(a: i64, b: i64) -> i64;
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
+    func codira_ai_sum(tensor: i64, axis: usize, keep: usize) -> i64;
+    func codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
     func codira_ai_softmax(tensor: i64, axis: usize) -> i64;
@@ -230,6 +232,30 @@ public func ai_sub(a: i64, b: i64) -> i64 {
 @shape_op(broadcast)
 public func ai_mul(a: i64, b: i64) -> i64 {
     return codira_ai_mul(a, b);
+}
+
+// The sum along `axis`, which is dropped from the shape (`ai_sum_keep` keeps
+// it with extent 1). A new handle, or an AI_ERR_* code (AI_ERR_OUT_OF_RANGE
+// for an axis outside the rank).
+@shape_op(reduce)
+public func ai_sum(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_sum(tensor, axis, 0);
+}
+
+@shape_op(reduce_keep)
+public func ai_sum_keep(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_sum(tensor, axis, 1);
+}
+
+// The mean along `axis`; as `ai_sum`.
+@shape_op(reduce)
+public func ai_mean(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_mean(tensor, axis, 0);
+}
+
+@shape_op(reduce_keep)
+public func ai_mean_keep(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_mean(tensor, axis, 1);
 }
 
 // `max(x, 0)`. Returns a new handle or AI_ERR_BAD_HANDLE.
