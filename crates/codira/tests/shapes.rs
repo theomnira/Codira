@@ -414,6 +414,42 @@ const CASES: &[Case] = &[
         code: AI_ERR_MATMUL_INNER,
     },
     Case {
+        name: "max_ok",
+        operands: &[("a", &[5, 2, 3])],
+        call: "ai_max(a, 1)",
+        code: 0,
+    },
+    Case {
+        name: "max_keep_ok",
+        operands: &[("a", &[5, 2, 3])],
+        call: "ai_max_keep(a, 0)",
+        code: 0,
+    },
+    Case {
+        name: "max_axis",
+        operands: &[("a", &[2, 3])],
+        call: "ai_max(a, 2)",
+        code: AI_ERR_OUT_OF_RANGE,
+    },
+    Case {
+        name: "min_ok",
+        operands: &[("a", &[2, 3])],
+        call: "ai_min(a, 1)",
+        code: 0,
+    },
+    Case {
+        name: "min_keep_axis",
+        operands: &[("a", &[2, 3])],
+        call: "ai_min_keep(a, 5)",
+        code: AI_ERR_OUT_OF_RANGE,
+    },
+    Case {
+        name: "softmax_stable_ok",
+        operands: &[("a", &[2, 3])],
+        call: "ai_softmax(ai_sub(a, ai_max_keep(a, 1)), 1)",
+        code: 0,
+    },
+    Case {
         name: "reshape_ok",
         operands: &[("a", &[2, 6])],
         call: "ai_reshape2(a, 3, 4)",

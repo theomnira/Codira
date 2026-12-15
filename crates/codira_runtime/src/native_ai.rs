@@ -383,6 +383,19 @@ pub extern "C" fn codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64 {
     reduction(tensor, axis, keep, Tensor::mean_axis)
 }
 
+/// Maximum along `axis`; as [`codira_ai_sum`]. A NaN anywhere on the axis
+/// gives NaN.
+pub extern "C" fn codira_ai_max(tensor: i64, axis: usize, keep: usize) -> i64 {
+    reduction(tensor, axis, keep, Tensor::max_axis)
+}
+
+/// Minimum along `axis`; as [`codira_ai_max`].
+pub extern "C" fn codira_ai_min(tensor: i64, axis: usize, keep: usize) -> i64 {
+    reduction(tensor, axis, keep, |tensor, axis, keep| {
+        tensor.neg().max_axis(axis, keep).map(|m| m.neg())
+    })
+}
+
 fn reduction(
     tensor: i64,
     axis: usize,
@@ -678,6 +691,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_mean as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_mean",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_max as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_max",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_min as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_min",
         ),
         IntoFunctionDefinition::into(
             codira_ai_concat as extern "C" fn(i64, i64, usize) -> i64,

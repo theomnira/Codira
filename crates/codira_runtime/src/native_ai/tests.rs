@@ -379,6 +379,8 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_exp",
             "codira_ai_sum",
             "codira_ai_mean",
+            "codira_ai_max",
+            "codira_ai_min",
             "codira_ai_concat",
             "codira_ai_transpose",
             "codira_ai_relu",
@@ -541,7 +543,7 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
         (&[2, 3], 2, &[], &[], false),
         (&[2, 3], 9, &[], &[], false),
     ] {
-        for op in [codira_ai_sum, codira_ai_mean] {
+        for op in [codira_ai_sum, codira_ai_mean, codira_ai_max, codira_ai_min] {
             let (d, k) = (op(t(from), axis, 0), op(t(from), axis, 1));
             if ok {
                 assert_eq!(&shape(d)[..], drop, "{from:?} axis {axis} drop");
@@ -556,6 +558,11 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     let m = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     assert_eq!(read(codira_ai_sum(m, 0, 0)), [4.0, 6.0]);
     assert_eq!(read(codira_ai_mean(m, 1, 0)), [1.5, 3.5]);
+    let w = tensor(&[1.0, -2.0, 3.0, 0.5], &[2, 2]);
+    assert_eq!(read(codira_ai_max(w, 0, 0)), [3.0, 0.5]);
+    assert_eq!(read(codira_ai_min(w, 1, 0)), [-2.0, 0.5]);
+    assert_eq!(shape(codira_ai_max(w, 1, 1)), [2, 1]);
+    assert_eq!(codira_ai_max(w, 0, 3), i64::from(AI_ERR_INVALID_ARGUMENT));
 
     // concat: the other dimensions must agree; the axis extents add.
     for (a, b, axis, want) in [

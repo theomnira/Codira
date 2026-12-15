@@ -27,7 +27,7 @@
 //
 // What is NOT provided here (the engine has much of it; the runtime does not
 // expose it yet): a general autodiff graph (only the Linear + MSE + SGD path
-// is reachable), other ops (sub, mul, exp, reductions, transpose,
+// is reachable), other ops (ln, tanh, sqrt, sigmoid,
 // log_softmax, cross-entropy), other layers (Embedding, LayerNorm,
 // attention), other optimisers (momentum, Adam), f64 tensors, quantisation,
 // the tokenizer, and any GPU or multithreaded execution. Nothing is freed
@@ -36,7 +36,7 @@
 //
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
-// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_div`, `ai_neg`, `ai_exp`, `ai_sum`/`ai_mean` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
+// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_div`, `ai_neg`, `ai_exp`, `ai_sum`/`ai_mean`/`ai_max`/`ai_min` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
 // `ai_transpose`, `ai_concat` and `ai_reshape2`/`ai_reshape3` follow the rule of the
 // runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
 // they build, and a Linear layer handle carries the shape of its weight
@@ -85,6 +85,8 @@ extern "C" {
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
     func codira_ai_sum(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64;
+    func codira_ai_max(tensor: i64, axis: usize, keep: usize) -> i64;
+    func codira_ai_min(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_concat(a: i64, b: i64, axis: usize) -> i64;
     func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
@@ -281,6 +283,28 @@ public func ai_mean(tensor: i64, axis: usize) -> i64 {
 @shape_op(reduce_keep)
 public func ai_mean_keep(tensor: i64, axis: usize) -> i64 {
     return codira_ai_mean(tensor, axis, 1);
+}
+
+// The maximum / minimum along `axis`; as `ai_sum` (a NaN on the axis gives
+// NaN). A new handle, or an AI_ERR_* code.
+@shape_op(reduce)
+public func ai_max(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_max(tensor, axis, 0);
+}
+
+@shape_op(reduce_keep)
+public func ai_max_keep(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_max(tensor, axis, 1);
+}
+
+@shape_op(reduce)
+public func ai_min(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_min(tensor, axis, 0);
+}
+
+@shape_op(reduce_keep)
+public func ai_min_keep(tensor: i64, axis: usize) -> i64 {
+    return codira_ai_min(tensor, axis, 1);
 }
 
 // `a` and `b` joined along `axis`: every other dimension must be equal, and
