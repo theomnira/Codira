@@ -252,6 +252,13 @@ read of `x` in the `else` of an `if` whose `then` transfers it, or after
 operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
 compile it.
 
+`^` is a transfer only when no operand follows it on the same line:
+`a ^ b`, `a ^ (b)`, `a ^ 1` and `a ^ <-ch` are xor, while `f(x^)`,
+`(x^, y)` and `let y = x^` at the end of a line are transfers. So an xor
+spanning lines puts its right operand on the `^`'s line. Likewise a line
+that begins with `<-` is a receive starting a new statement, never a send
+continuing the line before.
+
 #### Module-level `let`: constants
 
 ```codira

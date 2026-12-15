@@ -2155,3 +2155,69 @@ fn a_for_loop_takes_invariant_clauses() {
     let parse = SourceFile::parse("func g() { for i in 0..3 decreases 3 - i { } }");
     assert!(!parse.errors().is_empty());
 }
+
+/// The texts of every node of `kind` in `source`, which must parse cleanly.
+fn nodes_of(source: &str, kind: SyntaxKind) -> Vec<String> {
+    let parse = SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{source}\n{:?}", parse.errors());
+    parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == kind)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+/// `^` is binary xor when an operand follows on the same line -- an
+/// identifier, a literal, `(`, or a receive `<-c` (two tokens, which the
+/// lookahead missed: `check = check ^ <-c` parsed as `check^` then a send)
+/// -- and a postfix transfer when nothing that can start an operand
+/// follows, or the next token begins a new line.
+#[test]
+fn postfix_transfer_and_xor_are_told_apart() {
+    for (source, xor, transfer) in [
+        ("func f(a: i64, b: i64) -> i64 { a ^ b }", vec!["a ^ b"], vec![]),
+        ("func f(a: i64, c: i64) -> i64 { a ^ <-c }", vec!["a ^ <-c"], vec![]),
+        ("func f(a: i64, b: i64) -> i64 { a ^ (b) }", vec!["a ^ (b)"], vec![]),
+        ("func f(a: i64) -> i64 { a ^ 1 }", vec!["a ^ 1"], vec![]),
+        (
+            "func f(x: [i64]) { let y = x^\n    g(y) }",
+            vec![],
+            vec!["x^"],
+        ),
+        ("func f(x: [i64]) { g(x^) }", vec![], vec!["x^"]),
+        ("func f(x: [i64]) { g(x^, 1) }", vec![], vec!["x^"]),
+        (
+            "func f(c: i64) { var check: i64 = 0\n    check = check ^ <-c }",
+            vec!["check ^ <-c"],
+            vec![],
+        ),
+    ] {
+        let xors: Vec<String> = nodes_of(source, SyntaxKind::BIN_EXPR)
+            .into_iter()
+            .filter(|t| t.contains('^') && !t.contains('='))
+            .collect();
+        assert_eq!(xors, xor, "{source}");
+        assert_eq!(nodes_of(source, SyntaxKind::TRANSFER_EXPR), transfer, "{source}");
+    }
+}
+
+/// A `<-` that begins a line is a receive starting a new statement, never a
+/// send continuing the line before: `spawn f(a, n)` then `<-a` parsed as
+/// `spawn f(a, n) <- a`. Within a line `ch <- x` is still a send.
+#[test]
+fn a_receive_at_the_start_of_a_line_is_a_new_statement() {
+    for source in [
+        "func f(a: i64, n: i64) {\n    spawn g(a, n)\n    <-a\n}",
+        "func f(a: i64, n: i64) {\n    <-a\n    spawn g(a, n)\n}",
+        "func f(a: i64, n: i64) {\n    let x = n + 1\n    <-a\n}",
+    ] {
+        assert!(nodes_of(source, SyntaxKind::CHANNEL_SEND_EXPR).is_empty(), "{source}");
+        assert_eq!(nodes_of(source, SyntaxKind::CHANNEL_RECV_EXPR), ["<-a"], "{source}");
+    }
+    assert_eq!(
+        nodes_of("func f(ch: i64, x: i64) { ch <- x + 1 }", SyntaxKind::CHANNEL_SEND_EXPR),
+        ["ch <- x + 1"]
+    );
+}
