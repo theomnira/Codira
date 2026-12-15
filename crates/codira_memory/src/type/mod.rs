@@ -210,10 +210,17 @@ impl TypeDataStore {
             // still holds a strong reference to the type. After that type is
             // potentially dropped (after this function returns) all values has
             // already been initialized.
-            inner_ty.mark = Mark::Used;
+            self.set_mark(inner_ty, Mark::Used);
         }
 
         Ok((type_table, types))
+    }
+
+    /// Sets `ty`'s mark under the store's lock: [`TypeDataStore::collect_garbage`]
+    /// reads and writes every mark while holding it.
+    fn set_mark(&self, ty: &mut TypeData, mark: Mark) {
+        let _entries = self.types.lock();
+        ty.mark = mark;
     }
 
     fn allocate_inner(
@@ -545,12 +552,12 @@ impl TypeData {
         {
             let read_lock = cache_key.read();
 
-            // Fast path, the type already exists, return it immediately.
+            // Fast path, the type already exists, return it immediately. The
+            // handle counts as a reference like any other: `Type::drop`
+            // releases one.
             if let Some(ty) = read_lock.deref().as_ref() {
-                return Type {
-                    inner: *ty,
-                    store: store.clone(),
-                };
+                // Safety: the cached type lives as long as this one does.
+                return unsafe { Type::new_unchecked(*ty, store.clone()) };
             }
         }
 
@@ -572,19 +579,25 @@ impl TypeData {
         let inner = unsafe { ty.inner.as_mut() };
 
         // Recheck if another thread acquired the write lock in the mean time
-        if let Some(element_ty) = &*write_lock {
-            inner.mark = Mark::Used;
-            return Type {
-                inner: *element_ty,
-                store: store.clone(),
-            };
+        if let Some(element_ty) = *write_lock {
+            // Safety: the cached type lives as long as this one does.
+            let cached = unsafe { Type::new_unchecked(element_ty, store.clone()) };
+            drop(write_lock);
+            // The type allocated above is unused: the collector may take it
+            // once `ty` drops. Marks are set under the store's lock, which
+            // the collector takes before the cache locks, so not while
+            // holding one.
+            store.set_mark(inner, Mark::Used);
+            return cached;
         }
 
         // We store the reference to the array type in the current type. After which we
         // mark the type as used. This ensures that the garbage collector never
-        // removes the type from under our noses.
+        // removes the type from under our noses (until then it is still
+        // `Initializing`, which the collector never frees).
         *write_lock = Some(ty.inner);
-        inner.mark = Mark::Used;
+        drop(write_lock);
+        store.set_mark(inner, Mark::Used);
 
         ty
     }
@@ -596,12 +609,12 @@ impl TypeData {
         {
             let read_lock = cache_key.read();
 
-            // Fast path, the type already exists, return it immediately.
+            // Fast path, the type already exists, return it immediately. The
+            // handle counts as a reference like any other: `Type::drop`
+            // releases one.
             if let Some(ty) = read_lock.deref().as_ref() {
-                return Type {
-                    inner: *ty,
-                    store: store.clone(),
-                };
+                // Safety: the cached type lives as long as this one does.
+                return unsafe { Type::new_unchecked(*ty, store.clone()) };
             }
         }
 
@@ -622,19 +635,25 @@ impl TypeData {
         let inner = unsafe { ty.inner.as_mut() };
 
         // Recheck if another thread acquired the write lock in the mean time
-        if let Some(element_ty) = &*write_lock {
-            inner.mark = Mark::Used;
-            return Type {
-                inner: *element_ty,
-                store: store.clone(),
-            };
+        if let Some(element_ty) = *write_lock {
+            // Safety: the cached type lives as long as this one does.
+            let cached = unsafe { Type::new_unchecked(element_ty, store.clone()) };
+            drop(write_lock);
+            // The type allocated above is unused: the collector may take it
+            // once `ty` drops. Marks are set under the store's lock, which
+            // the collector takes before the cache locks, so not while
+            // holding one.
+            store.set_mark(inner, Mark::Used);
+            return cached;
         }
 
         // We store the reference to the array type in the current type. After which we
         // mark the type as used. This ensures that the garbage collector never
-        // removes the type from under our noses.
+        // removes the type from under our noses (until then it is still
+        // `Initializing`, which the collector never frees).
         *write_lock = Some(ty.inner);
-        inner.mark = Mark::Used;
+        drop(write_lock);
+        store.set_mark(inner, Mark::Used);
 
         ty
     }
