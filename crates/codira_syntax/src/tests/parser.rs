@@ -2242,3 +2242,16 @@ fn a_receive_at_the_start_of_a_line_is_a_new_statement() {
         ["ch <- x + 1"]
     );
 }
+
+/// `Item = i64` in a type's arguments gives an associated type its value
+/// (`dyn Source[Item = i64]`, `[S: Source[Item = i64]]`), next to ordinary
+/// arguments, which stay type references.
+#[test]
+fn associated_type_arguments_parse() {
+    let source = "func f(s: dyn Source[Item = i64], c: dyn Convert[i64, Output = String]) {}\nfunc g[S: Source[Item = [i64]]](s: S) {}\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::ASSOC_TYPE_ARG),
+        ["Item = i64", "Output = String", "Item = [i64]"]
+    );
+    assert_eq!(nodes_of("func h(b: Box[i64, str]) {}", SyntaxKind::ASSOC_TYPE_ARG).len(), 0);
+}

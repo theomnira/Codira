@@ -60,10 +60,10 @@ pub(crate) fn print_type_ref<W: Write>(
             write!(write, "dual ")?;
             print_type_ref(db, type_ref, *elem, write)
         }
-        TypeRef::Dyn(path, args) => {
+        TypeRef::Dyn(path, args, assoc) => {
             write!(write, "dyn ")?;
             print_path(db, path, write)?;
-            if args.is_empty() {
+            if args.is_empty() && assoc.is_empty() {
                 return Ok(());
             }
             write!(write, "[")?;
@@ -71,6 +71,13 @@ pub(crate) fn print_type_ref<W: Write>(
                 if i > 0 {
                     write!(write, ", ")?;
                 }
+                print_type_ref(db, type_ref, *arg, write)?;
+            }
+            for (i, (name, arg)) in assoc.iter().enumerate() {
+                if i > 0 || !args.is_empty() {
+                    write!(write, ", ")?;
+                }
+                write!(write, "{name} = ")?;
                 print_type_ref(db, type_ref, *arg, write)?;
             }
             write!(write, "]")

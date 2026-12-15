@@ -147,9 +147,9 @@ fn write_type_ref(
             write!(f, "dual ")?;
             write_type_ref(*inner, container, f)
         }
-        TypeRef::Dyn(path, args) => {
+        TypeRef::Dyn(path, args, assoc) => {
             write!(f, "dyn {path}")?;
-            if args.is_empty() {
+            if args.is_empty() && assoc.is_empty() {
                 return Ok(());
             }
             write!(f, "[")?;
@@ -157,6 +157,13 @@ fn write_type_ref(
                 if i > 0 {
                     write!(f, ", ")?;
                 }
+                write_type_ref(*arg, container, f)?;
+            }
+            for (i, (name, arg)) in assoc.iter().enumerate() {
+                if i > 0 || !args.is_empty() {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{name} = ")?;
                 write_type_ref(*arg, container, f)?;
             }
             write!(f, "]")

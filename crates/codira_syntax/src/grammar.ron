@@ -282,6 +282,7 @@ Grammar(
         "GENERIC_PARAM_LIST",
         "GENERIC_PARAM",
         "GENERIC_ARG_LIST",
+        "ASSOC_TYPE_ARG",
         "WHERE_CLAUSE",
         "WHERE_PRED",
         "INHERITANCE_LIST",
@@ -469,7 +470,10 @@ Grammar(
             traits: ["NameOwner"],
             options: [["bound", "TypeRef"]],
         ),
-        "GenericArgList": (collections: [("generic_args", "TypeRef")]),
+        "GenericArgList": (collections: [("generic_args", "TypeRef"), ("assoc_type_args", "AssocTypeArg")]),
+        // `Item = i64` in `dyn Source[Item = i64]`: an associated type given
+        // its value.
+        "AssocTypeArg": (options: ["NameRef", "TypeRef"]),
         "WhereClause": (collections: [("predicates", "WherePred")]),
         "WherePred": (options: [["type_ref", "TypeRef"], ["bound", "TypeRef"]]),
         "InheritanceList": (collections: [("bounds", "TypeRef")]),

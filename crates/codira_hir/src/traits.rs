@@ -132,6 +132,34 @@ fn trait_ref_args(
     )
 }
 
+/// The associated types a trait reference gives (`Item = i64` of
+/// `Source[Item = i64]`), lowered in `resolver`'s scope.
+fn written_assoc_args(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    type_ref: &ast::TypeRef,
+) -> Vec<(Name, Ty)> {
+    let ast::TypeRefKind::PathType(path) = type_ref.kind() else {
+        return Vec::new();
+    };
+    let Some(list) = path.generic_arg_list() else {
+        return Vec::new();
+    };
+    let mut builder = TypeRefMap::builder();
+    let written: Vec<(Name, _)> = list
+        .assoc_type_args()
+        .filter_map(|arg| {
+            let name = arg.name_ref()?.as_name();
+            Some((name, builder.alloc_from_node_opt(arg.type_ref().as_ref())))
+        })
+        .collect();
+    let (map, _) = builder.finish();
+    written
+        .into_iter()
+        .map(|(name, id)| (name, Ty::from_hir(db, resolver, &map, id).0))
+        .collect()
+}
+
 /// A trait at given arguments: `From[i64]`, or `Show` (no arguments). The
 /// arguments are the trait's own parameters, `Self` excluded; they may
 /// mention the type parameters of the declaration the reference is written
@@ -256,14 +284,29 @@ pub(crate) fn resolve_trait_ref(
             )
         }));
     }
-    // The associated types follow, as `Unknown` until the context fills
-    // them: an `extend` block's `type Item = ..`, or a generic function's
-    // parameter for `I.Item` (`fill_assoc_args`).
-    let assoc = trait_.data(db).assoc_types.len();
+    // The associated types follow: those written `Item = T`, the rest
+    // `Unknown` until the context fills them -- an `extend` block's `type
+    // Item = ..`, or a generic function's parameter for `I.Item`
+    // (`fill_assoc_args`).
+    let written = written_assoc_args(db, resolver, type_ref);
+    let assoc_names = trait_.data(db).assoc_types.clone();
+    for (name, _) in &written {
+        if !assoc_names.contains(name) {
+            return Some(Err(format!(
+                "`{name}` is not an associated type of `{}`",
+                trait_.name(db)
+            )));
+        }
+    }
     let args = args
         .iter()
         .cloned()
-        .chain(std::iter::repeat_n(TyKind::Unknown.intern(), assoc))
+        .chain(assoc_names.iter().map(|name| {
+            written
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or_else(|| TyKind::Unknown.intern(), |(_, ty)| ty.clone())
+        }))
         .collect();
     Some(Ok(TraitRef { trait_, args }))
 }
@@ -524,6 +567,10 @@ fn fill_assoc_args(db: &dyn HirDatabase, function: FunctionId, bounds: &mut Gene
                 .iter()
                 .position(|p| p.param == bound.param.index && &p.assoc == assoc);
             if let (Some(j), Some(slot)) = (hidden, args.get_mut(own + k)) {
+                if !slot.is_unknown() {
+                    // Written in the bound (`I: Source[Item = i64]`).
+                    continue;
+                }
                 *slot = TyKind::TypeParam(
                     TypeParamId {
                         owner: GenericDefId::FunctionId(function),
