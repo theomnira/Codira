@@ -42,8 +42,8 @@ public let SYMMETRIC_MAX: f32 = 127.0;
 // `zero_point` is 0 for the symmetric scheme, which is what makes it the
 // cheap one -- dequantizing is a multiply with no subtraction.
 public struct QuantParams {
-    scale: f32,
-    zero_point: i32,
+    public scale: f32,
+    public zero_point: i32,
 }
 
 // =============================================================================
