@@ -41,6 +41,13 @@
 //! type keeps its value (the runtime's rule), and every other field is
 //! arbitrary -- unless the class has a declared relation.
 //!
+//! Each version's `requires` bounds the inputs. A clause over the scalars is
+//! encoded over the interface; one that reads the heap (`c.n > 0`, `a.len()
+//! > 0`) is evaluated by its side over the shared entry heap, and assumed
+//! where its own side conditions (an index in bounds, a division that does
+//! not trap) hold, so that an ill-defined clause rules out no input on which
+//! it is undefined.
+//!
 //! # Declared relations
 //!
 //! A class whose layout changes may come with the intent's relation `rho`
@@ -2493,7 +2500,8 @@ fn same_scalar(a: Sym<'_>, b: Sym<'_>) -> bool {
 }
 
 /// `requires` of one version, over the shared inputs. A clause that cannot
-/// be encoded is dropped: the premise only gets weaker.
+/// be encoded over the interface is left to `run_body`, which evaluates it
+/// over the entry heap.
 fn requires_over<'ctx>(
     db: &dyn HirDatabase,
     ctx: &'ctx Context,
@@ -2534,6 +2542,26 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
             v => *v,
         };
         st.vars.insert(*pat, value);
+    }
+    // A `requires` the interface encoding cannot express (it reads the
+    // heap) is evaluated here, over the entry heap both sides share. It is
+    // assumed where its own side conditions hold (an index in bounds, a
+    // division that does not trap); those are the caller's to establish,
+    // not goals of this query, and an ill-defined clause must not rule out
+    // the inputs on which it is undefined.
+    let plain = exec::contract_terms(side.db, side.frame.func, side.ctx);
+    for (idx, &clause) in body.contracts().requires.iter().enumerate() {
+        if plain.requires.get(idx).is_some_and(|(_, c)| c.is_ok()) {
+            continue;
+        }
+        let goals = side.goals.len();
+        let mut at = st.clone();
+        let value = side.eval(&mut at, clause);
+        let sides = BoolExpr::conjunction(side.ctx, &side.goals[goals..]);
+        side.goals.truncate(goals);
+        if let Ok(Some(Sym::Bool(b))) = value {
+            side.assumptions.push(sides.implies(b));
+        }
     }
     if let Some(v) = side.eval(&mut st, body.body_expr())? {
         side.returns.push((st.pc, v, st.heap));
