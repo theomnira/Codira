@@ -6113,7 +6113,11 @@ anyway: its rejections record why, and no checker admits it.
     elsewhere) or the type-level write set. Each side then assumes its own
     version's `ensures`, evaluated after the call with `old(e)` read before
     it. Two implementations of `ensures c.n == old(c.n) + 1` make their
-    callers equal.
+    callers equal. A clause with an index or a division (`c.n == old(c.n) /
+    k`) is assumed where its side conditions hold (in bounds, no trap), and
+    those are proven at the call: the caller must show `k != 0` there, from
+    its path or a scalar `requires`. A `requires` that reads the heap is not
+    assumed by the product.
   - Declared relations are assumed only at objects that certainly existed
     on entry: parameters, and objects reached before any call or loop
     summary that may allocate.
