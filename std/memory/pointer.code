@@ -25,6 +25,9 @@ import root.builtin.traits.*;
 import root.builtin.types.*;
 
 // A safe, typed pointer to a single value of type T.
+// Never crosses between tasks (`codira_hir::send`): it writes through its
+// address, so two tasks holding it would race on the pointee.
+@task_local_pointer
 public struct Pointer[T] {
     // Raw address stored as usize.  Zero represents null.
     _addr: usize,
