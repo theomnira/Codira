@@ -947,6 +947,101 @@ impl<'ctx> Exec<'_, 'ctx> {
         });
     }
 
+    /// What the code a call passes for its callee to call (see
+    /// `heap::invoked_params`) may write, which happens during the call: for
+    /// a closure literal, a write into an object a local of this function
+    /// holds (a local the closure does not assign) is an item on that object,
+    /// and any other write its component; for a named function, everything
+    /// its write set covers. Checked against this function's frame, then
+    /// made unknown.
+    pub(super) fn havoc_passed_code(&mut self, state: &mut State<'ctx>, call: ExprId) {
+        use super::super::heap::{closure_writes, invoked_args, local_of, Write};
+        let body = std::sync::Arc::clone(&self.frame.body);
+        let infer = std::sync::Arc::clone(&self.frame.infer);
+        let owner = self.frame.owner;
+        for arg in invoked_args(self.db, &infer, &body, call) {
+            let (items, rest) = match &body[arg] {
+                Expr::Closure { body: inner, .. } => {
+                    // Locals the closure assigns: a write through one may
+                    // hit another object than the one it holds now.
+                    let mut assigned = rustc_hash::FxHashSet::default();
+                    let mut stack = vec![*inner];
+                    while let Some(expr) = stack.pop() {
+                        if let Expr::BinaryOp {
+                            lhs,
+                            op: Some(BinaryOp::Assignment { .. }),
+                            ..
+                        } = &body[expr]
+                        {
+                            if let Some(pat) = local_of(self.db, owner, &body, *lhs) {
+                                assigned.insert(pat);
+                            }
+                        }
+                        body[expr].walk_child_exprs(|child| stack.push(child));
+                    }
+                    let mut items = Vec::new();
+                    let vars = &state.vars;
+                    let mut take = |object: ExprId, write: &Write| -> bool {
+                        let Some(pat) = local_of(self.db, owner, &body, object) else {
+                            return false;
+                        };
+                        if assigned.contains(&pat) {
+                            return false;
+                        }
+                        let Some(Sym::Ref(obj, ty)) = vars.get(&pat).copied() else {
+                            return false;
+                        };
+                        let item = match write {
+                            Write::Field(strukt, idx) => self
+                                .class_of(ty)
+                                .filter(|class| class.strukt == *strukt)
+                                .map(|class| FrameItem::Field(obj, class, *idx)),
+                            Write::Elems(_) => {
+                                self.array_elem(ty).map(|elem| FrameItem::Elems(obj, elem))
+                            }
+                            Write::Len(_) => {
+                                self.array_elem(ty).map(|elem| FrameItem::Array(obj, elem))
+                            }
+                        };
+                        match item {
+                            Some(item) => {
+                                items.push(item);
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    let rest = closure_writes(
+                        self.db,
+                        self.frame.func,
+                        arg,
+                        &mut take,
+                        &mut self.write_sets.borrow_mut(),
+                    );
+                    (items, rest)
+                }
+                Expr::Path(path) => {
+                    let resolved = crate::resolve::resolver_for_expr(self.db, owner, arg)
+                        .resolve_path_as_value_fully(self.db, path)
+                        .map(|(ns, _)| ns);
+                    match resolved {
+                        Some(crate::resolve::ValueNs::FunctionId(f)) => {
+                            (Vec::new(), (*self.write_set_of(Function::from(f))).clone())
+                        }
+                        _ => (Vec::new(), WriteSet::everything()),
+                    }
+                }
+                _ => (Vec::new(), WriteSet::everything()),
+            };
+            self.oblige_items_in_frame(state, call, &items);
+            self.oblige_call_frame(state, call, "the code passed to be called", &rest);
+            for item in &items {
+                self.havoc_item(state, item);
+            }
+            self.havoc_heap(state, rest);
+        }
+    }
+
     /// The frame inferred for `func`, if inference does not refuse it.
     pub(super) fn inferred_frame_of(
         &self,

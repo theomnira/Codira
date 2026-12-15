@@ -3603,6 +3603,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                 },
             }
+            // Code passed for the callee to call runs during the call.
+            self.havoc_passed_code(state, call);
         }
 
         if let Some(pre) = &region_pre {

@@ -3950,10 +3950,18 @@ func zero(a: [i64])
   handled (the frame is a least fixpoint). An array's length is in the
   frame only if something may change it (`push`, `pop`, `clear`, ...), not
   for `a[i] = ..`. A call the verifier cannot follow -- through a function
-  value or a trait object, to an `extern` function, into code with a
-  closure or an effect -- gets no inferred frame: every field, element
-  array and length of the types it may write becomes unknown, or the whole
-  heap. `spawn f(args)` counts as the call `f(args)`: the task ends before
+  value or a trait object, to an `extern` function, into code with an
+  effect or a closure that may be called by anything it is passed to --
+  gets no inferred frame: every field, element array and length of the
+  types it may write becomes unknown, or the whole heap. A function
+  parameter that the function only ever calls (`f(x)`), and never passes
+  on, stores or captures, is no unknown code: its code is the caller's, who
+  must pass a closure literal or a named function there. The closure runs
+  during the call, so the call also makes unknown what it writes -- per
+  object through a local of the caller it captured (one it does not
+  assign), per type through its own parameters -- and a named function
+  counts with everything its write set covers. A closure stored in a local
+  or a field, or a function value passed on, stays unknown code. `spawn f(args)` counts as the call `f(args)`: the task ends before
   its `scope` does, and nothing mutable the caller can reach crosses into
   it except through a raw address, whose every use is an `extern`
   intrinsic (see "What crosses between tasks"). Every call may allocate.
