@@ -240,7 +240,18 @@ pub(crate) fn stress_period_for_tests() -> usize {
 
 /// Returns true if stress mode wants this safepoint of the current thread
 /// to collect.
+#[inline]
 pub(crate) fn stress_due() -> bool {
+    // The common case, one load: stress mode was read and is off.
+    if STRESS.load(Ordering::Relaxed) == 1 {
+        return false;
+    }
+    stress_due_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn stress_due_slow() -> bool {
     let period = stress_period();
     if period == 0 {
         return false;

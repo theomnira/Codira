@@ -492,7 +492,7 @@ impl TypeData {
 
 /// A borrowed [`Type`] constructed from a raw [`TypeData`] pointer without
 /// touching any reference count. Cloning it produces a normal, owned `Type`.
-pub(crate) struct TypeView(std::mem::ManuallyDrop<Type>);
+pub struct TypeView(std::mem::ManuallyDrop<Type>);
 
 impl Deref for TypeView {
     type Target = Type;
@@ -1067,10 +1067,14 @@ impl Type {
 
     /// Returns true if this type is a concrete type. This is the case for any
     /// type that doesn't refer to another type like a pointer.
+    #[inline]
     pub fn is_concrete(&self) -> bool {
-        match self.kind() {
-            TypeKind::Primitive(_) | TypeKind::Struct(_) => true,
-            TypeKind::Pointer(_) | TypeKind::Array(_) => false,
+        match &self.inner().data {
+            TypeDataKind::Primitive(_) | TypeDataKind::Struct(_) => true,
+            TypeDataKind::Pointer(_) | TypeDataKind::Array(_) => false,
+            TypeDataKind::Uninitialized => {
+                unreachable!("should never be able to query the kind of an uninitialized type")
+            }
         }
     }
 
@@ -1161,11 +1165,32 @@ impl Type {
     /// This function is unsafe because improper use may lead to memory
     /// problems. For example, a double-free may occur if the function is
     /// called twice on the same raw pointer.
+    ///
+    /// Use [`Type::view_raw`] where the result would only be borrowed: this
+    /// takes a strong count of the type store.
     pub unsafe fn from_raw(raw: *const std::ffi::c_void) -> Type {
         Type {
             inner: NonNull::new(raw as *mut _).expect("invalid raw pointer"),
             store: GLOBAL_TYPE_STORE.clone(),
         }
+    }
+}
+
+impl Type {
+    /// Borrows the type that `raw` (a pointer returned by [`Type::into_raw`])
+    /// stands for, without touching any reference count: the allocation
+    /// entry points call this on every allocation, and an atomic increment
+    /// of the type store's count from every thread is not free.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must have been returned by [`Type::into_raw`] for a type in the
+    /// global store, and some `Type` of it must stay alive (the runtime's
+    /// type table holds one for as long as compiled code can run) while the
+    /// view is used.
+    #[inline]
+    pub unsafe fn view_raw(raw: *const std::ffi::c_void) -> TypeView {
+        Type::view(NonNull::new(raw as *mut TypeData).expect("invalid raw pointer"))
     }
 }
 

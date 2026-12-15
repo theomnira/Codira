@@ -1672,6 +1672,31 @@ struct ThreadHeapCache {
     runs: [LocalRun; NUM_CLASSES],
 }
 
+/// Zeroes the first `size` bytes of a fresh cell's payload. A small payload
+/// is cleared with word stores (a call to `memset` costs more than the
+/// stores for a few words); the stores cover the payload rounded up to a
+/// word, which stays inside the cell: its payload area is a multiple of
+/// the size class's granule, at least 16 bytes, and word aligned.
+///
+/// # Safety
+///
+/// `payload` must be word aligned and `size` bytes (rounded up to a word)
+/// must be writable.
+#[inline(always)]
+unsafe fn zero_payload(payload: *mut u8, size: usize) {
+    if size <= 64 {
+        let words = size.div_ceil(8);
+        let base = payload.cast::<u64>();
+        for i in 0..words {
+            // Volatile so that the loop stays word stores, not a `memset`
+            // call.
+            base.add(i).write_volatile(0);
+        }
+    } else {
+        std::ptr::write_bytes(payload, 0, size);
+    }
+}
+
 impl ThreadHeapCache {
     fn new(heap: &Arc<Heap>) -> Self {
         let counter = Arc::new(ThreadCounters::default());
@@ -1728,7 +1753,7 @@ impl ThreadHeapCache {
         let header = unsafe { NonNull::new_unchecked(cell as *mut ObjectHeader) };
         unsafe {
             let payload = (cell + HEADER_SIZE) as *mut u8;
-            std::ptr::write_bytes(payload, 0, payload_size);
+            zero_payload(payload, payload_size);
             let hdr = header.as_ptr();
             (*hdr).data = payload;
             (*hdr).inline_extent = (cell_size - HEADER_SIZE) as u32;

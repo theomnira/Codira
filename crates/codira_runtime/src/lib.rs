@@ -183,7 +183,7 @@ extern "C" fn new(
 ) -> *const *mut ffi::c_void {
     // SAFETY: The runtime always constructs and uses `Arc<TypeInfo>::into_raw` to
     // set the type type handles in the type LUT.
-    let type_info = ManuallyDrop::new(unsafe { get_type_info(type_handle) });
+    let type_info = unsafe { Type::view_raw(type_handle) };
 
     // Safety: `new` is only called from within Codira assemblies' core logic, so we
     // are guaranteed that the `Runtime` and its `GarbageCollector` still exist
@@ -319,7 +319,7 @@ extern "C" fn new_array(
 ) -> *const *mut ffi::c_void {
     // SAFETY: The runtime always constructs and uses `Arc<TypeInfo>::into_raw` to
     // set the type type handles in the type LUT.
-    let type_info = ManuallyDrop::new(unsafe { get_type_info(type_handle) });
+    let type_info = unsafe { Type::view_raw(type_handle) };
 
     // Safety: `new` is only called from within Codira assemblies' core logic, so we
     // are guaranteed that the `Runtime` and its `GarbageCollector` still exist
