@@ -918,6 +918,26 @@ fn an_ill_defined_requires_does_not_rule_out_where_it_is_undefined() {
 }
 
 #[test]
+fn a_scalar_requires_that_divides_is_assumed_where_it_is_defined() {
+    // `10 / k == 5` is false at `k == 0` in the encoding; an unverified
+    // caller may still pass 0, so it must not rule that input out.
+    let old = "pub func f(k: i64) -> i64 requires 10 / k == 5 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires 10 / k == 5 { 2 }";
+    assert!(!prove(old, new, "f").is_proven());
+    let old =
+        "pub func f(k: i64) -> i64 requires k != 0 && 10 / k == 5 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires k != 0 && 10 / k == 5 { 2 }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A literal divisor has no side condition: the clause stays on the
+    // interface.
+    let old = "pub func f(k: i64) -> i64 requires k / 2 == 1 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires k / 2 == 1 { 2 }";
+    assert!(prove(old, new, "f").is_proven());
+}
+
+#[test]
 fn an_ill_defined_ensures_does_not_hide_its_own_side_condition() {
     // At `k == 0`, `k / k == 1` is false in the encoding. Assumed there, it
     // would rule those inputs out and the goal that `k` is not 0 with them.

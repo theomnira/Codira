@@ -43,10 +43,12 @@
 //!
 //! Each version's `requires` bounds the inputs. A clause over the scalars is
 //! encoded over the interface; one that reads the heap (`c.n > 0`, `a.len()
-//! > 0`) is evaluated by its side over the shared entry heap, and assumed
-//! where its own side conditions (an index in bounds, a division that does
-//! not trap) hold, so that an ill-defined clause rules out no input on which
-//! it is undefined.
+//! > 0`) or divides by anything but a non-zero literal (`10 / k == 5`) is
+//! evaluated by its side over the shared entry heap, and assumed where its
+//! own side conditions (an index in bounds, a division that does not trap)
+//! hold, so that an ill-defined clause rules out no input on which it is
+//! undefined. The proof does not lean on every caller having been verified:
+//! an unverified caller may still pass such an input to the new version.
 //!
 //! # Declared relations
 //!
@@ -2518,12 +2520,45 @@ fn requires_over<'ctx>(
         }
     }
     let mut premise = ctx.bool_true();
-    for (_, clause) in &terms.requires {
+    for (idx, (_, clause)) in terms.requires.iter().enumerate() {
+        if requires_by_side(&frame, idx) {
+            continue;
+        }
         if let Ok(b) = clause {
             premise = premise.and(b.substitute(&pairs));
         }
     }
     premise
+}
+
+/// Whether `requires` clause `idx` of `frame` is left to its side
+/// (`run_body`) although the interface could encode it: it divides by
+/// something other than a non-zero literal, so it has a side condition it
+/// must be assumed under. (A literal is never negative: `-1` is a
+/// negation, so a literal divisor cannot trap.)
+fn requires_by_side(frame: &Frame, idx: usize) -> bool {
+    fn divides(frame: &Frame, expr: ExprId) -> bool {
+        let here = match &frame.body[expr] {
+            Expr::BinaryOp {
+                rhs,
+                op: Some(BinaryOp::ArithOp(ArithOp::Divide | ArithOp::Remainder)),
+                ..
+            } => !matches!(
+                &frame.body[*rhs],
+                Expr::Literal(Literal::Int(int)) if int.value != 0
+            ),
+            _ => false,
+        };
+        let mut below = false;
+        frame.body[expr].walk_child_exprs(|child| below |= divides(frame, child));
+        here || below
+    }
+    frame
+        .body
+        .contracts()
+        .requires
+        .get(idx)
+        .is_some_and(|&clause| divides(frame, clause))
 }
 
 fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(), String> {
@@ -2551,7 +2586,9 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
     // the inputs on which it is undefined.
     let plain = exec::contract_terms(side.db, side.frame.func, side.ctx);
     for (idx, &clause) in body.contracts().requires.iter().enumerate() {
-        if plain.requires.get(idx).is_some_and(|(_, c)| c.is_ok()) {
+        if plain.requires.get(idx).is_some_and(|(_, c)| c.is_ok())
+            && !requires_by_side(&side.frame, idx)
+        {
             continue;
         }
         let goals = side.goals.len();
