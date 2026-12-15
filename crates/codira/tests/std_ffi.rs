@@ -105,3 +105,54 @@ public func main() {
         "len 6\nfirst 104\npast end false\nconcat 7\nhéllo!\nequal true false\ncut 2\nok\nempty true\nvalid false\n"
     );
 }
+
+#[test]
+fn an_unsafe_union_reinterprets_the_bytes_it_was_given() {
+    let out = ok(r#"
+import std.ffi.unsafe_union.{unsafe_union_new, unsafe_union_store_u32, unsafe_union_store_u64, unsafe_union_store_f32, unsafe_union_store_f64, unsafe_union_store_i32, unsafe_union_store_i64, unsafe_union_store_bool, unsafe_union_store_bytes, unsafe_union_load_u8, unsafe_union_load_u16, unsafe_union_load_u32, unsafe_union_load_u64, unsafe_union_load_f32, unsafe_union_load_f64, unsafe_union_load_i32, unsafe_union_load_i64, unsafe_union_load_bool, unsafe_union_load_bytes, unsafe_union_zero, unsafe_union_size}
+
+public func main() {
+    let u = unsafe_union_new(8)
+    let size = unsafe_union_size(u)
+    println(f"size {size}")
+    // The same bytes read as different types, little-endian.
+    unsafe_union_store_u32(u, 0x01020304)
+    let low = unsafe_union_load_u8(u) as i64
+    let half = unsafe_union_load_u16(u) as i64
+    let whole = unsafe_union_load_u32(u) as i64
+    println(f"{low} {half} {whole}")
+    unsafe_union_store_u64(u, 0x1122334455667788)
+    let big = unsafe_union_load_u64(u)
+    let top = unsafe_union_load_u32(u) as i64
+    println(f"{big} {top}")
+    // Floats keep their bits.
+    unsafe_union_store_f32(u, 1.5)
+    let bits = unsafe_union_load_u32(u) as i64
+    let back = unsafe_union_load_f32(u)
+    println(f"{bits} {back}")
+    unsafe_union_store_f64(u, 2.25)
+    let d = unsafe_union_load_f64(u)
+    println(f"{d}")
+    unsafe_union_store_i32(u, -2)
+    let i = unsafe_union_load_i32(u)
+    unsafe_union_store_i64(u, -3)
+    let j = unsafe_union_load_i64(u)
+    println(f"{i} {j}")
+    unsafe_union_store_bool(u, true)
+    let t = unsafe_union_load_bool(u)
+    println(f"{t}")
+    // Byte arrays copy in and out, truncated to the storage.
+    unsafe_union_zero(u)
+    unsafe_union_store_bytes(u, [1, 2, 3])
+    let bytes = unsafe_union_load_bytes(u, 4)
+    let n = bytes.len()
+    let b2 = bytes[2] as i64
+    let b3 = bytes[3] as i64
+    println(f"{n} {b2} {b3}")
+}
+"#);
+    assert_eq!(
+        out,
+        "size 8\n4 772 16909060\n1234605616436508552 1432778632\n1069547520 1.5\n2.25\n-2 -3\ntrue\n4 3 0\n"
+    );
+}
