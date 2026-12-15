@@ -822,12 +822,50 @@ impl InferenceResultBuilder<'_> {
         }
     }
 
+    /// The ghost `index` of a `for` loop over an array or an iterator is
+    /// named in its invariants; a local called `index` in scope there would
+    /// quietly lose that name to it, so an invariant that uses the name then
+    /// has to say which it means: the program has to rename the local.
+    fn report_shadowed_index(&mut self, loop_expr: ExprId) {
+        let Some(contract) = self.body.contracts().loops.get(&loop_expr) else {
+            return;
+        };
+        let name = crate::Name::new("index");
+        let resolver = resolver_for_expr(self.db, self.body.owner(), loop_expr);
+        let local = matches!(
+            resolver.resolve_path_as_value_fully(self.db, &crate::Path::from(name.clone())),
+            Some((ValueNs::LocalBinding(_), _))
+        );
+        if !local {
+            return;
+        }
+        for &clause in &contract.invariants {
+            let mut stack = vec![clause];
+            while let Some(expr) = stack.pop() {
+                if let Expr::Path(path) = &self.body[expr] {
+                    if path.as_ident() == Some(&name) {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: clause.into(),
+                            message: "in an invariant of a `for` loop over an array or an \
+                                      iterator, `index` is the number of iterations done, but \
+                                      a local of that name is in scope: rename the local"
+                                .to_string(),
+                        });
+                        return;
+                    }
+                }
+                self.body[expr].walk_child_exprs(|child| stack.push(child));
+            }
+        }
+    }
+
     /// Type-checks a loop's `invariant` clauses (each a `bool`) and its
     /// `decreases` measure (any type here; the verifier reports a measure
     /// that is not an integer).
     fn infer_loop_contract(&mut self, loop_expr: ExprId) {
         if let Some(&index) = self.body.contracts().for_index.get(&loop_expr) {
             self.set_pat_type(index, TyKind::Int(IntTy::usize()).intern());
+            self.report_shadowed_index(loop_expr);
         }
         let Some(contract) = self.body.contracts().loops.get(&loop_expr) else {
             return;
