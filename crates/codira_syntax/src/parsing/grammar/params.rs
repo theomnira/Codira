@@ -118,15 +118,13 @@ fn param(p: &mut Parser<'_>, optional_types: bool) {
 /// Four spellings, all producing the same `SELF_PARAM`:
 ///
 /// * `self` -- the ordinary receiver.
-/// * `var self` -- a mutable receiver (`spec/LANGUAGE_SPEC.md` section 3's
-///   `func scale(var self)`).
-/// * `mut self` -- the Rust-style spelling of `var self`, accepted for the same
-///   reason `let mut x` is accepted as `var x` (see `expressions::let_stmt`):
-///   it is what idiomatic pre-redesign code writes, and mutability carries no
-///   semantics HIR tracks today under the shared mutability model of section 8.
 /// * `inout self` -- the receiver passed in place: the method changes the
 ///   caller's variable (a value struct's inherent methods only; see
 ///   `codira_hir::ty::infer::inout`).
+/// * `var self` and `mut self` -- parsed so that `codira_hir::unsupported_syntax`
+///   can reject them with a message: `mut` means in place elsewhere, and on
+///   the receiver either word would be a copy whose changes the caller never
+///   sees.
 ///
 /// `mut` is a *contextual* keyword, so it arrives as an `IDENT` and has to
 /// be promoted with `bump_remap`; `p.eat(T![mut])` never matches.
