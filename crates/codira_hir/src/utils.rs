@@ -23,11 +23,19 @@ pub mod tests {
 
     pub fn diagnostics(content: &str) -> String {
         let (db, _file_id) = MockDatabase::with_single_file(content);
+        diagnostics_of(&db)
+    }
 
+    /// As [`diagnostics`], for a fixture of several files (`//- /a.code`).
+    pub fn diagnostics_files(content: &str) -> String {
+        diagnostics_of(&MockDatabase::with_files(content))
+    }
+
+    fn diagnostics_of(db: &MockDatabase) -> String {
         let mut diags = Vec::new();
 
-        for module in Package::all(&db).iter().flat_map(|pkg| pkg.modules(&db)) {
-            if let Some(file_id) = module.file_id(&db) {
+        for module in Package::all(db).iter().flat_map(|pkg| pkg.modules(db)) {
+            if let Some(file_id) = module.file_id(db) {
                 let source_file = db.parse(file_id);
                 for err in source_file.errors() {
                     diags.push(format!("{:?}: {err}", err.location()));
@@ -39,8 +47,8 @@ pub mod tests {
             diags.push(format!("{:?}: {}", diag.highlight_range(), diag.message()));
         });
 
-        for module in Package::all(&db).iter().flat_map(|pkg| pkg.modules(&db)) {
-            module.diagnostics(&db, &mut diag_sink);
+        for module in Package::all(db).iter().flat_map(|pkg| pkg.modules(db)) {
+            module.diagnostics(db, &mut diag_sink);
         }
 
         drop(diag_sink);

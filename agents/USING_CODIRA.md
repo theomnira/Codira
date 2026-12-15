@@ -2214,6 +2214,13 @@ A field declared `let` is set only when the value is built
 (`Label { text: t, size: 1 }`); assigning it, or a part of it, later is an
 error. `var` and unmarked fields are assignable.
 
+A field without `public` is private to its module: another module can
+neither read nor write it, nor build the value with a literal
+(`Point { x: 0.0, y: 0.0 }` names every field, so it needs every field to be
+visible). Outside the module, a struct with a private field is made only by
+calling a function of its module that returns one -- which is what lets the
+module keep a promise about its fields.
+
 ### Methods via `extend` (was `impl`)
 
 The type body holds **fields only**; methods and `init` live in an `extend` block:

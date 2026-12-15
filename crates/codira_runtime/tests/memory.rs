@@ -2471,7 +2471,7 @@ fn test_type_table() {
 
     //- /src/bar.code
     public struct Bar {
-        value: i32
+        public value: i32
     }
     "#,
         |builder| builder,

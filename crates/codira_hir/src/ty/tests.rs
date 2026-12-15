@@ -2665,3 +2665,49 @@ fn infer_for_loops() {
     153..158 'total': i64
     ");
 }
+
+/// A record literal sets every field, so it is allowed only where every
+/// field is visible: a struct with fields private to its module is built
+/// by that module alone. Public fields, or the defining module, are fine.
+#[test]
+fn a_literal_of_a_struct_with_private_fields_is_its_modules_alone() {
+    let diags = crate::utils::tests::diagnostics_files(
+        r#"
+    //- /foo.code
+    public struct Foo {
+        secret: i32,
+        public open: i32,
+    }
+    public struct Open {
+        public a: i32,
+    }
+    public func make_foo() -> Foo {
+        Foo { secret: 0, open: 0 }
+    }
+
+    //- /mod.code
+    import foo.{Foo, Open, make_foo}
+
+    func forged() -> Foo {
+        Foo { secret: 1, open: 1 }
+    }
+    func fine() -> Open {
+        Open { a: 1 }
+    }
+    func made() -> Foo {
+        make_foo()
+    }
+    "#,
+    );
+    assert!(
+        diags.contains(
+            "only the struct's own module can build it with a literal: `secret` is private"
+        ),
+        "{diags}"
+    );
+    assert_eq!(
+        diags.matches("can build it with a literal").count(),
+        1,
+        "{diags}"
+    );
+}

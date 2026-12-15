@@ -201,7 +201,7 @@ fn reloadable_struct_decl_multi_file() {
 
     //- /src/foo.code
     public class Bar {
-        m: i64,
+        public m: i64,
     }
     "#,
         |builder| builder,
@@ -279,7 +279,7 @@ fn failed_reload_does_not_migrate_memory() {
     }
 
     public class Bar {
-        m: i32,
+        public m: i32,
     }
 
     public func args() -> Args {
@@ -320,7 +320,7 @@ fn failed_reload_does_not_migrate_memory() {
     }
 
     public class Bar {
-        m: i64,
+        public m: i64,
     }
 
     public func args() -> Args {
