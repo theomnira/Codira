@@ -30,7 +30,7 @@ use rustc_hash::FxHashMap;
 
 pub use self::relational::{
     fragment_violation, prove_equivalence, purity, CallEnv, CalleeModel, Equivalence, Pred, PredOp,
-    ProvenQuery,
+    ProvenQuery, TypeRelation,
 };
 use crate::{
     code_model::{Function, HasSource},
