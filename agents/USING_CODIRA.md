@@ -6393,6 +6393,17 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
+  - **Prover revision:** a certificate records the revision of the prover's
+    premises it was written at (`header.prover_revision`,
+    `codira_update::PROVER_REVISION`, whose docs list what each revision
+    added). The number goes up whenever what the prover assumes gets
+    stronger or more sound. `codira update check` prints it, and warns when
+    it is below the current one. A host refuses lower ones with
+    `RuntimeBuilder::update_min_prover_revision(n)` /
+    `Runtime::set_update_min_prover_revision(n)` (C:
+    `codira_runtime_set_update_min_prover_revision`); the default, 0, admits
+    every certificate. A certificate older than the field reads as
+    revision 0. The format (`codira-update-certificate/1`) is unchanged.
   - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
     after `codira_runtime_create`; the runtime keeps the bytes of every
     library it loads), `codira_runtime_update_decisions`,

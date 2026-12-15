@@ -209,6 +209,7 @@ pub unsafe extern "C" fn codira_runtime_create(
         update_policy: codira_runtime::UpdatePolicy::Unchecked,
         update_rollback: false,
         update_probation: None,
+        update_min_prover_revision: 0,
     };
 
     let runtime = match codira_runtime::Runtime::new(runtime_options) {
@@ -410,6 +411,28 @@ pub unsafe extern "C" fn codira_runtime_set_update_policy(
     } else {
         codira_runtime::UpdatePolicy::Unchecked
     });
+    ErrorHandle::default()
+}
+
+/// Sets the lowest prover revision an update certificate may have been
+/// written at: a certificate below it is refused like one that does not
+/// re-check (`codira update check` prints a certificate's revision). 0, the
+/// default, admits every revision.
+///
+/// # Safety
+///
+/// This function receives raw pointers as parameters. If any of the arguments
+/// is a null pointer, an error will be returned. Passing pointers to invalid
+/// data, will lead to undefined behavior.
+#[no_mangle]
+pub unsafe extern "C" fn codira_runtime_set_update_min_prover_revision(
+    runtime: Runtime,
+    revision: u32,
+) -> ErrorHandle {
+    let runtime = codira_error_try!(runtime
+        .inner_mut()
+        .map_err(|e| format!("invalid argument 'runtime': {e}")));
+    runtime.set_update_min_prover_revision(revision);
     ErrorHandle::default()
 }
 

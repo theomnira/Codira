@@ -58,7 +58,7 @@ pub use admission::{Admission, TestAdmission, UpdateAdmission, UpdateBundle, Z3A
 pub use affected::{AffectedNode, AffectedSet, Reason};
 pub use cert::{
     query_hash, FunctionEntry, Header, Obligation, ObligationKind, Rejection, RejectionReason,
-    UpdateCertificate, VersionRecord, FORMAT,
+    UpdateCertificate, VersionRecord, FORMAT, PROVER_REVISION,
 };
 pub use check::{check, CheckOptions, ObligationResult, Report};
 pub use facts::{Facts, FnFacts, NodeKind, TypeFacts};

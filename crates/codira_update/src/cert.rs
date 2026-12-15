@@ -50,6 +50,29 @@ use crate::{
 /// The `format` of the certificates this crate writes and reads.
 pub const FORMAT: &str = "codira-update-certificate/1";
 
+/// The revision of the update prover's premises a certificate written now
+/// records ([`Header::prover_revision`]). It increases whenever what the
+/// prover assumes gets stronger or more sound, so that a host can refuse
+/// certificates made under weaker premises (see
+/// [`crate::CheckOptions::min_prover_revision`]). The format does not
+/// change with it: a query means what it says at every revision.
+///
+/// - **0**: certificates written before the field existed.
+/// - **1**: a declared relation is assumed only at objects certainly existing
+///   on entry, not at one a call may have returned (fresh and never migrated);
+///   heap calls to changed callees rest on each version's frame and `ensures`,
+///   a clause with an index or a division assumed only where it is defined; a
+///   heap writer is admitted by its contract (`refines`) only within the old
+///   frame, with no class layout changed, and its `post` assumes the new frame;
+///   a `requires` that reads the heap, or divides by anything but a non-zero
+///   literal, is assumed only where it is defined (before, a scalar one was
+///   assumed everywhere, which leans on every caller having been verified).
+pub const PROVER_REVISION: u32 = 1;
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// What an obligation proves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -224,6 +247,10 @@ pub struct Header {
     pub new: ArtifactRecord,
     /// SHA-256 of the intent text embedded in the certificate.
     pub intent_sha256: String,
+    /// The [`PROVER_REVISION`] the certificate was written at. Absent (0) in
+    /// certificates older than the field, which keeps their body hash.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prover_revision: u32,
 }
 
 /// A certificate for one update.

@@ -113,6 +113,55 @@ fn a_bug_fix_that_keeps_the_contract_is_certified_and_rechecked() {
 }
 
 #[test]
+fn a_certificate_records_its_prover_revision_and_a_host_can_require_one() {
+    let (dir, _, certificate) = prove("rate_limiter/v1", "rate_limiter/v2");
+    assert_eq!(
+        certificate.header.prover_revision,
+        codira_update::PROVER_REVISION
+    );
+    let (old, new) = libraries(dir.path(), &certificate);
+    let report = check(&certificate, &old, &new, &CheckOptions::default());
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.prover_revision, codira_update::PROVER_REVISION);
+    assert!(report.to_string().contains("prover revision"), "{report}");
+    assert!(!report.notes.iter().any(|n| n.contains("warning")));
+    let above = CheckOptions {
+        min_prover_revision: codira_update::PROVER_REVISION + 1,
+        ..CheckOptions::default()
+    };
+    assert!(failures(&certificate, &old, &new)
+        .iter()
+        .all(|f| !f.contains("prover revision")));
+    assert!(check(&certificate, &old, &new, &above)
+        .failures
+        .iter()
+        .any(|f| f.contains("below the required")));
+
+    // A certificate older than the field: it reads as revision 0, its body
+    // hash still holds (the field is not written at 0), and the check warns.
+    let mut older = certificate.clone();
+    older.header.prover_revision = 0;
+    older.seal();
+    let text = older.to_json();
+    assert!(!text.contains("prover_revision"));
+    let older = UpdateCertificate::from_json(&text).unwrap();
+    let report = check(&older, &old, &new, &CheckOptions::default());
+    assert!(report.passed(), "{report}");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("warning") && n.contains("prover revision 0")),
+        "{report}"
+    );
+    let current = CheckOptions {
+        min_prover_revision: codira_update::PROVER_REVISION,
+        ..CheckOptions::default()
+    };
+    assert!(!check(&older, &old, &new, &current).passed());
+}
+
+#[test]
 fn an_edited_query_or_identity_claim_is_rejected() {
     let (dir, _, certificate) = prove("rate_limiter/v1", "rate_limiter/v2");
     let (old, new) = libraries(dir.path(), &certificate);
@@ -447,6 +496,21 @@ fn the_runtime_swaps_only_a_certified_update() {
         "{reasons:?}"
     );
     assert_eq!(refill(&process.runtime), 0);
+
+    // A host that asks for a newer prover than the one that wrote the
+    // certificate refuses it.
+    process
+        .runtime
+        .set_update_min_prover_revision(codira_update::PROVER_REVISION + 1);
+    let reasons = process.deploy(&new_lib, Some(&certificate)).unwrap_err();
+    assert!(
+        reasons.iter().any(|r| r.contains("prover revision")),
+        "{reasons:?}"
+    );
+    assert_eq!(refill(&process.runtime), 0);
+    process
+        .runtime
+        .set_update_min_prover_revision(codira_update::PROVER_REVISION);
 
     // The certified fix is swapped in, and then the next update is checked
     // against it: v2 -> v4 is now admissible.

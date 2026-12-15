@@ -72,7 +72,11 @@ pub(crate) fn replaced_functions(_admitted: &Admitted) -> Vec<String> {
 /// Re-checks the certificate of the library at `new_path` against `old`
 /// (the bytes of the library running now) and the bytes at `new_path`.
 #[cfg(feature = "update-certificates")]
-pub(crate) fn admit(old: &[u8], new_path: &Path) -> Result<Admitted, Vec<String>> {
+pub(crate) fn admit(
+    old: &[u8],
+    new_path: &Path,
+    min_prover_revision: u32,
+) -> Result<Admitted, Vec<String>> {
     let cert_path = certificate_path(new_path);
     let text = std::fs::read_to_string(&cert_path).map_err(|e| {
         vec![format!(
@@ -87,7 +91,10 @@ pub(crate) fn admit(old: &[u8], new_path: &Path) -> Result<Admitted, Vec<String>
         &certificate,
         old,
         &new,
-        &codira_update::CheckOptions::default(),
+        &codira_update::CheckOptions {
+            min_prover_revision,
+            ..codira_update::CheckOptions::default()
+        },
     );
     if report.passed() {
         let identical = |name: &str| {
@@ -111,7 +118,11 @@ pub(crate) fn admit(old: &[u8], new_path: &Path) -> Result<Admitted, Vec<String>
 }
 
 #[cfg(not(feature = "update-certificates"))]
-pub(crate) fn admit(_old: &[u8], _new_path: &Path) -> Result<Admitted, Vec<String>> {
+pub(crate) fn admit(
+    _old: &[u8],
+    _new_path: &Path,
+    _min_prover_revision: u32,
+) -> Result<Admitted, Vec<String>> {
     Err(vec![
         "this runtime was built without the `update-certificates` feature, so it cannot check \
          an update certificate"
