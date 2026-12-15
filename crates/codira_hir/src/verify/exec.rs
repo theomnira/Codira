@@ -431,9 +431,9 @@ struct Exec<'a, 'ctx> {
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
-    /// While inferring: the upper bound to put in place of the next
-    /// quantifier's own (see `quantifier_templates`).
-    quant_hi: Cell<Option<BvExpr<'ctx>>>,
+    /// While inferring: the lower and upper bounds to put in place of the
+    /// next quantifier's own (see `quantifier_templates`).
+    quant_bounds: Cell<(Option<BvExpr<'ctx>>, Option<BvExpr<'ctx>>)>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -925,7 +925,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             receiver: None,
             infer: None,
-            quant_hi: Cell::new(None),
+            quant_bounds: Cell::new((None, None)),
             regions: Vec::new(),
             region_escapes,
         }
@@ -1421,7 +1421,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
-        let override_hi = self.quant_hi.take();
+        let (override_lo, override_hi) = self.quant_bounds.take();
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
@@ -1461,9 +1461,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                         (0, Some(hi)) => Sym::Int(hi, ints[0]),
                         _ => self.pure(frame, inner, *end)?,
                     };
-                    let (Sym::Int(lo, _), Sym::Int(hi, _)) =
-                        (self.pure(frame, inner, *start)?, upper)
-                    else {
+                    let lower = match (pos, override_lo) {
+                        (0, Some(lo)) => Sym::Int(lo, ints[0]),
+                        _ => self.pure(frame, inner, *start)?,
+                    };
+                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (lower, upper) else {
                         return Err(format!(
                             "`{}`: a quantifier's range must be integers",
                             frame.text(self.db, expr)
@@ -2622,6 +2624,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Expr::Quantifier {
                 binder,
                 start,
+                end: end_expr,
                 inclusive,
                 body,
                 ..
@@ -2635,22 +2638,40 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
                 continue;
             };
-            for column in columns {
-                let (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound)) =
-                    (&column.name, column.ty, column.arg)
-                else {
-                    continue;
-                };
-                if signed != int.signedness.is_signed() || width != int_width(int) {
-                    continue;
+            // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
+            // the stretch `c..d`, for named integer columns `c`, `d` of the
+            // binder's type.
+            let usable: Vec<(&str, BvExpr<'ctx>)> = columns
+                .iter()
+                .filter_map(|column| match (&column.name, column.ty, column.arg) {
+                    (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound))
+                        if signed == int.signedness.is_signed() && width == int_width(int) =>
+                    {
+                        Some((name.as_str(), bound))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let hi_text = self.frame.text(self.db, *end_expr);
+            let mut shapes: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+            for c in 0..usable.len() {
+                shapes.push((None, Some(c)));
+                shapes.push((Some(c), None));
+                for d in 0..usable.len() {
+                    if c != d && usable.len() <= 4 {
+                        shapes.push((Some(c), Some(d)));
+                    }
                 }
+            }
+            for (low, high) in shapes {
                 let (defs_before, named_before) = (
                     self.defs.borrow().len(),
                     self.named_arrays.borrow().len(),
                 );
-                self.quant_hi.set(Some(bound));
+                self.quant_bounds
+                    .set((low.map(|c| usable[c].1), high.map(|d| usable[d].1)));
                 let formula = self.pure(&self.frame, env, template);
-                self.quant_hi.set(None);
+                self.quant_bounds.set((None, None));
                 // The element arrays the quantifier named belong to the
                 // candidate, not to every premise after it.
                 let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
@@ -2663,9 +2684,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.defs.borrow_mut().truncate(defs_before);
                 self.named_arrays.borrow_mut().truncate(named_before);
                 if let Ok(Sym::Bool(formula)) = formula {
+                    let lo_text = match low {
+                        Some(c) => usable[c].0.to_string(),
+                        None => self.frame.text(self.db, *start),
+                    };
+                    let hi_name = match high {
+                        Some(d) => usable[d].0.to_string(),
+                        None => hi_text.clone(),
+                    };
                     let text = format!(
-                        "forall {binder_name} in {}..{}{name}: {}",
-                        self.frame.text(self.db, *start),
+                        "forall {binder_name} in {lo_text}..{}{hi_name}: {}",
                         if *inclusive { "=" } else { "" },
                         self.frame.text(self.db, *body),
                     );
