@@ -1024,3 +1024,32 @@ fn literal_range_checks_reach_every_position() {
         }
     }
 }
+
+/// A struct literal or constructor call of another module's class, in a
+/// module that declares no types of its own, stopped code generation ("no
+/// type table defined", then "unknown type"): only the group's own
+/// declarations were collected into its type table, not the types its
+/// literals allocate.
+#[test]
+fn another_modules_class_can_be_constructed() {
+    let shapes = r"
+public trait Tick { func tick(self) -> i64; }
+public class Counter { public n: i64 }
+extend Counter: Tick { func tick(self) -> i64 { self.n += 1; self.n } }
+public struct Pair(public i64, public i64)
+public func twice[T: Tick](t: T) -> i64 { t.tick() + t.tick() }
+";
+    let main = r"
+import shapes.{Tick, Counter, Pair, twice}
+public func main() {
+    let c = Counter { n: 5 }
+    println(c.n)
+    println(twice(Counter { n: 0 }))
+    let p = Pair(1, 2)
+    println(p.0 + p.1)
+}
+";
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("shapes.code", shapes)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "5\n3\n3\n");
+}
