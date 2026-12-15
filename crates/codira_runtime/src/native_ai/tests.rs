@@ -374,6 +374,8 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_reshape",
             "codira_ai_sub",
             "codira_ai_mul",
+            "codira_ai_div",
+            "codira_ai_neg",
             "codira_ai_sum",
             "codira_ai_mean",
             "codira_ai_concat",
@@ -456,6 +458,7 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
         ("add", codira_ai_add as extern "C" fn(i64, i64) -> i64),
         ("sub", codira_ai_sub),
         ("mul", codira_ai_mul),
+        ("div", codira_ai_div),
     ] {
         for (a, b, want) in add {
             let r = op(t(a), t(b));
@@ -470,6 +473,16 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     let y = tensor(&[2.0, 3.0], &[2]);
     assert_eq!(read(codira_ai_sub(x, y)), [3.0, 3.0]);
     assert_eq!(read(codira_ai_mul(x, y)), [10.0, 18.0]);
+    assert_eq!(read(codira_ai_div(x, y)), [2.5, 2.0]);
+    // Division by zero is IEEE: no error code.
+    let z = tensor(&[0.0, 0.0], &[2]);
+    assert_eq!(read(codira_ai_div(x, z)), [f32::INFINITY, f32::INFINITY]);
+    assert!(read(codira_ai_div(z, z)).iter().all(|v| v.is_nan()));
+    // neg keeps the shape.
+    let n = codira_ai_neg(tensor(&[1.0, -2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]));
+    assert_eq!(shape(n), [2, 3]);
+    assert_eq!(read(n), [-1.0, 2.0, -3.0, -4.0, -5.0, -6.0]);
+    assert_eq!(codira_ai_neg(0), i64::from(AI_ERR_BAD_HANDLE));
     // softmax: the axis must be in range.
     assert!(codira_ai_softmax(t(&[2, 3]), 1) > 0);
     assert!(codira_ai_softmax(t(&[2, 3]), 2) < 0);
