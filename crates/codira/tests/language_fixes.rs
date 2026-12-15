@@ -384,6 +384,41 @@ public func main() {
     assert_eq!(stdout, "3\n23\n43\ntrue\n");
 }
 
+/// `std.hashlib.hasher` changes a program's hasher in place across the
+/// module boundary: its FNV-1a agrees with `String`'s own `hash_value`
+/// (FNV-1a of the bytes), the by-value `Hasher` trait agrees with the
+/// in-place functions, and `reset` starts over.
+#[test]
+fn the_std_hasher_takes_the_hasher_in_place() {
+    let main = r#"
+import std.hashlib.hasher.{Hasher, AHasher, Fnv1aHasher, ahasher_new, ahasher_write_u64,
+    ahasher_write_string, ahasher_finish, ahasher_reset, fnv1a_hasher_new,
+    fnv1a_write_string, fnv1a_write_u64, fnv1a_finish, hash_with}
+import std.hashlib.hash.{Hashable}
+public func main() {
+    let k = 42
+    let text: String = f"hello {k}"
+    var f = fnv1a_hasher_new()
+    fnv1a_write_string(f, text)
+    println(fnv1a_finish(f) == text.hash_value())
+    var a = ahasher_new()
+    ahasher_write_u64(a, 7)
+    ahasher_write_string(a, text)
+    let by_value = ahasher_new().write_u64(7).write_string(text).finish()
+    println(ahasher_finish(a) == by_value)
+    ahasher_reset(a)
+    println(ahasher_finish(a) == ahasher_new().finish())
+    var g = fnv1a_hasher_new()
+    fnv1a_write_u64(g, (9 as u64).hash_value())
+    println(hash_with(fnv1a_hasher_new(), 9 as u64) == fnv1a_finish(g))
+    println(hash_with(ahasher_new(), 5 as u64) == ahasher_new().write_u64((5 as u64).hash_value()).finish())
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "true\ntrue\ntrue\ntrue\ntrue\n");
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the

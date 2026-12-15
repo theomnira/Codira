@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-59 of 112 std modules are importable from a program
+60 of 112 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -46,6 +46,7 @@ importable:
   std.fs.file
   std.fs.fs
   std.hashlib.hash
+  std.hashlib.hasher
   std.hashlib.string_hash
   std.iter.iter
   std.json.json
@@ -143,9 +144,6 @@ std.gpu.profiler
     check (9 diagnostics): std/gpu/profiler.code:40: method `perf_counter_ns` does not exist `time.perf_counter_ns()`
 std.gpu.warp
     check (484 diagnostics): std/gpu/warp.code:33: attempted to access a non-existent field in a struct. `globals.WARP_SIZE`
-std.hashlib.hasher
-    check (33 diagnostics): std/hashlib/hasher.code:14: undefined type `Array[u8]`
-    needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`
 std.math.polynomial
     check (52 diagnostics): std/math/polynomial.code:19: undefined type `List[f64]`
     needs: `List` (std.collections.list)
@@ -172,7 +170,7 @@ std.os.path
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (700 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
+    check (667 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
 std.random.random
     check (35 diagnostics): std/random/random.code:27: module-level `var` is not supported: `spawn`ed tasks run in parallel, so state every task could write (`_global_rng`) would be a data race; keep the state in a class instance passed to the code that needs it (and hand it to one task at a time, or through a channel), or make it a module-level `let` if it never changes `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)

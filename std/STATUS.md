@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 59 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 60 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 47 | The module's own file has diagnostics. |
+| fails | 46 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 59 importable modules, 53 are run end to end by a program against
+Of the 60 importable modules, 54 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -112,6 +112,7 @@ path is given.
 | `std.fs.file` | importable | `read_file(path) -> Result[[u8], FileError]` (`NotFound`, `PermissionDenied`, `IsADirectory`, `AlreadyExists`, `NotADirectory`, `DirectoryNotEmpty`, `NotUtf8`, `Other(code)`), errors passed on with `?`; `read_to_string`, `write_file`, `write_string` (whole-file, replacing), `create_dir_all`, `remove_dir`, `list_dir`, `metadata`/`symlink_metadata` (`Metadata`, `FileKind`), `exists` (`files_directories_and_metadata_work_through_std_fs`, `crates/codira/tests/fs_services.rs`); `FileError` implements `std.error.error`'s `Error` (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`) | — | Reads the whole file into memory; no size limit. The file is closed on every path. No writing: use `std.fs.fs`. | L+CI |
 | `std.fs.fs` | importable | open, read, write, seek, size, fsync, close, remove, rename, directory sync (`a_program_writes_and_reads_a_file_through_std_fs`; `fs_and_hash.rs`: `a_codira_program_writes_reads_renames_and_removes_a_file`) | — | Raw addresses: the runtime checks length and non-null only. Errors are negative codes, not `Result`. Durability claimed on Linux only; `fs_sync_dir` unsupported on Windows. Handles are never closed automatically. | L+CI |
 | `std.hashlib.hash` | importable | SipHash-1-3 and SipHash-2-4 (`siphash13`, `siphash13_str`, `siphash13_u64`, `siphash24_*`), `HashKey` (`random()` from the runtime's entropy service), `SipHasher13`; `Hashable` with `hash_keyed` (SipHash) and `hash_value` (unkeyed: the MurmurHash3 finalizer for integers, FNV-1a for `str` and `String`); FNV-1a 64 over bytes, integers, floats, bools; combiners (`std_siphash_matches_the_reference` against a reference checked with the authors' vector and Rust's SipHash; `std_hashlib_hash_is_fnv1a`) | — | SipHash is DoS-resistant under a secret key, **not** a cryptographic hash for integrity; FNV-1a and `hash_value` are **not DoS-resistant**. `combine_hash` mixes weakly. Bytes read as little-endian words on little-endian targets only. | L+CI |
+| `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
 | `std.hashlib.string_hash` | importable | `hash_string`, `hash_string_bytes`: FNV-1a 64, compared with Rust's (`std_string_modules_work`) | — | **Not cryptographic, not DoS-resistant.** | L+CI |
 | `std.json.json` | importable | `Json` (null, bool, `i64` and `f64` numbers, `String`, arrays, insertion-ordered objects), a strict RFC 8259 parser with positions in its errors, compact and pretty printers whose floats round-trip (into a `String` or a reused `[u8]`), a streaming writer (`JsonWriter`, to a buffer or a file) and a pull parser (`JsonReader`) with the parser's rules and limits, and typed decoding over the reader with the JSONPath and byte offset in its errors (`crates/codira/tests/json.rs`: `conformance_with_the_standard`, `random_values_print_like_serde_json_and_round_trip`, `mutated_texts_agree_with_serde_json`, `random_bytes_and_truncations_never_crash`, `nesting_is_limited`, every case also through the reader and the writer; `json_typed.rs`: `random_records_decode_and_encode_like_serde_json`, `decoding_errors_name_the_path_and_the_byte_offset`, `the_writer_refuses_misplaced_calls`, `the_writer_streams_to_a_file`; `std_json_parses_reads_builds_and_prints`) | — | Never panics on input; nesting limited (128 by default, 1000 at most); size not limited. Duplicate keys rejected by default. Object keys hashed with unseeded FNV-1a: **not DoS-resistant** for large objects. Strings without escapes are views that keep the input alive. No derive: typed decoders and encoders are written by hand. | L |
 | `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`); module-level `let` constants now exist, and moving to them is an API change left to the module's owner. | L+CI |
@@ -181,7 +182,6 @@ path is given.
 | `std.gpu.intrinsics` | fails | — | 638 diagnostics (undefined type `StringLiteral` first) | — | — |
 | `std.gpu.profiler` | fails | — | undefined type `String` | — | — |
 | `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
-| `std.hashlib.hasher` | fails | — | undefined type `Array[u8]`; *needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`* | `AHasher` uses fixed seeds: not DoS-resistant. | — |
 | `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
 | `std.memory.arc_pointer` | fails | — | undefined `__intrinsic_sizeof` | Counts change only on explicit `clone`/`destroy`; copies are uncounted. | — |
@@ -292,6 +292,7 @@ Line numbers are as of this page's commit.
 | `std/complex/complex.code:103` | `complex_div` by zero returns NaN components, while `complex_inv` of zero panics: two rules for the same case. |
 | `std/complex/complex.code:246` | `complex_sqrt` loses accuracy when the real part is negative and large relative to the imaginary part (`r + re` cancels). |
 | `std/base64/base64.code:122` | A group whose third symbol is `=` and fourth is not (`QQ=A`) decodes to two bytes, the second taken from the wrong position, instead of being rejected. Unused bits are not checked, so decoding is not canonical (now documented). |
+| `std/hashlib/hasher.code:78` | `ahasher_mix` is one multiply and one xor-shift per word: weak mixing. |
 
 ### In modules that do not import yet
 
@@ -306,8 +307,6 @@ Line numbers are as of this page's commit.
 | `std/random/random.code:130` | `randint(I64_MIN, I64_MAX)`: the range count wraps to 0 and the modulo by 0 panics. `std.random.rng.rng_range_i64` handles this. |
 | `std/random/random.code:199,216,233` | `shuffle`, `random_choice` and `random_sample` reduce with `%`, which is biased (the module's own `randint` uses rejection sampling). |
 | `std/random/random.code:251` | `_platform_random_seed` is provided by nothing; the runtime's entropy service is `codira_random_fill` (used by `std.random.rng.os_random_u64`), which this module does not call. |
-| `std/hashlib/hasher.code:74` | `ahasher_mix` is one multiply and one xor-shift per word: weak mixing; `buffer` is unused; `ahasher_reset` leaves `pad`. |
-| `std/hashlib/hasher.code:225` | `hash_with(hasher: mut Hasher, value: Hashable)` uses traits as types (trait objects), which the language does not have. |
 | `std/os/*.code`, `std/pathlib/path.code`, `std/sys/arg.code`, `std/format/*.code` | Declare `extern func _platform_*` (and `char_from_byte`) returning `String` or `Array`: no runtime provides these symbols, and a C-ABI extern cannot return a GC object. |
 | `std/os/path.code:9` | `PATH_SEP` is `/` on every platform. |
 | `std/memory/owned_pointer.code`, `std/memory/arc_pointer.code` | Designs that need destructors and move-only types, which the language does not have (now documented). |
