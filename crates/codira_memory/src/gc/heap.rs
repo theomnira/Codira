@@ -124,6 +124,14 @@ pub(crate) const COLOR_BLACK: u8 = 1;
 /// longer fits the cell).
 pub(crate) const FLAG_OUT_OF_LINE: u8 = 1;
 
+/// Header flag: the object survived a collection (it is *old*). A minor
+/// collection keeps every old object without marking it, traces none of
+/// them, and scans those that may hold references for references to young
+/// objects (see `mark_sweep`'s minor collections). Allocation clears it
+/// (`init_header`), so a reused cell, whether a sweep, a relocation or a
+/// Cascade release freed it, is never born old.
+pub(crate) const FLAG_OLD: u8 = 2;
+
 /// The header that precedes every GC object.
 ///
 /// `data` MUST be the first field: a [`GcPtr`] points at the header, and both
@@ -1136,7 +1144,9 @@ impl HeapInner {
     /// the free runs, and releases empty blocks. `on_free` is called with the
     /// handle of every freed object. Returns what was freed, and sets when
     /// pacing asks for the next collection.
-    pub(crate) fn sweep(&mut self, mut on_free: impl FnMut(GcPtr)) -> SweepOutcome {
+    /// `minor`: keep every old object (see [`FLAG_OLD`]) whatever its color,
+    /// and free only unmarked young ones. Every survivor is old afterwards.
+    pub(crate) fn sweep(&mut self, minor: bool, mut on_free: impl FnMut(GcPtr)) -> SweepOutcome {
         let before = self.allocated_bytes();
         let mut freed = 0usize;
         let mut live_bytes = 0usize;
@@ -1178,8 +1188,11 @@ impl HeapInner {
                 let mut is_free = true;
                 unsafe {
                     if (*header).state.load(Ordering::Acquire) == STATE_ALLOCATED {
-                        if (*header).color == COLOR_BLACK {
+                        let kept = (*header).color == COLOR_BLACK
+                            || (minor && (*header).flags & FLAG_OLD != 0);
+                        if kept {
                             (*header).color = COLOR_WHITE;
+                            (*header).flags |= FLAG_OLD;
                             live_cells += 1;
                             live_bytes += (*header).payload_size();
                             is_free = false;
@@ -1219,8 +1232,9 @@ impl HeapInner {
         for address in large {
             let header = address as *mut ObjectHeader;
             unsafe {
-                if (*header).color == COLOR_BLACK {
+                if (*header).color == COLOR_BLACK || (minor && (*header).flags & FLAG_OLD != 0) {
                     (*header).color = COLOR_WHITE;
+                    (*header).flags |= FLAG_OLD;
                     live_bytes += (*header).payload_size();
                 } else {
                     self.free_object(NonNull::new_unchecked(header));
@@ -1532,6 +1546,11 @@ impl HeapInner {
             unsafe { std::alloc::dealloc(block.base.as_ptr(), block_layout()) };
             self.committed -= BLOCK_SIZE;
         }
+    }
+
+    /// Payload bytes the last sweep left live.
+    pub(crate) fn live_after_sweep(&self) -> usize {
+        self.live_after_sweep
     }
 
     /// Returns the exact number of payload bytes of live objects: those the

@@ -35,6 +35,9 @@ pub struct CollectionCounts {
     pub requested: u64,
     /// Asked for with `collect_blocking`.
     pub explicit: u64,
+    /// Of all the above, the minor ones: they swept only objects allocated
+    /// since the previous collection.
+    pub minor: u64,
 }
 
 impl CollectionCounts {
@@ -235,12 +238,13 @@ impl fmt::Display for GcStats {
         let counts = &self.collections;
         writeln!(
             f,
-            "collections  {}: {} paced, {} at the heap limit, {} requested, {} explicit",
+            "collections  {}: {} paced, {} at the heap limit, {} requested, {} explicit; {} minor",
             counts.total(),
             counts.paced,
             counts.at_limit,
             counts.requested,
             counts.explicit,
+            counts.minor,
         )?;
         writeln!(
             f,
@@ -428,13 +432,14 @@ mod tests {
                 at_limit: 1,
                 requested: 0,
                 explicit: 0,
+                minor: 1,
             },
             ..GcStats::default()
         };
         let report = stats.to_string();
         for needle in [
             "heap         3.00 MiB now, 5.00 MiB peak, limit 1.00 GiB",
-            "collections  3: 2 paced, 1 at the heap limit",
+            "collections  3: 2 paced, 1 at the heap limit, 0 requested, 0 explicit; 1 minor",
             "pauses       none",
         ] {
             assert!(report.contains(needle), "{needle:?} not in\n{report}");

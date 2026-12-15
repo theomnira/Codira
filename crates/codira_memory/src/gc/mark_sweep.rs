@@ -29,7 +29,7 @@ use crate::{
         parallel_mark::{mark_parallel, PARALLEL_MIN_LIVE_BYTES},
         heap::{
             array_payload_layout, handle_of, header_of, AllocError, Heap, HeapInner, ObjectHeader,
-            PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE,
+            PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE, FLAG_OLD,
         },
         policy::GcPolicy,
         safepoint,
@@ -299,6 +299,16 @@ pub(crate) struct Core<O> {
     /// Objects made once per heap and rooted for its lifetime, by key
     /// ([`MarkSweep::permanent`]).
     permanent: RwLock<Vec<(usize, GcPtr)>>,
+    /// The next collection must be full: none ran yet, or something
+    /// rewrote objects outside a collection (migration, rollback).
+    pub(crate) force_full: AtomicBool,
+    /// Payload bytes live after the last full collection.
+    live_after_full: AtomicU64,
+    /// Minor collections run so far.
+    minor_collections: AtomicU64,
+    /// [`MarkSweep::collect_minor_blocking`] asked for the next explicit
+    /// collection to be minor.
+    minor_requested: AtomicBool,
 }
 
 /// The collector's statistics and the state its fairness rule needs.
@@ -390,6 +400,10 @@ where
                 last_relocation: Mutex::new(RelocationReport::default()),
                 moved_total: AtomicU64::new(0),
                 permanent: RwLock::new(Vec::new()),
+                force_full: AtomicBool::new(true),
+                live_after_full: AtomicU64::new(0),
+                minor_collections: AtomicU64::new(0),
+                minor_requested: AtomicBool::new(false),
             }),
             requests: Arc::new(Requests::default()),
             request_thread: Mutex::new(None),
@@ -815,6 +829,25 @@ where
         *self.core.last_relocation.lock()
     }
 
+    /// Collects like [`MarkSweep::collect_blocking`], but minor if it may
+    /// be: only objects allocated since the previous collection are swept,
+    /// and every object that survived one is kept. The collection is full
+    /// when no full one ran yet, after a migration, rollback or snapshot
+    /// restore, when live bytes doubled since the last full collection, or
+    /// with `CODIRA_GC_MINOR=0`.
+    pub fn collect_minor_blocking(&self) -> Result<CollectionReport, CollectRefused> {
+        self.core.minor_requested.store(true, Ordering::Release);
+        let report = self.collect_blocking();
+        self.core.minor_requested.store(false, Ordering::Release);
+        report
+    }
+
+    /// Returns how many minor collections ran (each also counts in
+    /// [`GcStats::collections`]).
+    pub fn minor_collections(&self) -> u64 {
+        self.core.minor_collections.load(Ordering::Relaxed)
+    }
+
     /// Returns how many objects all relocations so far moved, whichever
     /// thread's collection ran them.
     pub fn objects_moved(&self) -> u64 {
@@ -851,12 +884,19 @@ where
 
     /// Collects right away, without waiting for the mutator window: what
     /// stress mode (`frames::set_stress`) does at a safepoint. Counted as an
-    /// explicit collection.
+    /// explicit collection. Three in four are minor where they may be (see
+    /// [`MarkSweep::collect_minor_blocking`]), so stress mode exercises
+    /// both kinds.
     #[doc(hidden)]
     pub fn stress_collect(&self) {
+        static STRESS_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
+        if STRESS_COLLECTIONS.fetch_add(1, Ordering::Relaxed) % 4 != 3 {
+            self.core.minor_requested.store(true, Ordering::Release);
+        }
         let _refused = self
             .core
             .collect_stopped_then(Trigger::Explicit, |_| false, || ());
+        self.core.minor_requested.store(false, Ordering::Release);
     }
 
     /// Returns true if `address` points into an object the heap holds (its
@@ -1115,10 +1155,11 @@ where
             let roots = world.stack_roots();
             let mut words = roots.conservative;
             words.extend(roots.precise);
+            let minor = self.minor_due(trigger);
             let swept = if words.is_empty() {
-                self.collect_impl(None)
+                self.collect_impl(None, minor)
             } else {
-                self.collect_impl(Some(&mut words))
+                self.collect_impl(Some(&mut words), minor)
             };
             let value = then();
             let end = Instant::now();
@@ -1130,6 +1171,7 @@ where
             };
             let mut accounting = self.accounting.lock();
             accounting.counts.count(trigger);
+            accounting.counts.minor += u64::from(minor);
             accounting.bytes_reclaimed += swept.bytes as u64;
             accounting.objects_reclaimed += swept.objects as u64;
             accounting.time_to_safepoint += world
@@ -1143,7 +1185,24 @@ where
         })
     }
 
-    fn collect_impl(&self, stack_words: Option<&mut Vec<usize>>) -> SweepOutcome {
+    /// Whether a collection for `trigger` may be minor (see
+    /// [`MarkSweep::minor_collections`]): only a paced one, after a full one
+    /// established which objects are old, while the live bytes have not
+    /// doubled since that full collection, and unless `CODIRA_GC_MINOR=0`.
+    fn minor_due(&self, trigger: Trigger) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled =
+            *ENABLED.get_or_init(|| std::env::var("CODIRA_GC_MINOR").as_deref() != Ok("0"));
+        let wanted = trigger == Trigger::Pacing
+            || (trigger == Trigger::Explicit && self.minor_requested.swap(false, Ordering::AcqRel));
+        if !enabled || !wanted || self.force_full.load(Ordering::Acquire) {
+            return false;
+        }
+        let live = self.heap.inner.read().live_after_sweep() as u64;
+        live < 2 * self.live_after_full.load(Ordering::Relaxed).max(1)
+    }
+
+    fn collect_impl(&self, stack_words: Option<&mut Vec<usize>>, minor: bool) -> SweepOutcome {
         self.observer.event(Event::Start);
         let start = std::time::Instant::now();
 
@@ -1159,17 +1218,29 @@ where
             known
         };
 
-        // Mark all roots
+        // Mark all roots. A minor collection keeps old objects without
+        // marking them: an old root needs no mark, and if it may hold a
+        // reference to a young object it is scanned below with every other
+        // old object that may.
         let mut stack: Vec<NonNull<ObjectHeader>> = Vec::new();
-        // Safety: the world is stopped and the heap's lock held.
-        unsafe {
-            self.heap.rooted_objects(&inner, |object| {
-                let header = object.as_ptr();
+        let push_root = |stack: &mut Vec<NonNull<ObjectHeader>>, object: NonNull<ObjectHeader>| {
+            let header = object.as_ptr();
+            unsafe {
+                if minor && (*header).flags & FLAG_OLD != 0 {
+                    return;
+                }
                 if (*header).color == COLOR_WHITE {
                     (*header).color = COLOR_BLACK;
                     stack.push(object);
                 }
-            });
+            }
+        };
+        // Kept for the minor collections' verification mode.
+        let mut all_roots: Vec<NonNull<ObjectHeader>> = Vec::new();
+        let verify = minor && minor_verify();
+        // Safety: the world is stopped and the heap's lock held.
+        unsafe {
+            self.heap.rooted_objects(&inner, |object| push_root(&mut stack, object));
         }
 
         // With Cascade attached, the objects its API mutators hold are
@@ -1190,13 +1261,10 @@ where
                 stack_objects = referenced.iter().map(|o| o.as_ptr() as usize).collect();
             }
             for object in referenced {
-                let header = object.as_ptr();
-                unsafe {
-                    if (*header).color == COLOR_WHITE {
-                        (*header).color = COLOR_BLACK;
-                        stack.push(object);
-                    }
+                if verify {
+                    all_roots.push(object);
                 }
+                push_root(&mut stack, object);
             }
         }
 
@@ -1211,13 +1279,29 @@ where
             // Safety: the world is stopped.
             unsafe {
                 cascade.trace_roots(|object| {
-                    let header = object.as_ptr();
-                    if (*header).color == COLOR_WHITE {
-                        (*header).color = COLOR_BLACK;
-                        stack.push(object);
+                    if verify {
+                        all_roots.push(object);
                     }
+                    push_root(&mut stack, object);
                 });
             }
+        }
+
+        // The remembered set of a minor collection: every old object that
+        // may hold a reference, scanned for references to young objects. An
+        // old object whose type holds no reference cannot refer to a young
+        // one (a type does not change outside a migration, after which the
+        // next collection is full).
+        if minor {
+            inner.for_each_object(|object| unsafe {
+                let header = object.as_ref();
+                if header.flags & FLAG_OLD != 0 && may_hold_references(header) {
+                    if verify {
+                        all_roots.push(object);
+                    }
+                    for_each_reference(header, |child| push_root(&mut stack, child));
+                }
+            });
         }
 
         // Trace everything reachable from the roots: on several threads when
@@ -1234,7 +1318,7 @@ where
             let check = |_: usize| {};
             // Safety: the world is stopped, the lock held, and every object
             // on `stack` is an allocated object already colored black.
-            unsafe { mark_parallel(std::mem::take(&mut stack), markers, &check) };
+            unsafe { mark_parallel(std::mem::take(&mut stack), markers, minor, &check) };
         }
         while let Some(object) = stack.pop() {
             unsafe {
@@ -1245,6 +1329,9 @@ where
                         "found invalid reference"
                     );
                     let child_header = child.as_ptr();
+                    if minor && (*child_header).flags & FLAG_OLD != 0 {
+                        return;
+                    }
                     if (*child_header).color == COLOR_WHITE {
                         (*child_header).color = COLOR_BLACK;
                         // Nothing to trace in an object without references.
@@ -1256,14 +1343,29 @@ where
             }
         }
 
-        let swept = inner.sweep(|handle| self.observer.event(Event::Deallocation(handle)));
+        if verify {
+            // Safety: the world is stopped and the lock held.
+            unsafe { verify_minor_marks(&inner, &all_roots) };
+        }
+
+        let swept =
+            inner.sweep(minor, |handle| self.observer.event(Event::Deallocation(handle)));
+        if minor {
+            self.minor_collections.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.live_after_full
+                .store(inner.live_after_sweep() as u64, Ordering::Relaxed);
+            self.force_full.store(false, Ordering::Release);
+        }
         if let Some(cascade) = self.cascade.get() {
             // Safety: the world is stopped and `inner` is this heap's state.
             unsafe { cascade.resync(&inner) };
         }
 
         let mut moved = 0;
-        if compaction {
+        // Relocation runs only in full collections: a minor one does not
+        // know which old objects are still reachable.
+        if compaction && !minor {
             // Safety: the world is stopped and the heap was just swept.
             let forwarded = unsafe { inner.evacuate(&stack_objects, EVACUATE_LIVE_PERCENT) };
             moved = forwarded.len();
@@ -1326,6 +1428,47 @@ where
 
     fn cascade_collect(&self) -> bool {
         self.collect_blocking().is_ok()
+    }
+}
+
+/// Whether minor collections check their marks against a full marking
+/// (`CODIRA_GC_MINOR_VERIFY=1`; for tests and stress runs).
+fn minor_verify() -> bool {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VERIFY.get_or_init(|| std::env::var("CODIRA_GC_MINOR_VERIFY").as_deref() == Ok("1"))
+}
+
+/// The verification of a minor collection, before it sweeps: marks from
+/// the same roots everything a full collection would reach (in a set of
+/// its own, without touching colors), and panics if a young object among
+/// them is not marked: the minor collection would free it while reachable.
+/// `roots` are the collection's roots and the old objects it scanned.
+///
+/// # Safety
+///
+/// The world must be stopped and `inner` locked.
+unsafe fn verify_minor_marks(inner: &HeapInner, roots: &[NonNull<ObjectHeader>]) {
+    let mut rooted: Vec<NonNull<ObjectHeader>> = roots.to_vec();
+    // Host roots are found through the registry, which the collection read
+    // already; every rooted object is reached from the full set below.
+    inner.for_each_object(|object| {
+        if object.as_ref().roots.load(Ordering::Acquire) > 0 {
+            rooted.push(object);
+        }
+    });
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    let mut stack = rooted;
+    while let Some(object) = stack.pop() {
+        if !seen.insert(object.as_ptr() as usize) {
+            continue;
+        }
+        let header = object.as_ref();
+        assert!(
+            header.flags & FLAG_OLD != 0 || header.color == COLOR_BLACK,
+            "minor collection: a reachable young object {:p} is not marked",
+            object.as_ptr()
+        );
+        for_each_reference(header, |child| stack.push(child));
     }
 }
 
@@ -1845,6 +1988,7 @@ where
     /// expects the new layouts may run afterwards: the caller puts the old
     /// code back in the same stop.
     pub unsafe fn rollback_update(&self, forward: &Mapping) -> Result<usize, String> {
+        self.core.force_full.store(true, Ordering::Release);
         let changed: HashMap<Type, ()> = forward
             .struct_mappings
             .values()
@@ -1972,6 +2116,9 @@ where
 {
     #[allow(clippy::mutable_key_type)]
     fn map_memory_stopped(&self, mapping: Mapping) -> Vec<GcPtr> {
+        // Objects change type and contents in place: ages no longer say
+        // which objects may refer to young ones.
+        self.core.force_full.store(true, Ordering::Release);
         let mut inner = self.heap.inner.write();
         let objects = inner.objects();
 
