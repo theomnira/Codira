@@ -2625,7 +2625,7 @@ extend View {
     public func len(self) -> usize { self.n }
 
     public func get(self, i: usize) -> u8
-        requires i < self.len()
+        requires i < self.n
     {
         load_u8(self.data + i)
     }
@@ -2645,8 +2645,7 @@ fn kind_verdicts(r: &VerificationReport, kind: &ObligationKind) -> Vec<Verdict> 
 }
 
 /// A method of a struct with an invariant may use it: `get` reads inside
-/// the region the invariant promises, its index bounded by a clause that
-/// calls `len` (unfolded to `self.n`).
+/// the region the invariant promises, its index bounded by its `requires`.
 #[test]
 fn an_invariant_is_assumed_of_self() {
     let r = view_report("", "get");
@@ -2719,7 +2718,7 @@ fn a_field_write_proves_the_invariant() {
 
 /// A value from a call carries the invariant, and a call of a function
 /// whose body is one expression has that expression's value: the bound a
-/// caller tests with `len()` is the one `get` requires.
+/// caller tests with `len()` (`{ self.n }`) is the one `get` requires.
 #[test]
 fn a_call_result_carries_the_invariant_and_unfolds() {
     let r = view_report(
