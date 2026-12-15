@@ -6142,7 +6142,12 @@ anyway: its rejections record why, and no checker admits it.
     the old version's frame does not include`. A version with `modifies` is
     not compared (refused). Clauses that read the heap (`a.balance`,
     `old(a.balance)`) are compared over one heap before and one after the
-    call, shared by both versions, with no frame assumed between them. This
+    call, shared by both versions. `post` assumes the new frame between
+    them: a component it cannot write keeps its value, and one it writes at
+    named objects keeps it everywhere else, so an old `ensures o.m ==
+    old(o.m)` follows when the new version writes only `c.n`. Where the
+    frame may write a component at any object, or an object may alias one
+    it writes, nothing is assumed. This
     needs every class to keep its layout; with a layout change, declare the
     function `replaces`. Example: `examples/updates/ledger/v6_audited` to
     `v7_audited_wider` (admitted) and `v8_audited_leak` (refused).
