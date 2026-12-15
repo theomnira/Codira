@@ -35,6 +35,71 @@ const SPIN: &str = r#"
     }
 "#;
 
+const FOR_LOOPS: &str = r#"
+    public func range_sum(n: i64) -> i64 {
+        var total = 0;
+        for i in 0..n { total += i; }
+        total
+    }
+
+    public func inclusive(n: i64) -> i64 {
+        var total = 0;
+        for i in 0..=n { total += i; }
+        total
+    }
+
+    public func array_sum() -> i64 {
+        var total = 0;
+        for x in [3, 1, 4, 1, 5] { total += x; }
+        total
+    }
+
+    public func nested() -> i64 {
+        var total = 0;
+        for i in 0..4 { for j in 0..3 { total += i * j; } }
+        total
+    }
+
+    public func broken_out(n: i64) -> i64 {
+        var total = 0;
+        for i in 0..n { if i == 5 { break; } total += i; }
+        total
+    }
+"#;
+
+/// A `for` loop costs one unit per iteration, as `while` and `loop` do (the
+/// documentation says every loop iteration; `for` was once not metered).
+#[test]
+fn for_loops_are_charged_per_iteration() {
+    let driver = CompileAndRunTestDriver::with_fuel_instrumentation(FOR_LOOPS, |builder| {
+        builder.fuel(1_000_000)
+    })
+    .expect("Failed to build test driver");
+    let runtime = &driver.runtime;
+    let mut left = 1_000_000u64;
+    let mut charged = |expected: u64| {
+        left -= expected;
+        assert_eq!(runtime.fuel_remaining(), Some(left));
+    };
+
+    let sum: i64 = runtime.invoke("range_sum", (100i64,)).unwrap();
+    assert_eq!(sum, 4950);
+    charged(1 + 100); // the entry and 100 iterations
+    let sum: i64 = runtime.invoke("inclusive", (100i64,)).unwrap();
+    assert_eq!(sum, 5050);
+    charged(1 + 101);
+    let sum: i64 = runtime.invoke("array_sum", ()).unwrap();
+    assert_eq!(sum, 14);
+    charged(1 + 5);
+    let sum: i64 = runtime.invoke("nested", ()).unwrap();
+    assert_eq!(sum, 18);
+    charged(1 + 4 + 4 * 3);
+    // A `break` stops the charging with the loop: iterations 0..=5 started.
+    let sum: i64 = runtime.invoke("broken_out", (100i64,)).unwrap();
+    assert_eq!(sum, 10);
+    charged(1 + 6);
+}
+
 #[test]
 fn instrumented_code_is_charged_per_entry_and_iteration() {
     let driver =

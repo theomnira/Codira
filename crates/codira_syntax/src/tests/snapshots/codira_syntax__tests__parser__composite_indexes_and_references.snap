@@ -1,0 +1,103 @@
+---
+source: crates/codira_syntax/src/tests/parser.rs
+expression: "SourceFile::parse(r#\"\n        table Orders {\n            key id: i64,\n            user_id: i64 references Users.id,\n            city: String,\n            total: i64,\n            index by_city_total(city, total),\n            references: i64\n        }\n        \"#,).debug_dump()"
+snapshot_kind: text
+---
+SOURCE_FILE@0..237
+  WHITESPACE@0..9 "\n        "
+  TABLE_DEF@9..228
+    TABLE_KW@9..14 "table"
+    WHITESPACE@14..15 " "
+    NAME@15..21
+      IDENT@15..21 "Orders"
+    WHITESPACE@21..22 " "
+    TABLE_ITEM_LIST@22..228
+      L_CURLY@22..23 "{"
+      WHITESPACE@23..36 "\n            "
+      TABLE_COLUMN@36..47
+        KEY_KW@36..39 "key"
+        WHITESPACE@39..40 " "
+        NAME@40..42
+          IDENT@40..42 "id"
+        COLON@42..43 ":"
+        WHITESPACE@43..44 " "
+        PATH_TYPE@44..47
+          PATH@44..47
+            PATH_SEGMENT@44..47
+              NAME_REF@44..47
+                IDENT@44..47 "i64"
+      COMMA@47..48 ","
+      WHITESPACE@48..61 "\n            "
+      TABLE_COLUMN@61..93
+        NAME@61..68
+          IDENT@61..68 "user_id"
+        COLON@68..69 ":"
+        WHITESPACE@69..70 " "
+        PATH_TYPE@70..73
+          PATH@70..73
+            PATH_SEGMENT@70..73
+              NAME_REF@70..73
+                IDENT@70..73 "i64"
+        WHITESPACE@73..74 " "
+        TABLE_REFERENCE@74..93
+          REFERENCES_KW@74..84 "references"
+          WHITESPACE@84..85 " "
+          NAME_REF@85..90
+            IDENT@85..90 "Users"
+          DOT@90..91 "."
+          NAME_REF@91..93
+            IDENT@91..93 "id"
+      COMMA@93..94 ","
+      WHITESPACE@94..107 "\n            "
+      TABLE_COLUMN@107..119
+        NAME@107..111
+          IDENT@107..111 "city"
+        COLON@111..112 ":"
+        WHITESPACE@112..113 " "
+        PATH_TYPE@113..119
+          PATH@113..119
+            PATH_SEGMENT@113..119
+              NAME_REF@113..119
+                IDENT@113..119 "String"
+      COMMA@119..120 ","
+      WHITESPACE@120..133 "\n            "
+      TABLE_COLUMN@133..143
+        NAME@133..138
+          IDENT@133..138 "total"
+        COLON@138..139 ":"
+        WHITESPACE@139..140 " "
+        PATH_TYPE@140..143
+          PATH@140..143
+            PATH_SEGMENT@140..143
+              NAME_REF@140..143
+                IDENT@140..143 "i64"
+      COMMA@143..144 ","
+      WHITESPACE@144..157 "\n            "
+      TABLE_INDEX@157..189
+        INDEX_KW@157..162 "index"
+        WHITESPACE@162..163 " "
+        NAME@163..176
+          IDENT@163..176 "by_city_total"
+        L_PAREN@176..177 "("
+        NAME_REF@177..181
+          IDENT@177..181 "city"
+        COMMA@181..182 ","
+        WHITESPACE@182..183 " "
+        NAME_REF@183..188
+          IDENT@183..188 "total"
+        R_PAREN@188..189 ")"
+      COMMA@189..190 ","
+      WHITESPACE@190..203 "\n            "
+      TABLE_COLUMN@203..218
+        NAME@203..213
+          IDENT@203..213 "references"
+        COLON@213..214 ":"
+        WHITESPACE@214..215 " "
+        PATH_TYPE@215..218
+          PATH@215..218
+            PATH_SEGMENT@215..218
+              NAME_REF@215..218
+                IDENT@215..218 "i64"
+      WHITESPACE@218..227 "\n        "
+      R_CURLY@227..228 "}"
+  WHITESPACE@228..237 "\n        "

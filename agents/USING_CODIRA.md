@@ -3640,9 +3640,28 @@ func sum_to(n: i64) -> i64
   is unknown at its head. A `while`/`loop` recovers facts through its
   `invariant`s, which must hold at the end of the body and at every
   `continue`; its `decreases` measure must drop on both paths too. A `for`
-  loop takes no clauses: inside it the variable is known to lie in its range
-  (an array element is unknown), and after it every local it assigns is
-  unknown.
+  loop takes `invariant` clauses (no `decreases`: its iteration count is fixed
+  before it starts). Inside the loop the variable is known to lie in its range
+  (an array element is unknown). Over a range, the loop variable in an
+  `invariant` means the index of the *next* iteration: the invariant must hold
+  with it at `start` on entry, and again with it one higher at the end of the
+  body and at every `continue`. After the loop it holds with the index at
+  `end` (`end + 1` for `a..=b`; `start` when the range is empty). A loop with a
+  `break` leaves from anywhere, so it recovers nothing after it. Without
+  invariants every local the loop assigns is unknown after it.
+
+  ```codira
+  func twice(n: i64) -> i64
+      requires n >= 0 && n <= 1000
+      ensures result == 2 * n
+  {
+      var s = 0
+      for i in 0..n invariant s == 2 * i {
+          s += 2
+      }
+      s
+  }
+  ```
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
@@ -3662,6 +3681,23 @@ func sum_to(n: i64) -> i64
   Anything that mentions a string, a float, an enum, an optional, a field of
   a generic class or a call (other than `readable`/`writable`, below) is
   reported as uncheckable (an error).
+- **Inferred loop invariants.** `codira infer` proposes `invariant` clauses
+  for the `while`, `loop` and range `for` loops that have none, where that
+  turns an unproved obligation into a proven one. It encodes each loop as a
+  constrained Horn clause problem over the symbolic executor's own
+  obligations (array lengths, scalar fields and `old(field)` are columns
+  too), and solves it by filtering mined candidate clauses and with Z3's
+  Spacer. Nothing it says is trusted: every proposal is spliced into an
+  in-memory copy of the source and checked by the ordinary checker, and is
+  shown only if it proves every inferred clause and strictly fewer
+  obligations fail. Nothing is written without `--apply` (which asks first;
+  `--yes` skips the question). A loop with a `break` is left alone.
+  `codira check --infer` checks the source as if those clauses were written
+  and lists them as inferred; `codira build --certify --infer` marks them as
+  inferred in the certificate. `--oracle "<command>"` also asks an external
+  program for candidate clauses (one boolean expression per line, over the
+  variables the prompt lists); the engine keeps only the inductive ones, and
+  without an oracle everything still works.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -4144,9 +4180,9 @@ What each limit counts:
   only when its declaration asserts `@noalloc` (trusted, as elsewhere).
 - `fuel`: steps of Codira code. A call costs one (charged on the callee's
   entry), and so does every iteration of a `while`, `loop` or `for`. This is
-  at least what `codira build --fuel` meters (that does not meter `for`
-  iterations), so a function proved within `fuel: N` also finishes on `N`
-  units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
+  what `codira build --fuel` meters (function entries and the iterations of
+  every loop, `for` included), so a function proved within `fuel: N` also
+  finishes on `N` units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
   Codira code and is not counted: fuel is a count of steps, not a duration.
 - `stack`: the deepest chain of calls, the function itself being 1. *Bytes*
   of stack are not bounded, because frame sizes are decided by LLVM after the
@@ -4191,10 +4227,7 @@ func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n
   open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
   Windows, as for `--fuel`). On every return the counter becomes what was
   left on entry minus what the call used, so budgets nest and an enclosing
-  budget pays for the calls inside it. With the flag, `for` iterations are
-  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
-  loops, although this section's "loop iteration" says every loop: a gap in
-  `--fuel`, left as it is).
+  budget pays for the calls inside it.
 - **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
   construct of the code the flag builds (not only inside the budgeted
   function: its callees' allocations are charged to it). Each call charges
@@ -4492,7 +4525,9 @@ is an error at the call:
 | | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
-| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
+| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo_name, hi_name) -> [Users]` (rows with a value in `lo_name..=hi_name`, in value order, then key order) |
+| `index by_ab(a, b)` | `by_ab(txn, a, b)`, `by_ab_prefix1(txn, a)` (and `_prefix<k>` for the first `k` columns, `k < n`) and `by_ab_between(txn, lo_a, lo_b, hi_a, hi_b)`: the entries between the two tuples, in index order |
+| `col: T references U.k` | `row.col_target(txn) -> U?` (the row it points at, or `nil`) and `T.join_col(txn) -> [(T, U)]` (every row paired with its target, in key order) |
 
 ```codira
 let txn = db_begin(db)
@@ -4543,8 +4578,9 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 
 **Errors in a declaration** are diagnostics at the declaration: no `key`, two
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
-or index, an index on an unknown column or on the key, a reserved name, a
-table with no columns. A declaration with an error expands to nothing (its
+or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
+table or to a column that is not its single-column key, or of another type, a
+reserved name, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4557,7 +4593,28 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite indexes, joins, a query language,
+**Composite indexes.** `index by_city_total(city, total)` orders entries by
+`city`, then `total`, then the row key (1 to 16 columns, none the key, none
+twice). `by_city_total` takes every column; `by_city_total_prefix1` takes
+the first one and returns that city's rows in `total` order;
+`by_city_total_between(txn, lo_city, lo_total, hi_city, hi_total)` returns
+the entries from the low tuple to the high tuple, both ends included, in index
+order (so it is a range over the *tuple*, not a box over each column). A
+single-column index is the same with one column.
+
+**Joins.** `customer: i64 references Customers.id` states that the column
+holds the key of a row in `Customers`; the target must be a table declared in
+the same file, the column the target's single-column key, and the types equal
+(`T` or `T?` against the key's `T`). `Orders.join_customer(txn)` is an inner
+join: pairs `(order, customer)` in order-key order, skipping rows whose
+column is `nil` and rows whose target does not exist. The reference is *not*
+enforced on write (no foreign-key constraint: an order may name a customer
+that is not there yet), and not part of the stored schema, so adding or
+removing one is not a schema change. The join does one key lookup per row, in
+the same transaction.
+
+**Not here:** a query language, joins other than along a reference, joins on
+indexes or on composite keys, foreign-key enforcement,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
@@ -5465,21 +5522,39 @@ anyway: its rejections record why, and no checker admits it.
   - Supported: integer and `bool` parameters, locals and results; `let`,
     assignment, operators, casts, `if`, `return`; `while` without
     `break`/`continue`/`return` inside; calls to named functions.
+  - Heap level: references to non-generic class instances and to arrays of
+    integers or `bool`s, as parameters, locals and results; reading and
+    writing their fields and elements; `a.len()`. Both versions start from the
+    same heap. The heap each one leaves is part of what must be equal, as is
+    its result. Two reference parameters may be the same object. Every index
+    must be in bounds on both sides.
+  - Heap components are named by class path, field name and field type, as in
+    `Account.balance:i32`. A field the update renames, retypes, adds or drops
+    is therefore unrelated across the versions: the proof assumes nothing
+    about it, whatever the migration does.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: fields, arrays, strings, `match`, methods, closures, `for`,
-    builtins. They are reported as unsupported and the update is refused; there
-    is no heap model yet.
-  - A counterexample is printed when the query used no call or loop abstraction
-    (it is then a real input on which the versions differ).
+  - Not supported: allocation (struct and array literals), value-struct
+    fields, strings, `match`, methods, closures, `for`, builtins other than
+    `len`, a `while` loop that touches the heap, and a reference passed to a
+    call (callees must be pure and heap-free). These are reported as
+    unsupported and the update is refused.
+  - A counterexample is printed when the query used no call or loop
+    abstraction and read no array length. It is then a real input on which
+    the versions differ, and it names the heap components they leave
+    different: `deposit(a: object #0, amount: 134217732): both return (), but
+    they leave different values in `Account.balance:i32``.
   - 64-bit multiplication and division often exhaust the rlimit; such an update
     is refused as undecided.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
+    A new version that may write the heap is not admitted by its contract,
+    because frames (`modifies`) are not compared across versions. Declare it
+    `equal`, or `replaces` with the callers' obligations.
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -5546,10 +5621,11 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-aware relational proofs, effect-trace comparison,
-  automatic rollback on a fault, quiescence by affected frame,
-  user-written migration functions.
-- **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
+- **Not built:** allocation and heap-touching loops in the relational
+  proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+  by affected frame, user-written migration functions.
+- **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
+  `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
   <codira>` measures them.
 
