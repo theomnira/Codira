@@ -413,6 +413,21 @@ fn reduction(
     })
 }
 
+/// The elements `start..end` of `axis`, a new handle. Returns a new tensor
+/// handle or a negative `AI_ERR_*` code (`AI_ERR_OUT_OF_RANGE` for an axis
+/// outside the rank, `start > end` or `end` past the extent).
+pub extern "C" fn codira_ai_slice(tensor: i64, axis: usize, start: usize, end: usize) -> i64 {
+    guarded(|| {
+        publish(
+            tensor_for(tensor).and_then(|tensor| {
+                tensor
+                    .slice(axis, start, end)
+                    .map_err(|error| error_code(&error))
+            }),
+        )
+    })
+}
+
 /// The tensors `a` and `b` joined along `axis`: every other dimension must
 /// be equal, and the result's extent along `axis` is the sum of theirs.
 /// Returns a new tensor handle or a negative `AI_ERR_*` code
@@ -699,6 +714,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_min as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_min",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_slice as extern "C" fn(i64, usize, usize, usize) -> i64,
+            "codira_ai_slice",
         ),
         IntoFunctionDefinition::into(
             codira_ai_concat as extern "C" fn(i64, i64, usize) -> i64,
