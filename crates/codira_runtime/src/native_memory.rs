@@ -202,6 +202,12 @@ thread_local! {
     static LAST_HUGE_PAGES: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Exchanges the thread's last huge-page result with `state`: a switch to
+/// or from a fiber (`tasks::fiber`), whose result is its own.
+pub(crate) fn swap_fiber_huge_pages(state: &mut u32) {
+    *state = LAST_HUGE_PAGES.with(|last| last.replace(*state));
+}
+
 /// Maps pages backed by huge pages where the OS grants them, regular pages
 /// otherwise. Returns the address or `0`; [`codira_page_huge_status`] tells
 /// what was granted.

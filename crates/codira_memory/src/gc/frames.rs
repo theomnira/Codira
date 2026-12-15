@@ -50,30 +50,56 @@ thread_local! {
     /// code may unlink its records while thread-local storage is being torn
     /// down.
     static CHAIN: Cell<*const FrameRecord> = const { Cell::new(std::ptr::null()) };
+    /// The chain head compiled code links into when it is not the thread's
+    /// own [`CHAIN`]: the head of the fiber running on the thread
+    /// (`safepoint::FiberMutator`); null otherwise.
+    static SLOT: Cell<*mut *const FrameRecord> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Returns the address of the current thread's chain head. Compiled code
-/// calls it (through `codira.gc.chain_fn`) at the entry of every function
-/// with a frame record.
+/// Returns the address of the chain head of the code running on this
+/// thread: the thread's own, or that of the fiber running on it. Compiled
+/// code calls it (through `codira.gc.chain_fn`) at the entry of every
+/// function with a frame record, and unlinks through the same address at
+/// its exit: a fiber only ever resumes on the thread it started on, so the
+/// address stays the fiber's for the activation's whole life.
 pub extern "C" fn codira_gc_chain_slot() -> *mut *const FrameRecord {
-    CHAIN.with(|chain| chain.as_ptr())
+    let slot = SLOT.with(Cell::get);
+    if slot.is_null() {
+        CHAIN.with(|chain| chain.as_ptr())
+    } else {
+        slot
+    }
 }
 
-/// The address of the current thread's chain head, as an integer the
-/// thread registry keeps.
+/// The address of the current thread's own chain head (not a fiber's), as
+/// an integer the thread registry keeps.
 pub(crate) fn chain_slot_address() -> usize {
-    codira_gc_chain_slot() as usize
+    CHAIN.with(|chain| chain.as_ptr()) as usize
 }
 
-/// The innermost record of the current thread.
+/// The slot [`codira_gc_chain_slot`] returns other than the thread's own:
+/// a running fiber's head, or null.
+pub(crate) fn slot_override() -> *mut *const FrameRecord {
+    SLOT.with(Cell::get)
+}
+
+/// Sets [`slot_override`]: on a switch to a fiber (its head) or back
+/// (null).
+pub(crate) fn set_slot_override(slot: *mut *const FrameRecord) {
+    SLOT.with(|current| current.set(slot));
+}
+
+/// The innermost record of the code running on this thread.
 pub(crate) fn chain_head() -> *const FrameRecord {
-    CHAIN.with(Cell::get)
+    // Safety: the slot is the thread's own head or a live fiber's.
+    unsafe { *codira_gc_chain_slot() }
 }
 
-/// Replaces the innermost record of the current thread (after a non-local
-/// exit abandoned the frames above it).
+/// Replaces the innermost record of the code running on this thread (after
+/// a non-local exit abandoned the frames above it).
 pub(crate) fn set_chain_head(head: *const FrameRecord) {
-    CHAIN.with(|chain| chain.set(head));
+    // Safety: as in `chain_head`.
+    unsafe { *codira_gc_chain_slot() = head };
 }
 
 /// Non-zero while compiled code must call [`codira_gc_poll`] at its next

@@ -196,6 +196,12 @@ thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
 }
 
+/// Exchanges the thread's last OS error with `state`: a switch to or from a
+/// fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_os_error(state: &mut i32) {
+    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
+}
+
 /// Maps an I/O error to an `FS_ERR_*` code and records its OS error number.
 fn error_code(error: &io::Error) -> i32 {
     LAST_OS_ERROR.with(|last| last.set(error.raw_os_error().unwrap_or(0)));
@@ -293,7 +299,7 @@ fn file_for(handle: i64, need_read: bool, need_write: bool) -> Result<Arc<File>,
 /// file holds up neither a collection nor the other tasks. The buffers it
 /// reads or writes are byte arrays the caller's frame keeps alive; the
 /// collector does not move objects or read byte arrays' contents.
-fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retry<T: Send>(mut op: impl FnMut() -> io::Result<T> + Send) -> io::Result<T> {
     crate::tasks::blocking_io(|| loop {
         match op() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

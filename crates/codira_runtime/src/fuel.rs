@@ -121,6 +121,17 @@ thread_local! {
     static BUDGETS: RefCell<Vec<BudgetFrame>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The open budgets of one task run as a fiber (`tasks::fiber`), kept
+/// while another fiber runs on the thread.
+#[derive(Default)]
+pub(crate) struct FiberBudgets(Vec<BudgetFrame>);
+
+/// Exchanges the thread's open budgets with `state`: a switch to or from a
+/// fiber, whose budgets are its own.
+pub(crate) fn swap_fiber_budgets(state: &mut FiberBudgets) {
+    BUDGETS.with(|budgets| std::mem::swap(&mut *budgets.borrow_mut(), &mut state.0));
+}
+
 /// The names of the open budgets of this thread, innermost first, for a
 /// message.
 fn open_budgets() -> String {

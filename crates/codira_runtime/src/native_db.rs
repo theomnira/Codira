@@ -158,6 +158,12 @@ fn note_finished(txn: i64) {
     });
 }
 
+/// Exchanges the thread's `transact` scopes with `state`: a switch to or
+/// from a fiber (`tasks::fiber`), whose scopes are its own.
+pub(crate) fn swap_fiber_scopes(state: &mut Vec<i64>) {
+    SCOPES.with(|scopes| std::mem::swap(&mut *scopes.borrow_mut(), state));
+}
+
 /// Marks this thread as inside a `transact` of database `db`. Returns `0`, or
 /// [`DB_ERR_NESTED`] when it already is (nothing is marked then): a nested
 /// `transact` would be a second, independent transaction, which is never what
@@ -227,6 +233,12 @@ static OPEN_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Exchanges the thread's last OS error with `state`: a switch to or from a
+/// fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_os_error(state: &mut i32) {
+    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
 }
 
 /// Maps an engine error to a `DB_ERR_*` code and records its OS error

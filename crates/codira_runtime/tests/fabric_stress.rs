@@ -231,10 +231,19 @@ fn sleeping_tasks_release_their_workers_and_extra_workers_retire() {
             "{n} sleeping tasks took {elapsed:?} (serially on {target} workers: {serial:?})"
         );
         let stats = tasks::stats();
-        assert!(
-            stats.peak_threads > target,
-            "no worker was compensated: {stats:?}"
-        );
+        if tasks::fibers_enabled() {
+            // A sleep on a fiber runs on an I/O thread while the fiber is
+            // suspended: its worker runs other fibers, nothing to replace.
+            assert!(
+                stats.fibers >= 1000,
+                "the tasks did not run as fibers: {stats:?}"
+            );
+        } else {
+            assert!(
+                stats.peak_threads > target,
+                "no worker was compensated: {stats:?}"
+            );
+        }
         // Idle workers beyond the target exit.
         let deadline = Instant::now() + Duration::from_secs(30);
         while tasks::stats().threads > target && Instant::now() < deadline {

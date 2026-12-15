@@ -26,6 +26,8 @@ notify = { workspace = true }
 once_cell = { workspace = true }
 parking_lot = { workspace = true }
 crossbeam-deque = { workspace = true }
+# Task fibers (`tasks::fiber`, `CODIRA_TASK_FIBERS=1`).
+corosensei = { workspace = true }
 rustc-hash = { workspace = true }
 seq-macro = { workspace = true }
 thiserror = { workspace = true }
