@@ -50,6 +50,7 @@ extern "C" {
 }
 
 extern "codira-intrinsic" {
+    func readable(base: usize, len: usize) -> bool;
     func str_data(s: str) -> usize;
     func str_len(s: str) -> usize;
     func load_u64(addr: usize) -> u64;
@@ -88,11 +89,26 @@ public func fs_stat(path: str, follow: bool, dst: usize) -> i32 {
 }
 
 // Accessors for a record `fs_stat` wrote.
-public func stat_kind(record: usize) -> u64 { return load_u64(record); }
-public func stat_size(record: usize) -> u64 { return load_u64(record + 8); }
-public func stat_mtime_secs(record: usize) -> i64 { return load_u64(record + 16) as i64; }
-public func stat_mtime_nanos(record: usize) -> u32 { return (load_u64(record + 24) >> 32) as u32; }
-public func stat_readonly(record: usize) -> bool { return (load_u64(record + 24) & 1) == 1; }
+public func stat_kind(record: usize) -> u64
+    requires readable(record, 8)
+    requires record % 8 == 0
+{ return load_u64(record); }
+public func stat_size(record: usize) -> u64
+    requires readable(record, 16)
+    requires record % 8 == 0
+{ return load_u64(record + 8); }
+public func stat_mtime_secs(record: usize) -> i64
+    requires readable(record, 24)
+    requires record % 8 == 0
+{ return load_u64(record + 16) as i64; }
+public func stat_mtime_nanos(record: usize) -> u32
+    requires readable(record, 32)
+    requires record % 8 == 0
+{ return (load_u64(record + 24) >> 32) as u32; }
+public func stat_readonly(record: usize) -> bool
+    requires readable(record, 32)
+    requires record % 8 == 0
+{ return (load_u64(record + 24) & 1) == 1; }
 
 // Opens a directory for listing: a positive handle or a negative FS_ERR_*.
 public func fs_dir_open(path: str) -> i64 {
