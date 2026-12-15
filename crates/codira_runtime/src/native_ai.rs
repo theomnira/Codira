@@ -295,21 +295,41 @@ pub extern "C" fn codira_ai_matmul(a: i64, b: i64) -> i64 {
     })
 }
 
-/// `a + b` element-wise, broadcasting under `NumPy`'s rules. Returns a new
-/// tensor handle or a negative `AI_ERR_*` code.
-pub extern "C" fn codira_ai_add(a: i64, b: i64) -> i64 {
+/// `a op b` element-wise, broadcasting under `NumPy`'s rules.
+fn elementwise(
+    a: i64,
+    b: i64,
+    name: &'static str,
+    op: impl FnOnce(&Tensor<f32>, &Tensor<f32>) -> Result<Tensor<f32>, TensorError>,
+) -> i64 {
     guarded(|| {
         let (a, b) = match (tensor_for(a), tensor_for(b)) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(code), _) | (_, Err(code)) => return i64::from(code),
         };
-        if let Ok(out) = broadcast_shapes("add", a.shape(), b.shape()) {
+        if let Ok(out) = broadcast_shapes(name, a.shape(), b.shape()) {
             if let Err(code) = checked_numel(&out) {
                 return i64::from(code);
             }
         }
-        publish(a.add(&b).map_err(|error| error_code(&error)))
+        publish(op(&a, &b).map_err(|error| error_code(&error)))
     })
+}
+
+/// `a + b` element-wise, broadcasting under `NumPy`'s rules. Returns a new
+/// tensor handle or a negative `AI_ERR_*` code.
+pub extern "C" fn codira_ai_add(a: i64, b: i64) -> i64 {
+    elementwise(a, b, "add", Tensor::add)
+}
+
+/// `a - b` element-wise, broadcasting; as [`codira_ai_add`].
+pub extern "C" fn codira_ai_sub(a: i64, b: i64) -> i64 {
+    elementwise(a, b, "sub", Tensor::sub)
+}
+
+/// `a * b` element-wise, broadcasting; as [`codira_ai_add`].
+pub extern "C" fn codira_ai_mul(a: i64, b: i64) -> i64 {
+    elementwise(a, b, "mul", Tensor::mul)
 }
 
 /// The tensor with the same elements in shape `shape_addr[0..rank]` (`usize`
@@ -543,6 +563,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_reshape as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_reshape",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_sub as extern "C" fn(i64, i64) -> i64,
+            "codira_ai_sub",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_mul as extern "C" fn(i64, i64) -> i64,
+            "codira_ai_mul",
         ),
         IntoFunctionDefinition::into(
             codira_ai_transpose as extern "C" fn(i64, usize, usize) -> i64,

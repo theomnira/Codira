@@ -372,6 +372,8 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_matmul",
             "codira_ai_add",
             "codira_ai_reshape",
+            "codira_ai_sub",
+            "codira_ai_mul",
             "codira_ai_transpose",
             "codira_ai_relu",
             "codira_ai_softmax",
@@ -446,13 +448,25 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
         (&[2, 3], &[4, 3], None),
         (&[2, 3], &[2], None),
     ];
-    for (a, b, want) in add {
-        let r = codira_ai_add(t(a), t(b));
-        match want {
-            Some(want) => assert_eq!(&shape(r)[..], *want, "{a:?} + {b:?}"),
-            None => assert!(r < 0, "{a:?} + {b:?} should fail"),
+    // `sub` and `mul` follow the rule of `add`.
+    for (name, op) in [
+        ("add", codira_ai_add as extern "C" fn(i64, i64) -> i64),
+        ("sub", codira_ai_sub),
+        ("mul", codira_ai_mul),
+    ] {
+        for (a, b, want) in add {
+            let r = op(t(a), t(b));
+            match want {
+                Some(want) => assert_eq!(&shape(r)[..], *want, "{a:?} {name} {b:?}"),
+                None => assert_eq!(r, i64::from(AI_ERR_BROADCAST), "{a:?} {name} {b:?}"),
+            }
         }
     }
+    // The values: (a - b) and (a * b).
+    let x = tensor(&[5.0, 6.0], &[2]);
+    let y = tensor(&[2.0, 3.0], &[2]);
+    assert_eq!(read(codira_ai_sub(x, y)), [3.0, 3.0]);
+    assert_eq!(read(codira_ai_mul(x, y)), [10.0, 18.0]);
     // softmax: the axis must be in range.
     assert!(codira_ai_softmax(t(&[2, 3]), 1) > 0);
     assert!(codira_ai_softmax(t(&[2, 3]), 2) < 0);
