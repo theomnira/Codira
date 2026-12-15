@@ -36,7 +36,7 @@
 //
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
-// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_div`, `ai_neg`, `ai_sum`/`ai_mean` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
+// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_div`, `ai_neg`, `ai_exp`, `ai_sum`/`ai_mean` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
 // `ai_transpose`, `ai_concat` and `ai_reshape2`/`ai_reshape3` follow the rule of the
 // runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
 // they build, and a Linear layer handle carries the shape of its weight
@@ -81,6 +81,7 @@ extern "C" {
     func codira_ai_mul(a: i64, b: i64) -> i64;
     func codira_ai_div(a: i64, b: i64) -> i64;
     func codira_ai_neg(tensor: i64) -> i64;
+    func codira_ai_exp(tensor: i64) -> i64;
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
     func codira_ai_sum(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64;
@@ -249,6 +250,13 @@ public func ai_div(a: i64, b: i64) -> i64 {
 @shape_op(same)
 public func ai_neg(tensor: i64) -> i64 {
     return codira_ai_neg(tensor);
+}
+
+// `e^x`, element-wise (infinity on overflow, as IEEE). A new handle or
+// AI_ERR_BAD_HANDLE.
+@shape_op(same)
+public func ai_exp(tensor: i64) -> i64 {
+    return codira_ai_exp(tensor);
 }
 
 // The sum along `axis`, which is dropped from the shape (`ai_sum_keep` keeps

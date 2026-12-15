@@ -333,6 +333,12 @@ pub extern "C" fn codira_ai_div(a: i64, b: i64) -> i64 {
     elementwise(a, b, "div", Tensor::div)
 }
 
+/// `e^x` element-wise (`inf` on overflow, as IEEE). Returns a new tensor
+/// handle or [`AI_ERR_BAD_HANDLE`].
+pub extern "C" fn codira_ai_exp(tensor: i64) -> i64 {
+    guarded(|| publish(tensor_for(tensor).map(|tensor| tensor.exp())))
+}
+
 /// `-x` element-wise. Returns a new tensor handle or [`AI_ERR_BAD_HANDLE`].
 pub extern "C" fn codira_ai_neg(tensor: i64) -> i64 {
     guarded(|| publish(tensor_for(tensor).map(|tensor| tensor.neg())))
@@ -660,6 +666,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_neg as extern "C" fn(i64) -> i64,
             "codira_ai_neg",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_exp as extern "C" fn(i64) -> i64,
+            "codira_ai_exp",
         ),
         IntoFunctionDefinition::into(
             codira_ai_sum as extern "C" fn(i64, usize, usize) -> i64,
