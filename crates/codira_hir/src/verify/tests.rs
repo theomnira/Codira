@@ -2316,3 +2316,39 @@ fn an_iterator_for_loop_has_an_index_but_no_known_length() {
     // index does not, so it is not preserved.
     assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
 }
+
+#[test]
+fn the_loop_variable_is_the_element_at_the_index_when_nothing_is_written() {
+    let r = report(
+        "
+    func first_is_big(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a invariant m >= 0 {
+            m = x
+        }
+        m
+    }",
+        "first_is_big",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // A loop that writes elements gets no such fact.
+    let r = report(
+        "
+    func scribble(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a invariant m >= 0 {
+            a[0] = -1
+            m = x
+        }
+        m
+    }",
+        "scribble",
+    );
+    assert!(!all_proven(&r), "{r:#?}");
+}
