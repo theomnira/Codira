@@ -164,6 +164,12 @@ pub(crate) fn swap_fiber_scopes(state: &mut Vec<i64>) {
     SCOPES.with(|scopes| std::mem::swap(&mut *scopes.borrow_mut(), state));
 }
 
+/// Exchanges the thread's open transactions with `state`: a switch to or
+/// from a fiber (`tasks::fiber`), whose transactions are its own.
+pub(crate) fn swap_fiber_transactions(state: &mut Vec<i64>) {
+    OPEN_TXNS.with(|txns| std::mem::swap(&mut *txns.borrow_mut(), state));
+}
+
 /// Marks this thread as inside a `transact` of database `db`. Returns `0`, or
 /// [`DB_ERR_NESTED`] when it already is (nothing is marked then): a nested
 /// `transact` would be a second, independent transaction, which is never what

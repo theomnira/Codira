@@ -146,6 +146,12 @@ thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// Exchanges the thread's last error with `state`: a switch to or from a
+/// fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_last_error(state: &mut String) {
+    LAST_ERROR.with(|last| std::mem::swap(&mut *last.borrow_mut(), state));
+}
+
 fn note(message: impl std::fmt::Display) {
     LAST_ERROR.with(|last| *last.borrow_mut() = message.to_string());
 }
