@@ -24,9 +24,9 @@
 //!   as everywhere else), and is unknown otherwise.
 //! * `fuel`: steps of Codira code. A call costs one (charged by the callee on
 //!   entry), and so does every iteration of a `while`, `loop` or `for`. This
-//!   is a superset of what `--fuel` instruments (which does not meter `for`
-//!   iterations), so a function proved within `fuel: N` never exhausts `N`
-//!   units of `--fuel` either. Time spent *inside the runtime* (a `print`, a
+//!   is what `--fuel` instruments (every function entry and every loop
+//!   iteration, `for` loops included), so a function proved within `fuel: N`
+//!   never exhausts `N` units of `--fuel` either. Time spent *inside the runtime* (a `print`, a
 //!   `copy`, a `memcpy`) is not Codira code and is not counted: fuel is a
 //!   count of steps, not a time.
 //! * `stack`: the depth of the deepest chain of calls, the function itself

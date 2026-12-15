@@ -482,3 +482,81 @@ fn an_oracle_can_name_heap_facts() {
     let r = run_with_oracle(src, "twice", &mut ask);
     assert!(proven(&r.after), "{}\n{:?}", r.text, r.outcome);
 }
+
+// ---- `for` loops ------------------------------------------------------------
+
+#[test]
+fn a_for_loop_gets_an_invariant_over_its_index() {
+    assert_proved_by_inference(
+        r#"
+    func twice(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var s = 0
+        for i in 0..n {
+            s += 2
+        }
+        s
+    }"#,
+        "twice",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_for_loop_sum_stays_in_bounds() {
+    assert_proved_by_inference(
+        r#"
+    func sum_to(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result >= 0
+    {
+        var s = 0
+        for i in 0..n {
+            s += i
+        }
+        s
+    }"#,
+        "sum_to",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn an_inclusive_for_loop_is_inferred_too() {
+    assert_proved_by_inference(
+        r#"
+    func total(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 3 * (n + 1)
+    {
+        var s = 0
+        for i in 0..=n {
+            s += 3
+        }
+        s
+    }"#,
+        "total",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_false_claim_about_a_for_loop_is_not_proven() {
+    let r = run(
+        r#"
+    func wrong(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n + 1
+    {
+        var s = 0
+        for i in 0..n {
+            s += 2
+        }
+        s
+    }"#,
+        "wrong",
+    );
+    assert!(!proven(&r.after), "{}", r.text);
+}

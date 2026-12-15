@@ -89,6 +89,37 @@ impl PackageDefs {
             .or(BUILTIN_SCOPE.get(name).copied().unwrap_or_else(PerNs::none))
             .or_else(|| self.resolve_name_in_prelude(module, name))
             .or_else(|| self.resolve_package_name(db, name))
+            .or_else(|| self.resolve_name_in_program_prelude(db, name))
+    }
+
+    /// Resolves `name` against the program prelude, `std.core.prelude`,
+    /// when this package is not the standard library and the standard
+    /// library is loaded with that module: the last place an unqualified
+    /// name is looked for, so anything a program declares or imports wins.
+    /// Only the prelude's public names count.
+    fn resolve_name_in_program_prelude(
+        &self,
+        db: &dyn DefDatabase,
+        name: &Name,
+    ) -> PerNs<(ItemDefinitionId, Visibility)> {
+        let packages = db.packages();
+        let Some(std) = packages.by_name("std") else {
+            return PerNs::none();
+        };
+        if std == self.id {
+            return PerNs::none();
+        }
+        let tree = db.module_tree(std);
+        let Some(core) = tree[tree.root].children.get("core").copied() else {
+            return PerNs::none();
+        };
+        let Some(prelude) = tree[core].children.get("prelude").copied() else {
+            return PerNs::none();
+        };
+        let std_defs = db.package_defs(std);
+        std_defs[prelude]
+            .get(name)
+            .and_then(|(item, vis)| matches!(vis, Visibility::Public).then_some((item, vis)))
     }
 
     /// The root module of the package other packages call `name`, if there

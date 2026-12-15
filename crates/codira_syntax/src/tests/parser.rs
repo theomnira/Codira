@@ -2026,6 +2026,24 @@ fn table_declarations() {
 }
 
 #[test]
+fn composite_indexes_and_references() {
+    // `references` is contextual: a keyword only after a column's type.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        table Orders {
+            key id: i64,
+            user_id: i64 references Users.id,
+            city: String,
+            total: i64,
+            index by_city_total(city, total),
+            references: i64
+        }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
 fn a_malformed_table_is_an_error_not_a_panic() {
     for source in [
         "table T",
@@ -2084,4 +2102,40 @@ fn domain_qualifiers() {
         "#,
     )
     .debug_dump());
+}
+
+/// A `for` loop takes `invariant` clauses between its iterable and its body,
+/// and no `decreases`: its iteration count is fixed before it starts.
+#[test]
+fn a_for_loop_takes_invariant_clauses() {
+    let parse = SourceFile::parse(
+        r#"
+    func f(n: i64) -> i64 {
+        var s = 0;
+        for i in 0..n invariant s >= 0 invariant s <= 100 {
+            s += 1;
+        }
+        s
+    }
+    "#,
+    );
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let for_expr = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .find_map(ast::ForExpr::cast)
+        .expect("a for loop");
+    let clauses: Vec<String> = for_expr
+        .invariant_clauses()
+        .map(|c| c.expr().map(|e| e.syntax().text().to_string()).unwrap_or_default())
+        .collect();
+    assert_eq!(clauses, ["s >= 0", "s <= 100"]);
+    assert_eq!(
+        for_expr.iterable().map(|e| e.syntax().text().to_string()),
+        Some("0..n".to_string())
+    );
+    // `decreases` has no meaning on a `for` loop: it is not a clause there.
+    let parse = SourceFile::parse("func g() { for i in 0..3 decreases 3 - i { } }");
+    assert!(!parse.errors().is_empty());
 }

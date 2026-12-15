@@ -22,7 +22,7 @@
 //! has no representation to produce, and the few generic declarations
 //! monomorphisation does not cover (see `validate_generics`). A sixth gap was
 //! found later: every construct that parses but lowers to `Expr::Missing`
-//! (`match`, closures, postfix `!` and postfix `^`) passed
+//! (`match`, closures and postfix `!` at the time) passed
 //! every check and then hit `gen_expr`'s `unimplemented!`. Those are now
 //! reported here too, named after what was written.
 //!
@@ -119,8 +119,7 @@ impl ExprValidator<'_> {
     /// Reports an `Expr::Missing` that stands in for a construct the front
     /// end parses but does not lower.
     ///
-    /// Several expression forms -- `match`, postfix `!` and
-    /// postfix `^` -- are fully parsed and then lowered to
+    /// Expression forms that are fully parsed and then lowered to
     /// `Expr::Missing`, so that the code around them still type-checks.
     /// `Missing` infers to the error type, which unifies with everything and
     /// reports nothing, so without this check such a function sailed through
@@ -138,8 +137,6 @@ impl ExprValidator<'_> {
         file: codira_hir_input::FileId,
         sink: &mut DiagnosticSink<'_>,
     ) {
-        use codira_syntax::SyntaxKind;
-
         let Some(node) = self.body_source_map.expr_syntax(expr_id).map(|ptr| {
             ptr.value
                 .either(|it| it.syntax_node_ptr(), |it| it.syntax_node_ptr())
@@ -147,16 +144,10 @@ impl ExprValidator<'_> {
             return;
         };
 
-        let (what, because) = match node.kind() {
-            SyntaxKind::TRANSFER_EXPR => (
-                "postfix `^` (transfer)",
-                "there is no move/ownership model in the code generator yet",
-            ),
-            _ => (
-                "this expression",
-                "it is parsed, but nothing lowers it to code yet",
-            ),
-        };
+        let (what, because) = (
+            "this expression",
+            "it is parsed, but nothing lowers it to code yet",
+        );
 
         sink.push(UnsupportedByCodegen {
             file,

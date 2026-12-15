@@ -951,6 +951,75 @@ fn implicit_flows_through_branches_are_tracked() {
     );
 }
 
+/// What runs only under a condition on a secret may not have an effect
+/// outside the function's locals: a store through a class field or an
+/// array element, a call whose callee (anywhere below) stores, prints or
+/// changes an array, printing, sending; and leaving early under one makes
+/// the result depend on the secret.
+#[test]
+fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
+    let diags = diagnostics(
+        r#"
+    class Acc { v: u64 }
+    func record(acc: Acc) { acc.v = 1; }
+    func deeper(acc: Acc) { record(acc); }
+    func field_store(acc: Acc, key: secret u64) { if key > 3 { acc.v = 1; } }
+    func element_store(xs: [u64], key: secret u64) { if key > 3 { xs[0] = 1; } }
+    func callee_store(acc: Acc, key: secret u64) { if key > 3 { deeper(acc); } }
+    func pushes(xs: [u64], key: secret u64) { if key > 3 { xs.push(1); } }
+    func prints(key: secret u64) { if key > 3 { println(1); } }
+    func short_circuit(acc: Acc, key: secret bool) { let _ = key && { acc.v = 2; true }; }
+    func early(key: secret u64) -> u64 { if key > 3 { return 1; } 2 }
+    "#,
+    );
+    assert_eq!(
+        diags
+            .matches("a store through a class field or an array element under a condition on a secret")
+            .count(),
+        3,
+        "{diags}"
+    );
+    assert!(
+        diags.contains("a call of `deeper` (`record` stores through a field or an element) under a condition on a secret"),
+        "{diags}"
+    );
+    assert!(diags.contains("changing an array in place (`push`) under a condition on a secret"), "{diags}");
+    assert!(diags.contains("printing under a condition on a secret"), "{diags}");
+    assert!(
+        diags.contains("leaving early under a condition on a secret makes the result depend on it"),
+        "{diags}"
+    );
+}
+
+/// A dependency that stays in the function's own locals is tracked as
+/// taint, not refused: a local, a field of a value struct held in one, a
+/// call of a function with no public side effect.
+#[test]
+fn implicit_flows_into_locals_are_tracked_not_refused() {
+    let diags = diagnostics(
+        r#"
+    struct Pair { a: u64, b: u64 }
+    func twice(x: u64) -> u64 { x * 2 }
+    func local_value(key: secret u64) -> secret u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = twice(3); }
+        p.a
+    }
+    func leaks_through_the_struct(key: secret u64) -> u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = 1; }
+        p.a
+    }
+    "#,
+    );
+    assert_eq!(
+        diags.matches("secret value returned from a function whose result is not `secret`").count(),
+        1,
+        "{diags}"
+    );
+    assert!(!diags.contains("under a condition on a secret"), "{diags}");
+}
+
 #[test]
 fn constant_time_functions_may_not_branch_index_or_divide_on_secrets() {
     let diags = diagnostics(
@@ -1905,4 +1974,175 @@ fn a_callee_region_is_checked_at_the_call_site() {
     // One element more than the buffer holds is not.
     let bad = memory_report(&src("get(buf, n + 1, 0)"), "caller");
     assert!(bad.failures().next().is_some(), "{bad:#?}");
+}
+
+#[test]
+fn a_for_loop_invariant_is_lowered_and_type_checked() {
+    // The loop variable is in scope in the clauses of a range loop; a clause
+    // that is not a boolean is a type error.
+    let diags = diagnostics(
+        "
+    func f(n: i64) -> i64 {
+        var s = 0
+        for i in 0..n invariant s >= 0 && i >= 0 {
+            s += 1
+        }
+        s
+    }",
+    );
+    assert!(!diags.contains("unresolved"), "{diags}");
+    let diags = diagnostics(
+        "
+    func f(n: i64) -> i64 {
+        var s = 0
+        for i in 0..n invariant s + 1 {
+            s += 1
+        }
+        s
+    }",
+    );
+    assert!(diags.contains("mismatched") || diags.contains("expected"), "{diags}");
+}
+
+// ---- `for` loops with invariants --------------------------------------------
+
+#[test]
+fn a_for_loop_invariant_is_proven_and_used_after_the_loop() {
+    let r = report(
+        "
+    func twice(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            s += 2
+        }
+        s
+    }",
+        "twice",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    assert!(r
+        .obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::InvariantOnEntry));
+    assert!(r
+        .obligations
+        .iter()
+        .any(|o| o.kind == ObligationKind::InvariantPreserved));
+}
+
+#[test]
+fn an_inclusive_for_loop_ends_one_past_its_last_index() {
+    let r = report(
+        "
+    func total(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 3 * (n + 1)
+    {
+        var s = 0
+        for i in 0..=n invariant s == 3 * i {
+            s += 3
+        }
+        s
+    }",
+        "total",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn an_empty_range_leaves_the_loop_at_its_start() {
+    let r = report(
+        "
+    func from(a: i64, b: i64) -> i64
+        requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
+        ensures result == 2 * (if a < b { b } else { a })
+    {
+        var s = 2 * a
+        for i in a..b invariant s == 2 * i {
+            s += 2
+        }
+        s
+    }",
+        "from",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_wrong_for_loop_invariant_is_refuted() {
+    // False on entry.
+    let r = report(
+        "
+    func f(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i + 1 {
+            s += 2
+        }
+        s
+    }",
+        "f",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    // Not preserved.
+    let r = report(
+        "
+    func g(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            s += 3
+        }
+        s
+    }",
+        "g",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_for_loop_with_a_break_does_not_get_its_invariant_after_the_loop() {
+    // The `break` leaves with any `i`, so the final value is not `2 * n`.
+    let r = report(
+        "
+    func early(n: i64) -> i64
+        requires n >= 0 && n <= 1000
+        ensures result == 2 * n
+    {
+        var s = 0
+        for i in 0..n invariant s == 2 * i {
+            if i == 3 { break }
+            s += 2
+        }
+        s
+    }",
+        "early",
+    );
+    assert!(!all_proven(&r), "{r:#?}");
+    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_for_loop_without_invariants_is_as_it_was() {
+    let r = report(
+        "
+    func f(n: i64) -> i64
+        requires n >= 0
+        ensures result >= 0
+    {
+        var s = 0
+        for i in 0..n {
+            s += 1
+        }
+        s
+    }",
+        "f",
+    );
+    // Nothing is known about `s` after an unannotated loop.
+    assert!(!all_proven(&r), "{r:#?}");
 }

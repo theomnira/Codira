@@ -589,9 +589,14 @@ fn analyze(db: &dyn HirDatabase, func: Function, oracle: &mut Oracle<'_>) -> Fun
         params.push(*pat);
         names.push("self".to_string());
     }
-    for (pat, _) in frame.body.params() {
+    let data = func.data(db);
+    let mut inout = FxHashSet::default();
+    for (i, (pat, _)) in frame.body.params().iter().enumerate() {
         names.push(binding_name(&frame.body, *pat));
         params.push(*pat);
+        if data.inout_params().get(i).copied().unwrap_or(false) {
+            inout.insert(*pat);
+        }
     }
     let arity = params.len();
     if func.is_extern(db) {
@@ -676,6 +681,7 @@ fn analyze(db: &dyn HirDatabase, func: Function, oracle: &mut Oracle<'_>) -> Fun
         param_names: names.clone(),
         context: Context::default(),
         inlined,
+        inout,
         changed: false,
     };
     for (i, pat) in params.iter().enumerate() {
@@ -837,7 +843,7 @@ fn arity_of(db: &dyn HirDatabase, func: Function) -> usize {
     usize::from(body.self_param().is_some()) + body.params().len()
 }
 
-fn binding_name(body: &crate::Body, pat: PatId) -> String {
+pub(crate) fn binding_name(body: &crate::Body, pat: PatId) -> String {
     match &body[pat] {
         Pat::Bind { name } => name.to_string(),
         _ => "_".to_string(),
@@ -870,6 +876,9 @@ struct Analysis<'a, 'o> {
     /// The closure literals that array methods and pipelines compile in
     /// place.
     inlined: FxHashSet<ExprId>,
+    /// The in-place (`inout`/`mut`) parameters: what is written into one
+    /// reaches the caller's variable, which may outlive the call.
+    inout: FxHashSet<PatId>,
     changed: bool,
 }
 
@@ -1038,6 +1047,14 @@ impl Analysis<'_, '_> {
     /// Adds `objs` to the binding `pat`, checking that nothing allocated in
     /// a loop flows to a binding outside it.
     fn bind(&mut self, pat: PatId, objs: &Objs) {
+        if self.inout.contains(&pat) {
+            let reachable = self.reach(objs);
+            let what = format!(
+                "written to the in-place parameter `{}`, which the caller keeps",
+                binding_name(&self.frame.body, pat)
+            );
+            self.escape(&reachable, Reason::Unknown { what });
+        }
         let decl = self.decl.get(&pat).cloned().unwrap_or_default();
         let name = format!("`{}`", binding_name(&self.frame.body, pat));
         self.outlives_check(objs, &decl, || name.clone());
@@ -1393,7 +1410,7 @@ impl Analysis<'_, '_> {
                 }
                 out
             }
-            Expr::Unwrap { expr: inner } => self.eval(*inner),
+            Expr::Unwrap { expr: inner } | Expr::Transfer { expr: inner } => self.eval(*inner),
             Expr::Propagate { expr: inner } => {
                 let value = self.eval(*inner);
                 // `?` returns the error (or `nil`) early: as a return.
@@ -1705,7 +1722,9 @@ impl Analysis<'_, '_> {
         match self.frame.infer[callee].as_callable_def() {
             Some(CallableDef::Function(f)) => {
                 let values = self.eval_all(args);
-                self.call(expr, f, values)
+                let result = self.call(expr, f, values);
+                self.clobber_inout_args(f, args);
+                result
             }
             Some(CallableDef::Struct(s)) => {
                 let values = self.eval_all(args);
@@ -1771,9 +1790,34 @@ impl Analysis<'_, '_> {
                 };
                 let mut values = vec![self.eval(receiver)];
                 values.extend(self.eval_all(args));
-                self.call(expr, f, values)
+                let result = self.call(expr, f, values);
+                self.clobber_inout_args(f, args);
+                result
             }
             None => self.unknown_call(expr, "passed to a method call the analysis cannot resolve"),
+        }
+    }
+
+    /// After a call of `callee`, a variable passed to one of its in-place
+    /// parameters may hold anything the callee wrote into it (which the
+    /// callee's own analysis already counts as escaping).
+    fn clobber_inout_args(&mut self, callee: Function, args: &[ExprId]) {
+        let data = callee.data(self.db);
+        if !data.has_inout_params() {
+            return;
+        }
+        let body = Arc::clone(&self.frame.body);
+        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+            if !inout {
+                continue;
+            }
+            let mut place = arg;
+            while let Expr::Field { expr: base, .. } = &body[place] {
+                place = *base;
+            }
+            if let Some(pat) = self.local(place) {
+                self.bind(pat, &Objs::from([Obj::Unknown]));
+            }
         }
     }
 

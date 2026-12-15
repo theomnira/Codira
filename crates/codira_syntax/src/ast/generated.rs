@@ -1605,6 +1605,10 @@ impl AstNode for ForExpr {
 }
 impl ast::LoopBodyOwner for ForExpr {}
 impl ForExpr {
+    pub fn invariant_clauses(&self) -> impl Iterator<Item = InvariantClause> {
+        super::children(self)
+    }
+
     pub fn pat(&self) -> Option<Pat> {
         super::child_opt(self)
     }
@@ -4145,7 +4149,11 @@ impl AstNode for TableColumn {
 }
 impl ast::NameOwner for TableColumn {}
 impl ast::TypeAscriptionOwner for TableColumn {}
-impl TableColumn {}
+impl TableColumn {
+    pub fn table_reference(&self) -> Option<TableReference> {
+        super::child_opt(self)
+    }
+}
 
 // TableDef
 
@@ -4203,8 +4211,8 @@ impl AstNode for TableIndex {
 }
 impl ast::NameOwner for TableIndex {}
 impl TableIndex {
-    pub fn column(&self) -> Option<NameRef> {
-        super::child_opt(self)
+    pub fn columns(&self) -> impl Iterator<Item = NameRef> {
+        super::children(self)
     }
 }
 
@@ -4286,6 +4294,34 @@ impl AstNode for TableItemList {
 }
 impl TableItemList {
     pub fn items(&self) -> impl Iterator<Item = TableItem> {
+        super::children(self)
+    }
+}
+
+// TableReference
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableReference {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableReference {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_REFERENCE)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableReference { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl TableReference {
+    pub fn parts(&self) -> impl Iterator<Item = NameRef> {
         super::children(self)
     }
 }

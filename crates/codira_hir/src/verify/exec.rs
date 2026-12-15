@@ -431,6 +431,9 @@ struct Exec<'a, 'ctx> {
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
+    /// The heap slots the region's invariant ranges over (computed once,
+    /// see `region_slots`).
+    region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -902,6 +905,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             infer: None,
             regions: Vec::new(),
             region_escapes,
+            region_slots: RefCell::default(),
         }
     }
 }
@@ -965,6 +969,35 @@ impl<'ctx> Exec<'_, 'ctx> {
     }
 
     /// A fresh, unconstrained value of type `ty` (see `fresh_value`).
+    /// After a call of `callee`, the variables it was passed in place
+    /// (`inout`) hold values the verifier knows nothing about: each such
+    /// argument's root variable gets a fresh value. The aliasing rule
+    /// (`ty::infer::inout`) makes these the only variables the call can
+    /// change.
+    fn havoc_inout_args(&mut self, state: &mut State<'ctx>, callee: Function, args: &[ExprId]) {
+        let data = callee.data(self.db);
+        if !data.has_inout_params() {
+            return;
+        }
+        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+            if !inout {
+                continue;
+            }
+            let mut place = arg;
+            while let Expr::Field { expr: receiver, .. } = &self.frame.body[place] {
+                place = *receiver;
+            }
+            let Expr::Path(path) = &self.frame.body[place] else {
+                continue;
+            };
+            if let Some(pat) = self.frame.resolve_local(self.db, place, path) {
+                let ty = self.frame.infer[pat].clone();
+                let value = self.fresh_for_ty(&ty, "inout");
+                state.vars.insert(pat, value);
+            }
+        }
+    }
+
     fn fresh_for_ty(&self, ty: &Ty, hint: &str) -> Sym<'ctx> {
         self.fresh_value(ty, hint)
     }
@@ -1643,7 +1676,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                 }
                 Some(match self.frame.callee(*callee) {
-                    Some(f) => self.apply_callee(state, expr, f, None, &values),
+                    Some(f) => {
+                        let result = self.apply_callee(state, expr, f, None, &values);
+                        self.havoc_inout_args(state, f, args);
+                        result
+                    }
                     None => {
                         // A call the verifier cannot follow (through a
                         // function value) may write anything; an enum
@@ -1674,13 +1711,12 @@ impl<'ctx> Exec<'_, 'ctx> {
                     ));
                 }
                 Some(match method_target(self.db, &self.frame, expr) {
-                    Some(f) if !self.frame.infer.is_indirect_call(expr) => self.apply_callee(
-                        state,
-                        expr,
-                        f,
-                        Some(receiver_value),
-                        &values,
-                    ),
+                    Some(f) if !self.frame.infer.is_indirect_call(expr) => {
+                        let result =
+                            self.apply_callee(state, expr, f, Some(receiver_value), &values);
+                        self.havoc_inout_args(state, f, args);
+                        result
+                    }
                     _ => {
                         self.unknown_code(state, expr, "a method the verifier cannot resolve");
                         let value = self.fresh_for_ty(&self.frame.infer[expr].clone(), "call");
@@ -2153,31 +2189,28 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// The heap at the head of an arbitrary iteration of the loop `root`:
     /// what the loop may write is unknown -- per object for an object held
     /// in a local the loop does not reassign, per component otherwise.
+    /// In a `@region(verified)` function, returns the region's invariant
+    /// before the loop, which every way back to the head must keep (see
+    /// `region_back_edge`).
     fn havoc_loop_heap(
         &mut self,
         state: &mut State<'ctx>,
         root: ExprId,
         assigned: &FxHashSet<PatId>,
-    ) {
+    ) -> Option<BoolExpr<'ctx>> {
         if !self.heap_relevant {
-            return;
+            return None;
         }
         let (objects, whole) = self.loop_writes(root, assigned);
-        let region_before = self.region_escapes.is_some().then(|| {
-            (
-                self.read_loc(&state.heap, &Loc::Region),
-                self.alloc(&state.heap),
-            )
-        });
+        let region_before = self.region_escapes.is_some().then(|| state.heap.clone());
         for (pat, loc) in objects {
             if let Some(Sym::Ref(r, _)) = state.vars.get(&pat).copied() {
                 self.havoc_object(state, &loc, r);
             }
         }
         self.havoc_heap(state, whole);
-        if let Some((region, alloc)) = region_before {
-            self.region_loop(state, Some(region), Some(alloc));
-        }
+        let before = region_before?;
+        self.region_loop(state, &before)
     }
 
     /// Every local assigned anywhere inside `root`.
@@ -2261,11 +2294,11 @@ impl<'ctx> Exec<'_, 'ctx> {
         // The entry clause describes the state the loop is entered in: before
         // its heap is havocked.
         let inferred = if contract.invariants.is_empty() && !self.contains_break(loop_expr) {
-            self.begin_inferred_loop(state, loop_expr, &assigned)
+            self.begin_inferred_loop(state, loop_expr, &assigned, None)
         } else {
             None
         };
-        self.havoc_loop_heap(state, loop_expr, &assigned_set);
+        let region_closed = self.havoc_loop_heap(state, loop_expr, &assigned_set);
         for pat in assigned {
             if let Some(old) = state.vars.get(&pat).copied() {
                 let name = pat_name(&self.frame.body, pat, 0);
@@ -2344,6 +2377,9 @@ impl<'ctx> Exec<'_, 'ctx> {
         for body_state in back_edges {
             if let Some(k) = inferred {
                 self.inferred_step(k, &body_state);
+            }
+            if let Some(before) = region_closed {
+                self.region_back_edge(&body_state, loop_expr, before);
             }
             if self.check_own {
                 for &inv in &contract.invariants {
@@ -2499,6 +2535,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         state: &State<'ctx>,
         loop_expr: ExprId,
         assigned: &[PatId],
+        loop_var: Option<PatId>,
     ) -> Option<usize> {
         self.infer.as_ref()?;
         let index = self.infer.as_ref()?.loops.len();
@@ -2520,7 +2557,17 @@ impl<'ctx> Exec<'_, 'ctx> {
                 columns.push(Column { name, ty, arg });
                 sources.push(source);
             };
-            add(ColumnSource::Var(pat), self.expressible_name(loop_expr, pat), ty);
+            // A `for` loop's own variable is in scope in its invariants even
+            // though it is not where the loop starts.
+            let name = if loop_var == Some(pat) {
+                match &self.frame.body[pat] {
+                    Pat::Bind { name } => Some(name.to_string()),
+                    _ => None,
+                }
+            } else {
+                self.expressible_name(loop_expr, pat)
+            };
+            add(ColumnSource::Var(pat), name, ty);
             if let Some(entry) = self.entry_vars.get(&pat) {
                 let same = match (sym, *entry) {
                     (Sym::Int(a, _), Sym::Int(b, _)) => a.is_identical(b),
@@ -2706,10 +2753,62 @@ impl<'ctx> Exec<'_, 'ctx> {
             None
         };
 
+        let contract = self
+            .frame
+            .body
+            .contracts()
+            .loops
+            .get(&for_expr)
+            .cloned()
+            .unwrap_or_default();
+        // What the invariants say the loop variable is: the index of the
+        // next iteration (see the doc of this function). Only a range of
+        // integers has one.
+        let counter = match range {
+            Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive))
+                if start.width() == end.width() =>
+            {
+                Some((start, end, inclusive, ty))
+            }
+            _ => None,
+        };
+        let entry_state = state.clone();
+        let mut inferred: Option<usize> = None;
+        if self.infer.is_some()
+            && contract.invariants.is_empty()
+            && !self.contains_break(for_expr)
+        {
+            if let Some((start, _, _, ty)) = counter {
+                let mut at_start = entry_state.clone();
+                self.bind(&mut at_start, pat, Sym::Int(start, ty));
+                let mut assigned: Vec<PatId> =
+                    self.assigned_locals(for_expr).into_iter().collect();
+                assigned.sort_by_key(|p| u32::from(p.into_raw()));
+                inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(pat));
+            }
+        }
+        if self.check_own {
+            for &inv in &contract.invariants {
+                let value = counter.map(|(start, _, _, ty)| Sym::Int(start, ty));
+                let goal = self.for_invariant(state, pat, value, inv);
+                let text = self.frame.text(self.db, inv);
+                self.oblige(
+                    state,
+                    ObligationKind::InvariantOnEntry,
+                    self.frame.site(inv),
+                    text,
+                    goal,
+                    vec![],
+                );
+            }
+        }
+
         let assigned_set = self.assigned_locals(for_expr);
-        self.havoc_loop_heap(state, for_expr, &assigned_set);
+        let assigned_set_again = assigned_set.clone();
+        let region_closed = self.havoc_loop_heap(state, for_expr, &assigned_set);
         let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
+        let assigned_sorted = assigned.clone();
         for local in assigned {
             if let Some(old) = state.vars.get(&local).copied() {
                 let name = pat_name(&self.frame.body, local, 0);
@@ -2736,15 +2835,153 @@ impl<'ctx> Exec<'_, 'ctx> {
                 body_state.pc = body_state.pc.and(from).and(to);
             }
         }
+        for &inv in &contract.invariants {
+            if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, pat, counter.and(Some(element)), inv)
+            {
+                body_state.pc = body_state.pc.and(b);
+            }
+        }
+        if let (Some(k), Some((start, end, inclusive, ty)), Sym::Int(i, _)) =
+            (inferred, counter, element)
+        {
+            let signed = ty.signedness.is_signed();
+            let from = if signed { start.sle(i) } else { start.ule(i) };
+            let to = match (inclusive, signed) {
+                (false, true) => i.slt(end),
+                (false, false) => i.ult(end),
+                (true, true) => i.sle(end),
+                (true, false) => i.ule(end),
+            };
+            let mut at_head = body_state.clone();
+            self.bind(&mut at_head, pat, element);
+            if let (Some(atom), Some(terms)) =
+                (self.inferred_atom(k, &at_head), self.inferred_terms(k, &at_head))
+            {
+                body_state.pc = body_state.pc.and(atom);
+                if let Some(infer) = self.infer.as_mut() {
+                    infer.loops[k].head = terms;
+                    infer.loops[k].cond = Some(from.and(to));
+                }
+            }
+        }
         self.bind(&mut body_state, pat, element);
 
         // The end of the body and every `continue` lead to the next
-        // iteration, whose head the havocked state already stands for:
-        // nothing is checked there.
+        // iteration: its index is one more, and the invariants must hold
+        // for it. Without invariants the havocked state already stands for
+        // that head and nothing is checked.
         self.loops.push(LoopFrame::default());
-        self.eval(&mut body_state, loop_body);
-        self.loops.pop();
+        let end_of_body = self.eval(&mut body_state, loop_body);
+        let LoopFrame { breaks, continues } = self.loops.pop().unwrap_or_default();
+        // The region's invariant, which the head assumes, must hold again at
+        // every back-edge and at every `break` (a `for` loop leaves by its head).
+        if let Some(before) = region_closed {
+            if end_of_body.is_some() {
+                self.region_back_edge(&body_state, for_expr, before);
+            }
+            for at in &continues {
+                self.region_back_edge(at, for_expr, before);
+            }
+            for (at, _) in &breaks {
+                self.region_back_edge(at, for_expr, before);
+            }
+        }
+        if (self.check_own && !contract.invariants.is_empty()) || inferred.is_some() {
+            let back_edges = end_of_body.map(|_| body_state).into_iter().chain(continues);
+            for edge in back_edges {
+                let next = match (counter, element) {
+                    (Some((_, _, _, ty)), Sym::Int(i, _)) => {
+                        let one = self.ctx.bv_lit(1, i.width());
+                        Some(Sym::Int(i.add(one), ty))
+                    }
+                    _ => None,
+                };
+                if let (Some(k), Some(next)) = (inferred, next) {
+                    let mut at_next = edge.clone();
+                    self.bind(&mut at_next, pat, next);
+                    self.inferred_step(k, &at_next);
+                }
+                if !self.check_own {
+                    continue;
+                }
+                for &inv in &contract.invariants {
+                    let goal = self.for_invariant(&edge, pat, next, inv);
+                    let text = self.frame.text(self.db, inv);
+                    self.oblige(
+                        &edge,
+                        ObligationKind::InvariantPreserved,
+                        self.frame.site(inv),
+                        text,
+                        goal,
+                        vec![],
+                    );
+                }
+            }
+        }
+
+        // After the loop: with invariants and no `break`, the state is a
+        // fresh one that satisfies them at the index one past the last
+        // iteration (`end`, or `start` when nothing ran); a `break` leaves
+        // from anywhere, so then the havocked head state stands, as it does
+        // without invariants.
+        if (!contract.invariants.is_empty() || inferred.is_some()) && breaks.is_empty() {
+            let mut exit = entry_state;
+            self.havoc_loop_heap(&mut exit, for_expr, &assigned_set_again);
+            for local in assigned_sorted {
+                if let Some(old) = exit.vars.get(&local).copied() {
+                    let name = pat_name(&self.frame.body, local, 0);
+                    let fresh = self.havoc(old, &name);
+                    self.assume_allocated(&mut exit, fresh);
+                    exit.vars.insert(local, fresh);
+                }
+            }
+            let last = counter.map(|(start, end, inclusive, ty)| {
+                let signed = ty.signedness.is_signed();
+                let ran = match (inclusive, signed) {
+                    (false, true) => start.slt(end),
+                    (false, false) => start.ult(end),
+                    (true, true) => start.sle(end),
+                    (true, false) => start.ule(end),
+                };
+                let past = if inclusive {
+                    end.add(self.ctx.bv_lit(1, end.width()))
+                } else {
+                    end
+                };
+                Sym::Int(ran.ite_bv(past, start), ty)
+            });
+            for &inv in &contract.invariants {
+                if let Ok(Sym::Bool(b)) = self.for_invariant(&exit, pat, last, inv) {
+                    exit.pc = exit.pc.and(b);
+                }
+            }
+            if let (Some(k), Some(last)) = (inferred, last) {
+                let mut at_exit = exit.clone();
+                self.bind(&mut at_exit, pat, last);
+                if let Some(atom) = self.inferred_atom(k, &at_exit) {
+                    exit.pc = exit.pc.and(atom);
+                }
+            }
+            *state = exit;
+        }
         Some(Sym::Unit)
+    }
+
+    /// An invariant of a `for` loop evaluated in `state`, with the loop
+    /// variable bound to `index` (the next iteration's index) where there is
+    /// one.
+    fn for_invariant(
+        &mut self,
+        state: &State<'ctx>,
+        pat: PatId,
+        index: Option<Sym<'ctx>>,
+        clause: ExprId,
+    ) -> Result<Sym<'ctx>, String> {
+        let mut with_index = state.clone();
+        if let Some(value) = index {
+            self.bind(&mut with_index, pat, value);
+        }
+        self.pure(&self.frame, self.env_at(&with_index.vars, &with_index), clause)
     }
 
     /// Whether the `size` bytes at `addr` lie inside one of this function's
@@ -2906,6 +3143,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // What the call does to the heap: exactly its `modifies` clauses
         // when it has them, else everything its write set covers. Either
         // way it may allocate.
+        let region_pre = self.region_escapes.is_some().then(|| state.heap.clone());
         if self.heap_relevant {
             let modifies = &callee_body.contracts().modifies;
             let env = Env {
@@ -2934,10 +3172,15 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
 
+        if let Some(pre) = &region_pre {
+            self.region_callee_allocates(state, pre);
+        }
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
-        self.region_call_result(state, receiver, args, result);
+        if let Some(pre) = region_pre {
+            self.region_call(state, &pre, receiver, args, result);
+        }
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is

@@ -1,0 +1,45 @@
+// `for` loops over a range, with contracts that need an invariant.
+
+func twice(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == 2 * n
+{
+    var s = 0
+    for i in 0..n {
+        s += 2
+    }
+    s
+}
+
+func sum_below(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result >= 0
+{
+    var s = 0
+    for i in 0..n {
+        s += i
+    }
+    s
+}
+
+func inclusive(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == 3 * (n + 1)
+{
+    var s = 0
+    for i in 0..=n {
+        s += 3
+    }
+    s
+}
+
+func wrong_claim(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result == 2 * n + 1
+{
+    var s = 0
+    for i in 0..n {
+        s += 2
+    }
+    s
+}

@@ -207,12 +207,18 @@ fn table_item_list(p: &mut Parser<'_>) {
             p.bump_remap(T![index]);
             name(p);
             p.bump(T!['(']);
-            if p.at(IDENT) {
-                let column = p.start();
-                p.bump(IDENT);
-                column.complete(p, crate::SyntaxKind::NAME_REF);
-            } else {
-                p.error("expected the name of the indexed column");
+            loop {
+                if p.at(IDENT) {
+                    let column = p.start();
+                    p.bump(IDENT);
+                    column.complete(p, crate::SyntaxKind::NAME_REF);
+                } else {
+                    p.error("expected the name of an indexed column");
+                    break;
+                }
+                if !p.eat(T![,]) {
+                    break;
+                }
             }
             p.expect(T![')']);
             item.complete(p, crate::SyntaxKind::TABLE_INDEX);
@@ -223,6 +229,26 @@ fn table_item_list(p: &mut Parser<'_>) {
             name(p);
             p.expect(T![:]);
             types::type_(p);
+            // `references Users.id`: a foreign key.
+            if p.at_contextual_kw("references") && p.nth(1) == IDENT {
+                let reference = p.start();
+                p.bump_remap(T![references]);
+                for part in 0..2 {
+                    if p.at(IDENT) {
+                        let n = p.start();
+                        p.bump(IDENT);
+                        n.complete(p, crate::SyntaxKind::NAME_REF);
+                    } else {
+                        p.error("expected `Table.column` after `references`");
+                        break;
+                    }
+                    if part == 0 && !p.eat(T![.]) {
+                        p.error("expected `Table.column` after `references`");
+                        break;
+                    }
+                }
+                reference.complete(p, crate::SyntaxKind::TABLE_REFERENCE);
+            }
             item.complete(p, crate::SyntaxKind::TABLE_COLUMN);
         } else {
             item.abandon(p);

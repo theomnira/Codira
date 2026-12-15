@@ -1,0 +1,409 @@
+// =============================================================================
+// std/process/process.code — Starting, waiting for and ending child processes
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - Run another program: describe it with a `Command` (program, arguments,
+//   environment changes, working directory, what its standard streams are
+//   connected to), `start` it, read its output and write its input through
+//   file handles, `wait` for its exit status, poll it with `try_wait`, or
+//   `kill` it. `run` and `output` do the common cases in one call. Over the
+//   runtime's process services (codira_runtime::native_spawn), all in one
+//   module.
+//
+//     let cmd = command("git")
+//     cmd.arg("rev-parse")
+//     cmd.arg("HEAD")
+//     match output(cmd) {
+//         Result.Ok(out) -> ...      // out.status.success(), out.stdout: [u8]
+//         Result.Err(e) -> ...
+//     }
+//
+// NO SHELL. The program is started directly, found through PATH as `execvp`
+// does; arguments reach it exactly as given, so nothing in one can run a
+// command. To use a shell, name it: `command("sh")` with "-c" and a script,
+// and accept what that means for text you did not write.
+//
+// Streams. Each of stdin, stdout and stderr is STDIO_INHERIT (the program's
+// own, the default), STDIO_PIPE (a file handle in the `Child`, used with
+// std/fs/fs.code's `fs_read`, `fs_write`, `fs_close`) or STDIO_NULL (the null
+// device). Close `child.stdin` to send the child end-of-file.
+//
+// Deadlock. A child that fills a pipe nobody reads blocks, and a parent that
+// waits for it before reading blocks too. Read each piped output to the end,
+// then `wait`. `output` captures stdout only (stderr stays as configured:
+// inherited unless set): reading two pipes needs a task for each.
+//
+// The exit status is a `ExitStatus`: `code` (0 to 255) when the child exited,
+// or a `signal` number (Unix) when a signal ended it. A child never waited
+// for stays a zombie until this process exits.
+//
+// Environment. Entries are added to the inherited environment; `clear_env`
+// starts from an empty one first. Exiting this process: std.sys.terminate's
+// `exit` and `abort`; this process's id: std.env.env's `process_id`.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+import root.fs.fs.{fs_read, fs_write_all, fs_close};
+
+extern "C" {
+    func codira_process_spawn(prog_addr: usize, prog_len: usize, args_addr: usize, args_len: usize,
+                              env_addr: usize, env_len: usize, env_mode: u32,
+                              cwd_addr: usize, cwd_len: usize, stdio: u32, pipes_addr: usize) -> i64;
+    func codira_process_id(child: i64) -> i64;
+    func codira_process_wait(child: i64) -> i64;
+    func codira_process_try_wait(child: i64) -> i64;
+    func codira_process_kill(child: i64) -> i32;
+    func codira_process_free(child: i64) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func load_u64(addr: usize) -> u64;
+    func store_u8(addr: usize, value: u8);
+    func memcpy(dst: usize, src: usize, len: usize);
+    func string_data(s: String) -> usize;
+}
+
+// What a standard stream is connected to.
+public func STDIO_INHERIT() -> u32 { return 0; }
+public func STDIO_PIPE() -> u32 { return 1; }
+public func STDIO_NULL() -> u32 { return 2; }
+
+// Why a process call failed.
+public enum ProcessError {
+    // The program (or the working directory) was not found.
+    NotFound
+    PermissionDenied
+    InvalidArgument
+    // Any other operating-system failure.
+    Os
+    // A runtime table is full.
+    TooMany
+    // The child was already waited for or forgotten.
+    BadChild
+    // Any other code.
+    Other(i64)
+}
+
+extend ProcessError: Error {
+    func message(self) -> String {
+        match self {
+            ProcessError.NotFound -> "program or directory not found".to_string(),
+            ProcessError.PermissionDenied -> "permission denied".to_string(),
+            ProcessError.InvalidArgument -> "invalid argument".to_string(),
+            ProcessError.Os -> "operating system error".to_string(),
+            ProcessError.TooMany -> "too many processes or files".to_string(),
+            ProcessError.BadChild -> "no such child".to_string(),
+            ProcessError.Other(code) -> f"process error {code}",
+        }
+    }
+}
+
+// The `ProcessError` for a negative PROC_ERR_* code.
+public func process_error(code: i64) -> ProcessError {
+    if code == -1 {
+        ProcessError.InvalidArgument
+    } else if code == -2 {
+        ProcessError.NotFound
+    } else if code == -3 {
+        ProcessError.PermissionDenied
+    } else if code == -4 {
+        ProcessError.Os
+    } else if code == -5 {
+        ProcessError.TooMany
+    } else if code == -6 {
+        ProcessError.BadChild
+    } else {
+        ProcessError.Other(code)
+    }
+}
+
+// How a child ended.
+public struct ExitStatus {
+    // The exit code, 0 to 255; -1 when a signal ended the child.
+    public code: i64,
+    // The signal that ended the child (Unix); 0 when it exited.
+    public signal: i64,
+}
+
+extend ExitStatus {
+    // Whether the child exited with code 0.
+    public func success(self) -> bool {
+        self.code == 0
+    }
+}
+
+func status_from(word: i64) -> ExitStatus {
+    if word >= 256 {
+        ExitStatus { code: -1, signal: word - 256 }
+    } else {
+        ExitStatus { code: word, signal: 0 }
+    }
+}
+
+// A program to run, and how.
+public class Command {
+    program: String,
+    args: [String],
+    env: [String],
+    clear: bool,
+    cwd: String,
+    stdin_mode: u32,
+    stdout_mode: u32,
+    stderr_mode: u32,
+}
+
+// A command for `program`, found through PATH, with no arguments and the
+// parent's environment, directory and streams.
+public func command(program: str) -> Command {
+    Command {
+        program: program.to_string(),
+        args: [],
+        env: [],
+        clear: false,
+        cwd: "".to_string(),
+        stdin_mode: 0,
+        stdout_mode: 0,
+        stderr_mode: 0,
+    }
+}
+
+extend Command {
+    // Appends one argument.
+    public func arg(self, value: str) {
+        self.args.push(value.to_string())
+    }
+
+    // Sets an environment variable for the child.
+    public func env(self, name: str, value: str) {
+        self.env.push(f"{name}={value}")
+    }
+
+    // Starts the child from an empty environment (plus the entries set with
+    // `env`) instead of the parent's.
+    public func clear_env(self) {
+        self.clear = true
+    }
+
+    // Runs the child in this directory.
+    public func current_dir(self, path: str) {
+        self.cwd = path.to_string()
+    }
+
+    // STDIO_INHERIT(), STDIO_PIPE() or STDIO_NULL() for each stream.
+    public func stdin(self, mode: u32) {
+        self.stdin_mode = mode
+    }
+
+    public func stdout(self, mode: u32) {
+        self.stdout_mode = mode
+    }
+
+    public func stderr(self, mode: u32) {
+        self.stderr_mode = mode
+    }
+}
+
+// The strings as one block of NUL-terminated strings in memory: its address
+// and length are returned through `blob_size` and the result.
+func blob_size(items: [String]) -> usize {
+    var total: usize = 0
+    var i: usize = 0
+    while i < items.len() {
+        total += items[i].len() + 1
+        i += 1
+    }
+    total
+}
+
+func blob_fill(items: [String], at: usize) {
+    var offset: usize = 0
+    var i: usize = 0
+    while i < items.len() {
+        let n = items[i].len()
+        memcpy(at + offset, string_data(items[i]), n)
+        store_u8(at + offset + n, 0)
+        offset += n + 1
+        i += 1
+    }
+}
+
+// A started child: its token and the file handles of the streams that were
+// piped (0 for the others).
+public struct Child {
+    public token: i64,
+    public stdin: i64,
+    public stdout: i64,
+    public stderr: i64,
+}
+
+// Starts the command.
+public func start(cmd: Command) -> Result[Child, ProcessError] {
+    let args_len = blob_size(cmd.args)
+    let args_at = stack_alloc(args_len + 1, 8)
+    blob_fill(cmd.args, args_at)
+    let env_len = blob_size(cmd.env)
+    let env_at = stack_alloc(env_len + 1, 8)
+    blob_fill(cmd.env, env_at)
+    let pipes = stack_alloc(24, 8)
+    let stdio = cmd.stdin_mode | (cmd.stdout_mode << 2) | (cmd.stderr_mode << 4)
+    let mode: u32 = if cmd.clear { 1 } else { 0 }
+    let token = codira_process_spawn(
+        string_data(cmd.program), cmd.program.len(), args_at, args_len,
+        env_at, env_len, mode, string_data(cmd.cwd), cmd.cwd.len(), stdio, pipes)
+    if token < 0 {
+        return Result.Err(process_error(token))
+    }
+    Result.Ok(Child {
+        token: token,
+        stdin: load_i64_at(pipes),
+        stdout: load_i64_at(pipes + 8),
+        stderr: load_i64_at(pipes + 16),
+    })
+}
+
+func load_i64_at(addr: usize) -> i64 {
+    load_u64(addr) as i64
+}
+
+// The operating-system id of the child.
+public func child_id(child: Child) -> i64 {
+    codira_process_id(child.token)
+}
+
+// Waits for the child to end (it may block) and returns how. The child is
+// then gone: waiting again is `ProcessError.BadChild`. Any of its piped
+// streams still open stay open; close them.
+public func wait(child: Child) -> Result[ExitStatus, ProcessError] {
+    let word = codira_process_wait(child.token)
+    if word < 0 {
+        Result.Err(process_error(word))
+    } else {
+        Result.Ok(status_from(word))
+    }
+}
+
+// Like `wait`, without blocking: `nil` while the child is still running.
+public func try_wait(child: Child) -> Result[ExitStatus?, ProcessError] {
+    let word = codira_process_try_wait(child.token)
+    if word == -100 {
+        Result.Ok(nil)
+    } else if word < 0 {
+        Result.Err(process_error(word))
+    } else {
+        Result.Ok(status_from(word))
+    }
+}
+
+// Ends the child (SIGKILL). Ending one that already ended is not an error.
+// Call `wait` after, to reap it.
+public func kill(child: Child) -> Result[i64, ProcessError] {
+    let rc = codira_process_kill(child.token)
+    if rc < 0 {
+        Result.Err(process_error(rc as i64))
+    } else {
+        Result.Ok(0)
+    }
+}
+
+// Forgets the child without waiting; it runs on (see the header).
+public func detach(child: Child) -> Result[i64, ProcessError] {
+    let rc = codira_process_free(child.token)
+    if rc < 0 {
+        Result.Err(process_error(rc as i64))
+    } else {
+        Result.Ok(0)
+    }
+}
+
+// Writes all of `bytes` to the child's stdin pipe.
+public func write_stdin(child: Child, bytes: [u8]) -> Result[i64, ProcessError] {
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    let size = bytes.len()
+    var done: usize = 0
+    while done < size {
+        let want = if size - done < chunk { size - done } else { chunk }
+        var i: usize = 0
+        while i < want {
+            store_u8(buf + i, bytes[done + i])
+            i += 1
+        }
+        let put = fs_write_all(child.stdin, buf, want)
+        if put < 0 {
+            return Result.Err(ProcessError.Os)
+        }
+        done += want
+    }
+    Result.Ok(size as i64)
+}
+
+// Closes the child's stdin pipe, which the child reads as end-of-file.
+public func close_stdin(child: Child) -> i32 {
+    fs_close(child.stdin)
+}
+
+// Reads the file handle `fd` (a piped output of a child) to its end, then
+// closes it.
+public func read_to_end(fd: i64) -> Result[[u8], ProcessError] {
+    let out: [u8] = []
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    var going = true
+    var failed = false
+    while going {
+        let got = fs_read(fd, buf, chunk)
+        if got < 0 {
+            failed = true
+            going = false
+        } else if got == 0 {
+            going = false
+        } else {
+            var i: usize = 0
+            while i < got as usize {
+                out.push(load_u8(buf + i))
+                i += 1
+            }
+        }
+    }
+    fs_close(fd)
+    if failed {
+        Result.Err(ProcessError.Os)
+    } else {
+        Result.Ok(out)
+    }
+}
+
+// Runs the command with the parent's streams and waits for it.
+public func run(cmd: Command) -> Result[ExitStatus, ProcessError] {
+    let child = start(cmd)?
+    wait(child)
+}
+
+// What `output` returns: the exit status and everything the child wrote to
+// its stdout.
+public struct Output {
+    public status: ExitStatus,
+    public stdout: [u8],
+}
+
+// Runs the command, captures its stdout and waits for it. The command's
+// stdout becomes a pipe; its stdin is the null device unless set otherwise
+// (so a child that reads stdin sees end-of-file, not the parent's input).
+public func output(cmd: Command) -> Result[Output, ProcessError] {
+    cmd.stdout(STDIO_PIPE())
+    if cmd.stdin_mode == 0 {
+        cmd.stdin(STDIO_NULL())
+    }
+    let child = start(cmd)?
+    let data = read_to_end(child.stdout)?
+    let status = wait(child)?
+    Result.Ok(Output { status: status, stdout: data })
+}

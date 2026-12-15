@@ -32,6 +32,7 @@ mod closures;
 mod effects;
 mod exhaustive;
 mod format;
+mod inout;
 mod pipelines;
 mod place_expr;
 mod propagate;
@@ -1182,6 +1183,8 @@ impl InferenceResultBuilder<'_> {
                 precision,
                 ..
             } => self.infer_format(*value, *width, *precision),
+            // `x^`: the value of `x`, at `x`'s type.
+            Expr::Transfer { expr } => self.infer_expr_inner(*expr, expected, &CheckParams::default()),
             Expr::Unwrap { expr } => {
                 let inner_ty = self.infer_expr(*expr, &Expectation::none());
                 match self.normalize(&inner_ty).interned() {
@@ -2303,6 +2306,10 @@ impl InferenceResultBuilder<'_> {
         // type it belongs to: `b.get()` on a `Box[i32]` makes `get`'s `T`
         // `i32` only because `self: Box[T]` and the `T -> T` of the result
         // share one variable.
+        let receiver_expr = match &receiver {
+            CallReceiver::Value(expr, _) => Some(*expr),
+            _ => None,
+        };
         let receiver_declared = match (&receiver, callable) {
             (CallReceiver::Value(..), CallableDef::Function(f)) => f.self_param_ty(self.db),
             (CallReceiver::Type(_, named), _) => Some(named.clone()),
@@ -2383,6 +2390,9 @@ impl InferenceResultBuilder<'_> {
             }
             self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
         }
+        if let CallableDef::Function(f) = callable {
+            self.check_inout_args(tgt_expr, f, receiver_expr, args);
+        }
 
         ret_ty
     }
@@ -2453,6 +2463,9 @@ impl InferenceResultBuilder<'_> {
                         self.improve_call_from_impls(tgt_expr);
                     }
                     self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
+                }
+                if let CallableDef::Function(f) = *def {
+                    self.check_inout_args(tgt_expr, f, None, args);
                 }
 
                 ret_ty
@@ -3976,6 +3989,7 @@ impl InferenceResultBuilder<'_> {
             });
         }
         self.infer_pat(pat, elem_ty);
+        self.infer_loop_contract(tgt_expr);
         self.infer_loop_block(body, ActiveLoop::For);
         Ty::unit()
     }

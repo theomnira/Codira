@@ -118,13 +118,59 @@ public func distance_squared(a: Point, b: Point) -> f64 {
 Implicit return — the last expression is the return value; `return x` also works.
 
 Every argument is passed by copy (a class instance is a reference, so the
-callee and the caller share its fields). There are no in-place
-parameters yet: `inout`, `mut` and `out` before a parameter, and the
-mutable reference types `mut T` and `&mut T` anywhere, are rejected ("...
-are not supported yet"). Return the new value instead
-(`func bump(s: S) -> S`), or pass a class instance. `consuming`,
-`borrowing` and `read` are accepted and mean nothing beyond a copy (no
-move checking), and `&T` is accepted as `T`.
+callee and the caller share its fields), except one passed **in place**.
+`consuming`, `borrowing` and `read` are accepted and mean nothing beyond a
+copy (no move checking), and `&T` is accepted as `T`.
+
+#### In-place parameters: `inout x: T` (or `mut x: T`)
+
+An in-place parameter is the caller's variable: the callee reads and
+assigns it, and the caller sees the final value when the call returns.
+
+```codira
+struct Point { x: i64, y: i64 }
+struct Line { from: Point, to: Point }
+func bump(inout n: i64) { n += 1 }
+func shift(mut p: Point, by: i64) { p.x += by }
+func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+
+var n: i64 = 1
+bump(n)                 // n == 2: no `&` at the call
+var line = Line { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 } }
+shift(line.to, 5)       // a field of a value struct held in a `var`
+```
+
+The **aliasing rule** makes this sound: while the call runs, nothing but
+the callee can reach the variable. An argument passed in place must be
+
+1. a place of the caller's own storage: a local, or a field of a value
+   struct or tuple held in one -- not a value, a class field or an array
+   element (those are storage of a shared object another reference could
+   reach);
+2. mutable: a `var` (or a parameter), with no `let` field on the way;
+3. not a closure's captured copy;
+4. of exactly the parameter's type (no `str`-to-`String`, `T`-to-`T?` or
+   trait-object conversion: a converted copy is not the variable);
+5. exclusive within the call: no other argument and not the receiver
+   mentions its variable (`swap(a, a)` is rejected).
+
+There are no module-level variables and closures capture by value, so
+these make an in-place call exactly equivalent to copying the value in
+and the final value back out, and that is how every analysis treats it:
+the verifier assumes nothing about a variable passed in place after the
+call (and keeps everything it knew about the others); a `secret` in-place
+parameter carries its taint back to the caller's variable, and a
+non-`secret` one may not be left holding anything that depends on a
+secret, directly or through a branch; the escape analysis counts what is
+written into one as escaping. Code generation passes the address of the
+caller's storage.
+
+A function with an in-place parameter is, for now, called directly and
+only from its own module: it cannot be `public`, a trait method,
+`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
+--jit` falls back to LLVM for it ("an in-place parameter"). `out`
+parameters and the mutable reference types `mut T` and `&mut T` are
+rejected: return the new value or use `inout`.
 
 A function that never returns declares the result `never` (`Never` in
 `std.builtin.type_aliases`): its body must diverge (`loop {}` without a
@@ -184,6 +230,27 @@ read; then the right operand; then the store, with the index checked again
 against the array as it is then. For other types (`String`, arrays,
 classes, value structs, optionals) the right operand comes first and then
 the place.
+
+#### Transfer: `x^`
+
+```codira
+for i in 0..3 {
+    let row: [i64] = [i, i * 10]
+    send(row^)                    // `row` is handed off; it is dead from here
+}
+```
+
+`x^` is the value of the local binding `x` (a `let`, `var` or parameter),
+and `x` is dead afterwards: no reference to `x` may follow the transfer in
+the source (a plain assignment `x = ..` is allowed; it writes), and a
+transfer inside a loop must name a binding declared inside that loop, so no
+iteration transfers a value a previous one handed off. Each break of the
+rule is an error naming the binding. At run time `x^` costs nothing: it is
+`x`. The rule is flow-insensitive, so it rejects a few safe programs -- a
+read of `x` in the `else` of an `if` whose `then` transfers it, or after
+`x = ..` reassigned it: make the transfer the binding's last mention. The
+operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
+compile it.
 
 #### Module-level `let`: constants
 
@@ -3682,9 +3749,28 @@ func sum_to(n: i64) -> i64
   is unknown at its head. A `while`/`loop` recovers facts through its
   `invariant`s, which must hold at the end of the body and at every
   `continue`; its `decreases` measure must drop on both paths too. A `for`
-  loop takes no clauses: inside it the variable is known to lie in its range
-  (an array element is unknown), and after it every local it assigns is
-  unknown.
+  loop takes `invariant` clauses (no `decreases`: its iteration count is fixed
+  before it starts). Inside the loop the variable is known to lie in its range
+  (an array element is unknown). Over a range, the loop variable in an
+  `invariant` means the index of the *next* iteration: the invariant must hold
+  with it at `start` on entry, and again with it one higher at the end of the
+  body and at every `continue`. After the loop it holds with the index at
+  `end` (`end + 1` for `a..=b`; `start` when the range is empty). A loop with a
+  `break` leaves from anywhere, so it recovers nothing after it. Without
+  invariants every local the loop assigns is unknown after it.
+
+  ```codira
+  func twice(n: i64) -> i64
+      requires n >= 0 && n <= 1000
+      ensures result == 2 * n
+  {
+      var s = 0
+      for i in 0..n invariant s == 2 * i {
+          s += 2
+      }
+      s
+  }
+  ```
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
@@ -3704,6 +3790,23 @@ func sum_to(n: i64) -> i64
   Anything that mentions a string, a float, an enum, an optional, a field of
   a generic class or a call (other than `readable`/`writable`, below) is
   reported as uncheckable (an error).
+- **Inferred loop invariants.** `codira infer` proposes `invariant` clauses
+  for the `while`, `loop` and range `for` loops that have none, where that
+  turns an unproved obligation into a proven one. It encodes each loop as a
+  constrained Horn clause problem over the symbolic executor's own
+  obligations (array lengths, scalar fields and `old(field)` are columns
+  too), and solves it by filtering mined candidate clauses and with Z3's
+  Spacer. Nothing it says is trusted: every proposal is spliced into an
+  in-memory copy of the source and checked by the ordinary checker, and is
+  shown only if it proves every inferred clause and strictly fewer
+  obligations fail. Nothing is written without `--apply` (which asks first;
+  `--yes` skips the question). A loop with a `break` is left alone.
+  `codira check --infer` checks the source as if those clauses were written
+  and lists them as inferred; `codira build --certify --infer` marks them as
+  inferred in the certificate. `--oracle "<command>"` also asks an external
+  program for candidate clauses (one boolean expression per line, over the
+  variables the prompt lists); the engine keeps only the inductive ones, and
+  without an oracle everything still works.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3858,12 +3961,17 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects, and no object outside the region that
-  existed on entry or that the function itself allocated outside a loop
-  refers to one -- so no chain from a parameter or the result reaches the
-  region through such objects (obligation *region objects do not
-  escape*). It cross-checks the escape analysis. Not checked: objects that
-  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
+  result holds none of those objects, and no allocated object outside the
+  region refers to one -- so no chain from a parameter or the result reaches
+  the region (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Calls and loops are covered: a callee given no region
+  object (and no optional, enum or function value, which the verifier does
+  not see into) cannot store or return one, whatever it writes or
+  allocates; a callee given one may store it anywhere it reaches. A loop is
+  checked at every way back to its head (and, for a `for` loop, at every
+  `break`), with the objects earlier iterations allocated, region ones
+  among them, unknown at the head -- so an object stored an iteration after
+  it was allocated is caught too. It costs 5.5-8 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
@@ -3922,6 +4030,21 @@ public func equal(a: u64, b: u64) -> bool {
   non-secret result, parameter, `let`, field/array store or `print` without
   `declassify(..)`; values assigned under a secret `if`/`while`/`match` are
   secret too, and so are the names a pattern binds from a secret.
+- **Implicit flows.** Code that runs only under a condition on a secret (a
+  secret `if`/`while`/`match`, or the right side of `&&`/`||` after a secret
+  left side) may change the function's own locals -- they become secret,
+  including a field of a value struct held in a local -- but nothing anyone
+  else can see: a store through a class field or an array element, an
+  in-place array change (`push`, `sort`, ...), `print`, a channel send, an
+  effect, a call through a function value or a trait object, or a call of
+  a function that (anywhere below it) does any of these, is rejected ("...
+  under a condition on a secret: whether it happens reveals the secret").
+  Choose with `ct_select` and store unconditionally instead. A `return`,
+  `break`, `continue`, `?` or call of a `never` function under such a
+  condition makes everything after it depend on the secret too, so the
+  whole function is then treated as under it (a non-`secret` result is
+  rejected). The check is termination-insensitive: whether a function
+  panics or halts is not modelled.
 - In `@constant_time` / `oblivious` functions the compiler rejects branching on
   a secret (`if`, `while`, `match`/`if let`/`while let`, the left side of
   `&&`/`||`), indexing by a secret,
@@ -4186,9 +4309,9 @@ What each limit counts:
   only when its declaration asserts `@noalloc` (trusted, as elsewhere).
 - `fuel`: steps of Codira code. A call costs one (charged on the callee's
   entry), and so does every iteration of a `while`, `loop` or `for`. This is
-  at least what `codira build --fuel` meters (that does not meter `for`
-  iterations), so a function proved within `fuel: N` also finishes on `N`
-  units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
+  what `codira build --fuel` meters (function entries and the iterations of
+  every loop, `for` included), so a function proved within `fuel: N` also
+  finishes on `N` units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
   Codira code and is not counted: fuel is a count of steps, not a duration.
 - `stack`: the deepest chain of calls, the function itself being 1. *Bytes*
   of stack are not bounded, because frame sizes are decided by LLVM after the
@@ -4233,10 +4356,7 @@ func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n
   open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
   Windows, as for `--fuel`). On every return the counter becomes what was
   left on entry minus what the call used, so budgets nest and an enclosing
-  budget pays for the calls inside it. With the flag, `for` iterations are
-  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
-  loops, although this section's "loop iteration" says every loop: a gap in
-  `--fuel`, left as it is).
+  budget pays for the calls inside it.
 - **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
   construct of the code the flag builds (not only inside the budgeted
   function: its callees' allocations are charged to it). Each call charges
@@ -4534,7 +4654,9 @@ is an error at the call:
 | | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
-| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
+| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo_name, hi_name) -> [Users]` (rows with a value in `lo_name..=hi_name`, in value order, then key order) |
+| `index by_ab(a, b)` | `by_ab(txn, a, b)`, `by_ab_prefix1(txn, a)` (and `_prefix<k>` for the first `k` columns, `k < n`) and `by_ab_between(txn, lo_a, lo_b, hi_a, hi_b)`: the entries between the two tuples, in index order |
+| `col: T references U.k` | `row.col_target(txn) -> U?` (the row it points at, or `nil`) and `T.join_col(txn) -> [(T, U)]` (every row paired with its target, in key order) |
 
 ```codira
 let txn = db_begin(db)
@@ -4585,8 +4707,9 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 
 **Errors in a declaration** are diagnostics at the declaration: no `key`, two
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
-or index, an index on an unknown column or on the key, a reserved name, a
-table with no columns. A declaration with an error expands to nothing (its
+or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
+table or to a column that is not its single-column key, or of another type, a
+reserved name, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4599,7 +4722,28 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite indexes, joins, a query language,
+**Composite indexes.** `index by_city_total(city, total)` orders entries by
+`city`, then `total`, then the row key (1 to 16 columns, none the key, none
+twice). `by_city_total` takes every column; `by_city_total_prefix1` takes
+the first one and returns that city's rows in `total` order;
+`by_city_total_between(txn, lo_city, lo_total, hi_city, hi_total)` returns
+the entries from the low tuple to the high tuple, both ends included, in index
+order (so it is a range over the *tuple*, not a box over each column). A
+single-column index is the same with one column.
+
+**Joins.** `customer: i64 references Customers.id` states that the column
+holds the key of a row in `Customers`; the target must be a table declared in
+the same file, the column the target's single-column key, and the types equal
+(`T` or `T?` against the key's `T`). `Orders.join_customer(txn)` is an inner
+join: pairs `(order, customer)` in order-key order, skipping rows whose
+column is `nil` and rows whose target does not exist. The reference is *not*
+enforced on write (no foreign-key constraint: an order may name a customer
+that is not there yet), and not part of the stored schema, so adding or
+removing one is not a schema change. The join does one key lookup per row, in
+the same transaction.
+
+**Not here:** a query language, joins other than along a reference, joins on
+indexes or on composite keys, foreign-key enforcement,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
@@ -4653,10 +4797,18 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
 
 - **Only what is imported is loaded**: the modules a program's imports
   name, and the modules those import in turn (`import root.<..>` inside
-  `std` means the standard library's root). Nothing else of `std/` is read,
-  and there is **no implicit prelude**: `std/prelude.code` is not in scope
-  in programs (it would pull in all of `std/`, most of which does not check
-  yet). Import what you use, explicitly.
+  `std` means the standard library's root). Nothing else of `std/` is read.
+- **The program prelude** is small: `Result`, `Error`, `AnyError`, `Eq`,
+  `Ord`, `From`, `Into` and `Iterator` (`std/core/prelude.code`) are in
+  scope in every program without an import -- the vocabulary of error
+  handling, comparison, conversion and iteration. Everything else is
+  imported explicitly. A name the program declares or imports itself
+  always wins (a program with its own `enum Result` uses it); the prelude
+  is the last place a name is looked up. Its modules are loaded only when a
+  program mentions one of its names, so a program that names none of them
+  builds without the standard library at all. The standard library's own
+  `std/prelude.code` (which would pull in all of `std/`, most of which does
+  not check yet) is not in scope in programs.
 - **Standard-library modules do not use the prelude either.** Each one
   imports what it uses (`import root.sys.terminate.{panic};`), exactly as
   a program does, so that it means the same whether it is imported by a
@@ -4762,8 +4914,9 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   parameter); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
-  passed as a `mut` parameter, and in-place parameters are rejected; the
-  orderings of `std.atomic.atomic` are module-level `let`s).
+  passed as a `mut` parameter from public functions, and a function with
+  an in-place parameter cannot be `public` yet; the orderings of
+  `std.atomic.atomic` are module-level `let`s).
 - **Linking**: each imported standard-library module is compiled with the
   program into a library of its own in the program's `target/` directory
   (`target/hash$crypto$std.codiralib`), exactly like the program's own
@@ -5507,21 +5660,46 @@ anyway: its rejections record why, and no checker admits it.
   - Supported: integer and `bool` parameters, locals and results; `let`,
     assignment, operators, casts, `if`, `return`; `while` without
     `break`/`continue`/`return` inside; calls to named functions.
+  - Heap level: references to non-generic class instances and to arrays of
+    integers or `bool`s, as parameters, locals and results; reading and
+    writing their fields and elements; `a.len()`. Both versions start from the
+    same heap. The heap each one leaves is part of what must be equal, as is
+    its result. Two reference parameters may be the same object. Every index
+    must be in bounds on both sides.
+  - Heap components are named by class path, field name and field type, as in
+    `Account.balance:i32`. A field the update renames, retypes, adds or drops
+    is therefore unrelated across the versions: the proof assumes nothing
+    about it, whatever the migration does.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: fields, arrays, strings, `match`, methods, closures, `for`,
-    builtins. They are reported as unsupported and the update is refused; there
-    is no heap model yet.
-  - A counterexample is printed when the query used no call or loop abstraction
-    (it is then a real input on which the versions differ).
+  - Allocation: class and array literals. The `k`-th object of a type that
+    each version allocates is paired with the other's `k`-th, and the final
+    heaps must be equal under that pairing. New objects differ from each
+    other and from the parameters. An object that no stored reference and no
+    result mentions is garbage and is not compared, so a temporary only one
+    version makes is no difference. After branches that allocate different
+    numbers of a type, a further allocation of it is unsupported.
+  - Not supported: value-struct fields and literals, `..` spreads, strings,
+    `match`, methods, closures, `for`, builtins other than `len`, a `while`
+    loop that touches the heap, and a reference passed to a call (callees
+    must be pure and heap-free). These are reported as unsupported and the
+    update is refused.
+  - A counterexample is printed when the query used no call or loop
+    abstraction, read no array length and allocated nothing. It is then a real input on which
+    the versions differ, and it names the heap components they leave
+    different: `deposit(a: object #0, amount: 134217732): both return (), but
+    they leave different values in `Account.balance:i32``.
   - 64-bit multiplication and division often exhaust the rlimit; such an update
     is refused as undecided.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
+    A new version that may write the heap is not admitted by its contract,
+    because frames (`modifies`) are not compared across versions. Declare it
+    `equal`, or `replaces` with the callers' obligations.
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -5588,10 +5766,10 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-aware relational proofs, effect-trace comparison,
-  automatic rollback on a fault, quiescence by affected frame,
-  user-written migration functions.
-- **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
+- **Not built:** heap-touching loops and calls in the relational proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+  by affected frame, user-written migration functions.
+- **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
+  `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
   <codira>` measures them.
 
@@ -6533,7 +6711,10 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   runtime-owned code cells that a hot reload repoints, `downcast()`, and
   object-safety checks (see "Trait objects")
 - imports and visibility (`public`/`internal`/`private`)
-- importing standard-library modules, explicitly, with no prelude:
+- the program prelude (`Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`,
+  `Into`, `Iterator` without an import; see "Importing the standard
+  library")
+- importing standard-library modules, explicitly:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
   `std.math.constants`, `std.math.fast`, `std.hashlib.hash`,
   `std.base64.base64`, `std.random.rng`, `std.sys.terminate`,
@@ -6548,6 +6729,8 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
 - `public` functions that take and return value structs, called from
   other modules and from the host
 - algebraic effects and structured concurrency (see below)
+- postfix `^` (transfer): the value of a binding that is dead afterwards
+  (see "Transfer")
 - function values: named functions as values, closures with by-value
   captures, calls through locals, fields and arrays (see "Function values
   and closures")
@@ -6825,14 +7008,12 @@ operations (fair, with an optional `default`), and session types (two
 tasks following dual protocols, checked at compile time; see "Session
 types").
 
-Parsed but **not yet lowered** -- the compiler stops with "... is not
-supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: lazily initialised module-level values (a
+Not available yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
-design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
-`mut T`/`&mut T`, rejected with "... are not supported yet"), the
-standard library's
-prelude in programs, and the standard-library modules that are not
+design, see "Bindings"), in-place parameters across modules or on
+public functions and trait methods (`inout`/`mut` work within a module, see
+"In-place parameters"), `out` parameters and `mut T`/`&mut T`, and the
+standard-library modules that are not
 importable (most of `std/`: see "Importing the standard library").
 
 ---
