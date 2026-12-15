@@ -720,7 +720,8 @@ pub fn edits(db: &dyn crate::HirDatabase, outcome: &InferOutcome, file_text: &st
         let node = found.site.value.to_node(&root);
         let body = ast::WhileExpr::cast(node.clone())
             .and_then(|w| w.loop_body())
-            .or_else(|| ast::LoopExpr::cast(node.clone()).and_then(|l| l.loop_body()));
+            .or_else(|| ast::LoopExpr::cast(node.clone()).and_then(|l| l.loop_body()))
+            .or_else(|| ast::ForExpr::cast(node.clone()).and_then(|f| f.loop_body()));
         let Some(body) = body else { continue };
         let start: usize = TextSize::into(body.syntax().text_range().start());
         let loop_start: usize = TextSize::into(node.text_range().start());

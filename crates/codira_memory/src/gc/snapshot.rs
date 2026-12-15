@@ -469,10 +469,7 @@ where
                     object.bytes.len(),
                 );
                 if object.roots > 0 {
-                    header
-                        .as_ref()
-                        .roots
-                        .fetch_add(object.roots, std::sync::atomic::Ordering::AcqRel);
+                    self.heap.add_roots(header, object.roots);
                     restored.roots.push((handle_of(header), object.roots));
                 }
             }

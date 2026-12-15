@@ -90,7 +90,7 @@ pub(crate) mod exec;
 pub(crate) mod flow;
 pub(crate) mod side_effects;
 mod ghost;
-mod heap;
+pub(crate) mod heap;
 #[cfg(test)]
 mod heap_tests;
 pub mod infer;

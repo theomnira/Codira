@@ -3261,9 +3261,12 @@ may not hold an array (it would share a mutable array), so a class with
   is rejected, with a note saying a move would work where it would. A
   channel may carry such objects (`Channel[Job]`) when every value sent on
   it -- in any function, a `select` arm included -- is moved; each send is
-  checked. The receiver owns what it receives, but cannot pass it on
-  again: a received object is not a fresh binding. A moved *array* is not
-  copied at all, on a `spawn` or a channel.
+  checked. The receiver owns what it receives and may pass it on:
+  `let j = <-inbox` of an array or of such an object counts as a fresh
+  binding (its sender copied or moved it), so a stage of a worker pipeline
+  can write `j` and move it on with `outbox <- j` (a received frozen object
+  is shared, not owned, and needs no move). A moved *array* is not copied
+  at all, on a `spawn` or a channel.
   Under Cascade (`--cascade`) a moved object is never released by the
   sender: the uniqueness analysis behind Cascade's releases already
   disqualifies a binding mentioned in a `spawn` or a send, and
@@ -3301,46 +3304,62 @@ may not hold an array (it would share a mutable array), so a class with
 
 **Measured** (same machine and method as "Measured" below: Intel Xeon @
 2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
-release compiler and runtime; Rust 1.97 `opt-level = 3` with rayon 1.10,
-crossbeam-channel 0.5.17 and tokio 1.47.1; Go 1.24.7; median of 7
-alternating runs, milliseconds, each a warm call; `examples/fabric_bench`,
+release compiler and runtime, with main's collector as of December 15
+(reference-free objects not traced, large heaps marked in parallel); Rust
+1.97 `opt-level = 3` with rayon 1.10, crossbeam-channel 0.5.17 and tokio
+1.47.1; Go 1.24.7; median of 7 alternating runs, milliseconds, each a warm
+call, with a collection -- Codira's and Go's -- before the clock starts, so
+that no workload pays for an earlier one's garbage; `examples/fabric_bench`,
 all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 240.3 | 468.5 | 126.8 |
-| | 4 | 263.3 | 454.4 | 126.4 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 915.6 | |
-| | 4 | | 1020.1 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.5 | 3.0 | 11.3 |
-| | 4 | 2.8 | 1.9 | 4.3 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 384.2 | 126.0 | 140.6 |
-| | 4 | 320.6 | 79.2 | 77.6 |
-| building the 1M objects alone | 1 | 56.8 | 55.7 | 42.6 |
-| | 4 | 110.2 | 59.4 | 31.5 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 209.0 | 516.1 | 96.3 |
+| | 4 | 211.0 | 382.2 | 98.1 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 668.1 | |
+| | 4 | | 773.6 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.7 | 3.5 |
+| | 4 | 2.0 | 1.7 | 3.9 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.6 | 2.0 | 4.6 |
+| | 4 | 2.2 | 0.9 | 4.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 210.9 | 100.0 | 26.1 |
+| | 4 | 195.7 | 93.2 | 42.2 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 238.9 | 104.9 | 165.0 |
+| | 4 | 175.4 | 68.4 | 64.2 |
+| building the 1M objects alone | 1 | 39.5 | 50.3 | 35.0 |
+| | 4 | 38.4 | 48.5 | 20.6 |
 
 What the numbers say, losses first:
 
-- **Parallel map over objects: 3-4x slower than Rust and Go**, and it
-  hardly scales (1.20x from 1 to 4 workers). The crossing is not the cost:
-  the objects are shared and the slices are made once. The collector is:
-  with a million objects live, each round's 16 MB of slices and results
-  triggers paced collections that mark all of them -- measured with one
-  worker, 3 collections per call, about 63 ms each, about 190 ms of the
-  340 ms. Pacing on allocated payload with a large live heap is the
-  collector's known weakness (see "String Fabric"); Go paces on the live
-  heap (`GOGC`). Building the objects costs what Rust's boxes cost with one
-  worker, and twice as much with four; the build runs on one thread, and
-  why four idle workers double it is not profiled (no `perf` on the
-  benchmark machine).
-- **Strings through a channel: 1.9-2.1x Go**, and faster than Rust here
-  (0.51-0.58x of crossbeam, 0.26x of tokio). Where Rust's time goes is
-  not profiled; it allocates a `String` per message (glibc's allocator)
+- **A pipeline of mutable objects: 2.1x Rust, 4.6-8.1x Go.** Every job is
+  moved, never copied; the cost is the channel. Three channels carry
+  600,000 hand-overs, each a mutex-guarded queue operation plus, because a
+  `Job` holds references, a root-region slot (a second lock and a copy of
+  the word); the scalar `pipeline` row in "Measured" shows the channel
+  alone is 2.4-6.2x Rust and 3.4x Go here. A lock-free channel is not done.
+- **Parallel map over objects: 2.3-2.6x Rust, 1.4-2.7x Go.** The crossing
+  is not the cost (the objects are shared, each slice is made once and,
+  fresh, not copied again). Measured earlier with one worker on the
+  collector before main's December 15 changes: 3 paced collections per
+  call, each marking the million live objects, were about 190 of 340 ms.
+  The first measurement of this table, before those changes and without
+  the collection before the clock, gave 384 / 321 ms; both changed at
+  once, so how much of the difference is the collector is not separated.
+  Go paces on the live heap (`GOGC`).
+- **Strings through a channel: 2.2x Go**, and faster than Rust here
+  (0.41-0.55x of crossbeam, 0.27-0.31x of tokio). Where Rust's time goes
+  is not profiled; it allocates a `String` per message (glibc's allocator)
   and frees it on the other thread, where Codira's strings come from its
   plan buffers and cross as a 24-byte element plus a root-region slot,
-  with no copy. Go's channel is cheaper than Codira's, a mutex-guarded
-  queue (the scalar `pipeline` row in "Measured" shows the same).
-- **Fan-out/fan-in returning arrays: 1.15-1.46x rayon, 0.31-0.66x Go.**
+  with no copy.
+- **Arrays moved into tasks: 0.8x Rust with one worker, 2.6x with four;
+  0.36-0.53x Go.** The move is what makes it cheap: the same program with
+  each array read again after its `spawn` (so it is copied, not moved)
+  took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
+  5, measured separately). With four workers Codira does not get faster:
+  the spawner builds every array on one thread, and the tasks are too
+  short to overlap with it.
+- **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks and channels of scalars cost what they did.** Against `main`
@@ -3379,8 +3398,8 @@ let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
   type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
 
 Not done: moving a mutable object along a session (its payload types are
-judged where the session is declared); passing a received object on, or
-a move through any binding that was passed on (a parameter, a field);
+judged where the session is declared); a move through a binding that was
+passed on (a parameter, a field) or received by `select`;
 moving
 an object whose fields hold arrays or other mutable objects (it would take
 proof that those are unique too). Maps and other `std` collections are
@@ -3726,9 +3745,28 @@ func sum_to(n: i64) -> i64
   is unknown at its head. A `while`/`loop` recovers facts through its
   `invariant`s, which must hold at the end of the body and at every
   `continue`; its `decreases` measure must drop on both paths too. A `for`
-  loop takes no clauses: inside it the variable is known to lie in its range
-  (an array element is unknown), and after it every local it assigns is
-  unknown.
+  loop takes `invariant` clauses (no `decreases`: its iteration count is fixed
+  before it starts). Inside the loop the variable is known to lie in its range
+  (an array element is unknown). Over a range, the loop variable in an
+  `invariant` means the index of the *next* iteration: the invariant must hold
+  with it at `start` on entry, and again with it one higher at the end of the
+  body and at every `continue`. After the loop it holds with the index at
+  `end` (`end + 1` for `a..=b`; `start` when the range is empty). A loop with a
+  `break` leaves from anywhere, so it recovers nothing after it. Without
+  invariants every local the loop assigns is unknown after it.
+
+  ```codira
+  func twice(n: i64) -> i64
+      requires n >= 0 && n <= 1000
+      ensures result == 2 * n
+  {
+      var s = 0
+      for i in 0..n invariant s == 2 * i {
+          s += 2
+      }
+      s
+  }
+  ```
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
@@ -3748,6 +3786,23 @@ func sum_to(n: i64) -> i64
   Anything that mentions a string, a float, an enum, an optional, a field of
   a generic class or a call (other than `readable`/`writable`, below) is
   reported as uncheckable (an error).
+- **Inferred loop invariants.** `codira infer` proposes `invariant` clauses
+  for the `while`, `loop` and range `for` loops that have none, where that
+  turns an unproved obligation into a proven one. It encodes each loop as a
+  constrained Horn clause problem over the symbolic executor's own
+  obligations (array lengths, scalar fields and `old(field)` are columns
+  too), and solves it by filtering mined candidate clauses and with Z3's
+  Spacer. Nothing it says is trusted: every proposal is spliced into an
+  in-memory copy of the source and checked by the ordinary checker, and is
+  shown only if it proves every inferred clause and strictly fewer
+  obligations fail. Nothing is written without `--apply` (which asks first;
+  `--yes` skips the question). A loop with a `break` is left alone.
+  `codira check --infer` checks the source as if those clauses were written
+  and lists them as inferred; `codira build --certify --infer` marks them as
+  inferred in the certificate. `--oracle "<command>"` also asks an external
+  program for candidate clauses (one boolean expression per line, over the
+  variables the prompt lists); the engine keeps only the inductive ones, and
+  without an oracle everything still works.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -3902,12 +3957,17 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects, and no object outside the region that
-  existed on entry or that the function itself allocated outside a loop
-  refers to one -- so no chain from a parameter or the result reaches the
-  region through such objects (obligation *region objects do not
-  escape*). It cross-checks the escape analysis. Not checked: objects that
-  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
+  result holds none of those objects, and no allocated object outside the
+  region refers to one -- so no chain from a parameter or the result reaches
+  the region (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Calls and loops are covered: a callee given no region
+  object (and no optional, enum or function value, which the verifier does
+  not see into) cannot store or return one, whatever it writes or
+  allocates; a callee given one may store it anywhere it reaches. A loop is
+  checked at every way back to its head (and, for a `for` loop, at every
+  `break`), with the objects earlier iterations allocated, region ones
+  among them, unknown at the head -- so an object stored an iteration after
+  it was allocated is caught too. It costs 5.5-8 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
@@ -4245,9 +4305,9 @@ What each limit counts:
   only when its declaration asserts `@noalloc` (trusted, as elsewhere).
 - `fuel`: steps of Codira code. A call costs one (charged on the callee's
   entry), and so does every iteration of a `while`, `loop` or `for`. This is
-  at least what `codira build --fuel` meters (that does not meter `for`
-  iterations), so a function proved within `fuel: N` also finishes on `N`
-  units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
+  what `codira build --fuel` meters (function entries and the iterations of
+  every loop, `for` included), so a function proved within `fuel: N` also
+  finishes on `N` units of `--fuel`. Time inside the runtime (a `print`, a `copy`) is not
   Codira code and is not counted: fuel is a count of steps, not a duration.
 - `stack`: the deepest chain of calls, the function itself being 1. *Bytes*
   of stack are not bounded, because frame sizes are decided by LLVM after the
@@ -4292,10 +4352,7 @@ func drain(q: Queue) -> i64 { var n = 0; while q.has_next() { n += q.next(); } n
   open `@budget`s: `drain`"; an abort, or a HERACLES-catchable exception on
   Windows, as for `--fuel`). On every return the counter becomes what was
   left on entry minus what the call used, so budgets nest and an enclosing
-  budget pays for the calls inside it. With the flag, `for` iterations are
-  charged too, as `@budget` counts them (plain `--fuel` does not meter `for`
-  loops, although this section's "loop iteration" says every loop: a gap in
-  `--fuel`, left as it is).
+  budget pays for the calls inside it.
 - **Alloc** is enforced by a call to `codira.budget_alloc` at every allocating
   construct of the code the flag builds (not only inside the budgeted
   function: its callees' allocations are charged to it). Each call charges
@@ -4593,7 +4650,9 @@ is an error at the call:
 | | `Users.get(txn, id) -> Users?`: the row, or `nil` (one argument per key column) |
 | | `Users.delete(txn, id) -> i64`: `1` if the row existed, `0` if not |
 | | `Users.all(txn) -> [Users]` and `Users.between(txn, lo, hi) -> [Users]`: rows in key order (`between` includes both ends) |
-| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo, hi) -> [Users]` (rows with a value in `lo..=hi`, in value order, then key order) |
+| `index by_name(name)` | `Users.by_name(txn, value) -> [Users]` (rows with that value, in key order) and `Users.by_name_between(txn, lo_name, hi_name) -> [Users]` (rows with a value in `lo_name..=hi_name`, in value order, then key order) |
+| `index by_ab(a, b)` | `by_ab(txn, a, b)`, `by_ab_prefix1(txn, a)` (and `_prefix<k>` for the first `k` columns, `k < n`) and `by_ab_between(txn, lo_a, lo_b, hi_a, hi_b)`: the entries between the two tuples, in index order |
+| `col: T references U.k` | `row.col_target(txn) -> U?` (the row it points at, or `nil`) and `T.join_col(txn) -> [(T, U)]` (every row paired with its target, in key order) |
 
 ```codira
 let txn = db_begin(db)
@@ -4644,8 +4703,9 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 
 **Errors in a declaration** are diagnostics at the declaration: no `key`, two
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
-or index, an index on an unknown column or on the key, a reserved name, a
-table with no columns. A declaration with an error expands to nothing (its
+or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
+table or to a column that is not its single-column key, or of another type, a
+reserved name, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4658,7 +4718,28 @@ a byte at a time, so a row costs a few dozen runtime calls: correct, not
 fast. The runtime keeps a row's values until the generated code frees them;
 a program that stops between creating and freeing a row leaks that row.
 
-**Not here:** composite indexes, joins, a query language,
+**Composite indexes.** `index by_city_total(city, total)` orders entries by
+`city`, then `total`, then the row key (1 to 16 columns, none the key, none
+twice). `by_city_total` takes every column; `by_city_total_prefix1` takes
+the first one and returns that city's rows in `total` order;
+`by_city_total_between(txn, lo_city, lo_total, hi_city, hi_total)` returns
+the entries from the low tuple to the high tuple, both ends included, in index
+order (so it is a range over the *tuple*, not a box over each column). A
+single-column index is the same with one column.
+
+**Joins.** `customer: i64 references Customers.id` states that the column
+holds the key of a row in `Customers`; the target must be a table declared in
+the same file, the column the target's single-column key, and the types equal
+(`T` or `T?` against the key's `T`). `Orders.join_customer(txn)` is an inner
+join: pairs `(order, customer)` in order-key order, skipping rows whose
+column is `nil` and rows whose target does not exist. The reference is *not*
+enforced on write (no foreign-key constraint: an order may name a customer
+that is not there yet), and not part of the stored schema, so adding or
+removing one is not a schema change. The join does one key lookup per row, in
+the same transaction.
+
+**Not here:** a query language, joins other than along a reference, joins on
+indexes or on composite keys, foreign-key enforcement,
 unique indexes, migrations (the engine's add-column migration is not exposed:
 a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
 adding an index to an existing table, and `table` in a file that cannot
@@ -5575,21 +5656,39 @@ anyway: its rejections record why, and no checker admits it.
   - Supported: integer and `bool` parameters, locals and results; `let`,
     assignment, operators, casts, `if`, `return`; `while` without
     `break`/`continue`/`return` inside; calls to named functions.
+  - Heap level: references to non-generic class instances and to arrays of
+    integers or `bool`s, as parameters, locals and results; reading and
+    writing their fields and elements; `a.len()`. Both versions start from the
+    same heap. The heap each one leaves is part of what must be equal, as is
+    its result. Two reference parameters may be the same object. Every index
+    must be in bounds on both sides.
+  - Heap components are named by class path, field name and field type, as in
+    `Account.balance:i32`. A field the update renames, retypes, adds or drops
+    is therefore unrelated across the versions: the proof assumes nothing
+    about it, whatever the migration does.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: fields, arrays, strings, `match`, methods, closures, `for`,
-    builtins. They are reported as unsupported and the update is refused; there
-    is no heap model yet.
-  - A counterexample is printed when the query used no call or loop abstraction
-    (it is then a real input on which the versions differ).
+  - Not supported: allocation (struct and array literals), value-struct
+    fields, strings, `match`, methods, closures, `for`, builtins other than
+    `len`, a `while` loop that touches the heap, and a reference passed to a
+    call (callees must be pure and heap-free). These are reported as
+    unsupported and the update is refused.
+  - A counterexample is printed when the query used no call or loop
+    abstraction and read no array length. It is then a real input on which
+    the versions differ, and it names the heap components they leave
+    different: `deposit(a: object #0, amount: 134217732): both return (), but
+    they leave different values in `Account.balance:i32``.
   - 64-bit multiplication and division often exhaust the rlimit; such an update
     is refused as undecided.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
+    A new version that may write the heap is not admitted by its contract,
+    because frames (`modifies`) are not compared across versions. Declare it
+    `equal`, or `replaces` with the callers' obligations.
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -5656,10 +5755,11 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-aware relational proofs, effect-trace comparison,
-  automatic rollback on a fault, quiescence by affected frame,
-  user-written migration functions.
-- **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
+- **Not built:** allocation and heap-touching loops in the relational
+  proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+  by affected frame, user-written migration functions.
+- **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
+  `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
   <codira>` measures them.
 

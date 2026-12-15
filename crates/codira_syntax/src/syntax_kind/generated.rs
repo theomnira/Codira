@@ -147,6 +147,7 @@ pub enum SyntaxKind {
     TABLE_KW,
     KEY_KW,
     INDEX_KW,
+    REFERENCES_KW,
     SHAPE_KW,
     DOMAIN_KW,
     SEND_KW,
@@ -262,6 +263,7 @@ pub enum SyntaxKind {
     TABLE_ITEM_LIST,
     TABLE_COLUMN,
     TABLE_INDEX,
+    TABLE_REFERENCE,
     SESSION_DEF,
     SESSION_PROTOCOL,
     SESSION_STEP,
@@ -681,6 +683,9 @@ macro_rules! T {
     (index) => {
         $crate::SyntaxKind::INDEX_KW
     };
+    (references) => {
+        $crate::SyntaxKind::REFERENCES_KW
+    };
     (shape) => {
         $crate::SyntaxKind::SHAPE_KW
     };
@@ -804,6 +809,7 @@ impl SyntaxKind {
         | TABLE_KW
         | KEY_KW
         | INDEX_KW
+        | REFERENCES_KW
         | SHAPE_KW
         | DOMAIN_KW
         | SEND_KW
@@ -1011,6 +1017,7 @@ impl SyntaxKind {
             TABLE_KW => &SyntaxInfo { name: "TABLE_KW" },
             KEY_KW => &SyntaxInfo { name: "KEY_KW" },
             INDEX_KW => &SyntaxInfo { name: "INDEX_KW" },
+            REFERENCES_KW => &SyntaxInfo { name: "REFERENCES_KW" },
             SHAPE_KW => &SyntaxInfo { name: "SHAPE_KW" },
             DOMAIN_KW => &SyntaxInfo { name: "DOMAIN_KW" },
             SEND_KW => &SyntaxInfo { name: "SEND_KW" },
@@ -1126,6 +1133,7 @@ impl SyntaxKind {
             TABLE_ITEM_LIST => &SyntaxInfo { name: "TABLE_ITEM_LIST" },
             TABLE_COLUMN => &SyntaxInfo { name: "TABLE_COLUMN" },
             TABLE_INDEX => &SyntaxInfo { name: "TABLE_INDEX" },
+            TABLE_REFERENCE => &SyntaxInfo { name: "TABLE_REFERENCE" },
             SESSION_DEF => &SyntaxInfo { name: "SESSION_DEF" },
             SESSION_PROTOCOL => &SyntaxInfo { name: "SESSION_PROTOCOL" },
             SESSION_STEP => &SyntaxInfo { name: "SESSION_STEP" },

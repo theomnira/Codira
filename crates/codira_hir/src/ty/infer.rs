@@ -3989,6 +3989,7 @@ impl InferenceResultBuilder<'_> {
             });
         }
         self.infer_pat(pat, elem_ty);
+        self.infer_loop_contract(tgt_expr);
         self.infer_loop_block(body, ActiveLoop::For);
         Ty::unit()
     }

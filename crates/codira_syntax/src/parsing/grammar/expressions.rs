@@ -1052,20 +1052,20 @@ fn loop_expr(p: &mut Parser<'_>) -> CompletedMarker {
     assert!(p.at(T![loop]));
     let m = p.start();
     p.bump(T![loop]);
-    opt_loop_contract_clauses(p);
+    opt_loop_contract_clauses(p, true);
     block(p);
     m.complete(p, LOOP_EXPR)
 }
 
 /// Parses `invariant <expr>` and `decreases <expr>` clauses between a loop
-/// header and its body, in any order. Like the function-contract keywords
+/// header and its body, in any order (a `for` loop takes only `invariant`). Like the function-contract keywords
 /// these are contextual: between a `while` condition (or `loop`) and the
 /// `{` of the body an identifier has no other meaning.
-fn opt_loop_contract_clauses(p: &mut Parser<'_>) {
+fn opt_loop_contract_clauses(p: &mut Parser<'_>, allow_decreases: bool) {
     loop {
         let kind = if p.at_contextual_kw("invariant") {
             (T![invariant], INVARIANT_CLAUSE)
-        } else if p.at_contextual_kw("decreases") {
+        } else if allow_decreases && p.at_contextual_kw("decreases") {
             (T![decreases], DECREASES_CLAUSE)
         } else {
             break;
@@ -1120,6 +1120,7 @@ fn for_expr(p: &mut Parser<'_>) -> CompletedMarker {
     patterns::pattern(p);
     p.expect(T![in]);
     expr_no_struct(p);
+    opt_loop_contract_clauses(p, false);
     block(p);
     m.complete(p, FOR_EXPR)
 }
@@ -1143,7 +1144,7 @@ fn while_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(T![while]);
     cond(p);
-    opt_loop_contract_clauses(p);
+    opt_loop_contract_clauses(p, true);
     block(p);
     m.complete(p, WHILE_EXPR)
 }

@@ -37,7 +37,7 @@ use std::{
     },
 };
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -1644,6 +1644,11 @@ pub(crate) struct Heap {
     /// Incremented whenever the type registry is pruned, which invalidates
     /// the thread caches' sets of known-registered types.
     type_epoch: AtomicU64,
+    /// Every object whose root count went from zero to more since the last
+    /// collection, or that was rooted at it: a superset of the rooted
+    /// objects, so a collection finds its host roots without walking the
+    /// heap. Pruned by each collection ([`Heap::rooted_objects`]).
+    rooted: Mutex<Vec<usize>>,
 }
 
 // Safety: all raw pointers in `HeapInner` point to memory owned by the heap,
@@ -1660,6 +1665,7 @@ impl Heap {
             inner: RwLock::new(HeapInner::new(limit, due.clone())),
             due,
             type_epoch: AtomicU64::new(0),
+            rooted: Mutex::new(Vec::new()),
         })
     }
 
@@ -1688,6 +1694,46 @@ impl Heap {
                 }
             }
             None => self.inner.write().alloc_locked(ty, payload),
+        }
+    }
+
+    /// Adds `n` roots to `header`. Every root count increment goes through
+    /// here, so an object whose count leaves zero is registered with the
+    /// collector. The registration lock is taken before the increment and
+    /// held by a collection while it reads the registry, so a collection
+    /// never misses a root it could have seen in the object's header.
+    pub(crate) fn add_roots(&self, header: NonNull<ObjectHeader>, n: u32) {
+        let mut rooted = self.rooted.lock();
+        if unsafe { header.as_ref() }.roots.fetch_add(n, Ordering::AcqRel) == 0 {
+            rooted.push(header.as_ptr() as usize);
+        }
+    }
+
+    /// Calls `f` with every rooted object, and forgets the registered ones
+    /// that are rooted no longer.
+    ///
+    /// A registered address may name a cell that was freed since (by
+    /// Cascade, outside a collection), even a large object whose memory went
+    /// back to the system, so the addresses are resolved through the heap's
+    /// object lookup before any header is read.
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped and `inner` must be this heap's state,
+    /// locked.
+    pub(crate) unsafe fn rooted_objects(
+        &self,
+        inner: &HeapInner,
+        mut f: impl FnMut(NonNull<ObjectHeader>),
+    ) {
+        let mut rooted = self.rooted.lock();
+        let mut words = std::mem::take(&mut *rooted);
+        let objects = inner.objects_referenced_by(&mut words);
+        for object in objects {
+            if object.as_ref().roots.load(Ordering::Acquire) > 0 {
+                rooted.push(object.as_ptr() as usize);
+                f(object);
+            }
         }
     }
 

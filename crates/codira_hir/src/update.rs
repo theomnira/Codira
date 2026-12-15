@@ -26,6 +26,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 use codira_smt::{CheckOutcome, Context, UnknownReason};
+use rustc_hash::FxHashMap;
 
 pub use self::relational::{
     fragment_violation, prove_equivalence, purity, CallEnv, CalleeModel, Equivalence, Pred, PredOp,
@@ -392,6 +393,20 @@ pub fn contract_refinement(
     new_fn: Function,
     rlimit: u32,
 ) -> (ContractQuery, ContractQuery) {
+    // Callers rely on a contract's frame as well as on its clauses (a call
+    // havocs what the callee may write). Frames are not compared across
+    // versions, so a new version that may write the heap is not admitted
+    // by its contract.
+    let writes = crate::verify::heap::write_set(new_db, new_fn, &mut FxHashMap::default());
+    if !writes.is_empty() {
+        let why = "the new version may write the heap, and frames (`modifies`) are not compared \
+                   across versions"
+            .to_string();
+        return (
+            ContractQuery::Undecided(why.clone()),
+            ContractQuery::Undecided(why),
+        );
+    }
     let ctx = Context::new();
     let old = exec::contract_terms(old_db, old_fn, &ctx);
     let new = exec::contract_terms(new_db, new_fn, &ctx);

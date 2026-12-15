@@ -38,6 +38,7 @@ pub mod native_hash;
 pub mod native_json;
 pub mod native_memory;
 pub mod native_sign;
+pub mod native_spawn;
 mod native_process;
 pub mod native_random;
 pub mod native_time;
@@ -570,6 +571,8 @@ fn native_services() -> Vec<FunctionDefinition> {
     // Environment variables, current directory and process identity for
     // `std/env/env.code`
     functions.extend(native_env::functions());
+    // Child processes for `std/process/process.code`
+    functions.extend(native_spawn::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());

@@ -685,6 +685,28 @@ impl Checker<'_> {
                     }
                 }
             }
+            // A `secret` in-place parameter may hand a secret back to the
+            // variable passed to it.
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. }
+                if self.callee(expr).is_some_and(|f| {
+                    !secret_inout_params(self.db, f).is_empty()
+                }) =>
+            {
+                let mut children = Vec::new();
+                body[expr].walk_child_exprs(|c| children.push(c));
+                for c in children {
+                    self.walk_propagate(c, under_secret, changed);
+                }
+                let callee = self.callee(expr).expect("checked by the guard");
+                for idx in secret_inout_params(self.db, callee) {
+                    let Some(&arg) = args.get(idx) else { continue };
+                    if let Some(pat) = self.root_local(arg) {
+                        if self.taint_pat(pat) {
+                            *changed = true;
+                        }
+                    }
+                }
+            }
             Expr::Block { statements, tail } => {
                 for stmt in statements {
                     match stmt {

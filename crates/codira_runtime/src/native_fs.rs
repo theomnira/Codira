@@ -264,6 +264,17 @@ unsafe fn path_from<'a>(addr: usize, len: usize) -> Result<&'a Path, i32> {
     Ok(Path::new(text))
 }
 
+/// Registers a file opened elsewhere in the runtime (a pipe to a child
+/// process) in the file table, so the `codira_fs_*` calls work on it. `None`
+/// when the table is full.
+pub(crate) fn register_file(file: File, readable: bool, writable: bool) -> Option<i64> {
+    FILES.lock().insert(OpenFile {
+        file: Arc::new(file),
+        readable,
+        writable,
+    })
+}
+
 /// Looks up an open file, checking the mode it was opened with.
 fn file_for(handle: i64, need_read: bool, need_write: bool) -> Result<Arc<File>, i32> {
     let files = FILES.lock();
