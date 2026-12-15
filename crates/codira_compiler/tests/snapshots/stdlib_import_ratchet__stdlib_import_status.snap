@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-60 of 112 std modules are importable from a program
+61 of 112 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -11,6 +11,7 @@ importable:
   std.ai.tensor.buffer
   std.ai.tensor.raw
   std.ai.tensor.shape
+  std.atomic.atomic
   std.base64.base64
   std.base64.base64_string
   std.bit.bit
@@ -80,9 +81,6 @@ std.ai.nn.layer
     check (38 diagnostics): std/ai/nn/layer.code:42: access of private type `y.shape`
 std.ai.quantize
     check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.atomic.atomic
-    check (23 diagnostics): std/atomic/atomic.code:17: the module-level `let` `RELAXED` is not a constant: a value of type `MemoryOrder` built this way needs storage at run time `public let RELAXED: MemoryOrder = MemoryOrder { _value: 0 };`
-    needs: module-level `let` (its orderings), `String`, and in-place parameters (`mut`), none of which the compiler has: it rejects the first and the last
 std.builtin.bool
     check (10 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
 std.builtin.dtype

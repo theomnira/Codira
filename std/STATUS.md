@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 60 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 61 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 46 | The module's own file has diagnostics. |
+| fails | 45 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 60 importable modules, 54 are run end to end by a program against
+Of the 61 importable modules, 55 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -76,6 +76,7 @@ path is given.
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
 | `std.ai.runtime` | importable | f32 tensors, matmul, add, relu, softmax, a Linear layer trained by SGD (`crates/codira/tests/db_and_ai.rs`: `the_std_wrappers_compile_and_work`, `a_codira_program_trains_a_linear_layer_and_the_loss_falls`) | — | Experimental. Tensors are not traced by the GC and must be freed. | L+CI |
+| `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
 | `std.base64.base64` | importable | base64, base32, base16 encode/decode over `[u8]` against the standard test vectors (`std_base64_matches_the_standard_test_vectors`) | — | Lenient, non-canonical decoder: accepts malformed input (`QQ=A` decodes to two bytes, see Defects); not for validation. Not constant time. | L+CI |
 | `std.base64.base64_string` | importable | base64, base32, base16 between `[u8]` and `String` against the standard test vectors (`std_string_modules_work`) | — | Lenient decoder, as `std.base64.base64`. Not constant time. | L+CI |
 | `std.bit.bit` | importable | counts, reversal, byte swap, rotations, widths, floor/ceil powers of two on `u64`/`u32` (`std_bit_operations_are_exact`) | — | `bit_ceil` above 2^63 returns 1. | L+CI |
@@ -155,7 +156,6 @@ path is given.
 | `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
 | `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
 | `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
-| `std.atomic.atomic` | fails | — | its orderings are module-level `let`s of a struct type (`RELAXED: MemoryOrder`), which are not constants; *needs: struct-typed constants (or orderings as integer constants), `String`, and in-place parameters (`mut`)* | No atomic intrinsics are declared to the compiler yet. | — |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
 | `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
@@ -232,7 +232,7 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.process` | planned | application: exit, abort, pid, spawning commands (`std.process.process` replaced `std.os.process`, which is removed; exit/abort stay in `std.sys.terminate` for now) | `String`, `Result`; runtime process services | — | — |
 | `std.thread` | planned | application: OS threads beyond `spawn` (names, sleep, available parallelism) | runtime thread services | — | — |
 | `std.sync` | planned | application: `Mutex`, `RwLock`, `Once`, `Condvar`, `Barrier`; also covers the proposed `concurrent` | in-place parameters or classes; runtime lock services that park for the GC | — | — |
-| `std.atomic` | planned | application: atomics with orderings (replaces `std.atomic.atomic`) | module-level constants; atomic intrinsics in the compiler | — | — |
+| `std.atomic` | planned | application: atomics with orderings (replaces `std.atomic.atomic`) | orderings weaker than sequentially consistent in the compiler's intrinsics; atomics in GC-managed objects | — | — |
 | `std.text` | planned | application: Unicode (char properties, case, normalization, grapheme segmentation) | `String`, tables (module-level constants) | — | — |
 | `std.encoding` | planned | application: base64/base32/hex (strict and lenient), UTF-16, percent-encoding (replaces `std.base64.*`) | `Result`, growable arrays | Strict decoding by default | — |
 | `std.toml` | planned | application: parse and print TOML | as `std.json.json` | — | — |
