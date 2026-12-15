@@ -504,22 +504,16 @@ fn heap_constructs_outside_the_level_are_unsupported() {
             Equivalence::Unsupported { .. }
         )
     };
-    // A reference passed to a call: callees are pure, scalar-only.
-    assert!(unsupported(
-        "func g(c: Counter) -> i64 { c.n }\npub func f(c: Counter) -> i64 { g(c) }",
-        "func g(c: Counter) -> i64 { c.n }\npub func f(c: Counter) -> i64 { g(c) + 0 }",
-        "f"
-    ));
     // A literal with a spread.
     assert!(unsupported(
         "pub func f(c: Counter) -> Counter { Counter { ..c } }",
         "pub func f(c: Counter) -> Counter { Counter { n: c.n } }",
         "f"
     ));
-    // A loop over the heap.
+    // An allocation inside a loop.
     assert!(unsupported(
+        "pub func f(c: Counter) { while c.n > 0 { let d = Counter { n: 0 }; c.n -= 1 } }",
         "pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }",
-        "pub func f(c: Counter) { while c.n > 0 { c.n = c.n - 1 } }",
         "f"
     ));
 }
@@ -594,6 +588,140 @@ fn branches_that_allocate_differently_stop_later_allocation() {
     let outcome = prove(&old, &old, "f");
     assert!(
         matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different numbers")),
+        "{outcome:?}"
+    );
+}
+
+// ---- calls over the heap
+// ----------------------------------------------------------
+
+const BUMP: &str = "func bump(c: Counter) { c.n = c.n + 1 }\nfunc get(c: Counter) -> i64 { c.n }";
+
+fn with_bump(source: &str) -> String {
+    heap(&format!("{BUMP}\n{source}"))
+}
+
+#[test]
+fn a_shared_heap_callee_is_a_function_of_its_arguments_and_footprint() {
+    let old = with_bump("pub func f(c: Counter) -> i64 { bump(c); c.n }");
+    let new = with_bump("pub func f(c: Counter) -> i64 { bump(c); let v = c.n; v }");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    let Equivalence::Proven { queries, .. } = &outcome else {
+        unreachable!()
+    };
+    assert!(queries[0].assumes.contains("equivalence:bump"));
+    redecided(&outcome);
+
+    // The same heap and arguments give the same result.
+    let old = with_bump("pub func f(c: Counter) -> i64 { let a = get(c); let b = get(c); a + b }");
+    let new = with_bump("pub func f(c: Counter) -> i64 { let a = get(c); a + a }");
+    assert!(prove(&old, &new, "f").is_proven());
+}
+
+#[test]
+fn a_heap_call_sees_the_writes_before_it() {
+    // Moving a write across a call that reads or writes it is a change.
+    let old = with_bump("pub func f(c: Counter) { bump(c); c.n = 0 }");
+    let new = with_bump("pub func f(c: Counter) { c.n = 0; bump(c) }");
+    assert!(!prove(&old, &new, "f").is_proven());
+    let old = with_bump("pub func f(c: Counter) -> i64 { let a = get(c); c.n = 5; get(c) - a }");
+    let new = with_bump("pub func f(c: Counter) -> i64 { c.n = 5; 0 }");
+    assert!(!prove(&old, &new, "f").is_proven());
+    // A write to a component the callee does not touch commutes with it.
+    let old = with_bump("pub func f(c: Counter, o: Other) { bump(c); o.m = 1 }");
+    let new = with_bump("pub func f(c: Counter, o: Other) { o.m = 1; bump(c) }");
+    assert!(prove(&old, &new, "f").is_proven());
+}
+
+#[test]
+fn heap_calls_to_changed_callees_are_unsupported() {
+    let source = with_bump("pub func f(c: Counter) { bump(c) }");
+    let (old_db, _) = MockDatabase::with_single_file(&source);
+    let mut env = env_for(&old_db, "f");
+    env.callees.insert(
+        function(&old_db, "bump").full_name(&old_db),
+        CalleeModel::Contract,
+    );
+    let outcome = prove_with(&source, &source, "f", Some(env), None);
+    assert!(
+        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("declared changed")),
+        "{outcome:?}"
+    );
+}
+
+// ---- loops over the heap
+// ----------------------------------------------------------
+
+#[test]
+fn a_loop_over_an_array_is_coupled_with_its_heap() {
+    // A coupling query starts from an arbitrary state, with no invariant:
+    // the index's bounds must follow from the loop condition.
+    let old = "pub func sum(a: [i64]) -> i64 {
+        var i: i64 = 0; var s: i64 = 0;
+        while i >= 0 && i < a.len() as i64 { s = s + a[i]; i = i + 1 }
+        s
+    }";
+    let new = "pub func sum(a: [i64]) -> i64 {
+        var i: i64 = 0; var s: i64 = 0;
+        while i >= 0 && i < a.len() as i64 { s += a[i]; i += 1 }
+        s
+    }";
+    let outcome = prove(old, new, "sum");
+    assert_eq!(redecided(&outcome), 3, "{outcome:?}");
+
+    let old = "pub func clear(a: [i64]) {
+        var i: i64 = 0;
+        while i >= 0 && i < a.len() as i64 { a[i] = 0; i = i + 1 }
+    }";
+    let same = "pub func clear(a: [i64]) {
+        var i: i64 = 0;
+        while i >= 0 && i < a.len() as i64 { a[i] = 0; i += 1 }
+    }";
+    let other = "pub func clear(a: [i64]) {
+        var i: i64 = 0;
+        while i >= 0 && i < a.len() as i64 { a[i] = 1; i += 1 }
+    }";
+    assert_eq!(redecided(&prove(old, same, "clear")), 3);
+    assert!(!prove(old, other, "clear").is_proven());
+}
+
+#[test]
+fn a_loop_may_follow_references_and_call_heap_functions() {
+    let node = "class Node { v: i64, next: Node }";
+    let old = format!(
+        "{node}\npub func third(h: Node) -> i64 {{
+            var n = h; var k: i64 = 0;
+            while k < 3 {{ n = n.next; k = k + 1 }}
+            n.v
+        }}"
+    );
+    let new = format!(
+        "{node}\npub func third(h: Node) -> i64 {{
+            var n = h; var k: i64 = 0;
+            while k < 3 {{ k += 1; n = n.next }}
+            let v = n.v;
+            v
+        }}"
+    );
+    let outcome = prove(&old, &new, "third");
+    assert!(outcome.is_proven(), "{outcome:?}");
+
+    let old =
+        with_bump("pub func f(c: Counter) { var i: i64 = 0; while i < 3 { bump(c); i = i + 1 } }");
+    let new =
+        with_bump("pub func f(c: Counter) { var i: i64 = 0; while i < 3 { i = i + 1; bump(c) } }");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+}
+
+#[test]
+fn loops_over_different_components_are_not_paired() {
+    let old = heap("pub func f(p: Pair) { while p.a > 0 { p.a = p.a - 1 } }");
+    let new = heap("pub func f(p: Pair) { while p.a > 0 { p.a = p.a - 1; p.b = 0 } }");
+    let outcome = prove(&old, &new, "f");
+    assert!(
+        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different heap components")),
         "{outcome:?}"
     );
 }
