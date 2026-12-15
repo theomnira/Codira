@@ -811,7 +811,38 @@ pub struct Runtime {
     update_rollback: bool,
     /// What the last swap replaced, while it can still be rolled back.
     pending_rollback: Option<PendingRollback>,
+    /// What a committed swap replaced, until it can be released: releasing
+    /// needs the world stopped with no Codira code running anywhere in the
+    /// process, which a commit cannot always have at once. A committed swap
+    /// is final either way.
+    committed: Option<PendingRollback>,
 }
+
+/// Why [`Runtime::rollback_update`] did not roll back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackError {
+    /// No swap is pending a rollback (none happened, or it was committed or
+    /// already rolled back).
+    NothingPending,
+    /// Codira code is running somewhere in the process (the safepoint is
+    /// process-wide, so another runtime's threads count): nothing changed,
+    /// and the rollback can be retried.
+    Busy,
+    /// The rollback is not possible, for the reason given; nothing changed.
+    Refused(String),
+}
+
+impl std::fmt::Display for RollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RollbackError::NothingPending => f.write_str("no swap is pending a rollback"),
+            RollbackError::Busy => f.write_str("another thread is running Codira code; retry"),
+            RollbackError::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for RollbackError {}
 
 /// What a swap replaced, kept for [`Runtime::rollback_update`].
 struct PendingRollback {
@@ -900,6 +931,7 @@ impl Runtime {
             update_decisions: 0,
             update_rollback: options.update_rollback,
             pending_rollback: None,
+            committed: None,
         };
         runtime.gc.set_heap_limit(options.heap_limit);
         runtime.gc.set_heap_limit_note(options.heap_limit_note);
@@ -1358,16 +1390,17 @@ impl Runtime {
     /// restored.
     ///
     /// Like a reload, it runs with the world stopped and only when no thread
-    /// is in Codira code; otherwise it returns `Err` and can be retried.
+    /// in the process is in Codira code; otherwise it returns
+    /// [`RollbackError::Busy`] and can be retried.
     ///
     /// # Safety
     ///
     /// As for [`Runtime::update`]: the restored libraries were already loaded
     /// once, and the host must not keep raw pointers into the code it
     /// replaces.
-    pub unsafe fn rollback_update(&mut self) -> Result<usize, String> {
+    pub unsafe fn rollback_update(&mut self) -> Result<usize, RollbackError> {
         let Some(pending) = self.pending_rollback.take() else {
-            return Err("no swap is pending a rollback".to_string());
+            return Err(RollbackError::NothingPending);
         };
         // Only reachable objects should count against a rollback.
         if let Err(refused) = self.gc.collect_blocking() {
@@ -1416,28 +1449,41 @@ impl Runtime {
             }
             Some(Err(refused)) => {
                 self.pending_rollback = pending;
-                Err(refused)
+                Err(RollbackError::Refused(refused))
             }
             None => {
                 self.pending_rollback = pending;
-                Err("another thread is running Codira code; retry".to_string())
+                Err(RollbackError::Busy)
             }
         }
     }
 
-    /// Makes the last swap final: the replaced libraries, tables and old
-    /// payloads are released. A no-op when nothing is pending.
+    /// Makes the last swap final: from now on it cannot be rolled back. The
+    /// replaced libraries, tables and old payloads are released as soon as
+    /// no Codira code runs anywhere in the process (the safepoint is
+    /// process-wide, so another runtime's threads count): now if possible,
+    /// otherwise by a later commit or the next swap. A no-op when nothing is
+    /// pending.
     pub fn commit_update(&mut self) {
+        if let Some(pending) = self.pending_rollback.take() {
+            self.committed = Some(pending);
+        }
+        if self.committed.is_none() {
+            return;
+        }
         // Releasing old payloads and unloading the old libraries must not
         // race with running code either.
-        let committed = gc::safepoint::exclusive(|| self.commit_update_in_stop());
-        if committed.is_none() {
-            debug!("Deferring the commit of the last update: Codira code is running.");
+        let released = gc::safepoint::exclusive(|| self.commit_update_in_stop());
+        if released.is_none() {
+            debug!("Deferring the release of a committed update: Codira code is running.");
         }
     }
 
+    /// Releases what a pending or committed swap kept; the world is stopped.
     fn commit_update_in_stop(&mut self) {
-        if self.pending_rollback.take().is_some() {
+        let pending = self.pending_rollback.take().is_some();
+        let committed = self.committed.take().is_some();
+        if pending || committed {
             self.gc.commit_update();
         }
     }

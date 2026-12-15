@@ -5821,14 +5821,20 @@ anyway: its rejections record why, and no checker admits it.
     payloads refer to, stay rooted.
   - `Runtime::rollback_update()` collects, then, with the world stopped and no
     Codira frame live, puts back the old code and every migrated object as it
-    was at the swap.
+    was at the swap. It returns `RollbackError::NothingPending`, `Busy` or
+    `Refused(why)`. `Busy` means Codira code was running somewhere in the
+    process, and the safepoint is process-wide, so another runtime's threads
+    count: nothing changed, and the call can be retried.
   - Objects of unchanged types keep what the new code did to them; ones
     created since are given the old version's type.
   - The rollback is refused, with nothing changed, while an object of a
     changed type's *new* layout is reachable outside the log, since the old
     code could not read it. That includes one reachable only through a
     migrated object's new payload (conservative).
-  - `Runtime::commit_update()`, or the next swap, releases everything.
+  - `Runtime::commit_update()` makes the swap final at once: no rollback is
+    pending afterwards. What the swap kept is released then if no Codira
+    code runs anywhere in the process, and otherwise by a later commit or
+    the next swap. The next swap also commits the previous one.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
 - **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
