@@ -742,3 +742,122 @@ public func main() { println("unreachable") }
     }
     assert_eq!(stderr.matches("^ `shown`").count(), 0, "{stderr}");
 }
+
+/// Associated types: a trait declares `type Item;` and names it `Self.Item`;
+/// an implementation gives it with `type Item = T` (and may write `Self.Item`
+/// for it); a generic function bounded by the trait names it `S.Item`, can
+/// bound it (`where S.Item: Show`), and each call infers it from the
+/// argument's implementation. A trait with both a parameter and an
+/// associated type, and one declared in another module, work the same.
+#[test]
+fn associated_types_are_inferred_from_the_implementation() {
+    let main = r##"
+import sources.{Source, Counter, drain}
+trait Show { func show(self) -> String; }
+extend i64: Show { func show(self) -> String { let v = self; f"#{v}" } }
+extend String: Show { func show(self) -> String { let v = self; f"'{v}'" } }
+
+class Words { i: i64 }
+extend Words: Source {
+    type Item = String;
+    func next(self) -> Self.Item? {
+        self.i += 1
+        if self.i > 2 { return nil }
+        let w: String = "w"
+        w
+    }
+}
+
+func first[S: Source](s: S) -> S.Item? { s.next() }
+func collect[S: Source](s: S) -> [S.Item] {
+    var out: [S.Item] = []
+    while let x = s.next() { out.push(x) }
+    out
+}
+func shown[S: Source](s: S) -> String where S.Item: Show {
+    var text: String = ""
+    while let x = s.next() { text = text + x.show() }
+    text
+}
+
+trait Convert[T] {
+    type Output;
+    func convert(self, extra: T) -> Self.Output;
+}
+struct Meters { v: i64 }
+extend Meters: Convert[i64] {
+    type Output = String;
+    func convert(self, extra: i64) -> String { let t = self.v + extra; f"{t}m" }
+}
+func run[C: Convert[i64]](c: C) -> C.Output { c.convert(1) }
+
+public func main() {
+    if let v = first(Counter { n: 0 }) { println(v + 100) }
+    if let w = first(Words { i: 0 }) { println(w) }
+    println(collect(Counter { n: 0 }).sum())
+    println(collect(Words { i: 0 }).len())
+    println(shown(Counter { n: 0 }))
+    println(shown(Words { i: 0 }))
+    println(drain(Counter { n: 0 }))
+    println(run(Meters { v: 4 }))
+}
+"##;
+    let sources = r#"
+public trait Source {
+    type Item;
+    func next(self) -> Self.Item?;
+}
+public class Counter { public n: i64 }
+extend Counter: Source {
+    type Item = i64;
+    func next(self) -> i64? { self.n += 1; if self.n > 3 { nil } else { self.n } }
+}
+public func drain[S: Source](s: S) -> i64 {
+    var n: i64 = 0
+    while let x = s.next() { n += 1 }
+    n
+}
+"#;
+    let (stdout, _) = run_ok(&[("mod.code", main), ("sources.code", sources)], &[]);
+    assert_eq!(stdout, "101\nw\n6\n2\n#1#2#3\n'w''w'\n3\n5m\n");
+}
+
+/// What an associated type requires, and where a trait with one cannot be
+/// used yet, each reported once.
+#[test]
+fn associated_type_errors_are_reported() {
+    let source = r#"
+trait Source { type Item; func next(self) -> Self.Item?; }
+trait Defaulted { type Item = i64; }
+trait Sub: Source { func x(self); }
+struct A { v: i64 }
+extend A: Source { func next(self) -> i64? { nil } }
+struct B { v: i64 }
+extend B: Source { type Item = i64; type Item = i32; type Extra = i64; func next(self) -> i64? { nil } }
+struct C { v: i64 }
+extend C { type Item = i64; }
+struct D { v: i64 }
+extend D: Source { type Item; func next(self) -> i64? { nil } }
+struct W[I] { inner: I }
+extend W[I: Source] { func get(self) -> i64 { 1 } }
+func boxed(s: dyn Source) {}
+func g[S](s: S) -> S.Item { s }
+public func main() { println("unreachable") }
+"#;
+    let stderr = run_err(&[("mod.code", source)]);
+    for expected in [
+        "an associated type of a trait has no default yet: write `type Item;`",
+        "`Source` has associated types, so it cannot be a supertrait yet",
+        "the implementation of `Source` is missing its associated type `Item` (`type Item = T`)",
+        "the associated type `Item` is given twice",
+        "`Extra` is not an associated type of `Source`",
+        "`type Item` gives an associated type, and this `extend` block implements no trait",
+        "the associated type `Item` needs a type: `type Item = T`",
+        "`Source` has associated types, so it can bound only a function's own parameters for now",
+        "`Source` has associated types, so it cannot be a trait object yet",
+        "`S` has no associated type `Item`",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+    assert!(!stderr.contains("does not match its declaration"), "{stderr}");
+}
