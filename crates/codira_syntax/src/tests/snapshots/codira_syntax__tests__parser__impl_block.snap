@@ -71,5 +71,5 @@ SOURCE_FILE@0..146
       L_CURLY@135..136 "{"
       R_CURLY@136..137 "}"
   WHITESPACE@137..146 "\n        "
-error Range(82..95): only functions are allowed in extend blocks
+error Range(82..95): only functions and associated types (`type Item = T`) are allowed in extend blocks
 error Range(114..120): visibility is not allowed on extend blocks
