@@ -3049,6 +3049,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         if let safety::Lowered::Emitted(value) = self.gen_safety_intrinsic(expr, &name, args) {
             return value;
         }
+        if let Some(value) = self.gen_raw_memory_intrinsic(expr, &name, args) {
+            return value;
+        }
         match intrinsic_ops::gen_intrinsic(
             &name,
             args,
@@ -3072,6 +3075,77 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 "intrinsic `{name}` takes {expected} argument(s) but was declared with {found}"
             ),
         }
+    }
+
+    /// The generic raw-memory intrinsics, which need the call's type and so
+    /// cannot live in `intrinsic_ops` (which sees only values):
+    ///
+    /// * `__intrinsic_load[T](addr: usize) -> T` loads a `T` -- its whole
+    ///   layout, a record or an enum as much as a scalar -- from `addr`, at
+    ///   `T`'s ABI alignment;
+    /// * `__intrinsic_store[T](addr: usize, value: T)` stores it;
+    /// * `__intrinsic_zeroed[T]() -> T` is `T`'s all-zero value, with no
+    ///   memory access.
+    ///
+    /// `T` is plain data at every instance: the HIR validator refuses any
+    /// other (`codira_hir::expr::validator::raw_memory`). Returns `None`
+    /// when `name` is none of these.
+    fn gen_raw_memory_intrinsic(
+        &mut self,
+        expr: ExprId,
+        name: &str,
+        args: &[BasicMetadataValueEnum<'ink>],
+    ) -> Option<Option<BasicValueEnum<'ink>>> {
+        use inkwell::values::BasicValue;
+        let op = name.strip_prefix("__intrinsic_").unwrap_or(name);
+        if !matches!(op, "load" | "store" | "zeroed") {
+            return None;
+        }
+        let target_data = self.hir_types.target_data();
+        let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
+        let address = |args: &[BasicMetadataValueEnum<'ink>]| {
+            self.builder
+                .build_int_to_ptr(args[0].into_int_value(), ptr_type, "raw.addr")
+                .expect("could not build a raw address cast")
+        };
+        Some(match op {
+            "load" => {
+                let ty = self
+                    .hir_types
+                    .get_basic_type(&self.infer[expr])
+                    .expect("a raw load's type is plain data, which has a basic type");
+                let loaded = self
+                    .builder
+                    .build_load(ty, address(args), "raw.load")
+                    .expect("could not build a raw load");
+                loaded
+                    .as_instruction_value()
+                    .expect("a load is an instruction")
+                    .set_alignment(target_data.get_abi_alignment(&ty))
+                    .expect("an ABI alignment is a power of two");
+                Some(loaded)
+            }
+            "store" => {
+                let value: BasicValueEnum<'ink> = args[1]
+                    .try_into()
+                    .expect("a raw store's value is a basic value");
+                let stored = self
+                    .builder
+                    .build_store(address(args), value)
+                    .expect("could not build a raw store");
+                stored
+                    .set_alignment(target_data.get_abi_alignment(&value.get_type()))
+                    .expect("an ABI alignment is a power of two");
+                Some(self.context.const_struct(&[], false).into())
+            }
+            _ => {
+                let ty = self
+                    .hir_types
+                    .get_basic_type(&self.infer[expr])
+                    .expect("a zeroed value's type is plain data, which has a basic type");
+                Some(ty.const_zero())
+            }
+        })
     }
 
     ///

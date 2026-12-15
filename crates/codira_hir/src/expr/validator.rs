@@ -31,6 +31,7 @@ mod inout;
 mod literal_out_of_range;
 mod lost_writes;
 mod move_check;
+mod raw_memory;
 mod tasks;
 mod test_fn;
 mod transfer;
@@ -75,6 +76,7 @@ impl<'a> ExprValidator<'a> {
         self.validate_inout(sink);
         self.validate_lost_receiver_writes(sink);
         self.validate_codegen_support(sink);
+        self.validate_raw_memory(sink);
         self.validate_test_function(sink);
         crate::verify::contract_diagnostics(self.db, self.func, sink);
         crate::realtime::realtime_diagnostics(self.db, self.func, sink);
