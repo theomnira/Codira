@@ -149,7 +149,7 @@ path is given.
 | `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
 | `std.builtin.string_literal` | importable | `StringLiteral` (address and length of static bytes): `string_literal_from_raw`, `_len`, `_byte`, `_eq`, `_cmp` (`std_builtin_modules.rs`: `string_literal_describes_static_bytes_by_address_and_length`) | — | The compiler does not yet produce one from a `"..."` token; superseded by the planned `std.string`. | CI |
 | `std.math.sequence` | importable | `iota`, `arange`, `linspace`, returning the growable array `[i64]` / `[f64]` (`std_builtin_modules.rs`: `math_sequences_iota_arange_and_linspace`) | — | Returned `List` before; the growable array supersedes it. | CI |
-| `std.prelude` | checks-but-not-importable | — | imports all of `std/` (1051 diagnostics); programs have no prelude by design | — | — |
+| `std.prelude` | checks-but-not-importable | — | by design, not a defect: it is the file that imports all of `std/` for the standard library's own check (1051 diagnostics are those of the modules that still fail); programs have no prelude, so nothing imports it and it is not meant to become importable | — | — |
 
 ## Fails
 
