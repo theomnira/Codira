@@ -34,11 +34,13 @@
 // the function that calls it, so a package that is not in enforce mode writes
 // exactly what it always wrote and needs none of these types.
 //
-// The check goes by the NAME of the type, `Fs`, `Clock`, `Process`, `Env`,
-// `Net`, `Ffi`, which must be a `@capability` struct. These are the ones to
-// use: they are in one place, and a library that takes one of them takes the
-// same type as the program. A package may declare types of those names of its
-// own instead; the check cannot tell them apart.
+// For a call of a standard-library function the capability must be THESE types:
+// a `Net` of the program's own does not count, so that a lookalike cannot stand
+// in. (For a runtime service the program calls itself through its own `extern`,
+// the check goes by the name, and the program may declare the types.) Naming a
+// standard-library function as a value, or making a value into a `dyn Trait`
+// whose vtable runs a standard-library method that reaches a service, needs the
+// capability just as a call does.
 //
 // A capability cannot be made out of nothing (a record literal of one is an
 // error in every package), and a `@mints` function derives a smaller one from
