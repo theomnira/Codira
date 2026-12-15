@@ -1,0 +1,191 @@
+// =============================================================================
+// std/net/net.code — TCP and UDP sockets: the raw layer
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - Connect, listen and accept; read, write and shut down a connection; send
+//   and receive datagrams; timeouts, TCP_NODELAY and local addresses, over the
+//   runtime's network services (codira_runtime::native_net), all in one
+//   module. std/net/socket.code is the `Result` layer with typed sockets;
+//   this one has the integers and the NET_ERR_* codes.
+//
+// A socket is an i64 handle the runtime hands out (positive), like a file
+// handle: generation-checked, so a closed or forged handle is refused
+// (NET_ERR_BAD_HANDLE). A call returns a value or a negative NET_ERR_* code;
+// nothing panics. `net_last_os_error` is the OS error of the last failure.
+//
+// Blocking. Name resolution, connect, accept, read, write, send and receive
+// can wait, and they wait in the runtime's blocking-I/O pool: a task blocked
+// on a socket releases its worker, so other tasks keep running and a garbage
+// collection never waits for a peer. Closing a socket makes a call blocked on
+// it in another task return. Bound the wait with `net_set_timeout` (reads and
+// writes) or the `timeout_ms` of `net_tcp_connect`.
+//
+// Streams have no message boundaries: a read returns what has arrived, up to
+// the length asked, 0 at end-of-file (the peer shut down its writing side), and
+// a write may take fewer bytes than offered; `net_write_all` loops.
+//
+// Addresses. A host is a name ("example.org"), an IPv4 address ("127.0.0.1")
+// or an IPv6 one ("::1"); a port is 0 to 65535 (0 when listening picks a free
+// one, read with `net_local_port`). "0.0.0.0" or "::" listens on every
+// interface; "127.0.0.1" only on this machine. There is no encryption: use TLS
+// (std.net.tls, when it exists) for anything that leaves the machine.
+//
+// Buffers are raw memory (addresses as usize), like std/fs/fs.code.
+// =============================================================================
+
+
+extern "C" {
+    func codira_net_tcp_connect(host_addr: usize, host_len: usize, port: u32, timeout_ms: i64) -> i64;
+    func codira_net_tcp_listen(host_addr: usize, host_len: usize, port: u32) -> i64;
+    func codira_net_tcp_accept(listener: i64) -> i64;
+    func codira_net_read(sock: i64, buf: usize, len: usize) -> i64;
+    func codira_net_write(sock: i64, buf: usize, len: usize) -> i64;
+    func codira_net_shutdown(sock: i64, how: u32) -> i32;
+    func codira_net_set_timeout(sock: i64, read_ms: i64, write_ms: i64) -> i32;
+    func codira_net_set_nodelay(sock: i64, on: u32) -> i32;
+    func codira_net_local_port(sock: i64) -> i64;
+    func codira_net_local_addr(sock: i64, buf: usize, cap: usize) -> i64;
+    func codira_net_peer_addr(sock: i64, buf: usize, cap: usize) -> i64;
+    func codira_net_udp_bind(host_addr: usize, host_len: usize, port: u32) -> i64;
+    func codira_net_udp_send_to(sock: i64, host_addr: usize, host_len: usize, port: u32,
+                                buf: usize, len: usize) -> i64;
+    func codira_net_udp_recv_from(sock: i64, buf: usize, cap: usize, from_addr: usize,
+                                  from_cap: usize, from_len_addr: usize) -> i64;
+    func codira_net_close(sock: i64) -> i32;
+    func codira_net_last_os_error() -> i32;
+}
+
+extern "codira-intrinsic" {
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+
+// Errors (negative).
+public func NET_ERR_INVALID_ARGUMENT() -> i64 { return -1; }
+public func NET_ERR_RESOLVE() -> i64 { return -2; }
+public func NET_ERR_REFUSED() -> i64 { return -3; }
+public func NET_ERR_TIMED_OUT() -> i64 { return -4; }
+public func NET_ERR_ADDRESS_IN_USE() -> i64 { return -5; }
+public func NET_ERR_RESET() -> i64 { return -6; }
+public func NET_ERR_BROKEN_PIPE() -> i64 { return -7; }
+public func NET_ERR_BAD_HANDLE() -> i64 { return -8; }
+public func NET_ERR_WRONG_KIND() -> i64 { return -9; }
+public func NET_ERR_NOT_CONNECTED() -> i64 { return -10; }
+public func NET_ERR_PERMISSION_DENIED() -> i64 { return -11; }
+public func NET_ERR_UNREACHABLE() -> i64 { return -12; }
+public func NET_ERR_LIMIT() -> i64 { return -13; }
+public func NET_ERR_OTHER() -> i64 { return -14; }
+
+// What `net_shutdown` stops.
+public func NET_SHUT_READ() -> u32 { return 0; }
+public func NET_SHUT_WRITE() -> u32 { return 1; }
+public func NET_SHUT_BOTH() -> u32 { return 2; }
+
+// Connects to host:port; `timeout_ms` <= 0 waits as long as the system does.
+// Returns a connection handle or a negative NET_ERR_*.
+public func net_tcp_connect(host: str, port: u32, timeout_ms: i64) -> i64 {
+    return codira_net_tcp_connect(str_data(host), str_len(host), port, timeout_ms);
+}
+
+// Listens on host:port. Returns a listener handle or a negative NET_ERR_*.
+public func net_tcp_listen(host: str, port: u32) -> i64 {
+    return codira_net_tcp_listen(str_data(host), str_len(host), port);
+}
+
+// Waits for a connection on a listener. Returns its handle.
+public func net_tcp_accept(listener: i64) -> i64 {
+    return codira_net_tcp_accept(listener);
+}
+
+// Reads up to `len` bytes into `buf`: the count, 0 at end-of-file, or a
+// negative error.
+public func net_read(sock: i64, buf: usize, len: usize) -> i64 {
+    return codira_net_read(sock, buf, len);
+}
+
+// Writes up to `len` bytes from `buf`: the count (possibly fewer) or a
+// negative error.
+public func net_write(sock: i64, buf: usize, len: usize) -> i64 {
+    return codira_net_write(sock, buf, len);
+}
+
+// Writes all `len` bytes. Returns `len`, or the first negative error.
+public func net_write_all(sock: i64, buf: usize, len: usize) -> i64 {
+    var done: usize = 0;
+    while done < len {
+        let put = codira_net_write(sock, buf + done, len - done);
+        if put < 0 {
+            return put;
+        }
+        if put == 0 {
+            return NET_ERR_OTHER();
+        }
+        done += put as usize;
+    }
+    return done as i64;
+}
+
+// Shuts down a direction of a connection (NET_SHUT_*). Returns 0 or an error.
+public func net_shutdown(sock: i64, how: u32) -> i32 {
+    return codira_net_shutdown(sock, how);
+}
+
+// Bounds reads and writes, in milliseconds; 0 or less means no bound.
+public func net_set_timeout(sock: i64, read_ms: i64, write_ms: i64) -> i32 {
+    return codira_net_set_timeout(sock, read_ms, write_ms);
+}
+
+// TCP_NODELAY on or off: no waiting to batch small writes.
+public func net_set_nodelay(sock: i64, on: bool) -> i32 {
+    let flag: u32 = if on { 1 } else { 0 };
+    return codira_net_set_nodelay(sock, flag);
+}
+
+// The local port of a socket (the one chosen, for a bind to port 0).
+public func net_local_port(sock: i64) -> i64 {
+    return codira_net_local_port(sock);
+}
+
+// The local or peer address as "host:port" text, copied (cut at `cap`) to
+// `buf`: its length, or a negative error. A connection that has been closed by
+// the peer has no peer address.
+public func net_local_addr(sock: i64, buf: usize, cap: usize) -> i64 {
+    return codira_net_local_addr(sock, buf, cap);
+}
+
+public func net_peer_addr(sock: i64, buf: usize, cap: usize) -> i64 {
+    return codira_net_peer_addr(sock, buf, cap);
+}
+
+// Binds a datagram socket to host:port.
+public func net_udp_bind(host: str, port: u32) -> i64 {
+    return codira_net_udp_bind(str_data(host), str_len(host), port);
+}
+
+// Sends one datagram of `len` bytes to host:port: the bytes sent or an error.
+public func net_udp_send_to(sock: i64, host: str, port: u32, buf: usize, len: usize) -> i64 {
+    return codira_net_udp_send_to(sock, str_data(host), str_len(host), port, buf, len);
+}
+
+// Receives one datagram into [buf, buf + cap) (a longer one is cut): its
+// length. The sender's "host:port" text goes to [from, from + from_cap) and
+// its length to the i64 at `from_len` (either may be 0 to ignore it).
+public func net_udp_recv_from(sock: i64, buf: usize, cap: usize, from: usize,
+                              from_cap: usize, from_len: usize) -> i64 {
+    return codira_net_udp_recv_from(sock, buf, cap, from, from_cap, from_len);
+}
+
+// Closes a socket of any kind. Returns 0 or NET_ERR_BAD_HANDLE (as i32).
+public func net_close(sock: i64) -> i32 {
+    return codira_net_close(sock);
+}
+
+// The OS error number of the last failure on this thread.
+public func net_last_os_error() -> i32 {
+    return codira_net_last_os_error();
+}

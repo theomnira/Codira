@@ -306,16 +306,6 @@ impl Trait {
                 );
             }
             seen.push(method_name.clone());
-            if method_src.generic_param_list().is_some() {
-                error(
-                    sink,
-                    method_ptr.clone(),
-                    format!(
-                        "generic trait methods are not supported yet: `{method_name}` of \
-                         `{name}` cannot take type parameters"
-                    ),
-                );
-            }
             // A call through a bound reaches the implementation, which the
             // verifier never checks against the trait's clauses; assuming
             // them at the call would be unsound.

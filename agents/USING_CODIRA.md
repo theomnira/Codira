@@ -2448,7 +2448,26 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   promise-keeping function must call the implementation directly
   (`r.area()`), not through a bound. The verifier likewise knows nothing
   about the result of a call through a bound.
-- Not supported, each a clear error: generic methods in a trait; bounds
+- **Generic trait methods.** A trait method may take type parameters of
+  its own, with bounds, required or with a default body:
+
+  ```codira
+  trait Holder {
+      func hold[U](self, f: func(i64) -> U) -> U;
+      func pair[U, V](self, u: U, v: V) -> (U, V) { (u, v) }
+  }
+  extend Cell: Holder { func hold[R](self, f: func(i64) -> R) -> R { f(self.v) } }
+  func twice_via[H: Holder](h: H) -> String { h.hold(func(x) { f"{x}{x}" }) }
+  ```
+
+  Each call is instantiated at its type arguments, through a bound too
+  (static dispatch). An implementation takes as many type parameters as
+  the declaration -- matched by position, so names are free -- with the
+  same signature in them, and may bound them by nothing the declaration
+  does not (a call through the trait checks only the declaration's
+  bounds); fewer bounds are fine. A trait with a generic method cannot be
+  a trait object.
+- Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
   implementations); a `where` clause on a trait; bounds on a struct's own
@@ -4910,7 +4929,50 @@ run again, with a new transaction and snapshot, while it ends in
 returned at once, an `Err` from the body included. `body` runs once per
 attempt, so it must only read and write the database, or be safe to repeat.
 
-**Not here:** a query language, joins other than along a reference, joins on
+**Schema evolution.** `Users.create_table(txn)` also brings a table that is
+already stored to the declaration, in the transaction you pass it, so a
+program that declares more than the database has just reopens it:
+
+- **A new column** declared after every stored one: `qty: i64 default 5`,
+  `note: String?` (a nullable column defaults to NULL). Rows already stored
+  are not rewritten; they read the default. The default is an integer, float,
+  `true`/`false` or plain string literal of the column's type (`default -1`,
+  `default "none"`), never on a key column. A new non-null column with no
+  default is refused.
+- **A new index**, simple or composite: built from the rows already stored,
+  in the same transaction. **A dropped index**: its entries are deleted. An
+  index with the same name on other columns is dropped and rebuilt.
+- Each change bumps the table's **schema version** (stored with the table, and
+  in every row); a declaration equal to the stored table changes nothing.
+- **Refused**, with `DB_ERR_SCHEMA` (`-16`) and a message on standard error
+  that names the column, nothing written: a column removed from the
+  declaration, one whose type or optionality changed, one moved before
+  another (declare new columns last), a new column with no default, a
+  different primary key. Those need rows rewritten, which is a migration the
+  program must say (not built yet: see the shape below).
+- All of it happens in the caller's transaction, so it commits or aborts as a
+  whole: a crash during the commit leaves the old schema with its old indexes,
+  or the new one with indexes that agree with the rows, never a mixture
+  (`a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one` crashes
+  at every storage operation). Another transaction that evolves the same
+  table first makes this one's commit a conflict (`-3`); evolve in a
+  `transact_retry`. Handles and cached schemas of other transactions go stale
+  at the version change, as for any schema change.
+
+A name that is a column but not an index gets a pointed error instead of
+"method does not exist": `Users.age(txn, 3)` or `Users.age_ordered(..)` says
+"field `age` is not indexed; add `index by_age(age)` to `table Users` to look
+rows up or order them by it" (a key column points at `get`, `all` and
+`between`; a column an index covers names that index).
+
+**Retrying a conflict.** `transact_retry(db, attempts, body)` is `transact`
+run again, with a new transaction and snapshot, while it ends in
+`TxError.Conflict`, up to `attempts` runs (at least one); any other outcome is
+returned at once, an `Err` from the body included. `body` runs once per
+attempt, so it must only read and write the database, or be safe to repeat.
+
+**Not here:** a query language, migrations that rewrite rows (retyping,
+dropping or renaming a column), joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
 unique indexes, and `table` in a file that cannot
 declare a struct of its own name.
@@ -5780,6 +5842,17 @@ the margin can vary with load, unlike Z3's `rlimit`. Two solvers that
 contradict each other (one `unsat`, one `sat`) make the obligation unproven
 and the message says so. A counterexample always comes from Z3.
 
+**Two Z3 solvers.** Each obligation is first decided by one solver the
+function's obligations share, under push/pop, with a small budget (20 000
+resource units): it has no set-up cost, so it is fastest for the many easy
+goals. One that runs out moves to a fresh solver with the whole budget,
+whose non-incremental bit-vector pipeline is far faster on hard arithmetic
+(64-bit multiplication, division, shifts by a variable). A function whose
+clauses hold quantifiers, and a checked index (`a[i]`), go straight to a
+fresh solver. Both budgets are deterministic, so the verdict does not depend
+on the machine. On `eval/workloads` this cut proof time by 40% against one
+shared solver, with the same verdicts.
+
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe
 proof. It reports how many proven obligations are covered and lists the rest
@@ -5934,14 +6007,20 @@ anyway: its rejections record why, and no checker admits it.
     payloads refer to, stay rooted.
   - `Runtime::rollback_update()` collects, then, with the world stopped and no
     Codira frame live, puts back the old code and every migrated object as it
-    was at the swap.
+    was at the swap. It returns `RollbackError::NothingPending`, `Busy` or
+    `Refused(why)`. `Busy` means Codira code was running somewhere in the
+    process, and the safepoint is process-wide, so another runtime's threads
+    count: nothing changed, and the call can be retried.
   - Objects of unchanged types keep what the new code did to them; ones
     created since are given the old version's type.
   - The rollback is refused, with nothing changed, while an object of a
     changed type's *new* layout is reachable outside the log, since the old
     code could not read it. That includes one reachable only through a
     migrated object's new payload (conservative).
-  - `Runtime::commit_update()`, or the next swap, releases everything.
+  - `Runtime::commit_update()` makes the swap final at once: no rollback is
+    pending afterwards. What the swap kept is released then if no Codira
+    code runs anywhere in the process, and otherwise by a later commit or
+    the next swap. The next swap also commits the previous one.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
 - **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.

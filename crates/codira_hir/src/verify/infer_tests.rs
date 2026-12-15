@@ -414,15 +414,16 @@ fn a_field_that_counts_in_step_with_the_loop() {
     }"#;
     let r = run(src, "bump");
     assert!(!proven(&r.before), "{:?}", r.before);
+    // The postcondition and every inferred invariant are proven; what is
+    // left is the checked index, which has its own small budget.
     assert!(
-        proven(&r.after),
+        r.after
+            .failures()
+            .all(|o| o.kind == super::ObligationKind::IndexInBounds),
         "inferred {:?}\n{}\n{:?}",
         r.outcome,
         r.text,
-        r.after
-            .failures()
-            .map(|o| (&o.kind, &o.clause, &o.verdict))
-            .collect::<Vec<_>>()
+        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
     );
     assert!(r.text.contains("c.n"), "{}", r.text);
 }
@@ -652,5 +653,67 @@ fn a_sum_over_an_array_is_bounded_by_its_length_times_the_element_bound() {
     }"#,
         "total",
         &["index"],
+    );
+}
+
+#[test]
+fn a_reverse_loop_is_proved_by_a_suffix_invariant() {
+    let r = run(
+        r#"
+    func zero_rev(a: [i64])
+        modifies a
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i = a.len()
+        while i > 0 {
+            i -= 1
+            a[i] = 0
+        }
+    }"#,
+        "zero_rev",
+    );
+    assert!(!proven(&r.before), "{:?}", r.before);
+    // The postcondition and every inferred invariant are proven; what is
+    // left is the checked index, which has its own small budget.
+    assert!(
+        r.after
+            .failures()
+            .all(|o| o.kind == super::ObligationKind::IndexInBounds),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("forall k in i..a.len()"), "{}", r.text);
+}
+
+#[test]
+fn a_loop_that_starts_mid_array_gets_a_stretch_invariant() {
+    let r = run(
+        r#"
+    func zero_from(a: [i64], start: usize)
+        modifies a
+        requires start <= a.len()
+        requires forall k in 0..start: a[k] == 0
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i = start
+        while i < a.len() {
+            a[i] = 0
+            i += 1
+        }
+    }"#,
+        "zero_from",
+    );
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
     );
 }

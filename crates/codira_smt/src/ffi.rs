@@ -363,6 +363,7 @@ extern "C" {
     pub fn Z3_get_symbol_string(c: Z3_context, s: Z3_symbol) -> Z3_string;
     pub fn Z3_get_index_value(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;
     pub fn Z3_get_decl_num_parameters(c: Z3_context, d: Z3_func_decl) -> std::ffi::c_uint;
+    pub fn Z3_get_decl_parameter_kind(c: Z3_context, d: Z3_func_decl, idx: std::ffi::c_uint) -> c_int;
     pub fn Z3_get_decl_int_parameter(c: Z3_context, d: Z3_func_decl, idx: std::ffi::c_uint)
         -> c_int;
 

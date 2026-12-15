@@ -1,17 +1,16 @@
 ---
 source: crates/codira_hir/src/traits/tests.rs
-expression: "diagnostics(r#\"\n    trait Iterable[E: Show] {\n        func next(self) -> E;\n    }\n    trait Generic {\n        func map[U](self, u: U) -> U;\n    }\n    trait Contracted {\n        func pos(self) -> i64 ensures result > 0;\n    }\n    trait Loop1: Loop2 {\n        func a(self);\n    }\n    trait Loop2: Loop1 {\n        func b(self);\n    }\n    trait Bad: i64 {\n        func c(self);\n    }\n    trait Show {\n        func show(self) -> i64;\n    }\n    struct Bounded[T: Show] { v: T }\n    func f[T: Undefined](x: T) {}\n    func g[T](x: T) where i64: Show {}\n    func h[T: Iterable[i64]](x: T) {}\n    func k(x: Show) {}\n    struct Holder { s: Show }\n    struct Declared: Show { x: i64 }\n    class Base { x: i64 }\n    \"#)"
+expression: "diagnostics(r#\"\n    trait Iterable[E: Show] {\n        func next(self) -> E;\n    }\n    trait Contracted {\n        func pos(self) -> i64 ensures result > 0;\n    }\n    trait Loop1: Loop2 {\n        func a(self);\n    }\n    trait Loop2: Loop1 {\n        func b(self);\n    }\n    trait Bad: i64 {\n        func c(self);\n    }\n    trait Show {\n        func show(self) -> i64;\n    }\n    struct Bounded[T: Show] { v: T }\n    func f[T: Undefined](x: T) {}\n    func g[T](x: T) where i64: Show {}\n    func h[T: Iterable[i64]](x: T) {}\n    func k(x: Show) {}\n    struct Holder { s: Show }\n    struct Declared: Show { x: i64 }\n    class Base { x: i64 }\n    \"#)"
 snapshot_kind: text
 ---
 15..22: bounds on the parameters of a trait are not supported yet (on `Iterable`): bound the parameter where the trait is used
-69..103: generic trait methods are not supported yet: `map` of `Generic` cannot take type parameters
-124..170: contracts on trait methods are not supported yet: put them on each implementation of `pos` instead
-173..213: trait `Loop1` requires itself through its supertraits
-214..254: trait `Loop2` requires itself through its supertraits
-266..269: `i64` is not a trait, so `Bad` cannot require it
-353..357: bounds on the parameters of a struct are not supported yet: bound `T` on the `extend` block that needs it instead (`extend Bounded[T: Show]`)
-378..387: undefined trait `Undefined`
-420..429: a `where` clause can only bound a generic parameter of `g` itself; `i64` is not one
-477..481: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation)
-505..509: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation)
-529..533: a trait is implemented in an `extend` block, not named on the declaration: write `extend Declared: Show { .. }`
+72..118: contracts on trait methods are not supported yet: put them on each implementation of `pos` instead
+121..161: trait `Loop1` requires itself through its supertraits
+162..202: trait `Loop2` requires itself through its supertraits
+214..217: `i64` is not a trait, so `Bad` cannot require it
+301..305: bounds on the parameters of a struct are not supported yet: bound `T` on the `extend` block that needs it instead (`extend Bounded[T: Show]`)
+326..335: undefined trait `Undefined`
+368..377: a `where` clause can only bound a generic parameter of `g` itself; `i64` is not one
+425..429: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation)
+453..457: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation)
+477..481: a trait is implemented in an `extend` block, not named on the declaration: write `extend Declared: Show { .. }`

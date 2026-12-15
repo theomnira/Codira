@@ -220,9 +220,6 @@ fn unsupported_trait_forms_are_reported() {
     trait Iterable[E: Show] {
         func next(self) -> E;
     }
-    trait Generic {
-        func map[U](self, u: U) -> U;
-    }
     trait Contracted {
         func pos(self) -> i64 ensures result > 0;
     }
