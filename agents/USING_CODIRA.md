@@ -3895,6 +3895,13 @@ func sum_to(n: i64) -> i64
   files give `--manifest-path`; `--path` loads a directory without its
   module graph, and `codira infer` stops with the checker's `unresolved
   import` instead of reporting on code it could not read.
+  `codira infer --suggest-ensures` lists, for public functions with an integer
+  result and no `ensures`, the postconditions the checker proves (not
+  negative, ordered against a parameter, bounded by an array's length), and
+  counts what they would discharge in the package; it prints only. On std it
+  finds 12 trivial ones (the `*_MAX` constants and error codes) and
+  discharges no obligation; over `eval/workloads` it finds a few and
+  discharges none.
   `codira check --infer` checks the source as if those clauses were written
   and lists them as inferred; `codira build --certify --infer` marks them as
   inferred in the certificate. `--oracle "<command>"` also asks an external

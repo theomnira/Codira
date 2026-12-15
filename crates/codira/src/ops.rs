@@ -33,6 +33,7 @@ pub mod run;
 pub mod start;
 pub mod infer;
 pub mod suggest;
+pub mod suggest_ensures;
 pub mod synth;
 pub mod test;
 pub mod update;
