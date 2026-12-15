@@ -1190,3 +1190,53 @@ public func main() {
         assert!(stderr.contains(message), "{function}\n{stderr}");
     }
 }
+
+/// A name nested in a pattern binds an optional payload whole, `nil`
+/// included, so `Result.Ok(found)` over a `Result[String?, E]` covers
+/// `Ok(nil)` (the match used to be reported not exhaustive); after an arm
+/// with `nil` at the same position (`Maybe(nil)`, then `Maybe(v)`) the name
+/// binds the present value, as before; at the top of an arm or an `if let`
+/// a name binds the payload, as before. Code that used such a name as the
+/// payload is told how to fix it.
+#[test]
+fn a_nested_name_binds_an_optional_whole() {
+    let program = r#"
+enum E { Bad }
+enum Token { Maybe(i64?), Other }
+func get(c: i64) -> Result[String?, E] {
+    if c == 0 { return Result.Err(E.Bad) }
+    if c == 1 { return Result.Ok(nil) }
+    let s: String = "found"
+    Result.Ok(s)
+}
+func a(c: i64) -> String {
+    match get(c) {
+        Result.Ok(found) -> if let s = found { s } else { "absent" },
+        Result.Err(e) -> "error",
+    }
+}
+func pair(p: (i64?, i64)) -> i64 { match p { (x, y) -> if x == nil { y } else { x! + y } } }
+func after_nil(t: Token) -> i64 { match t { Token.Maybe(nil) -> -1, Token.Maybe(v) -> v + 1000, Token.Other -> 0 } }
+func top(o: i64?) -> i64 { match o { nil -> 0, x -> x + 1 } }
+public func main() {
+    println(a(0)) println(a(1)) println(a(2))
+    println(pair((nil, 3))) println(pair((4, 3)))
+    println(after_nil(Token.Maybe(nil))) println(after_nil(Token.Maybe(5))) println(after_nil(Token.Other))
+    println(top(nil)) println(top(4))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "error\nabsent\nfound\n3\n7\n-1\n1005\n0\n0\n5\n");
+
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        "enum E { Bad }\nfunc g(r: Result[i64?, E]) -> i64 { match r { Result.Ok(v) -> v + 1, Result.Err(_) -> 0 } }\npublic func main() {}\n",
+    )]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("`v` is a `i64?` here: a name inside a pattern binds an optional whole"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("or unwrap it with `if let`"), "{stderr}");
+}
