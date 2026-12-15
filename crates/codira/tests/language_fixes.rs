@@ -922,3 +922,51 @@ public func main() {
     assert!(!ok);
     assert!(stderr.contains("`a` is used after `a^` transferred it"), "{stderr}");
 }
+
+/// A number literal fits its type wherever it is written. Under `as` it is
+/// typed at the target (`-9000000000 as i64` used to wrap as `i32` to
+/// -410065408); everywhere, nested in calls, casts and branches too, one
+/// that does not fit is an error rather than a silent wrap; directly under
+/// unary minus a signed literal reaches the type's minimum; a finite float
+/// beyond `f32` typed `f32` is an error rather than `inf`.
+#[test]
+fn number_literals_fit_their_types() {
+    let program = r"
+public func main() {
+    println(9000000000 as i64)
+    println(-9000000000 as i64)
+    let min: i64 = -9223372036854775808
+    println(min)
+    println(-128 as i8)
+    println(2.5 as i64)
+    println(5 as f64)
+    let small: f32 = 3.0e38
+    println(small > 1e38)
+}
+";
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "9000000000\n-9000000000\n-9223372036854775808\n-128\n2\n5.0\ntrue\n"
+    );
+
+    for (line, ty) in [
+        ("let e = 300 as u8", "u8"),
+        ("let f = -129 as i8", "i8"),
+        ("println(3000000000)", "i32"),
+        ("if true { println(70000 as u16) }", "u16"),
+        ("let n = -9223372036854775809 as i64", "i64"),
+        ("let d: f32 = 1e40", "f32"),
+        ("let k = 1e40 as f32", "f32"),
+        ("let xs: [u8] = [1, 2, 256]", "u8"),
+    ] {
+        let program = format!("public func main() {{\n    {line}\n}}\n");
+        let (ok, stderr) = check(&[("mod.code", &program)]);
+        assert!(!ok, "accepted: {line}");
+        assert!(
+            stderr.contains(&format!("literal out of range for `{ty}`")),
+            "{line}\n{stderr}"
+        );
+    }
+}

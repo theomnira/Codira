@@ -2094,6 +2094,15 @@ What each operator does, on every integer width (`i8` to `i128`, `u8` to
 `u128`) and on both back ends (LLVM, and Cranelift with `--jit`). None of
 them is undefined behaviour.
 
+- **Literals fit their type.** An unsuffixed integer literal is `i32`
+  unless something says otherwise; under `as` it takes the target type
+  (`-9000000000 as i64` is that number, `300 as u8` is an error). Anywhere
+  a literal does not fit its type is an error ("literal out of range for
+  `u8`"), never a silent wrap; directly under unary minus a signed literal
+  reaches the minimum (`-128 as i8`, `-9223372036854775808` as `i64`). A
+  finite float literal beyond `f32`'s range typed `f32` is an error, not
+  `inf`. Where a trait object is expected (`repr(42)`, `[1, 2.5]` as
+  `[dyn Show]`) a literal takes its default type, `i64` or `f64`.
 - **`+`, `-`, `*` and unary `-`** wrap at the type's width (two's
   complement): `127i8 + 1i8` is `-128i8`.
 - **`/` and `%`** (and `/=`, `%=`) truncate toward zero, and the remainder
