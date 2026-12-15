@@ -403,8 +403,8 @@ pub enum LiteralError {
     UnknownEscape(char),
 
     /// An interpolated literal (`f".."`) with an unbalanced brace, or a
-    /// hole that is not a name followed by fields.
-    InvalidInterpolation,
+    /// hole that is not a name followed by fields: the reason.
+    InvalidInterpolation(String),
 
     /// A hole's format spec (`{x:>8.3}`) that does not parse: the reason.
     InvalidFormatSpec(String),
@@ -2554,10 +2554,14 @@ mod diagnostics {
                         // inside the highlighted span, so the reader can see
                         // which one it was.
                         LiteralError::InvalidByteEscape
-                        | LiteralError::UnknownEscape(_)
-                        | LiteralError::InvalidInterpolation => {
+                        | LiteralError::UnknownEscape(_) => {
                             sink.push(InvalidLiteral { literal });
                         }
+                        LiteralError::InvalidInterpolation(reason) => sink.push(ExprError {
+                            file: literal.file_id,
+                            node: literal.value.syntax_node_ptr(),
+                            message: reason.clone(),
+                        }),
                         LiteralError::InvalidFormatSpec(reason) => sink.push(ExprError {
                             file: literal.file_id,
                             node: literal.value.syntax_node_ptr(),
