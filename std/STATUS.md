@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 83 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 86 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 2 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 35 | The module's own file has diagnostics. |
+| fails | 32 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 83 importable modules, 77 are run end to end by a program against
+Of the 86 importable modules, 80 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -190,13 +190,13 @@ path is given.
 | `std.gpu.profiler` | importable | `ProfileBlock` (`new`, `from_start`, `name`, `start_time`, `elapsed_ns`, `finish`, `report`), `time_block`, `perf_counter_ns` (`std_gpu.rs`: `a_profile_block_times_a_block_and_reports_on_stderr`) | — | Times on the CPU's monotonic clock, not on a device. | CI |
 | `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
 | `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
-| `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
+| `std.math.polynomial` | importable | Horner (`polynomial_evaluate`, `_f32`, `_fma`, `_ascending`, `_with_derivative`, `_compensated`), Estrin, `polynomial_from_roots`, on `[f64]` / `[f32]` (`std_builtin_modules.rs`: `polynomials_are_evaluated_by_every_scheme_and_built_from_roots`) | — | Estrin gave wrong results for odd coefficient counts before this module could be run; it pairs from the low-degree end now. | CI |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
-| `std.memory.arc_pointer` | fails | — | undefined `__intrinsic_sizeof` | Counts change only on explicit `clone`/`destroy`; copies are uncounted. | — |
+| `std.memory.arc_pointer` | importable | shared plain data with an atomic strong count: `new`, `read`, `clone`, `destroy`, `strong_count`, `is_unique`, `ptr_eq`; crosses between tasks when its pointee may be shared (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `an_arc_pointer_crosses_when_its_pointee_can_be_shared`) | — | Plain data only (the compiler refuses any other `T`). Counts change only on explicit `clone`/`destroy`; copies are uncounted, and a copy used after the last `destroy` dangles. The pointee is read-only after `new`. | L+CI |
 | `std.memory.memory` | fails | — | undefined `__intrinsic_memcpy` | `constant_time_eq` is not checked to be constant time. | — |
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
-| `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
-| `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
+| `std.memory.pointer` | importable | checked typed addresses of plain data in raw memory: `alloc`, `free`, `read`, `write` (null-checked), arithmetic, comparison, `to_string`; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`, `a_pointer_to_a_string_is_refused_through_a_generic_wrapper`; `crates/codira/tests/raw_memory.rs`) | — | Plain data only (the compiler refuses any other `T`). Not memory safe: no lifetime, liveness or alignment checking. | L+CI |
+| `std.memory.unsafe_pointer` | importable | unchecked typed addresses of plain data: `alloc` (zeroed), `free`, `load`, `store`, element access, bulk copy and zeroing, arithmetic; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`) | — | Unsafe by design; plain data only (the compiler refuses any other `T`). | L+CI |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.os.path` | importable | `join`, `join3`, `split`, `splitext`, `basename`, `dirname`, `normpath`, `abspath`, and the queries `isdir`, `isfile`, `islink`, `exists` through the runtime's `codira_fs_stat` (`std_paths.rs`: `os_path_splits_joins_normalises_and_asks_the_file_system`) | — | `/` only: wrong on Windows. | CI |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
