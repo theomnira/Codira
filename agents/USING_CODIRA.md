@@ -4728,6 +4728,50 @@ that is not there yet), and not part of the stored schema, so adding or
 removing one is not a schema change. The join does one key lookup per row, in
 the same transaction.
 
+**Order and limit.** Every query method has an `_ordered` form that takes
+`desc: bool` and `limit: i64` after its other arguments, the `ORDER BY .. DESC
+LIMIT n` of the index the method reads: `Orders.all_ordered(txn, true, 10)`
+(the last ten by key), `Orders.by_city_total_prefix1_ordered(txn, "oslo", true,
+3)` (the three oslo orders with the highest total), `by_x_between_ordered(txn,
+lo.., hi.., desc, limit)`, `between_ordered` and `with_<key>_ordered`. A
+negative `limit` is no limit and `0` returns nothing. The scan stops after
+`limit` rows (it merges the committed rows with the transaction's own writes
+lazily), so the cost is that of the rows returned, not of the range. The order
+is the order of the index the method names: there is no ordering by a column
+that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
+exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
+side you iterate by key).
+
+**Transactions.** `std.db.transaction.transact(db, body)` runs `body(txn)` in a
+fresh transaction and returns `Result[T, TxError[E]]`: `Ok(v)` from the body
+commits (`Result.Ok(v)`); `Err(e)` aborts (`Result.Err(TxError.Aborted(e))`);
+a lost write-write race is `TxError.Conflict` with nothing applied, and a
+failed begin or commit is `TxError.Begin(code)` / `TxError.Commit(code)`, and a
+nested call is `TxError.Nested`.
+
+```codira
+import std.db.transaction.{transact, TxError, db_check}
+import std.result.result.{Result}
+
+let r = transact(db, func(txn: i64) -> Result[i64, i64] {
+    db_check(Users { id: 1, name: "ann", score: 1.0, active: true }.insert(txn))?   // -17 etc. leave
+    db_check(Orders.delete(txn, 9))?
+    Result.Ok(2)
+})
+```
+
+Everything the body writes (rows, and every index entry of every index,
+composite ones included) is held by the transaction until commit, so an abort
+leaves the table and its indexes exactly as they were. `?` and `return` inside
+the closure leave the closure, which aborts; a panic ends the process and the
+transaction is never committed (the next open sees none of it). `db_check`
+turns a `DB_ERR_*` code (`< 0`) into `Err(code)` so a write can be followed by
+`?`. Inside the body use the `txn` it is given. A `transact` inside a `transact` of the same
+database on the same thread runs nothing and returns `Err(TxError.Nested)`
+(`DB_ERR_NESTED`, `-18`, from `db_scope_enter`): call it once and pass `txn`
+down. There is no compile-time check of this. Isolation is snapshot isolation, as for any transaction;
+`transact` does not retry on `Conflict`.
+
 **Not here:** a query language, joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
 unique indexes, migrations (the engine's add-column migration is not exposed:

@@ -407,6 +407,8 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_db_delete",
             "codira_db_commit",
             "codira_db_abort",
+            "codira_db_scope_enter",
+            "codira_db_scope_leave",
             "codira_db_checkpoint",
             "codira_db_close",
             "codira_db_last_os_error",

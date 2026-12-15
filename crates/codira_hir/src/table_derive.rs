@@ -155,6 +155,8 @@ const RESERVED: &[&str] = &[
     "delete",
     "all",
     "between",
+    "all_ordered",
+    "between_ordered",
     "self",
 ];
 
@@ -563,7 +565,7 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_row_text_push(row: i64, column: i64, byte: i32) -> i32;\n\
          \x20   func codira_dbt_row_set_null(row: i64, column: i64) -> i32;\n\
          \x20   func codira_dbt_row_is_null(row: i64, column: i64) -> i32;\n\
-         \x20   func codira_dbt_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64) -> i64;\n\
+         \x20   func codira_dbt_prefix(txn: i64, schema_addr: usize, schema_len: usize, prefix: i64, flags: i32, limit: i64) -> i64;\n\
          \x20   func codira_dbt_row_i64(row: i64, column: i64) -> i64;\n\
          \x20   func codira_dbt_row_f64(row: i64, column: i64) -> f64;\n\
          \x20   func codira_dbt_row_bool(row: i64, column: i64) -> i32;\n\
@@ -574,7 +576,7 @@ fn prelude(text: &str) -> String {
          \x20   func codira_dbt_upsert(txn: i64, schema_addr: usize, schema_len: usize, row: i64) -> i32;\n\
          \x20   func codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i64;\n\
          \x20   func codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i32;\n\
-         \x20   func codira_dbt_query(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32) -> i64;\n\
+         \x20   func codira_dbt_query(txn: i64, schema_addr: usize, schema_len: usize, index_addr: usize, index_len: usize, lo: i64, hi: i64, flags: i32, limit: i64) -> i64;\n\
          \x20   func codira_dbt_rows_len(rows: i64) -> i64;\n\
          \x20   func codira_dbt_rows_row(rows: i64, index: i64) -> i64;\n\
          \x20   func codira_dbt_rows_free(rows: i64) -> i32;\n\
@@ -710,6 +712,7 @@ fn expand(t: &Table, out: &mut String) {
         })
         .collect();
     let _ = writeln!(out, "    {name} {{ {} }}\n}}", values.join(", "));
+    let _ = writeln!(out, "func __dbt_{name}_dir(desc: bool) -> i32 {{ if desc {{ 16 }} else {{ 0 }} }}");
     let _ = writeln!(out, "func __dbt_{name}_collect(rows: i64) -> [{name}] {{");
     let _ = writeln!(out, "    __dbt_check(rows, {});", literal(&format!("table `{name}`: the query failed (a bad transaction, or the stored table is not the declared one)")));
     let _ = writeln!(out, "    var items: [{name}] = [];");
@@ -725,22 +728,22 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "    items\n}}");
     let _ = writeln!(
         out,
-        "func __dbt_{name}_query(txn: i64, index: str, lo: i64, hi: i64, flags: i32) -> [{name}] {{"
+        "func __dbt_{name}_query(txn: i64, index: str, lo: i64, hi: i64, flags: i32, limit: i64) -> [{name}] {{"
     );
     let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
     let _ = writeln!(
         out,
-        "    let rows = codira_dbt_query(txn, str_data(schema), str_len(schema), str_data(index), str_len(index), lo, hi, flags);"
+        "    let rows = codira_dbt_query(txn, str_data(schema), str_len(schema), str_data(index), str_len(index), lo, hi, flags, limit);"
     );
     let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
     let _ = writeln!(out, "    if lo != 0 {{ codira_dbt_row_free(lo); }}");
     let _ = writeln!(out, "    if hi != 0 {{ codira_dbt_row_free(hi); }}");
     let _ = writeln!(out, "    result\n}}");
-    let _ = writeln!(out, "func __dbt_{name}_prefix(txn: i64, prefix: i64) -> [{name}] {{");
+    let _ = writeln!(out, "func __dbt_{name}_prefix(txn: i64, prefix: i64, flags: i32, limit: i64) -> [{name}] {{");
     let _ = writeln!(out, "    let schema = __dbt_{name}_schema();");
     let _ = writeln!(
         out,
-        "    let rows = codira_dbt_prefix(txn, str_data(schema), str_len(schema), prefix);"
+        "    let rows = codira_dbt_prefix(txn, str_data(schema), str_len(schema), prefix, flags, limit);"
     );
     let _ = writeln!(out, "    let result = __dbt_{name}_collect(rows);");
     let _ = writeln!(out, "    if prefix != 0 {{ codira_dbt_row_free(prefix); }}");
@@ -827,8 +830,12 @@ fn expand(t: &Table, out: &mut String) {
     let _ = writeln!(out, "        let code = codira_dbt_delete(txn, {sd}, key) as i64;");
     let _ = writeln!(out, "        codira_dbt_row_free(key);");
     let _ = writeln!(out, "        code\n    }}");
+    // Each query method also has an `_ordered` form taking `desc: bool` and
+    // `limit: i64` (negative: no limit) after its other arguments.
     let _ = writeln!(out, "    {vis}func all(txn: i64) -> [{name}] {{");
-    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0)\n    }}");
+    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, 0, -1)\n    }}");
+    let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
+    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
     if n_keys == 1 {
         let c = key_columns[0];
         let ty = c.ty.codira();
@@ -838,7 +845,15 @@ fn expand(t: &Table, out: &mut String) {
         );
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5)\n    }}"
+            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5, -1)\n    }}"
+        );
+        let _ = writeln!(
+            out,
+            "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
+        );
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
         );
     } else {
         // `with_a(txn, a)`, `with_a_b(txn, a, b)`, ..: the rows whose first
@@ -858,7 +873,18 @@ fn expand(t: &Table, out: &mut String) {
             );
             let _ = writeln!(
                 out,
-                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}))\n    }}",
+                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), 0, -1)\n    }}",
+                args.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
+                names.join("_"),
+                params.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
                 args.join(", ")
             );
         }
@@ -882,11 +908,23 @@ fn expand(t: &Table, out: &mut String) {
                 .join(", ")
         };
         let bound = |k: usize, prefix: &str| format!("__dbt_{name}_{iname}_bound{k}({})", args(k, prefix));
+        let extra = |sig: String| -> String {
+            if sig.is_empty() { "desc: bool, limit: i64".to_string() } else { format!("{sig}, desc: bool, limit: i64") }
+        };
+        let dir = format!("5 + __dbt_{name}_dir(desc)");
         // Every row whose indexed columns are these.
         let _ = writeln!(out, "    {vis}func {iname}(txn: i64, {}) -> [{name}] {{", params(n, ""));
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+            literal(iname),
+            bound(n, ""),
+            bound(n, "")
+        );
+        let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
             literal(iname),
             bound(n, ""),
             bound(n, "")
@@ -900,7 +938,19 @@ fn expand(t: &Table, out: &mut String) {
             );
             let _ = writeln!(
                 out,
-                "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+                "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+                literal(iname),
+                bound(k, ""),
+                bound(k, "")
+            );
+            let _ = writeln!(
+                out,
+                "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
+                extra(params(k, ""))
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
                 literal(iname),
                 bound(k, ""),
                 bound(k, "")
@@ -911,7 +961,15 @@ fn expand(t: &Table, out: &mut String) {
         let _ = writeln!(out, "    {vis}func {iname}_between(txn: i64, {both}) -> [{name}] {{");
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5, -1)\n    }}",
+            literal(iname),
+            bound(n, "lo_"),
+            bound(n, "hi_")
+        );
+        let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both));
+        let _ = writeln!(
+            out,
+            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
             literal(iname),
             bound(n, "lo_"),
             bound(n, "hi_")
@@ -1088,6 +1146,17 @@ mod tests {
     }}"
         );
         assert_eq!(diagnostics(&uses), "");
+        let ordered = format!(
+            "{SHOP}
+    func demo2(txn: i64) -> i64 {{
+        let a: [Orders] = Orders.all_ordered(txn, true, 3);
+        let b: [Orders] = Orders.by_city_total_ordered(txn, \"oslo\", 30, false, -1);
+        let c: [Orders] = Orders.by_city_total_prefix1_ordered(txn, \"oslo\", true, 2);
+        let d: [Orders] = Orders.by_city_total_between_ordered(txn, \"a\", 1, \"b\", 2, true, 5);
+        a.len() as i64 + b.len() as i64 + c.len() as i64 + d.len() as i64
+    }}"
+        );
+        assert_eq!(diagnostics(&ordered), "");
         let wrong = |body: &str| diagnostics(&format!("{EVENTS}\nfunc demo(txn: i64) {{ {body} }}"));
         // The whole key, in order and of the right types.
         assert_ne!(wrong("let r = Events.get(txn, 1);"), "");
@@ -1139,6 +1208,8 @@ mod tests {
         // A join is typed: the pair is (Orders, Users), not (Users, Orders).
         assert_ne!(wrong("let r: [(Users, Orders)] = Orders.join_user_id(txn);"), "");
         assert_ne!(wrong("let r = Orders.join_city(txn);"), "");
+        assert_ne!(wrong("let r = Orders.all_ordered(txn, 1, 2);"), "");
+        assert_ne!(wrong("let r = Orders.by_city_total_ordered(txn, \"oslo\", 30, true);"), "");
     }
 
     #[test]
