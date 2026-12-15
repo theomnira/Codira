@@ -53,6 +53,10 @@ use crate::{
 /// is not an error. Bounds that hold take a few thousand units.
 const CHECKED_INDEX_RLIMIT: u32 = 30_000;
 
+/// The budget a query gets on the shared, incremental solver before it moves
+/// to a fresh one (see `solve`).
+const INCREMENTAL_RLIMIT: u32 = 20_000;
+
 /// A symbolic value.
 #[derive(Clone, Copy)]
 pub(crate) enum Sym<'ctx> {
@@ -3637,7 +3641,10 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// per reported obligation (see [`verify_recording`]); otherwise the
     /// second vector is empty.
     fn solve(mut self, record: bool) -> (Vec<Obligation>, Vec<Vec<String>>) {
+        // Its budget is set once: changing a solver's parameters between
+        // queries costs Z3 a reset of its state.
         let shared = self.ctx.solver();
+        shared.set_rlimit(INCREMENTAL_RLIMIT.min(CHECKED_INDEX_RLIMIT));
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -3696,30 +3703,55 @@ impl<'ctx> Exec<'_, 'ctx> {
                     if replayed {
                         Verdict::Proven
                     } else {
-                        // A function whose clauses hold quantifiers gets a
-                        // fresh solver per query: Z3's incremental core (what
-                        // push/pop selects) handles quantifiers far worse
-                        // than its non-incremental one.
-                        let fresh = self.quantified.get().then(|| self.ctx.solver());
-                        let solver = fresh.as_ref().unwrap_or(&shared);
-                        if fresh.is_none() {
-                            solver.push();
-                        }
-                        solver.assert(pending.premise);
-                        solver.assert(neg_goal);
                         // A checked index that is not proven keeps its run-time
                         // check and is no error, so its query gets a small
                         // budget: one that runs out costs nothing but the
                         // check, and a bound that holds is a short proof.
                         let small = pending.kind == ObligationKind::IndexInBounds
                             && pending.runtime_checked;
-                        if small {
-                            solver.set_rlimit(CHECKED_INDEX_RLIMIT);
+                        let budget = if small {
+                            CHECKED_INDEX_RLIMIT
+                        } else {
+                            self.ctx.rlimit()
+                        };
+                        // Two solvers. The shared one, under push/pop, runs
+                        // Z3's incremental core: no set-up, so best for the
+                        // many easy queries, but it bit-blasts arithmetic
+                        // badly. A fresh one runs the non-incremental
+                        // bit-vector pipeline: some milliseconds of set-up,
+                        // then far faster on hard arithmetic. So a query
+                        // first gets the shared solver with a small budget and
+                        // then, if that runs out, a fresh one with the whole
+                        // budget. A function whose clauses hold quantifiers
+                        // goes straight to a fresh solver: the incremental
+                        // core handles quantifiers far worse. So does a
+                        // checked index, whose small budget the shared
+                        // solver would mostly spend. Both budgets
+                        // are deterministic, so the verdict is too.
+                        let quantified = self.quantified.get();
+                        let mut outcome = None;
+                        if !quantified && !small {
+                            shared.push();
+                            shared.assert(pending.premise);
+                            shared.assert(neg_goal);
+                            let first = shared.check_detailed();
+                            let gave_up = matches!(first, CheckOutcome::Unknown(_))
+                                && budget > INCREMENTAL_RLIMIT;
+                            if !gave_up {
+                                outcome = Some(first);
+                            }
                         }
-                        let outcome = solver.check_detailed();
-                        if small {
-                            solver.set_rlimit(self.ctx.rlimit());
-                        }
+                        let fresh = outcome.is_none().then(|| self.ctx.solver());
+                        let solver = fresh.as_ref().unwrap_or(&shared);
+                        let outcome = match outcome {
+                            Some(outcome) => outcome,
+                            None => {
+                                solver.assert(pending.premise);
+                                solver.assert(neg_goal);
+                                solver.set_rlimit(budget);
+                                solver.check_detailed()
+                            }
+                        };
                         let verdict = match outcome {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
@@ -3776,8 +3808,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        if fresh.is_none() {
-                            solver.pop(1);
+                        if !quantified && !small {
+                            shared.pop(1);
                         }
                         verdict
                     }
