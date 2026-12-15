@@ -477,6 +477,9 @@ struct Exec<'a, 'ctx> {
     invariants: RefCell<FxHashMap<Struct, Option<Function>>>,
     /// How many calls a contract clause is unfolding (see `pure_unfold`).
     unfold_depth: Cell<u32>,
+    /// Whether a call's result is its callee's body expression when the
+    /// body is one (off while a lazy `let` is read).
+    unfold_calls: Cell<bool>,
     /// A method's receiver on entry, for counterexamples.
     receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
@@ -1048,6 +1051,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             invariants: RefCell::default(),
             unfold_depth: Cell::new(0),
+            unfold_calls: Cell::new(true),
             receiver: None,
             infer: None,
             quant_bounds: RefCell::default(),
@@ -1777,8 +1781,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                     // verified postconditions of the function hold of every
                     // read; anything else about the value is unknown.
                     if c.is_lazy(self.db) {
+                        // Only the postconditions: the read is not a call
+                        // in this function, so the callee's body is not
+                        // unfolded into it.
                         return Some(match self.lazy_initializer_call(c) {
-                            Some(callee) => self.apply_callee(state, expr, callee, None, &[]),
+                            Some(callee) => {
+                                self.unfold_calls.set(false);
+                                let value = self.apply_callee(state, expr, callee, None, &[]);
+                                self.unfold_calls.set(true);
+                                value
+                            }
                             None => Sym::Opaque,
                         });
                     }
@@ -3994,7 +4006,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // A function whose body is one expression returns its value: on
         // every path the call returns on, the expression did not trap, so
         // it has its plain meaning.
-        if invariant::unfolding(self.db, callee).is_some() {
+        if self.unfold_calls.get() && invariant::unfolding(self.db, callee).is_some() {
             let env = Env {
                 vars: &vars,
                 heap: Some(&state.heap),
