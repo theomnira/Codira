@@ -132,6 +132,11 @@ const _: () = assert!(std::mem::size_of::<RawString>() == 3 * std::mem::size_of:
 /// (see the module docs). A string's bytes start at this offset or later.
 pub const OWNER_BYTES: usize = std::mem::size_of::<usize>();
 
+/// The owner word of the shared empty buffer ([`Alloc::empty`]): no thread
+/// pointer, and not [`SHARED`], so no thread ever appends to it in place
+/// (it has no room either).
+pub const NEVER_APPENDED: usize = usize::MAX;
+
 /// The owner word of a buffer any thread may append to in place, with a
 /// compare-and-swap of the fill.
 pub const SHARED: usize = 0;
@@ -308,6 +313,40 @@ impl Alloc {
         }
     }
 
+    /// The empty string, without an allocation: a view of the one buffer the
+    /// heap keeps for empty strings of this buffer type. That buffer holds
+    /// only its owner word, [`NEVER_APPENDED`], and has no room, so every
+    /// append to the value copies into a new buffer, on every thread
+    /// (compiled code's inline check sees a foreign owner, and [`claim`]
+    /// gives no room) and nothing ever writes it. The heap roots it for its
+    /// lifetime ([`GarbageCollector::permanent`]), so it is never freed nor
+    /// moved, and a value of it stays valid wherever it goes.
+    fn empty(&self) -> RawString {
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (*self.ty).hash(&mut hasher);
+            hasher.finish() as usize
+        };
+        let buf = self.gc.permanent(key, || {
+            let buf = self.array(OWNER_BYTES, OWNER_BYTES);
+            // Safety: the array was made with room for the owner word, and
+            // is not reachable by anything else yet.
+            unsafe { elements(buf).cast::<usize>().write(NEVER_APPENDED) };
+            let raw: RawGcPtr = buf.cast();
+            Ok(GcPtr::from(raw))
+        });
+        let buf = match buf {
+            Ok(buf) => <RawGcPtr>::from(buf).cast(),
+            Err(err) => crate::heap_exhausted(&self.gc, &self.ty, None, &err),
+        };
+        RawString {
+            buf,
+            start: OWNER_BYTES,
+            len: 0,
+        }
+    }
+
     /// A new string buffer holding `parts` one after another, with room for
     /// `capacity` bytes (at least their total).
     fn string(&self, parts: &[&[u8]], capacity: usize) -> RawString {
@@ -351,7 +390,11 @@ extern "C" fn string_from_bytes(
     // Safety: generated code passes a `str` and its own handles.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
-        let value = alloc.string(&[bytes_at(data, len)], len);
+        let value = if len == 0 {
+            alloc.empty()
+        } else {
+            alloc.string(&[bytes_at(data, len)], len)
+        };
         write(out, value);
     }
 }
