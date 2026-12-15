@@ -4246,7 +4246,9 @@ func sum_to(n: i64) -> i64
   four deep). A call of such a function in code has that expression's value
   too, so `if i < v.len() { v.get(i) }` proves `get`'s `requires i <
   self.len()`. A function with statements, a `return` or a loop cannot be
-  called in a clause (the clause is reported uncheckable).
+  called in a clause (the clause is reported uncheckable). A read of a lazily
+  initialised `let` is not unfolded: it has its initializer's postconditions
+  and nothing more.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
