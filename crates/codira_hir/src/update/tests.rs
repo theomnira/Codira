@@ -635,20 +635,60 @@ fn a_heap_call_sees_the_writes_before_it() {
     assert!(prove(&old, &new, "f").is_proven());
 }
 
-#[test]
-fn heap_calls_to_changed_callees_are_unsupported() {
-    let source = with_bump("pub func f(c: Counter) { bump(c) }");
-    let (old_db, _) = MockDatabase::with_single_file(&source);
+/// `f` calls `step`, which the update declares changed: each side havocs
+/// its own `step`'s frame and assumes its own `step`'s `ensures`.
+fn prove_changed_step(old_step: &str, new_step: &str) -> Equivalence {
+    let caller = "pub func f(c: Counter, o: Other) -> i64 { step(c); o.m = 1; c.n }";
+    let old = heap(&format!("{old_step}\n{caller}"));
+    let new = heap(&format!("{new_step}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
     let mut env = env_for(&old_db, "f");
     env.callees.insert(
-        function(&old_db, "bump").full_name(&old_db),
+        function(&old_db, "step").full_name(&old_db),
         CalleeModel::Contract,
     );
-    let outcome = prove_with(&source, &source, "f", Some(env), None);
-    assert!(
-        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("declared changed")),
-        "{outcome:?}"
+    prove_with(&old, &new, "f", Some(env), None)
+}
+
+#[test]
+fn a_heap_call_to_a_changed_callee_rests_on_each_sides_ensures() {
+    // Two implementations of one contract: the caller is equal.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { let n = c.n; c.n = n + 1 }";
+    let outcome = prove_changed_step(old_step, new_step);
+    let Equivalence::Proven { queries, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(queries[0].assumes.contains("contract:step:body"));
+    redecided(&outcome);
+
+    // Without an `ensures`, the two writes are unknown and unrelated.
+    let old_step = "func step(c: Counter) { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) { c.n = c.n + 1 }";
+    assert!(!prove_changed_step(old_step, new_step).is_proven());
+
+    // Contracts that disagree.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) ensures c.n == old(c.n) + 2 { c.n = c.n + 2 }";
+    assert!(!prove_changed_step(old_step, new_step).is_proven());
+}
+
+#[test]
+fn a_changed_callees_inferred_frame_spares_other_objects() {
+    // `step` writes only its argument's `n` (its inferred frame): a write
+    // the caller makes to another class, and the other objects of
+    // `Counter`, keep their values on both sides.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let caller = "pub func g(c: Counter, d: Counter) -> i64 { step(c); d.n }";
+    let old = heap(&format!("{old_step}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, "g");
+    env.callees.insert(
+        function(&old_db, "step").full_name(&old_db),
+        CalleeModel::Contract,
     );
+    let outcome = prove_with(&old, &old, "g", Some(env), None);
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- loops over the heap
@@ -813,4 +853,28 @@ fn a_renamed_field_is_related_through_the_declared_relation() {
     let old = "pub func add(a: A, x: i32) { a.balance = a.balance + x }";
     let new = "pub func add(a: A, x: i32) { a.cents = a.cents + x as i64 }";
     assert!(!prove_related(old, new, "add", true).is_proven());
+}
+
+#[test]
+fn an_object_a_call_returns_is_not_assumed_related() {
+    // `first` is unchanged and shared, so its result is one term on both
+    // sides; a callee like it may return an object it created, which the
+    // migration never related. The relation is assumed only of objects
+    // reached before any call that may allocate, so the reads of `balance`
+    // and `cents` through the result stay unrelated. (Conservative: this
+    // `first` returns its argument, so the update is in fact equal.)
+    let old = "func first(x: A, y: A) -> A { x }
+        pub func h(x: A) -> i64 { let a = first(x, x); a.balance as i64 }";
+    let new = "func first(x: A, y: A) -> A { x }
+        pub func h(x: A) -> i64 { let a = first(x, x); a.cents }";
+    let old = format!("class A {{ balance: i32, id: i64 }}\n{old}");
+    let new = format!("class A {{ cents: i64, id: i64, frozen: bool }}\n{new}");
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, "h");
+    env.relations.insert("A".to_string(), ledger_relation());
+    let outcome = prove_with(&old, &new, "h", Some(env), None);
+    assert!(
+        matches!(outcome, Equivalence::NotProven { .. }),
+        "{outcome:?}"
+    );
 }
