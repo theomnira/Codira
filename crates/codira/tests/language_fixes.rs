@@ -1053,3 +1053,55 @@ public func main() {
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "5\n3\n3\n");
 }
+
+/// `if let <pattern> = <optional>` means "is present and matches", so `_`
+/// there is a presence test, like a named binding. `if let _ = maybe` and
+/// `while let _ = maybe` used to take the branch on `nil` (the `_` matched
+/// the optional itself). Each refutable form, with `nil` and with a value:
+/// `if let` and `while let` with `_`, a name, a nested `_` in a tuple and
+/// in an enum payload; `match` arms, where `_` still matches `nil`. On the
+/// LLVM backend and through `--jit` (which runs a `match` on LLVM).
+#[test]
+fn wildcard_patterns_on_optionals_test_presence() {
+    let program = r"
+enum Shape { Circle(i64), Square(i64) }
+func none_i64() -> i64? { nil }
+func some_i64() -> i64? { 5 }
+func none_pair() -> (i64, i64)? { nil }
+func some_pair() -> (i64, i64)? { (1, 2) }
+func none_shape() -> Shape? { nil }
+func some_shape() -> Shape? { Shape.Circle(3) }
+func count_wild(start: i64) -> i64 {
+    var left = start
+    var n: i64 = 0
+    while let _ = (if left > 0 { some_i64() } else { none_i64() }) { n += 1; left -= 1 }
+    n
+}
+public func main() {
+    if let _ = none_i64() { println(1) } else { println(0) }
+    if let _ = some_i64() { println(1) } else { println(0) }
+    if let x = none_i64() { println(x) } else { println(0) }
+    if let x = some_i64() { println(x) } else { println(0) }
+    if let (_, y) = none_pair() { println(y) } else { println(0) }
+    if let (_, y) = some_pair() { println(y) } else { println(0) }
+    if let (_, _) = none_pair() { println(1) } else { println(0) }
+    if let (_, _) = some_pair() { println(1) } else { println(0) }
+    if let Shape.Circle(_) = none_shape() { println(1) } else { println(0) }
+    if let Shape.Circle(_) = some_shape() { println(1) } else { println(0) }
+    if let Shape.Square(_) = some_shape() { println(1) } else { println(0) }
+    println(count_wild(0))
+    println(count_wild(3))
+    let a = none_i64()
+    let b = some_i64()
+    match a { nil -> println(0), _ -> println(1) }
+    match b { nil -> println(0), _ -> println(1) }
+    match a { _ -> println(7) }
+}
+";
+    let expected = "0\n1\n0\n5\n0\n2\n0\n1\n0\n1\n0\n0\n3\n0\n1\n7\n";
+    for args in [&[][..], &["--jit"][..]] {
+        let (code, stdout, stderr) = run(&[("mod.code", program)], args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+    }
+}
