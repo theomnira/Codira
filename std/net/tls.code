@@ -247,9 +247,13 @@ public func tls_accept(tcp: TcpStream, config: TlsConfig) -> Result[TlsStream, T
 // Reads up to `max` decrypted bytes. An EMPTY array means the peer sent
 // `close_notify`: a clean end. A connection cut without one is
 // `TlsError.Truncated`.
+//
+// `max` is at most 1 MiB (a larger value is 1 MiB: the buffer is on the stack,
+// and `max + 1` wrapped to 0 bytes for `usize::MAX`).
 public func tls_read_bytes(stream: TlsStream, max: usize) -> Result[[u8], TlsError] {
-    let buf = stack_alloc(max + 1, 8)
-    let n = codira_tls_read(stream.session, buf, max)
+    let room = if max > 1048576 { 1048576 } else { max }
+    let buf = stack_alloc(room + 1, 8)
+    let n = codira_tls_read(stream.session, buf, room)
     if n < 0 {
         return Result.Err(tls_error(n))
     }

@@ -338,11 +338,15 @@ public func send_to(sock: UdpSocket, host: String, port: u32, bytes: [u8]) -> Re
 }
 
 // Receives one datagram of at most `max` bytes (a longer one is cut).
+//
+// `max` is at most 65536 (no UDP datagram is longer); a larger value is 65536. It
+// was `stack_alloc(max + 1)`, which wraps to 0 bytes for `usize::MAX`.
 public func recv_from(sock: UdpSocket, max: usize) -> Result[Datagram, NetError] {
-    let buf = stack_alloc(max + 1, 8)
+    let room = if max > 65536 { 65536 } else { max }
+    let buf = stack_alloc(room + 1, 8)
     let from = stack_alloc(64, 8)
     let from_len = stack_alloc(8, 8)
-    let n = net_udp_recv_from(sock.fd, buf, max, from, 64, from_len)
+    let n = net_udp_recv_from(sock.fd, buf, room, from, 64, from_len)
     if n < 0 {
         return Result.Err(net_error(n))
     }
