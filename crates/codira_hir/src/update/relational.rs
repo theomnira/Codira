@@ -3230,12 +3230,17 @@ fn infer_coupling<'ctx>(
             columns,
             head,
             cond: Some(old_it.body_pc),
+            templated: Vec::new(),
         }],
         rules,
         goals: vec![(at_head.and(facts), goal)],
         goal_text: vec![String::new()],
         loop_text: vec![String::new()],
         function_text: String::new(),
+        defs: Vec::new(),
+        constants: Vec::new(),
+        fresh: std::cell::Cell::new(0),
+        pending: std::cell::RefCell::default(),
     };
     let (survivors, _) = problem.houdini(&[]);
     survivors
