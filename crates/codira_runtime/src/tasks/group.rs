@@ -120,13 +120,15 @@ unsafe fn group_ref<'a>(group: usize) -> &'a GroupState {
 }
 
 pub(super) extern "C" fn group_begin(result_size: usize) -> usize {
-    Arc::into_raw(Arc::new(GroupState {
+    let group = Arc::into_raw(Arc::new(GroupState {
         set: TaskSet::new(),
         result_size,
         stride: result_size.div_ceil(std::mem::size_of::<usize>()),
         results: RootRegion::new(),
         first_error: AtomicUsize::new(usize::MAX),
-    })) as usize
+    })) as usize;
+    super::note_opened(super::Open::Group(group));
+    group
 }
 
 extern "C" fn group_spawn(group: usize, entry: usize, args: usize, size: usize) {
@@ -167,6 +169,7 @@ fn spawn_into_group(group: usize, entry: usize, args: usize, size: usize, rooted
 
 /// Joins every task of the group; returns how many there were.
 extern "C" fn group_end(group: usize) -> usize {
+    super::note_closed(group);
     // SAFETY: the compiler ends each group it began exactly once, before
     // freeing it.
     let group = unsafe { group_ref(group) };
@@ -210,6 +213,16 @@ pub(super) extern "C" fn group_free(group: usize) {
     if !group.set.ended.load(Ordering::Acquire) {
         fatal("a group was freed before its tasks were joined");
     }
+}
+
+/// Cancels, joins and frees a group its owner abandoned (see
+/// `tasks::abandon_since`).
+pub(super) fn abandon(group: usize) {
+    // SAFETY: `group` is open on this thread: begun, not yet ended.
+    let state = unsafe { group_ref(group) };
+    state.set.cancel_from.fetch_min(0, Ordering::AcqRel);
+    group_end(group);
+    group_free(group);
 }
 
 pub(super) fn functions() -> Vec<FunctionDefinition> {

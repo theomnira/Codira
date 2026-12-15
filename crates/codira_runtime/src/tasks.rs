@@ -199,6 +199,8 @@ thread_local! {
     /// The task running on this thread, innermost (a joining worker that
     /// runs one of its children replaces it for the duration).
     static CURRENT: RefCell<Option<Arc<TaskCtx>>> = const { RefCell::new(None) };
+    /// The scopes and groups this thread has begun and not ended, in order.
+    static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
 
 impl TaskCtx {
@@ -586,11 +588,89 @@ unsafe fn scope_ref<'a>(scope: usize) -> &'a ScopeState {
 }
 
 extern "C" fn scope_begin() -> usize {
-    Arc::into_raw(Arc::new(ScopeState {
+    let scope = Arc::into_raw(Arc::new(ScopeState {
         set: TaskSet::new(),
         channels: Mutex::new(Vec::new()),
         endpoints: Mutex::new(Vec::new()),
-    })) as usize
+    })) as usize;
+    note_opened(Open::Scope(scope));
+    scope
+}
+
+/// A scope or a group a thread has open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Open {
+    Scope(usize),
+    Group(usize),
+}
+
+fn note_opened(open: Open) {
+    OPEN.with(|o| o.borrow_mut().push(open));
+}
+
+fn note_closed(handle: usize) {
+    OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        if let Some(at) = open
+            .iter()
+            .rposition(|x| matches!(x, Open::Scope(h) | Open::Group(h) if *h == handle))
+        {
+            open.remove(at);
+        }
+    });
+}
+
+/// How many scopes and groups this thread has open.
+pub(crate) fn open_depth() -> usize {
+    OPEN.with(|o| o.borrow().len())
+}
+
+/// Ends, innermost first, the scopes and groups this thread opened after
+/// `depth`: their tasks are cancelled (one not yet started never starts;
+/// one running sees `cancelled()` and finishes on the code it runs) and
+/// joined, then the scope or group is released. For a call a probation
+/// fault abandons (see `probation`), before its frames are gone: a task
+/// may borrow from them until it is joined.
+pub(crate) fn abandon_since(depth: usize) {
+    let opened = OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let at = depth.min(open.len());
+        open.split_off(at)
+    });
+    for open in opened.into_iter().rev() {
+        match open {
+            Open::Scope(scope) => {
+                // SAFETY: open on this thread: begun, not yet ended.
+                unsafe { scope_ref(scope) }
+                    .set
+                    .cancel_from
+                    .fetch_min(0, Ordering::AcqRel);
+                scope_end(scope);
+            }
+            Open::Group(group) => group::abandon(group),
+        }
+    }
+}
+
+/// The task this thread runs and its priority, as saved by
+/// [`task_context`].
+pub(crate) struct TaskContext {
+    current: Option<Arc<TaskCtx>>,
+    priority: scheduler::Priority,
+}
+
+/// Saves which task this thread runs and at what priority.
+pub(crate) fn task_context() -> TaskContext {
+    TaskContext {
+        current: CURRENT.with(|c| c.borrow().clone()),
+        priority: scheduler::current_priority(),
+    }
+}
+
+/// Puts back what [`task_context`] saved.
+pub(crate) fn restore_task_context(context: TaskContext) {
+    scheduler::set_current_priority(context.priority);
+    CURRENT.with(|c| *c.borrow_mut() = context.current);
 }
 
 /// Copies a task's argument bytes.
@@ -640,6 +720,7 @@ fn spawn_into_scope(scope: usize, entry: usize, args: usize, size: usize, rooted
 }
 
 extern "C" fn scope_end(scope: usize) {
+    note_closed(scope);
     // SAFETY: the compiler ends each scope it began exactly once.
     let scope = unsafe { Arc::from_raw(scope as *const ScopeState) };
     scope.set.join();
