@@ -71,8 +71,8 @@
 //! programs that use them without. A shape is *required* where a shaped
 //! parameter, a shaped `let` or a shaped result takes a value: a value whose
 //! shape the checker cannot establish (read from a field or an array, returned
-//! by an unshaped function, produced by an unrecognised expression) is an error
-//! there, not a pass. A dimension the checker cannot prove equal to what is
+//! by an unshaped function, produced by an unrecognised expression) is
+//! *unknown*, reported only under `[shapes] strict = true`. A dimension the checker cannot prove equal to what is
 //! required -- `N` where `4` is -- is a mismatch. Shapes are claims about
 //! values: a host that calls a Codira function through the runtime is trusted
 //! to pass tensors of the declared shape, as it is trusted to meet `requires`.
@@ -351,6 +351,7 @@ enum Op {
     Reduce,
     ReduceKeep,
     Concat,
+    Slice,
 }
 
 impl Op {
@@ -363,6 +364,7 @@ impl Op {
             "reshape" => Op::Reshape,
             "transpose" => Op::Transpose,
             "concat" => Op::Concat,
+            "slice" => Op::Slice,
             "reduce" => Op::Reduce,
             "reduce_keep" => Op::ReduceKeep,
             _ => return None,
@@ -373,6 +375,7 @@ impl Op {
         match self {
             Op::Matmul | Op::Broadcast | Op::Softmax | Op::Reduce | Op::ReduceKeep => args == 2,
             Op::Transpose | Op::Concat => args == 3,
+            Op::Slice => args == 4,
             Op::Same => args == 1,
             Op::Reshape => args >= 2,
         }
@@ -431,7 +434,7 @@ fn signature(db: &dyn HirDatabase, func: Function) -> Signature {
                         Some(op) => sig.op = Some(op),
                         None => sig.problems.push(format!(
                             "unknown `@shape_op({arg})`; the operations are `matmul`, `broadcast`, \
-                             `same`, `softmax`, `reshape`, `transpose`, `reduce`, `reduce_keep` and `concat`"
+                             `same`, `softmax`, `reshape`, `transpose`, `reduce`, `reduce_keep`, `concat` and `slice`"
                         )),
                     }
                 }
@@ -1201,6 +1204,79 @@ impl Checker<'_> {
                     }
                 }
             }
+            Op::Slice => {
+                let mut shape = shapes.remove(0);
+                let (Some(axis), Some(start), Some(end)) = (
+                    self.int_literal(args[1]),
+                    self.int_literal(args[2]),
+                    self.int_literal(args[3]),
+                ) else {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the axis, start and end of `{name}` must be integer \
+                             literals to be checked"
+                        ),
+                    );
+                    return S::Unknown;
+                };
+                if !shape.rank_known() {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the rank of `{shape}` is not known, so axis {axis} \
+                             of `{name}` cannot be placed"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                let rank = shape.dims.len() as i128;
+                if axis < 0 || axis >= rank {
+                    self.error(
+                        expr,
+                        format!(
+                            "shape mismatch: `{name}` axis {axis} is out of range for shape \
+                             `{shape}` of rank {rank}"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                if start < 0 || start > end {
+                    self.error(
+                        expr,
+                        format!(
+                            "shape mismatch: `{name}` range {start}..{end} is not a range \
+                             (start must not exceed end)"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                // The range must fit the dimension; only a constant dimension
+                // can prove that, so a symbolic one is unknown, not accepted.
+                let Some(dim) = shape.dims[axis as usize].as_const() else {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: `{name}` cannot check that {start}..{end} fits \
+                             dimension `{}` of `{shape}`, which is not a constant",
+                            shape.dims[axis as usize]
+                        ),
+                    );
+                    return S::Unknown;
+                };
+                if end > dim {
+                    self.error(
+                        expr,
+                        format!(
+                            "shape mismatch: `{name}` range {start}..{end} does not fit \
+                             dimension {axis} of `{shape}` (extent {dim})"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                shape.dims[axis as usize] = Dim::int(end - start);
+                S::Known(shape)
+            }
             Op::Concat => {
                 let Some(axis) = self.int_literal(args[2]) else {
                     self.unknown(
@@ -1413,6 +1489,8 @@ mod tests {
     extern func reshape(a: i64, d0: usize, d1: usize) -> i64;
     @shape_op(transpose)
     extern func transpose(a: i64, x: usize, y: usize) -> i64;
+    @shape_op(slice)
+    extern func slice(a: i64, axis: usize, start: usize, end: usize) -> i64;
     @shape_op(concat)
     extern func concat(a: i64, b: i64, axis: usize) -> i64;
     @shape_op(reduce)
@@ -1500,6 +1578,35 @@ mod tests {
             "{}",
             strict(&src)
         );
+    }
+
+    #[test]
+    fn slice_keeps_a_literal_range() {
+        let src = format!(
+            "{PRELUDE}
+        func head(a: i64 shape(5, 3)) -> i64 shape(2, 3) {{ slice(a, 0, 0, 2) }}
+        func tail(a: i64 shape(5, 3)) -> i64 shape(2, 3) {{ slice(a, 0, 3, 5) }}
+        func cols(a: i64 shape(5, 3)) -> i64 shape(5, 1) {{ slice(a, 1, 2, 3) }}
+        func empty(a: i64 shape(5, 3)) -> i64 shape(0, 3) {{ slice(a, 0, 2, 2) }}
+        func symbolic(a: i64 shape(N, 3)) -> i64 shape(N, 2) {{ slice(a, 1, 0, 2) }}
+        func past(a: i64 shape(5, 3)) -> i64 {{ slice(a, 0, 3, 6) }}
+        func backwards(a: i64 shape(5, 3)) -> i64 {{ slice(a, 0, 3, 2) }}
+        func range(a: i64 shape(5, 3)) -> i64 {{ slice(a, 2, 0, 1) }}
+        func wrong(a: i64 shape(5, 3)) -> i64 shape(3, 3) {{ slice(a, 0, 0, 2) }}
+        func open(a: i64 shape(N, 3)) -> i64 {{ slice(a, 0, 0, 2) }}
+        func hidden(a: i64 shape(..S, 3)) -> i64 {{ slice(a, 0, 0, 2) }}
+        "
+        );
+        let d = check(&src);
+        assert!(d.contains("range 3..6 does not fit dimension 0 of `(5, 3)` (extent 5)"), "{d}");
+        assert!(d.contains("range 3..2 is not a range"), "{d}");
+        assert!(d.contains("`slice` axis 2 is out of range for shape `(5, 3)` of rank 2"), "{d}");
+        assert!(d.contains("the result: shape `(2, 3)` does not fit `(3, 3)`"), "{d}");
+        for ok in ["`head`", "`tail`", "`cols`", "`empty`", "`symbolic`", "`open`", "`hidden`"] {
+            assert!(!d.contains(ok), "{ok} in {d}");
+        }
+        let s = strict(&src);
+        assert!(s.contains("which is not a constant"), "{s}");
     }
 
     #[test]

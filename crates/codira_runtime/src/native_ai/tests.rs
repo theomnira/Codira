@@ -381,6 +381,7 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_mean",
             "codira_ai_max",
             "codira_ai_min",
+            "codira_ai_slice",
             "codira_ai_concat",
             "codira_ai_transpose",
             "codira_ai_relu",
@@ -563,6 +564,37 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     assert_eq!(read(codira_ai_min(w, 1, 0)), [-2.0, 0.5]);
     assert_eq!(shape(codira_ai_max(w, 1, 1)), [2, 1]);
     assert_eq!(codira_ai_max(w, 0, 3), i64::from(AI_ERR_INVALID_ARGUMENT));
+
+    // slice: the extent becomes end - start; the range must fit the axis.
+    for (from, axis, start, end, want) in [
+        (&[5usize, 3][..], 0usize, 0usize, 2usize, Some(&[2usize, 3][..])),
+        (&[5, 3], 0, 3, 5, Some(&[2, 3])),
+        (&[5, 3], 1, 2, 3, Some(&[5, 1])),
+        (&[5, 3], 0, 2, 2, Some(&[0, 3])),
+        (&[5, 3], 0, 3, 6, None),
+        (&[5, 3], 0, 3, 2, None),
+        (&[5, 3], 2, 0, 1, None),
+    ] {
+        let r = codira_ai_slice(t(from), axis, start, end);
+        match want {
+            Some(want) => {
+                assert!(r > 0, "slice {from:?} {axis} {start}..{end}");
+                assert_eq!(&shape(r)[..], want, "slice {from:?} {axis} {start}..{end}");
+            }
+            None => assert_eq!(
+                r,
+                i64::from(AI_ERR_OUT_OF_RANGE),
+                "slice {from:?} {axis} {start}..{end}"
+            ),
+        }
+    }
+    // The values, and a slice feeds the other rules (a copy is made as needed).
+    let m = tensor(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+    assert_eq!(read(codira_ai_slice(m, 0, 1, 3)), [3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(read(codira_ai_slice(m, 1, 1, 2)), [2.0, 4.0, 6.0]);
+    let flat = [2usize];
+    let col = codira_ai_slice(m, 1, 0, 1);
+    assert_eq!(read(codira_ai_reshape(codira_ai_slice(col, 0, 1, 3), flat.as_ptr() as usize, 1)), [3.0, 5.0]);
 
     // concat: the other dimensions must agree; the axis extents add.
     for (a, b, axis, want) in [

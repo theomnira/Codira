@@ -87,6 +87,7 @@ extern "C" {
     func codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_max(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_min(tensor: i64, axis: usize, keep: usize) -> i64;
+    func codira_ai_slice(tensor: i64, axis: usize, start: usize, end: usize) -> i64;
     func codira_ai_concat(a: i64, b: i64, axis: usize) -> i64;
     func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
@@ -305,6 +306,14 @@ public func ai_min(tensor: i64, axis: usize) -> i64 {
 @shape_op(reduce_keep)
 public func ai_min_keep(tensor: i64, axis: usize) -> i64 {
     return codira_ai_min(tensor, axis, 1);
+}
+
+// The elements `start..end` along `axis`, in a new handle of extent
+// `end - start` there. AI_ERR_OUT_OF_RANGE for an axis outside the rank, a
+// start after the end, or an end past the extent.
+@shape_op(slice)
+public func ai_slice(tensor: i64, axis: usize, start: usize, end: usize) -> i64 {
+    return codira_ai_slice(tensor, axis, start, end);
 }
 
 // `a` and `b` joined along `axis`: every other dimension must be equal, and
