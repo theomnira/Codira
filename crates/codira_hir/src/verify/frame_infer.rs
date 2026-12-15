@@ -39,9 +39,26 @@
 //! a finite domain, so the iteration ends.
 //!
 //! Anything opaque refuses inference -- an `extern` function, a call through
-//! a function value or a trait object, a closure, an effect, a write the
-//! type-level analysis cannot place -- and the caller falls back to the
-//! type-level write set, as before.
+//! a function value or a trait object, a closure that may be called by
+//! anything it is passed to, an effect, a write the type-level analysis
+//! cannot place -- and the caller falls back to the type-level write set, as
+//! before.
+//!
+//! # Code passed to be called
+//!
+//! A parameter holding a function value that the function only ever calls,
+//! directly (`f(x)`), and never passes on, stores, returns or captures, runs
+//! only during the call, and only the code its caller passed
+//! (`heap::invoked_params`). Such a call is no unknown code: the caller
+//! accounts for the code, provided it passes a closure literal or a named
+//! function there (anything else -- a function value from a local, a field
+//! or a parameter -- makes the caller opaque). A closure literal's body is
+//! part of the caller's own body, so its writes are walked with the caller's:
+//! into an object a root names, an item; through the closure's own
+//! parameters, which name nothing here, a component. A named function's
+//! writes count as components. At the call itself the verifier makes the
+//! same writes unknown (`Exec::havoc_passed_code`), per object for a local of
+//! the caller the closure writes through.
 //!
 //! # `spawn`
 //!
@@ -425,6 +442,26 @@ impl Facts {
             }
         };
         let mut frame = InferredFrame::default();
+        // Code passed to callees that only call it (`heap::invoked_params`):
+        // a closure literal's body is walked below as this function's own
+        // code; a named function's writes count as components, its
+        // arguments being unknown here.
+        let passed = super::heap::passed_code(db, self.func);
+        if passed.opaque {
+            return None;
+        }
+        for f in &passed.functions {
+            let set = write_set(db, *f, write_sets);
+            if set.all {
+                return None;
+            }
+            frame.add_rest(&set);
+        }
+        let params: Vec<PatId> = body.params().iter().map(|(pat, _)| *pat).collect();
+        let invoked: FxHashSet<PatId> = super::heap::invoked_params(db, self.func)
+            .into_iter()
+            .map(|idx| params[idx as usize])
+            .collect();
         for (id, expr) in body.exprs() {
             if ghost.contains(&id) {
                 continue;
@@ -486,7 +523,13 @@ impl Facts {
                             frame.rest.lens.insert(None);
                         }
                     } else if infer.is_indirect_call(id) {
-                        return None;
+                        // Through a parameter this function only calls: the
+                        // code its callers pass, which they account for.
+                        let through_invoked = super::heap::local_of(db, owner, &body, *callee)
+                            .is_some_and(|pat| invoked.contains(&pat));
+                        if !through_invoked {
+                            return None;
+                        }
                     } else if infer.variant_of_expr(id).is_some() {
                     } else {
                         match infer[*callee].as_callable_def() {
@@ -535,10 +578,15 @@ impl Facts {
                         self.call(db, &resolve, lookup, write_sets, f, &arg, &mut frame)?;
                     }
                 }
-                // Handler code, and code a closure is passed to. (`spawn
-                // f(args)` is its call, `f(args)`, which this loop meets on
-                // its own: see the module docs.)
-                Expr::Perform { .. } | Expr::Resume { .. } | Expr::Closure { .. } => {
+                // Handler code, and a closure that may be called by anything
+                // it is passed to -- unless it is passed straight to a callee
+                // that only calls it. (`spawn f(args)` is its call,
+                // `f(args)`, which this loop meets on its own: see the module
+                // docs.)
+                Expr::Perform { .. } | Expr::Resume { .. } => {
+                    return None;
+                }
+                Expr::Closure { .. } if !passed.closures.contains(&id) => {
                     return None;
                 }
                 _ => {}
