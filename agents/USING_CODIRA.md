@@ -6116,8 +6116,12 @@ anyway: its rejections record why, and no checker admits it.
     callers equal. A clause with an index or a division (`c.n == old(c.n) /
     k`) is assumed where its side conditions hold (in bounds, no trap), and
     those are proven at the call: the caller must show `k != 0` there, from
-    its path or a scalar `requires`. A `requires` that reads the heap is not
-    assumed by the product.
+    its path or its `requires`.
+  - A `requires` that reads the heap (`c.n > 0`, `a.len() > 0`) bounds the
+    inputs too: each side evaluates it over the shared entry heap. It is
+    assumed where its own index and division side conditions hold, so
+    `requires a[0] > 0` says nothing of an empty array; write `a.len() > 0
+    && a[0] > 0`.
   - Declared relations are assumed only at objects that certainly existed
     on entry: parameters, and objects reached before any call or loop
     summary that may allocate.
