@@ -5577,15 +5577,17 @@ contradict each other (one `unsat`, one `sat`) make the obligation unproven
 and the message says so. A counterexample always comes from Z3.
 
 **Two Z3 solvers.** Each obligation is first decided by one solver the
-function's obligations share, under push/pop, with a small budget (20 000
+function's obligations share, under push/pop, with a small budget (100 000
 resource units): it has no set-up cost, so it is fastest for the many easy
 goals. One that runs out moves to a fresh solver with the whole budget,
-whose non-incremental bit-vector pipeline is far faster on hard arithmetic
-(64-bit multiplication, division, shifts by a variable). A function whose
-clauses hold quantifiers, and a checked index (`a[i]`), go straight to a
-fresh solver. Both budgets are deterministic, so the verdict does not depend
-on the machine. On `eval/workloads` this cut proof time by 40% against one
-shared solver, with the same verdicts.
+whose non-incremental bit-vector pipeline is far faster on hard arithmetic.
+Some obligations go straight to a fresh solver: those with nonlinear
+arithmetic (a product of two variables, a division or remainder by one),
+which the shared solver bit-blasts far worse; a checked index (`a[i]`); and
+those of a function whose clauses hold quantifiers. Both budgets are
+deterministic, so the verdict does not depend on the machine. On
+`eval/workloads` this cut proof time by 52% against one shared solver, with
+the same verdicts.
 
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe
