@@ -3092,6 +3092,28 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let Some(facts) = head_facts {
             body_state.pc = body_state.pc.and(facts);
         }
+        // Over an array the loop writes no element of, the loop variable is
+        // the element at the index: `x == a[index]`.
+        if let (Some(c), Some(Sym::Int(i, _)), Some(Sym::Ref(arr, ty_idx))) =
+            (counter, head_index, iterated)
+        {
+            if !c.is_loop_var && self.heap_on && !self.loop_writes_elements(for_expr, &assigned_set_again)
+            {
+                if let Some(elem_ty) = self.array_elem(ty_idx) {
+                    let at = self.read_elem(&body_state.heap, arr, &elem_ty, i.resize(64, false));
+                    let same = match (element, at) {
+                        (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => {
+                            Some(x.eq(y))
+                        }
+                        (Sym::Bool(x), Sym::Bool(y)) => Some(x.iff(y)),
+                        _ => None,
+                    };
+                    if let Some(same) = same {
+                        body_state.pc = body_state.pc.and(same);
+                    }
+                }
+            }
+        }
         for &inv in &contract.invariants {
             if let Ok(Sym::Bool(b)) = self.for_invariant(&body_state, idx_pat, head_index, inv) {
                 body_state.pc = body_state.pc.and(b);
@@ -3208,6 +3230,16 @@ impl<'ctx> Exec<'_, 'ctx> {
             *state = exit;
         }
         Some(Sym::Unit)
+    }
+
+    /// Whether anything in the loop `root` may write an array element.
+    fn loop_writes_elements(&self, root: ExprId, assigned: &FxHashSet<PatId>) -> bool {
+        let (objects, whole) = self.loop_writes(root, assigned);
+        whole.all
+            || !whole.elems.is_empty()
+            || objects
+                .iter()
+                .any(|(_, loc)| matches!(loc, Loc::Elems(_) | Loc::ElemField { .. }))
     }
 
     /// An invariant of a `for` loop evaluated in `state`, with the loop
@@ -3769,6 +3801,18 @@ pub(crate) fn infer_loops(
             None => String::new(),
         })
         .collect();
+    let mut constants: Vec<u128> = exec
+        .frame
+        .body
+        .exprs()
+        .filter_map(|(_, e)| match e {
+            Expr::Literal(Literal::Int(int)) => Some(int.value),
+            _ => None,
+        })
+        .collect();
+    constants.sort_unstable();
+    constants.dedup();
+    constants.truncate(24);
     let problem = infer::Problem {
         ctx: &ctx,
         loops,
@@ -3777,6 +3821,8 @@ pub(crate) fn infer_loops(
         goal_text: clauses.clone(),
         loop_text,
         function_text: super::synth::function_text(db, func),
+        defs: exec.defs.borrow().clone(),
+        constants,
         fresh: std::cell::Cell::new(0),
         pending: std::cell::RefCell::default(),
     };

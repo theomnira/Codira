@@ -615,3 +615,42 @@ fn a_prefix_loop_that_stores_the_wrong_value_gets_no_proof() {
     let r = run(&ZERO_FILL.replace("a[i] = 0", "a[i] = 1"), "zero");
     assert!(!proven(&r.after), "{}", r.text);
 }
+
+#[test]
+fn a_running_maximum_over_an_array_is_kept_non_negative() {
+    assert_proved_by_inference(
+        r#"
+    func biggest(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a {
+            if x > m { m = x }
+        }
+        m
+    }"#,
+        "biggest",
+        &["invariant"],
+    );
+}
+
+#[test]
+fn a_sum_over_an_array_is_bounded_by_its_length_times_the_element_bound() {
+    assert_proved_by_inference(
+        r#"
+    func total(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0 && a[k] <= 10
+        requires a.len() <= 1000
+        ensures result >= 0 && result <= 10000
+    {
+        var s = 0
+        for x in a {
+            s += x
+        }
+        s
+    }"#,
+        "total",
+        &["index"],
+    );
+}
