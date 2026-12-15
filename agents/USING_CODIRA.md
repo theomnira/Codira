@@ -3568,6 +3568,65 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   microseconds before it sleeps (before that change the queue took 534 ms
   and 400,000 futex calls; then 68).
 
+#### Tasks as fibers (`CODIRA_TASK_FIBERS=1`, experimental)
+
+Off by default. With `CODIRA_TASK_FIBERS=1` in the environment (read once
+per process, Linux on x86-64 and AArch64), a task runs on a stack of its
+own (8 MiB reserved, committed as used, pooled per worker) switched in
+user space on the worker that started it, and stays on that worker:
+
+- A task that waits -- a channel operation, `select`, a join -- suspends
+  and its worker runs another task, instead of parking an OS thread. A
+  send or receive that readies a task waiting on the same worker runs it
+  next (a *run-next* slot, as Go's): a producer and its consumer on one
+  worker hand over in cache. The slot is bounded (64 picks in a row or
+  1 ms), and every 61st pick starts a new task, so a ping-pong pair
+  cannot keep its worker from other tasks.
+- A suspended task is, for the collector, a parked mutator of its own: its
+  stack and frame records are scanned, it is never waited for, and it
+  counts as inside Codira code (a reload, an update or the drain gate
+  waits for it, as for a parked thread). `codira_runtime/tests/fibers.rs`
+  moves objects through fiber stages while collections relocate them, and
+  refuses a reload while fibers are suspended mid-pipeline.
+- A blocking call (`blocking_io`: file and network operations, sleeps,
+  child processes) runs on an I/O thread while the task is suspended.
+  Foreign code that blocks without going through it still blocks the
+  worker -- and every task pinned to it.
+- A task that overflows its stack stops the process with the standard
+  library's stack-overflow error, as on a thread (the fiber's guard page).
+- A task that polls (`select` with `default`, `cancelled()`) lets the
+  other tasks of its worker run between looks.
+
+**Measured** against the default (threads), same machine, the
+`examples/fabric_bench` host with `CODIRA_TASK_FIBERS=0` and `=1`
+alternately, 7 runs each, median, milliseconds, 1 / 4 workers; peak RSS
+of the process running the one workload:
+
+| workload | threads | fibers | peak RSS threads / fibers (MiB) |
+|---|---:|---:|---:|
+| `object_pipeline_200k` (the host thread is the last stage) | 94.3 / 110.0 | 57.7 / 96.4 | 15 / 14 (1 worker), 23 / 22 (4) |
+| the same with the last stage a task too (median of 5, separately) | 145.2 / 92.4 | 22.8 / 72.5 | |
+| `pipeline_1m` | 27.7 / 27.1 | 27.7 / 22.9 | 14 / 14 |
+| `strings_pipeline_1m` | 104.7 / 92.5 | 78.1 / 82.8 | 14 / 14 |
+| `par_map_objects_1m_x10` | 207.7 / 137.4 | 193.1 / 138.7 | 136 / 136, 141 / 141 |
+| `spawn_join_100k` | 90.3 / 92.5 | 97.1 / 108.1 | 14 / 14 |
+
+Losses first:
+
+- **Spawn/join is 1.08-1.17x slower**: every task gets a stack from the
+  pool and two switches, even one that never waits.
+- **With four workers, a pipeline spreads out.** Tasks spawned by the host
+  go to the shared queue and idle workers take them, so the stages of one
+  pipeline start on different workers and stay there: 72.5 ms with every
+  stage a task, against 22.8 ms on one worker (Go: 26-41 ms). Keeping a
+  scope's tasks together, or moving a suspended task to its waker's
+  worker, is not done.
+- The object pipeline as benchmarked ends in the host thread, which is
+  not a fiber: every element still crosses to it (57.7 ms, against 22.8 ms
+  when the last stage is a task).
+- Memory: the same peak RSS in these runs; `service_soak` (which spawns no
+  tasks) commits the same 1.98-2.05 MB in both modes.
+
 #### `select`: wait on several channel operations
 
 ```codira
