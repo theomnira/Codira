@@ -3957,7 +3957,7 @@ func sum_to(n: i64) -> i64
   constrained Horn clause problem over the symbolic executor's own
   obligations (array lengths, scalar fields, `old(field)` and the element
   stores of arrays are columns too; a `forall` in the contract becomes a
-  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
+  candidate over a prefix, `forall k in 0..i: ..`; a contract `forall` with two binders is tried with a prefix of either or both, and with the outer binder fixed to a counter), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
