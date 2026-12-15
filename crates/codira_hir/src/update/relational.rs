@@ -95,9 +95,12 @@
 //! where inference refuses; a callee that may write anything is unsupported --
 //! with fresh values of its own, and assumes its version's `ensures`, evaluated
 //! over the heap after the call with `old(e)` read in the heap before it. A
-//! clause that cannot be encoded, or that would add an obligation, is not
-//! assumed. The query assumes `contract:<callee>:body`. A component such a call
-//! may write counts as written by a call for the declared relations.
+//! clause with an index or a division adds its side conditions (in bounds,
+//! no trap) as goals at the call and is assumed only where they hold, so an
+//! ill-defined clause cannot rule out the inputs on which its own goal
+//! fails. A clause that cannot be encoded is not assumed. The query assumes
+//! `contract:<callee>:body`. A component such a call may write counts as
+//! written by a call for the declared relations.
 //!
 //! A `while` loop's summary is extended the same way: the loop's footprint
 //! (its condition and body, and everything they call) joins the locals it
@@ -1943,8 +1946,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
     /// version's `ensures` -- over the heap after the call, with `old(e)`
     /// read in the heap before it. The query assumes the new body's proof
     /// (`contract:<callee>:body`), as for a scalar changed callee. A clause
-    /// that cannot be encoded, or that would add an obligation (an index, a
-    /// division), is not assumed: the result is only less constrained.
+    /// with an index or a division is assumed where its side conditions
+    /// hold, and they are goals at the call; one that cannot be encoded is
+    /// not assumed: the result is only less constrained.
     fn changed_heap_call(
         &mut self,
         st: &mut St<'ctx>,
@@ -1986,18 +1990,25 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         let caller_frame = std::mem::replace(&mut self.frame, callee_frame);
         let saved_old = self.old_heap.replace(before);
         for clause in clauses {
+            // A clause with an index or a division adds its side conditions
+            // (in bounds, does not trap) as goals at the call. It is assumed
+            // only where they hold: in a state where one fails, an
+            // ill-defined clause (`x / 0 == 3`) could be false and would
+            // hide that very failure.
             let goals = self.goals.len();
             let mut at = St {
-                pc: self.ctx.bool_true(),
+                pc: st.pc,
                 vars: vars.clone(),
                 heap: st.heap.clone(),
                 allocs: st.allocs.clone(),
             };
-            let value = self.eval(&mut at, clause);
-            let adds_obligations = self.goals.len() != goals;
-            self.goals.truncate(goals);
-            if let (Ok(Some(Sym::Bool(b))), false) = (value, adds_obligations) {
-                self.assumptions.push(st.pc.implies(b));
+            match self.eval(&mut at, clause) {
+                Ok(Some(Sym::Bool(b))) => {
+                    let sides = BoolExpr::conjunction(self.ctx, &self.goals[goals..]);
+                    self.assumptions.push(st.pc.and(sides).implies(b));
+                }
+                // Not assumed, and nothing of it is proven either.
+                _ => self.goals.truncate(goals),
             }
         }
         self.old_heap = saved_old;
