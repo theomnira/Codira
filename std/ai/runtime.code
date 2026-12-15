@@ -36,7 +36,7 @@
 //
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
-// language guide): `ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
+// language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_relu`, `ai_softmax`,
 // `ai_transpose` and `ai_reshape2`/`ai_reshape3` follow the rule of the
 // runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
 // they build, and a Linear layer handle carries the shape of its weight
@@ -77,6 +77,8 @@ extern "C" {
     func codira_ai_tensor_free(tensor: i64) -> i32;
     func codira_ai_matmul(a: i64, b: i64) -> i64;
     func codira_ai_add(a: i64, b: i64) -> i64;
+    func codira_ai_sub(a: i64, b: i64) -> i64;
+    func codira_ai_mul(a: i64, b: i64) -> i64;
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
     func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
@@ -215,6 +217,19 @@ public func ai_add(a: i64, b: i64) -> i64 {
 @shape_op(transpose)
 public func ai_transpose(tensor: i64, a: usize, b: usize) -> i64 {
     return codira_ai_transpose(tensor, a, b);
+}
+
+// `a - b`, broadcasting as `ai_add`. Returns a new handle or an AI_ERR_* code.
+@shape_op(broadcast)
+public func ai_sub(a: i64, b: i64) -> i64 {
+    return codira_ai_sub(a, b);
+}
+
+// `a * b` element-wise, broadcasting as `ai_add`. Returns a new handle or an
+// AI_ERR_* code.
+@shape_op(broadcast)
+public func ai_mul(a: i64, b: i64) -> i64 {
+    return codira_ai_mul(a, b);
 }
 
 // `max(x, 0)`. Returns a new handle or AI_ERR_BAD_HANDLE.

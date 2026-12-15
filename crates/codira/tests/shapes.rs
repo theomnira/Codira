@@ -252,6 +252,30 @@ const CASES: &[Case] = &[
         code: AI_ERR_BROADCAST,
     },
     Case {
+        name: "sub_ok",
+        operands: &[("a", &[2, 3]), ("b", &[3])],
+        call: "ai_sub(a, b)",
+        code: 0,
+    },
+    Case {
+        name: "sub_bcast",
+        operands: &[("a", &[2, 3]), ("b", &[4, 3])],
+        call: "ai_sub(a, b)",
+        code: AI_ERR_BROADCAST,
+    },
+    Case {
+        name: "mul_ok",
+        operands: &[("a", &[4, 1, 3]), ("b", &[2, 1])],
+        call: "ai_mul(a, b)",
+        code: 0,
+    },
+    Case {
+        name: "mul_bcast",
+        operands: &[("a", &[2, 3]), ("b", &[2])],
+        call: "ai_mul(a, b)",
+        code: AI_ERR_BROADCAST,
+    },
+    Case {
         name: "reshape_ok",
         operands: &[("a", &[2, 6])],
         call: "ai_reshape2(a, 3, 4)",
