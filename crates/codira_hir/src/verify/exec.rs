@@ -54,8 +54,10 @@ use crate::{
 const CHECKED_INDEX_RLIMIT: u32 = 30_000;
 
 /// The budget a query gets on the shared, incremental solver before it moves
-/// to a fresh one (see `solve`).
-const INCREMENTAL_RLIMIT: u32 = 20_000;
+/// to a fresh one (see `solve`). On `eval/workloads` the shared solver settles
+/// goals of up to about 80 000 units in under 10 ms, less than a fresh one
+/// takes; the goals that need more need several times more.
+const INCREMENTAL_RLIMIT: u32 = 100_000;
 
 /// A symbolic value.
 #[derive(Clone, Copy)]
@@ -2481,6 +2483,28 @@ impl<'ctx> Exec<'_, 'ctx> {
         })
     }
 
+    /// Whether `ty` is `usize` or `isize`: a source type of its own, though
+    /// it has the width of one fixed-width type.
+    fn is_pointer_sized(&self, ty: &Ty) -> bool {
+        match unalias(self.db, ty).interned() {
+            TyKind::Int(int) => int.bitness == crate::IntBitness::Xsize,
+            _ => false,
+        }
+    }
+
+    /// `ty` of a column read from the local `pat`, with its source type's
+    /// pointer-sizedness.
+    fn tagged(&self, ty: ColumnTy, source_ty: &Ty) -> ColumnTy {
+        match ty {
+            ColumnTy::Int { signed, width, .. } => ColumnTy::Int {
+                signed,
+                width,
+                tag: self.is_pointer_sized(source_ty),
+            },
+            other => other,
+        }
+    }
+
     /// Whether a `break` occurs anywhere below `root`.
     fn contains_break(&self, root: ExprId) -> bool {
         let mut stack = vec![root];
@@ -2678,14 +2702,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
                 continue;
             };
+            let binder_is_size = self.is_pointer_sized(&self.frame.infer[*binder]);
             // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
             // the stretch `c..d`, for named integer columns `c`, `d` of the
             // binder's type.
             let usable: Vec<(&str, BvExpr<'ctx>)> = columns
                 .iter()
                 .filter_map(|column| match (&column.name, column.ty, column.arg) {
-                    (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound))
-                        if signed == int.signedness.is_signed() && width == int_width(int) =>
+                    (Some(name), ColumnTy::Int { signed, width, tag }, Term::Bv(bound))
+                        if signed == int.signedness.is_signed()
+                            && width == int_width(int)
+                            && tag == binder_is_size =>
                     {
                         Some((name.as_str(), bound))
                     }
@@ -2769,6 +2796,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Some(ty) = ColumnTy::of(&sym) else {
                 continue;
             };
+            let ty = self.tagged(ty, &self.frame.infer[pat]);
             let mut add = |source, name, ty: ColumnTy| {
                 let arg = self
                     .ctx
@@ -2790,13 +2818,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             add(ColumnSource::Var(pat), name.clone(), ty);
             // An unsigned loop index is also offered as a signed number, so
             // it can be compared with the signed locals it counts.
-            if let (Some(name), ColumnTy::Int { signed: false, width }, true) =
+            if let (Some(name), ColumnTy::Int { signed: false, width, .. }, true) =
                 (name, ty, loop_var == Some(pat))
             {
                 add(
                     ColumnSource::AsSigned(pat),
                     Some(format!("({name} as i{width})")),
-                    ColumnTy::Int { signed: true, width },
+                    ColumnTy::Int {
+                        signed: true,
+                        width,
+                        tag: false,
+                    },
                 );
             }
             if let Some(entry) = self.entry_vars.get(&pat) {
@@ -2807,7 +2839,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 };
                 if let (false, Some(entry_ty)) = (same && !assigned.contains(&pat), ColumnTy::of(entry))
                 {
-                    add(ColumnSource::Entry(pat), None, entry_ty);
+                    add(
+                        ColumnSource::Entry(pat),
+                        None,
+                        self.tagged(entry_ty, &self.frame.infer[pat]),
+                    );
                 }
             }
         }
@@ -2894,6 +2930,23 @@ impl<'ctx> Exec<'_, 'ctx> {
                         .and_then(|sym| ColumnTy::of(&sym))
                     else {
                         continue;
+                    };
+                    let ty = match (&source, ty) {
+                        // `a.len()` is a `usize`; its signed twin is spelt `as iN`.
+                        (ColumnSource::Len { signed, .. }, ColumnTy::Int { signed: s, width, .. }) => {
+                            ColumnTy::Int {
+                                signed: s,
+                                width,
+                                tag: !*signed,
+                            }
+                        }
+                        (ColumnSource::Field { class, field, .. } | ColumnSource::OldField { class, field, .. }, ty) => {
+                            match class.strukt.fields(self.db).into_iter().nth(*field as usize) {
+                                Some(f) => self.tagged(ty, &f.ty(self.db)),
+                                None => ty,
+                            }
+                        }
+                        (_, ty) => ty,
                     };
                     let arg = self
                         .ctx
@@ -3644,7 +3697,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // Its budget is set once: changing a solver's parameters between
         // queries costs Z3 a reset of its state.
         let shared = self.ctx.solver();
-        shared.set_rlimit(INCREMENTAL_RLIMIT.min(CHECKED_INDEX_RLIMIT));
+        shared.set_rlimit(INCREMENTAL_RLIMIT);
         let cache = codira_smt::cache::global();
         let fallback = codira_smt::portfolio::global().is_some();
         let mut results: Vec<Obligation> = Vec::new();
@@ -3693,14 +3746,21 @@ impl<'ctx> Exec<'_, 'ctx> {
                     // A cached proof is replayed, never believed: Z3 decides
                     // the negated goal again with only the premise conjuncts
                     // the entry names. `unsat` there proves the whole query.
-                    let replayed = match (&cache, &qkey) {
+                    let replay = match (&cache, &qkey) {
                         (Some(cache), Some(key)) => {
                             cache.replay(self.ctx, key, pending.premise, neg_goal, &pending.clause)
-                                == codira_smt::cache::Replay::Proved
                         }
-                        _ => false,
+                        _ => codira_smt::cache::Replay::Miss,
                     };
-                    if replayed {
+                    // A proof whose replay was brittle is decided again by
+                    // the solver that found it.
+                    let known_route = match (replay, &cache, &qkey) {
+                        (codira_smt::cache::Replay::Brittle, Some(cache), Some(key)) => {
+                            cache.lookup(key).and_then(|entry| entry.route)
+                        }
+                        _ => None,
+                    };
+                    if replay == codira_smt::cache::Replay::Proved {
                         Verdict::Proven
                     } else {
                         // A checked index that is not proven keeps its run-time
@@ -3722,15 +3782,27 @@ impl<'ctx> Exec<'_, 'ctx> {
                         // then far faster on hard arithmetic. So a query
                         // first gets the shared solver with a small budget and
                         // then, if that runs out, a fresh one with the whole
-                        // budget. A function whose clauses hold quantifiers
-                        // goes straight to a fresh solver: the incremental
-                        // core handles quantifiers far worse. So does a
-                        // checked index, whose small budget the shared
-                        // solver would mostly spend. Both budgets
+                        // budget. Some queries go straight to a fresh solver:
+                        // those of a function whose clauses hold quantifiers,
+                        // which the incremental core handles far worse; a
+                        // checked index, whose small budget the shared solver
+                        // would mostly spend; and nonlinear arithmetic (a
+                        // product of two variables, a division by one), which
+                        // it bit-blasts far worse. Both budgets
                         // are deterministic, so the verdict is too.
                         let quantified = self.quantified.get();
+                        let incremental = match known_route {
+                            Some(codira_smt::cache::Route::Shared) => !quantified && !small,
+                            Some(codira_smt::cache::Route::Fresh) => false,
+                            None => {
+                                !quantified
+                                    && !small
+                                    && !Term::Bool(pending.premise).is_nonlinear()
+                                    && !Term::Bool(neg_goal).is_nonlinear()
+                            }
+                        };
                         let mut outcome = None;
-                        if !quantified && !small {
+                        if incremental {
                             shared.push();
                             shared.assert(pending.premise);
                             shared.assert(neg_goal);
@@ -3755,10 +3827,16 @@ impl<'ctx> Exec<'_, 'ctx> {
                         let verdict = match outcome {
                             CheckOutcome::Unsat => {
                                 if let (Some(cache), Some(key)) = (&cache, &qkey) {
+                                    let route = if fresh.is_some() {
+                                        codira_smt::cache::Route::Fresh
+                                    } else {
+                                        codira_smt::cache::Route::Shared
+                                    };
                                     cache.record_text(
                                         key.clone(),
                                         text.clone().unwrap_or_default(),
                                         solver.rlimit_count(),
+                                        Some(route),
                                     );
                                 }
                                 Verdict::Proven
@@ -3808,7 +3886,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 }
                             }
                         };
-                        if !quantified && !small {
+                        if incremental {
                             shared.pop(1);
                         }
                         verdict

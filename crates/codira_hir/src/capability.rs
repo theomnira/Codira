@@ -242,7 +242,12 @@ pub(crate) fn capability_diagnostics(
             _ => None,
         };
         if let Some(callee) = callee {
-            for cap in gates(db, callee).0 {
+            // A `@gated` function of the standard library is gated only in a
+            // package built with `[capabilities] mode = "enforce"`, and by
+            // `ambient_authority_violations`; the standard library itself
+            // calls its own gated functions freely.
+            let in_std = callee.module(db).package().is_std(db) || func.module(db).package().is_std(db);
+            for cap in gates(db, callee).0.into_iter().filter(|_| !in_std) {
                 if !held.contains(&cap) {
                     report(format!(
                         "`{name}` calls `{}`, which is `@gated({})`, but holds no `{}`: take one \
@@ -317,14 +322,80 @@ pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> 
     Some(("Ffi", "foreign code"))
 }
 
+/// The capabilities a call of the standard-library function `func` needs in a
+/// package built with `[capabilities] mode = "enforce"`, with the service
+/// each is for: the `@gated(..)` capabilities it declares, and those of every
+/// outside-world service ([`service_capability`]) that it or the
+/// standard-library functions it calls reach. So no standard-library function
+/// has to say so by hand, and one that begins to use a service later is gated
+/// without anyone remembering to. A call through a function value or a trait
+/// object is not followed (the callee is not known).
+fn std_requirements(
+    db: &dyn HirDatabase,
+    func: Function,
+    memo: &mut std::collections::HashMap<Function, Vec<(String, &'static str)>>,
+) -> Vec<(String, &'static str)> {
+    if let Some(known) = memo.get(&func) {
+        return known.clone();
+    }
+    // A call cycle sees its own entry as empty while it is being computed.
+    memo.insert(func, Vec::new());
+    let mut needs: Vec<(String, &'static str)> = gates(db, func)
+        .0
+        .iter()
+        .map(|cap| (cap.name(db).to_string(), "an outside-world service"))
+        .collect();
+    if !func.is_extern(db) {
+        let frame = Frame::new(db, func);
+        let body = std::sync::Arc::clone(&frame.body);
+        for (id, expr) in body.exprs() {
+            let callee = match expr {
+                Expr::Call { callee, .. } => match frame.infer[*callee].interned() {
+                    TyKind::FnDef(CallableDef::Function(f), _) => Some(*f),
+                    _ => None,
+                },
+                Expr::MethodCall { .. } => frame.infer.method_resolution(id).map(Function::from),
+                _ => None,
+            };
+            let Some(callee) = callee else { continue };
+            if callee.is_extern(db) {
+                if callee.is_intrinsic(db) {
+                    continue;
+                }
+                if let Some((capability, what)) = service_capability(&callee.name(db).to_string()) {
+                    needs.push((capability.to_string(), what));
+                }
+            } else if callee.module(db).package().is_std(db) {
+                needs.extend(std_requirements(db, callee, memo));
+            }
+        }
+    }
+    needs.sort();
+    needs.dedup();
+    memo.insert(func, needs.clone());
+    needs
+}
+
 /// What a package built with `[capabilities] mode = "enforce"` breaks: every
 /// function that calls an outside-world service (see [`service_capability`])
 /// without holding a `@capability` type of the service's name (`Fs`,
-/// `Clock`, `Process`, `Env`, `Net`, `Ffi`) as a parameter. One message per
-/// call. An `extern` declaration of a service is not a use; only a call is.
+/// `Clock`, `Process`, `Env`, `Net`, `Ffi`) as a parameter, and every
+/// function that calls a standard-library function that reaches one (see
+/// `std_requirements`) without holding the capability. One message per call.
+/// An `extern` declaration of a service is not a use; only a call is.
+///
+/// The standard library itself is trusted: its own functions are not
+/// checked, because they are what the capabilities guard. (Which package is
+/// the standard library is `Package::is_std`: the library root the compiler
+/// found, which no program can claim.) A program holds the capability the same
+/// way for both kinds of call: as a parameter of the calling function.
 pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
     let mut out = Vec::new();
+    let mut memo = std::collections::HashMap::new();
     for package in crate::Package::all(db) {
+        if package.is_std(db) {
+            continue;
+        }
         for module in package.modules(db) {
             for func in module.all_functions(db) {
                 if func.is_extern(db) {
@@ -332,44 +403,126 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                 }
                 let frame = Frame::new(db, func);
                 let body = std::sync::Arc::clone(&frame.body);
-                let held: Vec<String> = body
+                // What a function holds: by name for the runtime's own
+                // services (a program may declare `Fs`, `Net`.. itself), and,
+                // for the standard library's functions, only the types
+                // `std.cap.cap` declares: a type of the same name that the
+                // program wrote does not count there.
+                let capability_params: Vec<Struct> = body
                     .params()
                     .iter()
                     .filter_map(|(pat, _)| frame.infer[*pat].as_struct())
                     .filter(|s| is_capability(db, *s))
+                    .collect();
+                let held: Vec<String> =
+                    capability_params.iter().map(|s| s.name(db).to_string()).collect();
+                let held_std: Vec<String> = capability_params
+                    .iter()
+                    .filter(|s| s.module(db).package().is_std(db))
                     .map(|s| s.name(db).to_string())
                     .collect();
-                for (id, expr) in body.exprs() {
-                    let Expr::Call { callee, .. } = expr else {
-                        continue;
-                    };
-                    let TyKind::FnDef(CallableDef::Function(callee), _) =
-                        frame.infer[*callee].interned()
-                    else {
-                        continue;
-                    };
-                    if !callee.is_extern(db) || callee.is_intrinsic(db) {
-                        continue;
-                    }
-                    let symbol = callee.name(db).to_string();
-                    let Some((capability, what)) = service_capability(&symbol) else {
-                        continue;
-                    };
-                    if held.iter().any(|h| h == capability) {
-                        continue;
-                    }
-                    let at = frame.site(id).map_or_else(String::new, |site| {
+                let at = |id| {
+                    frame.site(id).map_or_else(String::new, |site| {
                         format!(
                             " ({})",
                             crate::realtime::location(db, frame.file_id, &site)
                         )
-                    });
-                    out.push(format!(
-                        "`{}` calls `{symbol}`{at}, which uses {what}, but holds no `{capability}` \
-                         capability (`[capabilities] mode = \"enforce\"` in codira.toml): take a \
-                         `@capability` `{capability}` as a parameter and pass it down",
-                        func.name(db)
-                    ));
+                    })
+                };
+                // The standard-library function `target`, reached by `how`.
+                let mut report_std = |out: &mut Vec<String>, target: Function, how: &str, id| {
+                    for (capability, what) in std_requirements(db, target, &mut memo) {
+                        if held_std.iter().any(|h| *h == capability) {
+                            continue;
+                        }
+                        out.push(format!(
+                            "`{}` {how} the standard-library function `{}`{}, which uses {what}, \
+                             but holds no `{capability}` capability from `std.cap.cap` \
+                             (`[capabilities] mode = \"enforce\"` in codira.toml): take a \
+                             `@capability` `{capability}` as a parameter and pass it down",
+                            func.name(db),
+                            target.name(db),
+                            at(id),
+                        ));
+                    }
+                };
+                // A named function used as a value (`let f = tcp_connect;`, or
+                // passed on): whoever holds the value can call it, so the
+                // function that names it needs what it reaches.
+                for (id, target) in frame.infer.function_values() {
+                    if target.is_extern(db) {
+                        if target.is_intrinsic(db) {
+                            continue;
+                        }
+                        let symbol = target.name(db).to_string();
+                        let Some((capability, what)) = service_capability(&symbol) else {
+                            continue;
+                        };
+                        if held.iter().any(|h| h == capability) {
+                            continue;
+                        }
+                        out.push(format!(
+                            "`{}` uses `{symbol}` as a value{}, which uses {what}, but holds no \
+                             `{capability}` capability (`[capabilities] mode = \"enforce\"` in \
+                             codira.toml): take a `@capability` `{capability}` as a parameter and \
+                             pass it down",
+                            func.name(db),
+                            at(id),
+                        ));
+                    } else if target.module(db).package().is_std(db) {
+                        report_std(&mut out, target, "uses as a value", id);
+                    }
+                }
+                for (id, expr) in body.exprs() {
+                    // A value made into a trait object: its vtable runs the
+                    // standard-library implementations of the trait's methods
+                    // for the value's type, whoever calls them later.
+                    if let Some((value_ty, object_ty)) = frame.infer.dyn_coercion(id).cloned() {
+                        for instance in crate::mono::dyn_method_instances(db, &value_ty, &object_ty)
+                            .into_iter()
+                            .flatten()
+                        {
+                            let target = instance.function();
+                            if !target.is_extern(db) && target.module(db).package().is_std(db) {
+                                report_std(&mut out, target, "makes a trait object whose vtable runs", id);
+                            }
+                        }
+                    }
+                    let callee = match expr {
+                        Expr::Call { callee, .. } => match frame.infer[*callee].interned() {
+                            TyKind::FnDef(CallableDef::Function(f), _) => Some(*f),
+                            _ => None,
+                        },
+                        Expr::MethodCall { .. } => {
+                            frame.infer.method_resolution(id).map(Function::from)
+                        }
+                        _ => None,
+                    };
+                    let Some(callee) = callee else {
+                        continue;
+                    };
+                    if callee.is_extern(db) {
+                        if callee.is_intrinsic(db) || !matches!(expr, Expr::Call { .. }) {
+                            continue;
+                        }
+                        let symbol = callee.name(db).to_string();
+                        let Some((capability, what)) = service_capability(&symbol) else {
+                            continue;
+                        };
+                        if held.iter().any(|h| h == capability) {
+                            continue;
+                        }
+                        out.push(format!(
+                            "`{}` calls `{symbol}`{}, which uses {what}, but holds no \
+                             `{capability}` capability (`[capabilities] mode = \"enforce\"` in \
+                             codira.toml): take a `@capability` `{capability}` as a parameter and \
+                             pass it down",
+                            func.name(db),
+                            at(id),
+                        ));
+                    } else if callee.module(db).package().is_std(db) {
+                        report_std(&mut out, callee, "calls", id);
+                    }
                 }
             }
         }
@@ -512,6 +665,216 @@ mod tests {
         assert!(v.contains("`ends` calls `codira_exit`") && v.contains("`Process`"), "{v}");
         assert!(v.contains("`foreign` calls `sqrt`") && v.contains("`Ffi`"), "{v}");
         assert!(!v.contains("`ok`") && !v.contains("`hashes`"), "{v}");
+    }
+
+    /// A database with the program `program` (its own package) and, when
+    /// `std` is given, the package `std` on a source root of its own, as the
+    /// driver sets them up.
+    fn with_std(program: &str, std: Option<&str>) -> crate::mock::MockDatabase {
+        use std::sync::Arc;
+
+        use codira_hir_input::{FileId, Fixture, PackageSet, SourceDatabase, SourceRoot, SourceRootId};
+
+        let mut db = crate::mock::MockDatabase::default();
+        let mut next = 0;
+        let mut roots = vec![(SourceRootId(0), program)];
+        if let Some(std) = std {
+            roots.push((SourceRootId(1), std));
+        }
+        for (root, fixture) in roots {
+            let mut source_root = SourceRoot::default();
+            for entry in Fixture::parse(fixture) {
+                let file_id = FileId(next);
+                next += 1;
+                db.set_file_text(file_id, Arc::from(entry.text));
+                db.set_file_source_root(file_id, root);
+                source_root.insert_file(file_id, entry.relative_path);
+            }
+            db.set_source_root(root, Arc::new(source_root));
+        }
+        let mut packages = PackageSet::default();
+        packages.add_package(SourceRootId(0));
+        if std.is_some() {
+            packages.add_named_package(SourceRootId(1), "std");
+        }
+        db.set_packages(Arc::new(packages));
+        db
+    }
+
+    const STD_NET: &str = r#"
+    //- /net.code
+    extern "C" {
+        func codira_net_tcp_connect(host: usize, len: usize, port: u32, ms: i64) -> i64;
+        func codira_fs_size(fd: i64) -> i64;
+        func codira_hash_blake3(a: usize, b: usize, c: usize) -> bool;
+    }
+    public func net_connect(port: u32) -> i64 { codira_net_tcp_connect(0, 0, port, 0) }
+    public func hash(a: usize) -> bool { codira_hash_blake3(a, a, a) }
+    public func size(fd: i64) -> i64 { codira_fs_size(fd) }
+    //- /cap.code
+    @capability public struct Net { t: i64 }
+    @capability public struct Fs { t: i64 }
+    //- /io.code
+    extern "C" { func codira_net_read(fd: i64, buf: usize, len: usize) -> i64; }
+    public trait Reader { func read(self) -> i64; }
+    public struct Sock { fd: i64 }
+    extend Sock: Reader { func read(self) -> i64 { codira_net_read(self.fd, 0, 0) } }
+    public struct Plain { n: i64 }
+    extend Plain: Reader { func read(self) -> i64 { self.n } }
+    //- /socket.code
+    import root.net.{net_connect, size}
+    public func tcp_connect(port: u32) -> i64 { net_connect(port) }
+    public func both(port: u32) -> i64 { net_connect(port) + size(3) }
+    public func loops(n: i64) -> i64 { if n > 0 { loops(n - 1) } else { size(1) } }
+    "#;
+
+    #[test]
+    fn std_functions_need_the_capabilities_of_the_services_they_reach() {
+        let (program, _) = (
+            r#"
+        //- /mod.code
+        import std.socket.{tcp_connect, both, loops}
+        import std.net.hash
+        import std.cap.{Net, Fs}
+        func ambient() -> i64 { tcp_connect(80) }
+        func holds_net(net: Net) -> i64 { tcp_connect(80) }
+        func needs_two_holds_one(net: Net) -> i64 { both(80) }
+        func holds_both(net: Net, fs: Fs) -> i64 { both(80) }
+        func recursive_only_fs(fs: Fs) -> i64 { loops(3) }
+        func recursive_without() -> i64 { loops(3) }
+        func pure(a: usize) -> bool { hash(a) }
+        "#,
+            (),
+        );
+        let db = with_std(program, Some(STD_NET));
+        let v = super::ambient_authority_violations(&db).join("\n");
+        // A call that reaches the network, with no `Net` held.
+        assert!(
+            v.contains("`ambient` calls the standard-library function `tcp_connect`")
+                && v.contains("holds no `Net` capability"),
+            "{v}"
+        );
+        // Holding it is enough, however deep the std call chain is.
+        assert!(!v.contains("`holds_net`"), "{v}");
+        // `both` reaches the network and the file system.
+        assert!(v.contains("`needs_two_holds_one` calls the standard-library function `both`") && v.contains("holds no `Fs`"), "{v}");
+        assert!(!v.contains("`holds_both`"), "{v}");
+        // A recursive std function is followed once, not forever.
+        assert!(v.contains("`recursive_without` calls the standard-library function `loops`") && v.contains("`Fs`"), "{v}");
+        assert!(!v.contains("`recursive_only_fs`"), "{v}");
+        // Hashing is not an outside-world service.
+        assert!(!v.contains("`pure`"), "{v}");
+        // The standard library's own functions are not checked: `net_connect`
+        // calls an extern service and holds nothing.
+        assert!(!v.contains("`net_connect` calls") && !v.contains("`size` calls"), "{v}");
+    }
+
+    #[test]
+    fn a_capability_type_of_the_programs_own_does_not_count_for_the_standard_library() {
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.socket.tcp_connect
+        import std.cap
+        @capability public struct Net { t: i64 }
+        func own_net(net: Net) -> i64 { tcp_connect(80) }
+        func std_net(net: cap.Net) -> i64 { tcp_connect(80) }
+        "#,
+            Some(STD_NET),
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        assert!(v.contains("`own_net` calls the standard-library function `tcp_connect`"), "{v}");
+        assert!(v.contains("`Net` capability from `std.cap.cap`"), "{v}");
+        assert!(!v.contains("`std_net`"), "{v}");
+    }
+
+    #[test]
+    fn a_standard_library_function_cannot_be_laundered_through_a_value_or_an_object() {
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.socket.tcp_connect
+        import std.io.{Reader, Sock, Plain}
+        import std.cap.Net
+        extern "C" { func codira_fs_size(fd: i64) -> i64; }
+        func take(f: func(u32) -> i64) -> i64 { f(1) }
+        func value_without() -> i64 { take(tcp_connect) }
+        func value_with(net: Net) -> i64 { take(tcp_connect) }
+        func let_value_without() -> i64 { let f = tcp_connect; f(2) }
+        func object_without(s: Sock) -> i64 { let d: dyn Reader = s; d.read() }
+        func object_with(net: Net, s: Sock) -> i64 { let d: dyn Reader = s; d.read() }
+        func harmless_object(p: Plain) -> i64 { let d: dyn Reader = p; d.read() }
+        func extern_value() -> i64 { let g = codira_fs_size; g(3) }
+        func calls_directly_only(net: Net) -> i64 { tcp_connect(5) }
+        "#,
+            Some(STD_NET),
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        for needle in [
+            "`value_without` uses as a value the standard-library function `tcp_connect`",
+            "`let_value_without` uses as a value the standard-library function `tcp_connect`",
+            "`object_without` makes a trait object whose vtable runs the standard-library function `read`",
+            "`extern_value` uses `codira_fs_size` as a value",
+        ] {
+            assert!(v.contains(needle), "wanted `{needle}` in:\n{v}");
+        }
+        for clean in ["`value_with`", "`object_with`", "`harmless_object`", "`calls_directly_only`"] {
+            assert!(!v.contains(clean), "{clean} in:\n{v}");
+        }
+    }
+
+    #[test]
+    fn a_program_module_called_std_is_not_the_standard_library() {
+        // No standard-library package is loaded when the program defines `std`
+        // itself, so its functions are the program's and are checked.
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.sneak
+        func main_like() -> i64 { sneak() }
+        //- /std.code
+        extern "C" { func codira_net_tcp_accept(l: i64) -> i64; }
+        public func sneak() -> i64 { codira_net_tcp_accept(1) }
+        "#,
+            None,
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        assert!(v.contains("`sneak` calls `codira_net_tcp_accept`") && v.contains("`Net`"), "{v}");
+    }
+
+    #[test]
+    fn std_gated_functions_are_not_checked_outside_enforce_mode() {
+        // `diagnostics` is what runs in every package: a std function that is
+        // `@gated` must not break it for a caller that holds nothing.
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.gate.read
+        func caller() -> i64 { read() }
+        "#,
+            Some(
+                r#"
+        //- /gate.code
+        @capability public struct Fs { t: i64 }
+        @gated(Fs) extern func codira_fs_x() -> i64;
+        @gated(Fs) public func read() -> i64 { codira_fs_x() }
+        public func also() -> i64 { read() }
+        "#,
+            ),
+        );
+        let mut found = Vec::new();
+        let mut sink = crate::DiagnosticSink::new(|d| found.push(d.message().to_string()));
+        for package in crate::Package::all(&db) {
+            for module in package.modules(&db) {
+                module.diagnostics(&db, &mut sink);
+            }
+        }
+        drop(sink);
+        let text = found.join("\n");
+        assert!(!text.contains("which is `@gated"), "{text}");
+        // In enforce mode the declared gate counts as well.
+        let v = super::ambient_authority_violations(&db).join("\n");
+        assert!(v.contains("`caller` calls the standard-library function `read`") && v.contains("`Fs`"), "{v}");
     }
 
     #[test]

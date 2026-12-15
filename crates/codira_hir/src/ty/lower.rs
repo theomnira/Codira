@@ -169,6 +169,18 @@ impl Ty {
                         )
                     })
                     .collect();
+                if !trait_.data(db).assoc_types.is_empty() {
+                    diagnostics.push(LowerDiagnostic::DynError {
+                        id: type_ref,
+                        message: format!(
+                            "`{}` has associated types, so it cannot be a trait object yet: \
+                             take a generic parameter bounded by it instead (`[T: {}]`)",
+                            trait_.name(db),
+                            trait_.name(db)
+                        ),
+                    });
+                    return TyKind::Unknown.intern();
+                }
                 let arity = trait_.data(db).generic_params.len();
                 if args.len() != arity {
                     diagnostics.push(LowerDiagnostic::DynError {
@@ -283,6 +295,29 @@ impl Ty {
         generic_args: &[LocalTypeRefId],
         diagnostics: &mut Vec<LowerDiagnostic>,
     ) -> Option<Self> {
+        // `I.Item`, `Self.Item`: an associated type of a parameter's bound,
+        // of a trait's `Self`, or of the trait an `extend` block implements.
+        if path.segments.len() == 2 {
+            if let Some((base, _, Some(1))) = resolver.resolve_path_as_type(db, path) {
+                if !matches!(base, TypeNs::GenericParam(..) | TypeNs::SelfType(_)) {
+                    return None;
+                }
+                let found = assoc_type(db, base, &path.segments[1]);
+                if found.is_none() {
+                    diagnostics.push(LowerDiagnostic::DynError {
+                        id: type_ref,
+                        message: format!(
+                            "`{}` has no associated type `{}`: name one of a trait it is \
+                             bounded by (`[{}: Trait]` where `Trait` declares `type {};`)",
+                            path.segments[0], path.segments[1], path.segments[0], path.segments[1]
+                        ),
+                    });
+                    return Some(TyKind::Unknown.intern());
+                }
+                return found;
+            }
+        }
+
         // Find the type namespace and visibility
         let (type_ns, vis) = resolver.resolve_path_as_type_fully(db, path)?;
 
@@ -377,6 +412,45 @@ pub fn lower_types(
         result.type_ref_to_type.insert(id, ty);
     }
     Arc::new(result)
+}
+
+/// The associated type `name` of `base` (see `Ty::from_path`): of a
+/// trait's `Self`, the trait's parameter for it; of a generic function's
+/// parameter, the function's hidden parameter for it
+/// (`code_model::function::AssocParam`); of an `extend` block's `Self`, the
+/// type the block gives it. `None` when there is no such associated type.
+fn assoc_type(db: &dyn HirDatabase, base: TypeNs, name: &crate::Name) -> Option<Ty> {
+    match base {
+        TypeNs::GenericParam(param, _) => match param.owner {
+            crate::ids::GenericDefId::TraitId(id) if param.index == 0 => {
+                let assoc = crate::Trait::from(id).assoc_param(db, name)?;
+                Some(TyKind::TypeParam(assoc, name.clone()).intern())
+            }
+            crate::ids::GenericDefId::FunctionId(id) => {
+                let data = db.fn_data(id);
+                let j = data
+                    .assoc_params()
+                    .iter()
+                    .position(|p| p.param == param.index && &p.assoc == name)?;
+                Some(
+                    TyKind::TypeParam(
+                        crate::ids::TypeParamId {
+                            owner: param.owner,
+                            index: (data.declared_generic_params() + j) as u32,
+                        },
+                        data.assoc_params()[j].name.clone(),
+                    )
+                    .intern(),
+                )
+            }
+            _ => None,
+        },
+        TypeNs::SelfType(id) => crate::traits::impl_assoc_types(db, id)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, ty)| ty),
+        _ => None,
+    }
 }
 
 pub fn lower_struct_query(db: &dyn HirDatabase, s: Struct) -> Arc<LowerTyMap> {

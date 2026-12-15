@@ -1079,6 +1079,37 @@ impl<'ctx> Term<'ctx> {
         }
     }
 
+    /// Whether `self` holds nonlinear bit-vector arithmetic: a product of
+    /// two non-numerals (or a check that one overflows), or a division,
+    /// remainder or modulus by a non-numeral. Such terms are what Z3's
+    /// incremental core bit-blasts badly (see the verifier's `solve`).
+    pub fn is_nonlinear(self) -> bool {
+        let c = self.ctx().raw;
+        let numeral =
+            |ast: ffi::Z3_ast| unsafe { ffi::Z3_get_ast_kind(c, ast) } == ffi::Z3_NUMERAL_AST;
+        let mut found = false;
+        self.walk(&mut |ast, decl| {
+            let args = || {
+                let app = unsafe { ffi::Z3_to_app(c, ast) };
+                let n = unsafe { ffi::Z3_get_app_num_args(c, app) };
+                (0..n).map(move |i| unsafe { ffi::Z3_get_app_arg(c, app, i) })
+            };
+            found = match decl {
+                ffi::Z3_OP_BMUL | ffi::Z3_OP_BSMUL_NO_OVFL..=ffi::Z3_OP_BSMUL_NO_UDFL => {
+                    args().filter(|a| !numeral(*a)).count() >= 2
+                }
+                ffi::Z3_OP_BSDIV..=ffi::Z3_OP_BSMOD
+                | ffi::Z3_OP_BSDIV0..=ffi::Z3_OP_BSMOD0
+                | ffi::Z3_OP_BSDIV_I..=ffi::Z3_OP_BSMOD_I => {
+                    args().nth(1).is_some_and(|d| !numeral(d))
+                }
+                _ => false,
+            };
+            !found
+        });
+        found
+    }
+
     /// Whether `needle` occurs in `self` as a subterm.
     pub fn mentions(self, needle: Term<'ctx>) -> bool {
         let target = needle.raw();
@@ -1548,6 +1579,47 @@ pub fn implies<'ctx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operator codes `is_nonlinear` matches are Z3's, and it finds
+    /// products and divisions by a non-numeral but not by a numeral.
+    #[test]
+    fn nonlinear_terms_are_found() {
+        let ctx = Context::new();
+        let kind = |t: Term<'_>| unsafe {
+            let app = ffi::Z3_to_app(ctx.raw, t.raw());
+            ffi::Z3_get_decl_kind(ctx.raw, ffi::Z3_get_app_decl(ctx.raw, app))
+        };
+        let x = ctx.bv_var("x", 64);
+        let y = ctx.bv_var("y", 64);
+        let three = ctx.bv_lit(3, 64);
+        assert_eq!(kind(Term::Bv(x.mul(y))), ffi::Z3_OP_BMUL);
+        assert_eq!(kind(Term::Bv(x.sdiv(y))), ffi::Z3_OP_BSDIV);
+        assert_eq!(kind(Term::Bv(x.udiv(y))), ffi::Z3_OP_BSDIV + 1);
+        assert_eq!(kind(Term::Bv(x.srem(y))), ffi::Z3_OP_BSDIV + 2);
+        assert_eq!(kind(Term::Bv(x.urem(y))), ffi::Z3_OP_BSDIV + 3);
+        assert_eq!(
+            kind(Term::Bool(x.mul_no_overflow(y, true))),
+            ffi::Z3_OP_BSMUL_NO_OVFL
+        );
+        assert_eq!(
+            kind(Term::Bool(x.mul_no_overflow(y, false))),
+            ffi::Z3_OP_BSMUL_NO_OVFL + 1
+        );
+
+        for t in [x.mul(y), x.sdiv(y), x.udiv(y), x.srem(y), x.urem(y)] {
+            assert!(Term::Bool(t.eq(three)).is_nonlinear());
+        }
+        assert!(Term::Bool(x.mul_no_overflow(y, true)).is_nonlinear());
+        for t in [
+            x.mul(three),
+            three.mul(x),
+            x.sdiv(three),
+            x.urem(three),
+            x.add(y),
+        ] {
+            assert!(!Term::Bool(t.eq(y)).is_nonlinear());
+        }
+    }
 
     #[test]
     fn satisfiable_predicate_is_sat() {

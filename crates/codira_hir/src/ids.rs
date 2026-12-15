@@ -394,7 +394,14 @@ impl TypeParamId {
             GenericDefId::ImplId(_) => None,
             GenericDefId::TraitId(id) => match index {
                 0 => Some(crate::name![Self]),
-                _ => db.trait_data(id).generic_params.get(index - 1).cloned(),
+                _ => {
+                    let data = db.trait_data(id);
+                    data.generic_params
+                        .iter()
+                        .chain(&data.assoc_types)
+                        .nth(index - 1)
+                        .cloned()
+                }
             },
             GenericDefId::EnumId(id) => db.enum_data(id).generic_params.get(index).cloned(),
         }

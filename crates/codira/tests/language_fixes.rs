@@ -922,3 +922,186 @@ public func main() {
     assert!(!ok);
     assert!(stderr.contains("`a` is used after `a^` transferred it"), "{stderr}");
 }
+
+/// A number literal fits its type wherever it is written. Under `as` it is
+/// typed at the target (`-9000000000 as i64` used to wrap as `i32` to
+/// -410065408); everywhere, nested in calls, casts and branches too, one
+/// that does not fit is an error rather than a silent wrap; directly under
+/// unary minus a signed literal reaches the type's minimum; a finite float
+/// beyond `f32` typed `f32` is an error rather than `inf`.
+#[test]
+fn number_literals_fit_their_types() {
+    let program = r"
+public func main() {
+    println(9000000000 as i64)
+    println(-9000000000 as i64)
+    let min: i64 = -9223372036854775808
+    println(min)
+    println(-128 as i8)
+    println(2.5 as i64)
+    println(5 as f64)
+    let small: f32 = 3.0e38
+    println(small > 1e38)
+}
+";
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "9000000000\n-9000000000\n-9223372036854775808\n-128\n2\n5.0\ntrue\n"
+    );
+
+    for (line, ty) in [
+        ("let e = 300 as u8", "u8"),
+        ("let f = -129 as i8", "i8"),
+        ("println(3000000000)", "i32"),
+        ("if true { println(70000 as u16) }", "u16"),
+        ("let n = -9223372036854775809 as i64", "i64"),
+        ("let d: f32 = 1e40", "f32"),
+        ("let k = 1e40 as f32", "f32"),
+        ("let xs: [u8] = [1, 2, 256]", "u8"),
+    ] {
+        let program = format!("public func main() {{\n    {line}\n}}\n");
+        let (ok, stderr) = check(&[("mod.code", &program)]);
+        assert!(!ok, "accepted: {line}");
+        assert!(
+            stderr.contains(&format!("literal out of range for `{ty}`")),
+            "{line}\n{stderr}"
+        );
+    }
+}
+
+/// The range check reaches a literal in every position, for every integer
+/// width: a call argument, under `as`, an `if` branch, a `match` arm, a
+/// closure body, an array element, a struct field initializer, a nested
+/// block, a `return` and a compound assignment. (Codira has no default
+/// parameter values.) The value one past the maximum is rejected in each;
+/// the maximum itself is accepted.
+#[test]
+fn literal_range_checks_reach_every_position() {
+    let widths: [(&str, u128); 8] = [
+        ("i8", i8::MAX as u128),
+        ("i16", i16::MAX as u128),
+        ("i32", i32::MAX as u128),
+        ("i64", i64::MAX as u128),
+        ("u8", u8::MAX as u128),
+        ("u16", u16::MAX as u128),
+        ("u32", u32::MAX as u128),
+        ("u64", u64::MAX as u128),
+    ];
+    let positions: [(&str, &str); 10] = [
+        ("argument", "take(LIT)"),
+        ("cast", "let v = LIT as T\n    take(v)"),
+        ("if branch", "let v: T = if flag { LIT } else { 0 }\n    take(v)"),
+        ("match arm", "let v: T = match flag { true -> LIT, false -> 0 }\n    take(v)"),
+        ("closure body", "let f = func() -> T { LIT }\n    take(f())"),
+        ("array element", "let xs: [T] = [0, LIT]\n    take(xs[0])"),
+        ("struct field", "let h = Holder { v: LIT }\n    take(h.v)"),
+        ("nested block", "let v: T = { let w: T = LIT; w }\n    take(v)"),
+        ("return", "take(give())"),
+        ("compound assignment", "var v: T = 0\n    v += LIT\n    take(v)"),
+    ];
+    for (ty, max) in widths {
+        for (position, code) in positions {
+            for (value, fits) in [(max, true), (max + 1, false)] {
+                let body = code.replace("LIT", &value.to_string()).replace('T', ty);
+                let give = format!("func give() -> {ty} {{ return {value} }}\n");
+                let program = format!(
+                    "struct Holder {{ v: {ty} }}\nfunc take(x: {ty}) {{}}\n{}public func main() {{\n    let flag = true\n    {body}\n}}\n",
+                    if position == "return" { give.as_str() } else { "" },
+                );
+                let (ok, stderr) = check(&[("mod.code", &program)]);
+                let reported = stderr.contains(&format!("literal out of range for `{ty}`"));
+                if fits {
+                    assert!(ok, "{ty} {value} rejected as {position}:\n{program}\n{stderr}");
+                } else {
+                    assert!(
+                        !ok && reported,
+                        "{ty} {value} accepted as {position}:\n{program}\n{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A struct literal or constructor call of another module's class, in a
+/// module that declares no types of its own, stopped code generation ("no
+/// type table defined", then "unknown type"): only the group's own
+/// declarations were collected into its type table, not the types its
+/// literals allocate.
+#[test]
+fn another_modules_class_can_be_constructed() {
+    let shapes = r"
+public trait Tick { func tick(self) -> i64; }
+public class Counter { public n: i64 }
+extend Counter: Tick { func tick(self) -> i64 { self.n += 1; self.n } }
+public struct Pair(public i64, public i64)
+public func twice[T: Tick](t: T) -> i64 { t.tick() + t.tick() }
+";
+    let main = r"
+import shapes.{Tick, Counter, Pair, twice}
+public func main() {
+    let c = Counter { n: 5 }
+    println(c.n)
+    println(twice(Counter { n: 0 }))
+    let p = Pair(1, 2)
+    println(p.0 + p.1)
+}
+";
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("shapes.code", shapes)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "5\n3\n3\n");
+}
+
+/// `if let <pattern> = <optional>` means "is present and matches", so `_`
+/// there is a presence test, like a named binding. `if let _ = maybe` and
+/// `while let _ = maybe` used to take the branch on `nil` (the `_` matched
+/// the optional itself). Each refutable form, with `nil` and with a value:
+/// `if let` and `while let` with `_`, a name, a nested `_` in a tuple and
+/// in an enum payload; `match` arms, where `_` still matches `nil`. On the
+/// LLVM backend and through `--jit` (which runs a `match` on LLVM).
+#[test]
+fn wildcard_patterns_on_optionals_test_presence() {
+    let program = r"
+enum Shape { Circle(i64), Square(i64) }
+func none_i64() -> i64? { nil }
+func some_i64() -> i64? { 5 }
+func none_pair() -> (i64, i64)? { nil }
+func some_pair() -> (i64, i64)? { (1, 2) }
+func none_shape() -> Shape? { nil }
+func some_shape() -> Shape? { Shape.Circle(3) }
+func count_wild(start: i64) -> i64 {
+    var left = start
+    var n: i64 = 0
+    while let _ = (if left > 0 { some_i64() } else { none_i64() }) { n += 1; left -= 1 }
+    n
+}
+public func main() {
+    if let _ = none_i64() { println(1) } else { println(0) }
+    if let _ = some_i64() { println(1) } else { println(0) }
+    if let x = none_i64() { println(x) } else { println(0) }
+    if let x = some_i64() { println(x) } else { println(0) }
+    if let (_, y) = none_pair() { println(y) } else { println(0) }
+    if let (_, y) = some_pair() { println(y) } else { println(0) }
+    if let (_, _) = none_pair() { println(1) } else { println(0) }
+    if let (_, _) = some_pair() { println(1) } else { println(0) }
+    if let Shape.Circle(_) = none_shape() { println(1) } else { println(0) }
+    if let Shape.Circle(_) = some_shape() { println(1) } else { println(0) }
+    if let Shape.Square(_) = some_shape() { println(1) } else { println(0) }
+    println(count_wild(0))
+    println(count_wild(3))
+    let a = none_i64()
+    let b = some_i64()
+    match a { nil -> println(0), _ -> println(1) }
+    match b { nil -> println(0), _ -> println(1) }
+    match a { _ -> println(7) }
+}
+";
+    let expected = "0\n1\n0\n5\n0\n2\n0\n1\n0\n1\n0\n0\n3\n0\n1\n7\n";
+    for args in [&[][..], &["--jit"][..]] {
+        let (code, stdout, stderr) = run(&[("mod.code", program)], args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+    }
+}

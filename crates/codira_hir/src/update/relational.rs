@@ -3240,7 +3240,7 @@ fn infer_coupling<'ctx>(
         defs: Vec::new(),
         constants: Vec::new(),
         fresh: std::cell::Cell::new(0),
-        pending: std::cell::RefCell::new(Vec::new()),
+        pending: std::cell::RefCell::default(),
     };
     let (survivors, _) = problem.houdini(&[]);
     survivors

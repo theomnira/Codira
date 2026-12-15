@@ -91,6 +91,7 @@ impl Printer<'_> {
                     name,
                     visibility,
                     generic_params,
+                    assoc_types: _,
                     items,
                     ast_id: _,
                     marker: _,
@@ -390,6 +391,7 @@ impl Printer<'_> {
             types,
             self_ty,
             items,
+            assoc_types: _,
             ast_id: _,
         } = &self.tree[it];
         write!(self, "impl ")?;

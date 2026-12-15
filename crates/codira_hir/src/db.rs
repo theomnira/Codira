@@ -37,6 +37,16 @@ pub trait AstDatabase: SourceDatabase {
     #[salsa::invoke(parse_query)]
     fn parse(&self, file_id: FileId) -> Parse<ast::SourceFile>;
 
+    /// The words of the file's text that could name a derived table query
+    /// method (see `table_derive`): what a program has to mention for one to
+    /// be generated.
+    #[salsa::invoke(derived_names_in_query)]
+    fn derived_names_in(&self, file_id: FileId) -> Arc<std::collections::BTreeSet<String>>;
+
+    /// [`AstDatabase::derived_names_in`] over every file of every package.
+    #[salsa::invoke(derived_names_used_query)]
+    fn derived_names_used(&self) -> Arc<std::collections::BTreeSet<String>>;
+
     /// Returns the top level AST items of a file
     #[salsa::invoke(crate::source_id::AstIdMap::ast_id_map_query)]
     fn ast_id_map(&self, file_id: FileId) -> Arc<AstIdMap>;
@@ -261,6 +271,25 @@ pub trait HirDatabase: DefDatabase {
     ) -> Option<Arc<codira_mir::Body>>;
 }
 
+fn derived_names_in_query(
+    db: &dyn AstDatabase,
+    file_id: FileId,
+) -> Arc<std::collections::BTreeSet<String>> {
+    Arc::new(crate::table_derive::mentioned_names(&db.file_text(file_id)))
+}
+
+fn derived_names_used_query(db: &dyn AstDatabase) -> Arc<std::collections::BTreeSet<String>> {
+    let packages = db.packages();
+    let mut names = std::collections::BTreeSet::new();
+    for package in packages.iter() {
+        let root = db.source_root(packages[package].source_root);
+        for file in root.files() {
+            names.extend(db.derived_names_in(file).iter().cloned());
+        }
+    }
+    Arc::new(names)
+}
+
 fn parse_query(db: &dyn AstDatabase, file_id: FileId) -> Parse<SourceFile> {
     let text = db.file_text(file_id);
     // `data` structs' derived methods (see `crate::data_derive` and
@@ -272,7 +301,7 @@ fn parse_query(db: &dyn AstDatabase, file_id: FileId) -> Parse<SourceFile> {
     // `table` declarations expand the same way (`crate::table_derive`).
     let derived = [
         crate::data_derive::synthesize(&text),
-        crate::table_derive::synthesize(&text),
+        crate::table_derive::synthesize_with(&text, &|| Some(db.derived_names_used())),
     ];
     if derived.iter().any(Option::is_some) {
         let mut combined = String::from(&*text);

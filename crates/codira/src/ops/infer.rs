@@ -67,6 +67,11 @@ pub struct Args {
     /// How many rounds of the oracle to run per function
     #[clap(long, default_value_t = 3)]
     attempts: usize,
+
+    /// Only list every unproved obligation (function, kind, verdict, clause)
+    /// and do not infer anything
+    #[clap(long)]
+    list: bool,
 }
 
 /// What happened to one function.
@@ -117,6 +122,10 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         (Driver::with_package_path(&manifest, config)?.1, dir)
     };
 
+    if args.list {
+        list_unproved(&driver, args.function.as_deref());
+        return Ok(ExitStatus::Success);
+    }
     let originals = snapshot(&driver);
     let started = std::time::Instant::now();
     let outcomes = infer_package(
@@ -165,6 +174,45 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         println!("nothing written; run again with --apply to write these invariants");
     }
     Ok(ExitStatus::Success)
+}
+
+/// One line per unproved obligation: where, what and why.
+fn list_unproved(driver: &Driver, only: Option<&str>) {
+    use codira_hir::verify::{UnknownCause, Verdict};
+    let db = driver.db();
+    let mut seen: Vec<(String, RelativePathBuf)> = Vec::new();
+    for package in Package::all(db) {
+        for module in package.modules(db) {
+            for f in module.all_functions(db) {
+                let name = f.name(db).to_string();
+                let file = db.file_relative_path(f.file_id(db));
+                if only.is_some_and(|o| o != name)
+                    || f.is_extern(db)
+                    || seen.iter().any(|(n, p)| n == &name && p == &file)
+                {
+                    continue;
+                }
+                seen.push((name.clone(), file.clone()));
+                let report = db.verify_function(f);
+                for o in report.failures() {
+                    let why = match &o.verdict {
+                        Verdict::Refuted(_) => "refuted".to_string(),
+                        Verdict::Unknown(UnknownCause::ResourceLimit) => "budget".to_string(),
+                        Verdict::Unknown(UnknownCause::Solver(s)) => format!("solver: {s}"),
+                        Verdict::Unknown(UnknownCause::Unsupported(s)) => format!("unsupported: {s}"),
+                        Verdict::Proven => continue,
+                    };
+                    let kind = format!("{:?}", o.kind);
+                    let kind = kind.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+                    println!(
+                        "{file} | {name} | {kind} | {why} | runtime_checked={} | {}",
+                        o.runtime_checked,
+                        o.clause.replace('\n', " ")
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn confirm(accepted: usize, files: usize) -> anyhow::Result<bool> {
@@ -282,10 +330,27 @@ fn failures(db: &dyn HirDatabase, f: Function) -> (usize, bool) {
     (n, bad_invariant)
 }
 
+/// The messages of `f`'s diagnostics that are not about a contract: what is
+/// wrong with the code itself (a type error, say), not an obligation the
+/// checker could not prove.
+fn error_messages(db: &dyn HirDatabase, f: Function) -> Vec<String> {
+    let mut out = Vec::new();
+    f.diagnostics(
+        db,
+        &mut codira_hir::DiagnosticSink::new(|d| {
+            if !d
+                .as_any()
+                .is::<codira_hir::diagnostics::ContractViolation>()
+            {
+                out.push(d.message());
+            }
+        }),
+    );
+    out
+}
+
 fn error_count(db: &dyn HirDatabase, f: Function) -> usize {
-    let mut errors = 0;
-    f.diagnostics(db, &mut codira_hir::DiagnosticSink::new(|_| errors += 1));
-    errors
+    error_messages(db, f).len()
 }
 
 /// Runs inference over every function with unproved obligations. Accepted
@@ -391,8 +456,9 @@ fn infer_function(
                     if bad {
                         Err("the checker could not prove an inferred invariant".to_string())
                     } else if errors > errors_before {
+                        let first = error_messages(db, f).into_iter().next().unwrap_or_default();
                         Err(format!(
-                            "the invariants do not type-check ({})",
+                            "the invariants do not type-check: {first} ({})",
                             loops
                                 .iter()
                                 .flat_map(|(_, c)| c.iter().cloned())

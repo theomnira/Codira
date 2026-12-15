@@ -948,7 +948,30 @@ impl InferenceResultBuilder<'_> {
         let TyKind::Dyn(trait_, args) = target.interned() else {
             return None;
         };
-        let actual = self.normalize(ty);
+        let mut actual = self.normalize(ty);
+        // An unsuffixed number literal (`repr(42)`, `[1, 2.5]`) takes its
+        // default type, `i64` or `f64`, and is converted as that.
+        let default = match actual.interned() {
+            TyKind::InferenceVar(InferTy::Int(_)) => Some(
+                TyKind::Int(IntTy {
+                    signedness: crate::Signedness::Signed,
+                    bitness: crate::IntBitness::X64,
+                })
+                .intern(),
+            ),
+            TyKind::InferenceVar(InferTy::Float(_)) => Some(
+                TyKind::Float(FloatTy {
+                    bitness: crate::FloatBitness::X64,
+                })
+                .intern(),
+            ),
+            _ => None,
+        };
+        if let Some(default) = default {
+            if self.unify(&actual, &default) {
+                actual = default;
+            }
+        }
         match actual.interned() {
             TyKind::Dyn(..)
             | TyKind::InferenceVar(_)
@@ -1512,8 +1535,16 @@ impl InferenceResultBuilder<'_> {
     /// legality matrix lives in [`crate::ty::cast`] and an illegal cast is a
     /// type error here, never a silent reinterpretation.
     fn infer_cast(&mut self, tgt_expr: ExprId, operand: ExprId, type_ref: LocalTypeRefId) -> Ty {
-        let source_ty = self.infer_expr(operand, &Expectation::none());
         let target_ty = self.resolve_type(type_ref);
+        // `-9000000000 as i64`, `300 as u8`, `1e40 as f32`: a number
+        // literal is typed at the target when it is of the same kind, so it
+        // is range-checked there instead of wrapping as the default type.
+        let literal_expectation = match (self.number_literal(operand), self.normalize(&target_ty).interned()) {
+            (Some(NumberLiteral::Int), TyKind::Int(_))
+            | (Some(NumberLiteral::Float), TyKind::Float(_)) => Expectation::has_type(target_ty.clone()),
+            _ => Expectation::none(),
+        };
+        let source_ty = self.infer_expr(operand, &literal_expectation);
 
         let source = self.normalize(&source_ty);
         let target = self.normalize(&target_ty);
@@ -1529,6 +1560,25 @@ impl InferenceResultBuilder<'_> {
         }
 
         target_ty
+    }
+
+    /// Whether `expr` is an unsuffixed number literal, possibly negated.
+    fn number_literal(&self, expr: ExprId) -> Option<NumberLiteral> {
+        match &self.body[expr] {
+            Expr::Literal(Literal::Int(LiteralInt {
+                kind: LiteralIntKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Int),
+            Expr::Literal(Literal::Float(LiteralFloat {
+                kind: LiteralFloatKind::Unsuffixed,
+                ..
+            })) => Some(NumberLiteral::Float),
+            Expr::UnaryOp {
+                expr,
+                op: crate::expr::UnaryOp::Neg,
+            } => self.number_literal(*expr),
+            _ => None,
+        }
     }
 
     /// Whether `ty` is the never type, seeing through aliases.
@@ -2386,9 +2436,11 @@ impl InferenceResultBuilder<'_> {
             (self.call_trait_args.get(&tgt_expr).cloned(), callable)
         {
             if let Some(trait_) = f.trait_container(self.db) {
+                // Its own parameters, then its associated types.
                 for (param, arg) in trait_
-                    .own_params(self.db)
+                    .environment(self.db)
                     .into_iter()
+                    .skip(1)
                     .zip(trait_args.iter())
                 {
                     let var = fresh
@@ -2447,6 +2499,11 @@ impl InferenceResultBuilder<'_> {
                 self.improve_call_from_impls(tgt_expr);
             }
             self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
+        }
+        // And after the last: the result (`S.Item?` for `[S: Source]`) is
+        // then known where the call's value is used.
+        if improve {
+            self.improve_call_from_impls(tgt_expr);
         }
         if let CallableDef::Function(f) = callable {
             self.check_inout_args(tgt_expr, f, receiver_expr, args);
@@ -2521,6 +2578,9 @@ impl InferenceResultBuilder<'_> {
                         self.improve_call_from_impls(tgt_expr);
                     }
                     self.infer_expr_coerce(arg, &Expectation::has_type(param_ty.clone()));
+                }
+                if improve {
+                    self.improve_call_from_impls(tgt_expr);
                 }
                 if let CallableDef::Function(f) = *def {
                     self.check_inout_args(tgt_expr, f, None, args);
@@ -3275,7 +3335,7 @@ impl InferenceResultBuilder<'_> {
                         args: args
                             .iter()
                             .skip(1)
-                            .take(trait_.own_params(self.db).len())
+                            .take(trait_.environment(self.db).len() - 1)
                             .cloned()
                             .collect(),
                     };
@@ -3552,7 +3612,22 @@ impl InferenceResultBuilder<'_> {
     ) -> Ty {
         let scrutinee_ty = self.infer_expr(scrutinee, &Expectation::none());
         let scrutinee_ty = self.normalize(&scrutinee_ty);
-        for arm in arms {
+        for (index, arm) in arms.iter().enumerate() {
+            // `if let _ = maybe` (and `while let _`) asks whether a value is
+            // present, as `if let x = maybe` does: the pattern written there
+            // matches the payload. (A `match` arm `_` matches the optional
+            // itself, `nil` included, and so does the `_` arm an `if let`
+            // is lowered with.)
+            if source == crate::expr::MatchSource::IfLet
+                && index == 0
+                && matches!(self.body[arm.pat], Pat::Wild)
+            {
+                if let TyKind::Optional(payload) = scrutinee_ty.interned() {
+                    let payload = payload.clone();
+                    self.infer_match_pat(arm.pat, &payload);
+                    continue;
+                }
+            }
             self.infer_match_pat(arm.pat, &scrutinee_ty);
         }
 
@@ -4728,7 +4803,7 @@ mod diagnostics {
                         });
                     sink.push(LiteralOutOfRange {
                         literal,
-                        int_ty: *literal_ty,
+                        ty: literal_ty.as_str(),
                     });
                 }
                 InferenceDiagnostic::MethodNotInScope { id, receiver_ty } => {
@@ -4893,4 +4968,11 @@ fn binary_op_symbol(op: BinaryOp) -> &'static str {
             ArithOp::BitXor => "^=",
         },
     }
+}
+
+/// The kind of an unsuffixed number literal (see `number_literal`).
+#[derive(Clone, Copy)]
+enum NumberLiteral {
+    Int,
+    Float,
 }
