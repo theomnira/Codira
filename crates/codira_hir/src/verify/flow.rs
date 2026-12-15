@@ -359,6 +359,31 @@ impl Checker<'_> {
                 ),
             );
         }
+        // An in-place receiver is never `secret`.
+        if data.inout_self() {
+            if let Some(&(pat, _)) = body.self_param() {
+                if self.tainted.contains(&pat) {
+                    let site = body
+                        .exprs()
+                        .find_map(|(id, e)| match e {
+                            Expr::BinaryOp {
+                                lhs,
+                                op: Some(BinaryOp::Assignment { .. }),
+                                ..
+                            } if self.root_local(*lhs) == Some(pat) => Some(id),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| body.body_expr());
+                    self.error(
+                        site,
+                        "the receiver is passed in place (`inout self`), but what it holds \
+                         when the call returns depends on a secret (declassify the value, or \
+                         return it instead)"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
 
     /// What runs only under a condition on a secret may not have an effect
@@ -673,6 +698,16 @@ impl Checker<'_> {
                 let callee = self.callee(expr).expect("checked by the guard");
                 let secret = secret_inout_params(self.db, callee);
                 let data = callee.data(self.db);
+                // An in-place receiver changed under a secret condition.
+                if let Expr::MethodCall { receiver, .. } = &body[expr] {
+                    if under_secret && data.inout_self() {
+                        if let Some(pat) = self.root_local(*receiver) {
+                            if self.taint_pat(pat) {
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
                 for (idx, &inout) in data.inout_params().iter().enumerate() {
                     if !inout || !(under_secret || secret.contains(&idx)) {
                         continue;

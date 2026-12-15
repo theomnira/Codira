@@ -90,7 +90,7 @@ extend Range {
     // ---- Iteration ------------------------------------------------------
 
     // Return the current front value and advance the range.
-    func next(var self) -> RangeStep {
+    func next(inout self) -> RangeStep {
         if self.start >= self.end {
             return RangeStep { value: 0, has_value: false }
         }
@@ -100,7 +100,7 @@ extend Range {
     }
 
     // Iterate from the back: return the last value and shrink the range.
-    func next_back(var self) -> RangeStep {
+    func next_back(inout self) -> RangeStep {
         if self.start >= self.end {
             return RangeStep { value: 0, has_value: false }
         }
@@ -170,7 +170,7 @@ extend RangeInclusive {
         value >= self.start & value <= self.end
     }
 
-    func next(var self) -> RangeStep {
+    func next(inout self) -> RangeStep {
         if self.exhausted {
             return RangeStep { value: 0, has_value: false }
         }
@@ -244,7 +244,7 @@ extend SteppedRange {
     }
 
     // Advance the range and return the next value.
-    func next(var self) -> RangeStep {
+    func next(inout self) -> RangeStep {
         if self.step > 0 & self.start >= self.end {
             return RangeStep { value: 0, has_value: false }
         }

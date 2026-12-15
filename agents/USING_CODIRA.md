@@ -165,6 +165,14 @@ secret, directly or through a branch; the escape analysis counts what is
 written into one as escaping. Code generation passes the address of the
 caller's storage.
 
+A method of a value struct can take its receiver in place, `inout self`
+(`c.bump()` changes the caller's `var c`): the receiver is then an
+argument passed in place like any other, under the same rules, and no
+other operand of the call may mention its variable (`c.add(c.n)` is
+rejected). A class's methods do not need it (plain `self` is the shared
+instance, and `inout self` is refused there), and `mut self`/`var self`
+remain a mutable *copy*.
+
 A function with an in-place parameter can be `public` and called from
 other modules: the aliasing rule is checked at each call site, in the
 caller's module, and the exported signature (and the dispatch-table slot a
@@ -2245,9 +2253,20 @@ seen. The receiver of a method on a value type (a struct that is not a
 class, a tuple, a number, an enum) is a **copy** of the caller's value,
 whether written `self`, `var self` or `mut self`: assigning it, or a field
 of it, changes the copy only. An assignment to such a receiver that nothing
-reads afterwards is an error ("this assignment is lost"): return the
-changed value (`func bumped(var self) -> Counter { self.n += 1; self }`)
-instead. A field of a class or an element of an array reached from the
+reads afterwards is an error ("this assignment is lost"). To change the
+caller's variable, take the receiver **in place**, `inout self` (a value
+struct's own methods; see in-place parameters); otherwise return the
+changed value (`func bumped(var self) -> Counter { self.n += 1; self }`).
+
+```codira
+struct Counter { n: i64 }
+extend Counter {
+    func bump(inout self) { self.n += 1 }
+}
+var c = Counter { n: 0 }
+c.bump()                 // c.n == 1; `let c` would be an error
+```
+ A field of a class or an element of an array reached from the
 receiver is shared storage, and writing it is seen by the caller.
 
 ### Enums & pattern matching

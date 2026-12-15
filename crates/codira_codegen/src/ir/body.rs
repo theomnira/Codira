@@ -1763,10 +1763,19 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         let mut call_args: Vec<BasicMetadataValueEnum<'ink>> = Vec::with_capacity(args.len() + 1);
         if function.data(self.db).self_param().is_some() {
-            // A diverging receiver or argument makes the call itself
-            // unreachable; propagate that rather than emitting a call that
-            // can never run.
-            call_args.push(self.gen_expr(receiver)?.into());
+            if function.data(self.db).inout_self() {
+                // `inout self`: the address of the caller's variable.
+                call_args.push(
+                    self.gen_place_expr(receiver)
+                        .expect("an in-place receiver is a place")
+                        .into(),
+                );
+            } else {
+                // A diverging receiver or argument makes the call itself
+                // unreachable; propagate that rather than emitting a call
+                // that can never run.
+                call_args.push(self.gen_expr(receiver)?.into());
+            }
         }
         let inout = function.data(self.db).inout_params().to_vec();
         for (i, arg) in args.iter().enumerate() {

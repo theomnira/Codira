@@ -301,7 +301,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             return Vec::new();
         }
         func.self_param_ty(self.db)
-            .map(|_| false)
+            .map(|_| data.inout_self())
             .into_iter()
             .chain(data.inout_params().iter().copied())
             .collect()

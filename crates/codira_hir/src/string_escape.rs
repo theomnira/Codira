@@ -127,6 +127,11 @@ pub(crate) fn string_flows_query(db: &dyn HirDatabase, func: Function) -> Arc<St
             .zip(func.data(db).inout_params())
             .filter(|(_, &inout)| inout)
             .map(|((pat, _), _)| *pat)
+            .chain(
+                body.self_param()
+                    .filter(|_| func.data(db).inout_self())
+                    .map(|(pat, _)| *pat),
+            )
             .collect(),
     };
     collector.out.params = body

@@ -585,12 +585,15 @@ fn analyze(db: &dyn HirDatabase, func: Function, oracle: &mut Oracle<'_>) -> Fun
     let frame = Frame::new(db, func);
     let mut names = Vec::new();
     let mut params = Vec::new();
+    let data = func.data(db);
+    let mut inout = FxHashSet::default();
     if let Some((pat, _)) = frame.body.self_param() {
         params.push(*pat);
         names.push("self".to_string());
+        if data.inout_self() {
+            inout.insert(*pat);
+        }
     }
-    let data = func.data(db);
-    let mut inout = FxHashSet::default();
     for (i, (pat, _)) in frame.body.params().iter().enumerate() {
         names.push(binding_name(&frame.body, *pat));
         params.push(*pat);
@@ -1723,7 +1726,7 @@ impl Analysis<'_, '_> {
             Some(CallableDef::Function(f)) => {
                 let values = self.eval_all(args);
                 let result = self.call(expr, f, values);
-                self.clobber_inout_args(f, args);
+                self.clobber_inout_args(f, None, args);
                 result
             }
             Some(CallableDef::Struct(s)) => {
@@ -1791,7 +1794,7 @@ impl Analysis<'_, '_> {
                 let mut values = vec![self.eval(receiver)];
                 values.extend(self.eval_all(args));
                 let result = self.call(expr, f, values);
-                self.clobber_inout_args(f, args);
+                self.clobber_inout_args(f, Some(receiver), args);
                 result
             }
             None => self.unknown_call(expr, "passed to a method call the analysis cannot resolve"),
@@ -1801,13 +1804,15 @@ impl Analysis<'_, '_> {
     /// After a call of `callee`, a variable passed to one of its in-place
     /// parameters may hold anything the callee wrote into it (which the
     /// callee's own analysis already counts as escaping).
-    fn clobber_inout_args(&mut self, callee: Function, args: &[ExprId]) {
+    fn clobber_inout_args(&mut self, callee: Function, receiver: Option<ExprId>, args: &[ExprId]) {
         let data = callee.data(self.db);
         if !data.has_inout_params() {
             return;
         }
         let body = Arc::clone(&self.frame.body);
-        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+        let receiver = receiver.map(|r| (r, data.inout_self()));
+        let operands = args.iter().copied().zip(data.inout_params().iter().copied());
+        for (arg, inout) in receiver.into_iter().chain(operands) {
             if !inout {
                 continue;
             }

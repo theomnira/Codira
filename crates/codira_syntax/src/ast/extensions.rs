@@ -227,6 +227,17 @@ impl ast::TupleFieldDef {
     }
 }
 
+impl ast::SelfParam {
+    /// Whether the receiver is passed in place (`inout self`): the method
+    /// changes the caller's variable. (`mut self` and `var self` are a
+    /// mutable copy.)
+    pub fn is_inout(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|it| it.kind() == T![inout])
+    }
+}
+
 impl ast::Param {
     /// Whether this parameter carries the `consuming` ownership-convention
     /// keyword (see `spec/LANGUAGE_SPEC.md` section 14 and

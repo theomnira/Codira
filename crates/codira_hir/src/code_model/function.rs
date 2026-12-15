@@ -79,6 +79,8 @@ pub struct FunctionData {
     consuming_params: Vec<bool>,
     /// Which parameters are passed in place (`inout x: T` or `mut x: T`).
     inout_params: Vec<bool>,
+    /// Whether the receiver is passed in place (`inout self`).
+    inout_self: bool,
     /// Whether this function carries the `@strict` attribute, opting it
     /// into `expr::validator::move_check`'s use-after-consume checking.
     is_strict: bool,
@@ -223,12 +225,14 @@ impl FunctionData {
         let mut params = Vec::new();
         let mut consuming_params = Vec::new();
         let mut inout_params = Vec::new();
+        let mut inout_self = false;
         let mut self_param = None;
         if let Some(param_list) = src.param_list() {
             // The receiver is recorded on its own rather than pushed into
             // `params` -- see `FunctionData::self_param`'s doc comment for
             // why folding it in would break method-call arity checking.
             if let Some(self_param_src) = param_list.self_param() {
+                inout_self = self_param_src.is_inout();
                 self_param = Some(match self_param_src.ascribed_type().as_ref() {
                     Some(type_ref) => type_ref_builder.alloc_from_node(type_ref),
                     None => type_ref_builder.alloc_self(),
@@ -329,6 +333,7 @@ impl FunctionData {
             effects: func.effects.clone(),
             consuming_params,
             inout_params,
+            inout_self,
             is_strict,
             is_test,
             is_error_conversion,
@@ -456,9 +461,14 @@ impl FunctionData {
         &self.inout_params
     }
 
-    /// Whether any parameter is passed in place.
+    /// Whether the receiver is passed in place (`inout self`).
+    pub fn inout_self(&self) -> bool {
+        self.inout_self
+    }
+
+    /// Whether any parameter, the receiver included, is passed in place.
     pub fn has_inout_params(&self) -> bool {
-        self.inout_params.iter().any(|&b| b)
+        self.inout_self || self.inout_params.iter().any(|&b| b)
     }
 
     /// Whether this function opts into `expr::validator::move_check`'s
