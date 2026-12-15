@@ -1,0 +1,306 @@
+// =============================================================================
+// std/http/server.code — An HTTP/1.1 server over TCP
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - `serve_connection`: runs the HTTP/1.1 conversation on one accepted
+//   connection: reads a request, calls the handler, writes its response, and
+//   repeats while the connection is kept alive (persistent connections and
+//   pipelined requests, RFC 9112 section 9). `serve_sequential` accepts and
+//   serves connections one after another; a server that serves many at once
+//   spawns a task per connection (below). Built on std/http/wire.code and
+//   std/http/message.code.
+//
+// A handler is `func(Request) -> Response`. It sees a request whose head was
+// parsed strictly and whose body (Content-Length or chunked) is read whole, up
+// to `config.max_body`; it returns a response, and the server writes it with
+// Content-Length (or what the handler set).
+//
+//     func app(req: Request) -> Response {
+//         if target_path(req.target) == "/hello" {
+//             return text_response(200, "hello\n".to_string())
+//         }
+//         text_response(404, "not found\n".to_string())
+//     }
+//
+//     // One task per connection. A function value cannot cross to a task, so
+//     // the program names the handler inside its own task function:
+//     func connection(stream: TcpStream) {
+//         serve_connection(stream, app, server_config())
+//     }
+//     public func main() {
+//         let listener = tcp_listen("0.0.0.0", 8080)!
+//         scope {
+//             while true {
+//                 let stream = accept(listener)!
+//                 spawn connection(stream)
+//             }
+//         }
+//     }
+//
+// What the server does by itself: answers a request it cannot parse with a 400
+// (and 431, 413, 501, 505 where those are what is wrong), closes after such an
+// answer, answers "Expect: 100-continue" with "100 Continue" before reading the
+// body, leaves the body out of the response to HEAD (keeping its Content-Length),
+// ends the connection after "Connection: close", after an HTTP/1.0 request that
+// did not ask to keep it, and after `config.max_requests` requests, and drops a
+// connection that is silent for `config.read_timeout_ms` (a client that opens
+// connections and says nothing cannot hold them for ever).
+//
+// What it does not: send a Date header (it asks the clock for nothing; a handler
+// that wants one adds it), speak TLS, or decode a body's content coding.
+// =============================================================================
+
+import root.result.result.{Result};
+import root.net.socket.{TcpStream, TcpListener, accept, close_stream, set_stream_timeout, shutdown_write,
+                        read_bytes};
+import root.http.message.{HttpError, Request, Response, Headers, headers_new, parse_request_head,
+                          request_framing, serialize_response, text_response, Framing};
+import root.http.wire.{HttpConn, http_conn};
+
+// Limits and timeouts of a server.
+public struct ServerConfig {
+    // The longest request body read, in bytes; a longer one is answered 413.
+    public max_body: usize,
+    // How long a read may wait, in milliseconds (0 or less: for ever).
+    public read_timeout_ms: i64,
+    public write_timeout_ms: i64,
+    // The requests one connection may carry before the server closes it.
+    public max_requests: i64,
+}
+
+// 1 MiB of body, 30 seconds, 1000 requests per connection.
+public func server_config() -> ServerConfig {
+    ServerConfig { max_body: 1048576, read_timeout_ms: 30000, write_timeout_ms: 30000, max_requests: 1000 }
+}
+
+// The status the server answers a message it cannot read with.
+func status_for(e: HttpError) -> i64 {
+    match e {
+        HttpError.HeadTooLarge -> 431,
+        HttpError.TooManyHeaders -> 431,
+        HttpError.BodyTooLarge -> 413,
+        HttpError.UnsupportedEncoding -> 501,
+        HttpError.UnsupportedVersion -> 505,
+        HttpError.BadStartLine -> 400,
+        HttpError.BadHeader -> 400,
+        HttpError.BadHead -> 400,
+        HttpError.BadContentLength -> 400,
+        HttpError.ConflictingLength -> 400,
+        HttpError.BadChunk -> 400,
+        HttpError.UnexpectedEof -> 400,
+        HttpError.Closed -> 400,
+        HttpError.Network(_) -> 400,
+    }
+}
+
+// Writes a short plain-text error response and says the connection will close.
+func write_error(conn: HttpConn, status: i64) {
+    let r = text_response(status, "".to_string())
+    r.headers.set("Connection", "close")
+    if let bytes = serialize_response(status, "".to_string(), r.headers, []) {
+        // The peer may be gone; nothing to do about it.
+        match conn.write_bytes(bytes) {
+            Result.Ok(_) -> {},
+            Result.Err(_) -> {},
+        }
+    }
+}
+
+// A lingering close (RFC 9112 section 9.6): after an answer that ends the
+// connection while the client may still be sending (an oversized head or body
+// refused part way), tell the client we are done writing, then read and drop
+// what is still arriving for a short time, at most 1 MiB. Closing at once would
+// make the kernel reset the connection when unread data is pending, and the
+// client might lose the answer. (On the loopback interface this is not seen: a
+// test that refuses a 900 KB upload part way passes with and without it; it is
+// the practice RFC 9112 section 9.6 recommends, and it costs the connection up
+// to a second when the client keeps its end open.)
+func linger(conn: HttpConn) {
+    let stream = conn.stream()
+    match shutdown_write(stream) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> { return },
+    }
+    match set_stream_timeout(stream, 1000, 1000) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> { return },
+    }
+    var drained: usize = 0
+    while drained < 1048576 {
+        match read_bytes(stream, 65536) {
+            Result.Ok(bytes) -> {
+                if bytes.len() == 0 {
+                    return
+                }
+                drained += bytes.len()
+            },
+            Result.Err(_) -> { return },
+        }
+    }
+}
+
+// Whether the request asks for the connection to be closed after it.
+func wants_close(req: Request) -> bool {
+    var close = req.minor == 0
+    if let value = req.headers.get("connection") {
+        let lower = value.to_lower()
+        if lower.contains("close") {
+            close = true
+        } else if lower.contains("keep-alive") {
+            close = false
+        }
+    }
+    close
+}
+
+// Writes `reply` for `req`: the head and body (the head alone for HEAD), with
+// "Connection: close" when `closing`. false if it could not be written.
+func write_reply(conn: HttpConn, req: Request, reply: Response, closing: bool) -> bool {
+    if closing {
+        reply.headers.set("Connection", "close")
+    }
+    let body_len = reply.body.len()
+    let bytes = if let b = serialize_response(reply.status, reply.reason, reply.headers, reply.body) {
+        b
+    } else {
+        // The handler returned something that cannot be written: a status out
+        // of range, a header with a line break in it.
+        write_error(conn, 500)
+        return false
+    }
+    var to_send = bytes
+    // A response to HEAD has the head of the GET response and no body.
+    if req.method == "HEAD" && body_len > 0 {
+        to_send = bytes[0..bytes.len() - body_len]
+    }
+    match conn.write_bytes(to_send) {
+        Result.Ok(_) -> true,
+        Result.Err(_) -> false,
+    }
+}
+
+// What reading the next request found.
+enum Step {
+    // A request, whole.
+    Got(Request)
+    // The connection is over (closed between requests, silent too long, or broken).
+    Stop
+    // A message that cannot be served: answer with this status, then close.
+    Reject(i64)
+}
+
+// The status for an error, or Stop for a connection that is merely gone.
+func step_for(e: HttpError) -> Step {
+    match e {
+        // The peer closed between requests, or in the middle of one, or is gone.
+        HttpError.Closed -> Step.Stop,
+        HttpError.UnexpectedEof -> Step.Stop,
+        HttpError.Network(_) -> Step.Stop,
+        _ -> Step.Reject(status_for(e)),
+    }
+}
+
+// Reads the next request: its head, then its body.
+func read_request(conn: HttpConn, config: ServerConfig) -> Step {
+    let head_text = match conn.read_head() {
+        Result.Ok(text) -> text,
+        Result.Err(e) -> { return step_for(e) },
+    }
+    let head = match parse_request_head(head_text) {
+        Result.Ok(h) -> h,
+        Result.Err(e) -> { return step_for(e) },
+    }
+    let framing = match request_framing(head) {
+        Result.Ok(f) -> f,
+        Result.Err(e) -> { return step_for(e) },
+    }
+    // A client that waits for permission before sending its body.
+    var has_body = true
+    match framing {
+        Framing.NoBody -> { has_body = false },
+        _ -> {},
+    }
+    if has_body {
+        if let expect = head.headers.get("expect") {
+            if expect.to_lower() == "100-continue" {
+                match conn.write_bytes("HTTP/1.1 100 Continue\r\n\r\n".bytes()) {
+                    Result.Ok(_) -> {},
+                    Result.Err(_) -> { return Step.Stop },
+                }
+            }
+        }
+    }
+    let body = match conn.read_body(framing, config.max_body) {
+        Result.Ok(b) -> b,
+        Result.Err(e) -> { return step_for(e) },
+    }
+    Step.Got(Request {
+        method: head.method,
+        target: head.target,
+        minor: head.minor,
+        headers: head.headers,
+        body: body,
+    })
+}
+
+// Serves the requests of one accepted connection with `handler`, until the
+// connection ends or must be closed, then closes it. Returns how many requests it
+// answered. Never fails: what goes wrong on one connection ends that connection.
+public func serve_connection(stream: TcpStream, handler: func(Request) -> Response, config: ServerConfig) -> i64 {
+    let conn = http_conn(stream)
+    match set_stream_timeout(stream, config.read_timeout_ms, config.write_timeout_ms) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> {},
+    }
+    var served: i64 = 0
+    var open = true
+    while open && served < config.max_requests {
+        match read_request(conn, config) {
+            Step.Stop -> { open = false },
+            Step.Reject(status) -> {
+                write_error(conn, status)
+                linger(conn)
+                open = false
+            },
+            Step.Got(req) -> {
+                let reply = handler(req)
+                served += 1
+                let closing = wants_close(req) || served >= config.max_requests
+                if !write_reply(conn, req, reply, closing) || closing {
+                    open = false
+                }
+            },
+        }
+    }
+    match close_stream(stream) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> {},
+    }
+    served
+}
+
+// Accepts and serves up to `max_connections` connections, one after another
+// (the next is accepted when the last has ended): for tests, tools and
+// servers with one client at a time. Returns how many it served, or the
+// error that stopped the accepting. Use one task per connection (see the
+// header) to serve many at once.
+public func serve_sequential(listener: TcpListener, handler: func(Request) -> Response, config: ServerConfig, max_connections: i64) -> Result[i64, HttpError] {
+    var done: i64 = 0
+    while done < max_connections {
+        match accept(listener) {
+            Result.Ok(stream) -> {
+                serve_connection(stream, handler, config)
+                done += 1
+            },
+            Result.Err(_) -> {
+                return Result.Err(HttpError.Network(-8))
+            },
+        }
+    }
+    Result.Ok(done)
+}
