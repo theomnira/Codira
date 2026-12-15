@@ -123,6 +123,7 @@ thread_local! {
 }
 
 /// Where this thread's `transact` marks and open transactions stand.
+#[cfg(unix)]
 pub(crate) fn mark() -> (usize, usize) {
     (
         SCOPES.with(|s| s.borrow().len()),
@@ -135,6 +136,7 @@ pub(crate) fn mark() -> (usize, usize) {
 /// them was abandoned by a probation fault (see `probation`), so it never
 /// commits or aborts them, and an open transaction would keep its database
 /// from closing.
+#[cfg(unix)]
 pub(crate) fn abandon_since(mark: (usize, usize)) {
     let opened = OPEN_TXNS.with(|t| {
         let mut open = t.borrow_mut();

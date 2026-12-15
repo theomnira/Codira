@@ -621,6 +621,7 @@ fn note_closed(handle: usize) {
 }
 
 /// How many scopes and groups this thread has open.
+#[cfg(unix)]
 pub(crate) fn open_depth() -> usize {
     OPEN.with(|o| o.borrow().len())
 }
@@ -631,6 +632,7 @@ pub(crate) fn open_depth() -> usize {
 /// joined, then the scope or group is released. For a call a probation
 /// fault abandons (see `probation`), before its frames are gone: a task
 /// may borrow from them until it is joined.
+#[cfg(unix)]
 pub(crate) fn abandon_since(depth: usize) {
     let opened = OPEN.with(|o| {
         let mut open = o.borrow_mut();
@@ -654,12 +656,14 @@ pub(crate) fn abandon_since(depth: usize) {
 
 /// The task this thread runs and its priority, as saved by
 /// [`task_context`].
+#[cfg(unix)]
 pub(crate) struct TaskContext {
     current: Option<Arc<TaskCtx>>,
     priority: scheduler::Priority,
 }
 
 /// Saves which task this thread runs and at what priority.
+#[cfg(unix)]
 pub(crate) fn task_context() -> TaskContext {
     TaskContext {
         current: CURRENT.with(|c| c.borrow().clone()),
@@ -668,6 +672,7 @@ pub(crate) fn task_context() -> TaskContext {
 }
 
 /// Puts back what [`task_context`] saved.
+#[cfg(unix)]
 pub(crate) fn restore_task_context(context: TaskContext) {
     scheduler::set_current_priority(context.priority);
     CURRENT.with(|c| *c.borrow_mut() = context.current);

@@ -558,12 +558,14 @@ extern "C" fn debug_newline(
 }
 
 /// How many debug forms are being written on this thread.
+#[cfg(unix)]
 pub(crate) fn debug_depth() -> usize {
     IN_PROGRESS.with(|stack| stack.borrow().len())
 }
 
 /// Forgets the debug forms started after `depth`: their writers were
 /// abandoned by a probation fault (see `probation`).
+#[cfg(unix)]
 pub(crate) fn truncate_debug(depth: usize) {
     IN_PROGRESS.with(|stack| stack.borrow_mut().truncate(depth));
 }
