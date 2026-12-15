@@ -99,3 +99,31 @@ fn suggest_requires_proves_a_region_and_edits_nothing() {
     assert!(text.contains("in the function itself: 1 of 1 proven"), "{text}");
     assert_eq!(std::fs::read_to_string(dir.path().join("mod.code")).unwrap(), RAW);
 }
+
+#[test]
+fn infer_refuses_a_directory_whose_imports_do_not_resolve() {
+    // A package laid out as `src/` under the directory, loaded with
+    // `--path` at the directory: the module root is the directory, not
+    // `src`, so `root.helper` cannot resolve. Inferring over that would
+    // report on types the checker could not read.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/mod.code"),
+        "import root.helper.{ twice }\n\npublic func four() -> i64 { twice(2) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/helper.code"),
+        "public func twice(x: i64) -> i64 { x * 2 }\n",
+    )
+    .unwrap();
+    for extra in [&[][..], &["--list"][..]] {
+        let out = infer(dir.path(), extra);
+        assert!(!out.status.success(), "{}", stdout(&out));
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains("unresolved import"), "{err}");
+        assert!(err.contains("--manifest-path"), "{err}");
+        assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    }
+}
