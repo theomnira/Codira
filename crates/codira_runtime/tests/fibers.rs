@@ -147,7 +147,11 @@ fn moved_objects_survive_relocation_on_fibers() {
         let collections = AtomicUsize::new(0);
         let moved = AtomicUsize::new(0);
         let deadline = Instant::now() + Duration::from_secs(3);
-        let n = 20_000i64;
+        // In GC stress mode (`CODIRA_GC_STRESS`) every few safepoints
+        // collect, so no block is ever sparse enough to evacuate: smaller
+        // rounds, and nothing has to move (as in `fabric_crossing`).
+        let stress = std::env::var("CODIRA_GC_STRESS").is_ok_and(|v| !v.is_empty() && v != "0");
+        let n = if stress { 500i64 } else { 20_000 };
         let expected: i64 = driver.runtime.invoke("expected", (n,)).unwrap();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -158,7 +162,10 @@ fn moved_objects_survive_relocation_on_fibers() {
                 }
             });
             let mut rounds = 0;
-            while rounds < 3 || Instant::now() < deadline || moved.load(Ordering::Relaxed) == 0 {
+            while rounds < 3
+                || Instant::now() < deadline
+                || (!stress && moved.load(Ordering::Relaxed) == 0)
+            {
                 let check: i64 = driver.runtime.invoke("pipeline", (n,)).unwrap();
                 assert_eq!(check, expected, "round {rounds}: a job arrived changed");
                 rounds += 1;
