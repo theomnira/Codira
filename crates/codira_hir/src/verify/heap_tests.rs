@@ -12,7 +12,7 @@
 
 use codira_hir_input::WithFixture;
 
-use super::{ObligationKind, Value, Verdict, VerificationReport};
+use super::{Counterexample, ObligationKind, Value, Verdict, VerificationReport};
 use crate::{mock::MockDatabase, utils::tests::diagnostics, HirDatabase, ModuleDef, Package};
 
 fn report(source: &str, name: &str) -> VerificationReport {
@@ -1491,4 +1491,162 @@ fn a_method_counterexample_calls_the_method_on_its_receiver() {
         test.contains("public func Counter_add_counterexample() -> bool {"),
         "{test}"
     );
+}
+
+/// Runs `body` (after `HOLDER`) with every `Node` a region object, and
+/// returns whether the region obligations are all proven, or the first
+/// refuted one's counterexample.
+fn region_with_nodes(body: &str, name: &str) -> Result<(), Option<Counterexample>> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::exec::region::region_all_sites::set(None);
+        }
+    }
+    let _reset = Reset;
+    super::exec::region::region_all_sites::set(Some("Node"));
+    let r = report(&format!("{HOLDER}\n{body}"), name);
+    if region_kind_proven(&r) {
+        return Ok(());
+    }
+    Err(refuted(&r, &ObligationKind::RegionEscape).cloned())
+}
+
+/// Calls: a callee given no region object keeps the invariant whatever it
+/// writes or allocates, and returns no region object; one given a region
+/// object may store it anywhere it can reach.
+#[test]
+fn a_region_survives_callees_that_allocate_and_write() {
+    let proven = [
+        (
+            "call_writes",
+            "func set(h: Holder, v: i64) { h.item = Node { value: v } }
+    @region(verified)
+    func call_writes(h: Holder) -> i64 {
+        let k = Node { value: 1 }
+        set(h, 2)
+        k.value + h.item.value
+    }",
+        ),
+        (
+            "callee_alloc_ok",
+            "func mk(v: i64) -> Holder { Holder { item: Node { value: v } } }
+    @region(verified)
+    func callee_alloc_ok(h: Holder) -> Holder {
+        let k = Node { value: 1 }
+        let w = mk(3)
+        w.item.value = k.value
+        w
+    }",
+        ),
+    ];
+    for (name, body) in proven {
+        assert_eq!(region_with_nodes(body, name), Ok(()), "{name}");
+    }
+    let refuted = [
+        (
+            "call_leak",
+            "func put(h: Holder, n: Node) { h.item = n }
+    @region(verified)
+    func call_leak(h: Holder) -> i64 {
+        let k = Node { value: 1 }
+        put(h, k)
+        k.value
+    }",
+        ),
+        // An object the callee allocated, made to hold a region object
+        // and reachable from a parameter through it.
+        (
+            "callee_alloc_leak",
+            "func mk(v: i64) -> Holder { Holder { item: Node { value: v } } }
+    @region(verified)
+    func callee_alloc_leak(h: Holder) -> i64 {
+        let k = Node { value: 1 }
+        let w = mk(3)
+        w.item = k
+        h.item = w.item
+        k.value
+    }",
+        ),
+    ];
+    for (name, body) in refuted {
+        let cex = region_with_nodes(body, name).expect_err(name);
+        assert!(cex.is_some(), "{name}: not refuted");
+    }
+}
+
+/// Loops: the invariant is assumed at the head of an arbitrary iteration
+/// and checked at every way back to it (and, for a `for` loop, at every
+/// `break`), with the objects earlier iterations allocated -- region ones
+/// among them -- a new set the head knows nothing else about.
+#[test]
+fn a_region_survives_loops_that_allocate() {
+    let proven = [
+        (
+            "loop_ok",
+            "@region(verified)
+    func loop_ok(h: Holder, n: i64) -> i64 {
+        var s: i64 = 0
+        for i in 0..n { let k = Node { value: i }; s += k.value + h.item.value }
+        s
+    }",
+        ),
+        (
+            "loop_heap_ok",
+            "func node(v: i64) -> Node { Node { value: v } }
+    @region(verified)
+    func loop_heap_ok(h: Holder, n: i64) -> i64 {
+        var s: i64 = 0
+        for i in 0..n { let k = Node { value: i }; h.item = node(k.value); s += h.item.value }
+        s
+    }",
+        ),
+    ];
+    for (name, body) in proven {
+        assert_eq!(region_with_nodes(body, name), Ok(()), "{name}");
+    }
+    let refuted = [
+        (
+            "loop_leak",
+            "@region(verified)
+    func loop_leak(h: Holder, n: i64) -> i64 {
+        var s: i64 = 0
+        for i in 0..n { let k = Node { value: i }; h.item = k; s += i }
+        s
+    }",
+        ),
+        // Stored one iteration after it was allocated: the object the
+        // head's `last` holds may be one of the earlier iterations'.
+        (
+            "loop_carried",
+            "@region(verified)
+    func loop_carried(h: Holder, n: i64) -> i64 {
+        var last = h.item
+        for i in 0..n { h.item = last; last = Node { value: i } }
+        0
+    }",
+        ),
+        (
+            "loop_carried_while",
+            "@region(verified)
+    func loop_carried_while(h: Holder, n: i64) -> i64 {
+        var last = h.item
+        var i: i64 = 0
+        while i < n { h.item = last; last = Node { value: i }; i += 1 }
+        0
+    }",
+        ),
+        (
+            "break_leak",
+            "@region(verified)
+    func break_leak(h: Holder, n: i64) -> i64 {
+        for i in 0..n { let k = Node { value: i }; h.item = k; break }
+        0
+    }",
+        ),
+    ];
+    for (name, body) in refuted {
+        let cex = region_with_nodes(body, name).expect_err(name);
+        assert!(cex.is_some(), "{name}: not refuted");
+    }
 }

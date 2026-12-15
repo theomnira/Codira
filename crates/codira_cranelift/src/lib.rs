@@ -503,6 +503,12 @@ impl State<'_> {
         if function.is_generic(self.db) {
             return Err(unsupported("a generic function".to_owned()));
         }
+        // A parameter passed in place arrives as the address of the
+        // caller's storage; this backend keeps locals in SSA variables,
+        // which have no address.
+        if function.data(self.db).has_inout_params() {
+            return Err(unsupported("an in-place parameter".to_owned()));
+        }
         // A `@region` function allocates in an arena it frees on return; this
         // backend has no regions, and putting those objects on the GC heap
         // instead would give it different memory behaviour from LLVM's.

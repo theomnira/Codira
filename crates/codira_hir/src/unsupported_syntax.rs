@@ -63,21 +63,16 @@ fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
 /// this module rejects.
 fn message_for(node: &SyntaxNode) -> Option<String> {
     match node.kind() {
-        SyntaxKind::PARAM => {
-            let convention = [(T![inout], "inout"), (T![mut], "mut"), (T![out], "out")]
-                .into_iter()
-                .find(|(kind, _)| has_token(node, *kind))?
-                .1;
-            Some(format!(
-                "`{convention}` parameters are not supported yet: every argument is passed \
-                 by copy, so a change the function made to it would not reach the caller; \
-                 return the new value instead (`func f(x: T) -> T`), or pass a class \
-                 instance, whose fields the callee and the caller share"
-            ))
-        }
+        // `inout`/`mut` parameters are passed in place (see
+        // `ty::infer::inout`); `out` is not supported.
+        SyntaxKind::PARAM if has_token(node, T![out]) => Some(
+            "`out` parameters are not supported yet: declare the parameter `inout` (the caller \
+             passes an initialized variable the function overwrites), or return the value"
+                .to_owned(),
+        ),
         SyntaxKind::REFERENCE_TYPE if has_token(node, T![mut]) => Some(
-            "mutable references (`mut T`, `&mut T`) are not supported yet: every value is \
-             passed by copy, so a change made through one would not reach its owner; return \
+            "mutable references (`mut T`, `&mut T`) are not supported: to let a function change \
+             a caller's variable, declare its parameter `inout x: T`; otherwise return \
              the new value instead, or use a class, whose instances are shared"
                 .to_owned(),
         ),
@@ -116,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn in_place_parameter_conventions_are_rejected() {
+    fn only_out_parameters_are_rejected() {
         let source = r"
     struct S { v: i64 }
     func a(inout s: S) {}
@@ -127,12 +122,10 @@ mod tests {
     func g(read s: S) {}
     ";
         let found = messages(source, "parameters are not supported yet");
-        assert_eq!(found.len(), 3, "{found:#?}");
-        assert!(found[0].contains("`inout` parameters"), "{found:#?}");
-        assert!(found[1].contains("`mut` parameters"), "{found:#?}");
-        assert!(found[2].contains("`out` parameters"), "{found:#?}");
-        // `consuming`, `borrowing` and `read` are not reported.
-        assert_eq!(diagnostics(source).lines().count(), 3);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("`out` parameters"), "{found:#?}");
+        // `inout`, `mut`, `consuming`, `borrowing` and `read` are not reported.
+        assert_eq!(diagnostics(source).lines().count(), 1);
     }
 
     #[test]

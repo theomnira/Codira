@@ -31,6 +31,17 @@
 //!   (including `print`/`println`), bound by a `let` declared with a non-secret
 //!   type, stored through a field or index, or sent on a channel (plain or in a
 //!   `select` arm);
+//! * what runs only under a condition on a secret (an `if`/`while`
+//!   condition, a `match` scrutinee, the left operand of `&&`/`||`) may
+//!   change locals -- they are tainted, as is a local whose value-struct
+//!   field is assigned -- but nothing observable outside them: a store
+//!   through a class field or an array element, an in-place array change,
+//!   printing, a send, `perform`, a call through a function value or a trait
+//!   object, or a call of a function with a public side effect anywhere
+//!   below it (`verify::side_effects`). An early exit (`return`, `break`,
+//!   `continue`, `?`, a call returning `never`) under such a condition puts
+//!   the whole body under it. Termination is not modelled: a panic or a
+//!   loop that does not end under a secret condition is not reported;
 //!
 //! and in a `@constant_time`/`oblivious` function, where the time taken must
 //! not depend on secrets:
@@ -82,7 +93,7 @@ use std::sync::Arc;
 use codira_syntax::ast::{self, AstNode, AttributeOwner, TypeAscriptionOwner};
 use rustc_hash::FxHashSet;
 
-use super::exec::Frame;
+use super::{exec::Frame, side_effects::value_place_root};
 use crate::{
     code_model::Function,
     diagnostics::{DiagnosticSink, SecretFlow},
@@ -148,6 +159,22 @@ pub(crate) fn secret_signature(db: &dyn HirDatabase, func: Function) -> SecretSi
     }
 }
 
+/// The indices of `func`'s value parameters that are both in place
+/// (`inout`/`mut`) and `secret`.
+fn secret_inout_params(db: &dyn HirDatabase, func: Function) -> Vec<usize> {
+    let data = func.data(db);
+    if !data.has_inout_params() {
+        return Vec::new();
+    }
+    let sig = secret_signature(db, func);
+    data.inout_params()
+        .iter()
+        .enumerate()
+        .filter(|&(i, &inout)| inout && sig.params.get(i).copied().unwrap_or(false))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 struct Checker<'a> {
     db: &'a dyn HirDatabase,
     frame: Frame,
@@ -157,6 +184,15 @@ struct Checker<'a> {
     declared_public: FxHashSet<PatId>,
     /// Every expression inside a closure body.
     in_closure: FxHashSet<ExprId>,
+    /// Every expression that runs only under a condition on a secret (an
+    /// `if`/`while` condition, a `match` scrutinee, the left operand of
+    /// `&&`/`||`): whether it runs at all reveals something.
+    secret_control: FxHashSet<ExprId>,
+    /// The first early exit (`return`, `break`, `continue`, `?`, a call
+    /// that never returns) under a condition on a secret, if any: what runs
+    /// after it then depends on the secret too, so the whole body is
+    /// treated as under one.
+    secret_exit: Option<ExprId>,
     errors: Vec<(ExprId, String)>,
 }
 
@@ -184,6 +220,8 @@ pub(super) fn flow_diagnostics(
         tainted: FxHashSet::default(),
         declared_public: FxHashSet::default(),
         in_closure,
+        secret_control: FxHashSet::default(),
+        secret_exit: None,
         errors: Vec::new(),
     };
     if !checker.seed() {
@@ -191,6 +229,8 @@ pub(super) fn flow_diagnostics(
     }
     checker.propagate();
     checker.check();
+    checker.check_secret_control();
+    checker.check_public_inout_params();
 
     let mut seen = FxHashSet::default();
     for (expr, message) in checker.errors {
@@ -243,9 +283,9 @@ impl Checker<'_> {
             }
         }
         let calls_secret = body.exprs().any(|(id, expr)| match expr {
-            Expr::Call { .. } | Expr::MethodCall { .. } => self
-                .callee(id)
-                .is_some_and(|f| secret_signature(self.db, f).result),
+            Expr::Call { .. } | Expr::MethodCall { .. } => self.callee(id).is_some_and(|f| {
+                secret_signature(self.db, f).result || !secret_inout_params(self.db, f).is_empty()
+            }),
             _ => false,
         });
         self.sig.constant_time || !self.tainted.is_empty() || calls_secret || self.sig.result
@@ -270,6 +310,163 @@ impl Checker<'_> {
             changed |= self.taint_pat(child);
         }
         changed
+    }
+
+    /// The local an in-place argument (`x` or `x.f.g`) is rooted at.
+    fn root_local(&self, mut place: ExprId) -> Option<PatId> {
+        while let Expr::Field { expr: base, .. } = &self.frame.body[place] {
+            place = *base;
+        }
+        match &self.frame.body[place] {
+            Expr::Path(path) => self.frame.resolve_local(self.db, place, path),
+            _ => None,
+        }
+    }
+
+    /// The in-place parameters of the function being checked that are not
+    /// `secret`: what is left in one when the call returns reaches the
+    /// caller's variable, so it may not depend on a secret, directly or
+    /// through a branch.
+    fn check_public_inout_params(&mut self) {
+        let data = self.frame.func.data(self.db);
+        let func_inout = data.inout_params();
+        let body = Arc::clone(&self.frame.body);
+        for (idx, (pat, _)) in body.params().iter().enumerate() {
+            let inout = func_inout.get(idx).copied().unwrap_or(false);
+            let secret = self.sig.params.get(idx).copied().unwrap_or(false);
+            if !inout || secret || !self.tainted.contains(pat) {
+                continue;
+            }
+            let site = body
+                .exprs()
+                .find_map(|(id, e)| match e {
+                    Expr::BinaryOp {
+                        lhs,
+                        op: Some(BinaryOp::Assignment { .. }),
+                        ..
+                    } if self.root_local(*lhs) == Some(*pat) => Some(id),
+                    _ => None,
+                })
+                .unwrap_or_else(|| body.body_expr());
+            self.error(
+                site,
+                format!(
+                    "the in-place parameter `{}` is not `secret`, but what it holds when the \
+                     call returns depends on a secret (declare it `inout {}: secret T`, or \
+                     declassify the value)",
+                    crate::escape::binding_name(&body, *pat),
+                    crate::escape::binding_name(&body, *pat),
+                ),
+            );
+        }
+    }
+
+    /// What runs only under a condition on a secret may not have an effect
+    /// anything else can observe: whether it happened would reveal the
+    /// condition (an implicit flow). Locals carry such a dependency as taint
+    /// (`walk_propagate`); everything else is refused here.
+    fn check_secret_control(&mut self) {
+        let body = Arc::clone(&self.frame.body);
+        let mut sites: Vec<ExprId> = self.secret_control.iter().copied().collect();
+        sites.sort_by_key(|e| e.into_raw());
+        for id in sites {
+            if self.frame.body.contracts().ghost_exprs.contains(&id) {
+                continue;
+            }
+            let problem: Option<String> = match &body[id] {
+                Expr::BinaryOp {
+                    lhs,
+                    op: Some(BinaryOp::Assignment { .. }),
+                    ..
+                } if value_place_root(self.db, &self.frame, *lhs).is_none() => Some(
+                    "a store through a class field or an array element".to_owned(),
+                ),
+                Expr::ChannelSend { .. } | Expr::Offer { .. } => {
+                    Some("a send on a channel".to_owned())
+                }
+                Expr::Select { arms }
+                    if arms
+                        .iter()
+                        .any(|a| matches!(a.op, crate::SelectOp::Send { .. })) =>
+                {
+                    Some("a send on a channel".to_owned())
+                }
+                Expr::Perform { .. } => Some("performing an effect".to_owned()),
+                Expr::Call { .. } | Expr::MethodCall { .. } => self.call_side_effect(id),
+                _ => None,
+            };
+            if let Some(what) = problem {
+                self.error(
+                    id,
+                    format!(
+                        "{what} under a condition on a secret: whether it happens reveals the \
+                         secret (compute the value with `ct_select` and store it \
+                         unconditionally, or declassify the condition)"
+                    ),
+                );
+            }
+        }
+        // An early exit under a secret decides what the function returns.
+        if let Some(exit) = self.secret_exit {
+            let root = self.frame.body.body_expr();
+            let result_ty = &self.frame.infer[root];
+            let returns_value = !result_ty.is_never() && !result_ty.is_empty();
+            if returns_value && !self.sig.result {
+                self.error(
+                    exit,
+                    "leaving early under a condition on a secret makes the result depend on it, \
+                     and the result is not `secret`",
+                );
+            }
+        }
+    }
+
+    /// What a call under a condition on a secret does that others can
+    /// observe, if anything.
+    fn call_side_effect(&self, call: ExprId) -> Option<String> {
+        let infer = &self.frame.infer;
+        if infer.is_indirect_call(call) || infer.dyn_call(call).is_some() {
+            return Some("a call through a function value or a trait object".to_owned());
+        }
+        match infer.builtin_call(call) {
+            Some(BuiltinFn::Print | BuiltinFn::Println) => return Some("printing".to_owned()),
+            Some(BuiltinFn::Array(method)) if super::side_effects::mutates(method) => {
+                return Some(format!("changing an array in place (`{}`)", method.name()));
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        if infer.variant_of_expr(call).is_some() {
+            return None;
+        }
+        if let Expr::Call { callee, .. } = &self.frame.body[call] {
+            if matches!(
+                infer[*callee].as_callable_def(),
+                Some(crate::CallableDef::Struct(_))
+            ) {
+                return None;
+            }
+        }
+        let Some(f) = self.callee(call) else {
+            return Some("a call the analysis cannot resolve".to_owned());
+        };
+        // A trait method on a type parameter: `callee` falls back to the
+        // declaration, whose body is not what runs.
+        if matches!(
+            crate::ids::Lookup::lookup(&f.id, self.db).container,
+            crate::ids::ItemContainerId::TraitId(_)
+        ) && infer.method_resolution(call).is_some()
+            && crate::traits::concrete_target(
+                self.db,
+                f,
+                infer.instantiation(call),
+            )
+            .is_none()
+        {
+            return Some("a trait method on a generic type".to_owned());
+        }
+        super::side_effects::public_side_effect(self.db, f)
+            .map(|why| format!("a call of `{}` ({why})", f.name(self.db)))
     }
 
     fn callee(&self, call: ExprId) -> Option<Function> {
@@ -376,7 +573,8 @@ impl Checker<'_> {
         let root = self.frame.body.body_expr();
         loop {
             let mut changed = false;
-            self.walk_propagate(root, false, &mut changed);
+            let everything = self.secret_exit.is_some();
+            self.walk_propagate(root, everything, &mut changed);
             if !changed {
                 break;
             }
@@ -385,7 +583,32 @@ impl Checker<'_> {
 
     fn walk_propagate(&mut self, expr: ExprId, under_secret: bool, changed: &mut bool) {
         let body = Arc::clone(&self.frame.body);
+        if under_secret {
+            self.secret_control.insert(expr);
+            let exits = match &body[expr] {
+                Expr::Return { .. }
+                | Expr::Break { .. }
+                | Expr::Continue
+                | Expr::Propagate { .. } => true,
+                Expr::Call { .. } | Expr::MethodCall { .. } => self.frame.infer[expr].is_never(),
+                _ => false,
+            };
+            if exits && self.secret_exit.is_none() {
+                self.secret_exit = Some(expr);
+                *changed = true;
+            }
+        }
         match &body[expr] {
+            // The right operand runs only when the left one says so.
+            Expr::BinaryOp {
+                lhs,
+                rhs,
+                op: Some(BinaryOp::LogicOp(_)),
+            } => {
+                self.walk_propagate(*lhs, under_secret, changed);
+                let inner = under_secret || self.tainted(*lhs);
+                self.walk_propagate(*rhs, inner, changed);
+            }
             Expr::If {
                 condition,
                 then_branch,
@@ -426,9 +649,37 @@ impl Checker<'_> {
                 op: Some(BinaryOp::Assignment { .. }),
             } => {
                 self.walk_propagate(*rhs, under_secret, changed);
-                if let Expr::Path(path) = &body[*lhs] {
-                    if let Some(pat) = self.frame.resolve_local(self.db, *lhs, path) {
-                        if (under_secret || self.tainted(*rhs)) && self.tainted.insert(pat) {
+                // A local, or a field of a value struct held in one: the
+                // local's own storage, so the local carries the taint.
+                if let Some(pat) = value_place_root(self.db, &self.frame, *lhs) {
+                    if (under_secret || self.tainted(*rhs)) && self.tainted.insert(pat) {
+                        *changed = true;
+                    }
+                }
+            }
+            // A `secret` in-place parameter may hand a secret back to the
+            // variable passed to it, and any in-place parameter changed
+            // under a condition on a secret depends on it.
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. }
+                if self
+                    .callee(expr)
+                    .is_some_and(|f| f.data(self.db).has_inout_params()) =>
+            {
+                let mut children = Vec::new();
+                body[expr].walk_child_exprs(|c| children.push(c));
+                for c in children {
+                    self.walk_propagate(c, under_secret, changed);
+                }
+                let callee = self.callee(expr).expect("checked by the guard");
+                let secret = secret_inout_params(self.db, callee);
+                let data = callee.data(self.db);
+                for (idx, &inout) in data.inout_params().iter().enumerate() {
+                    if !inout || !(under_secret || secret.contains(&idx)) {
+                        continue;
+                    }
+                    let Some(&arg) = args.get(idx) else { continue };
+                    if let Some(pat) = self.root_local(arg) {
+                        if self.taint_pat(pat) {
                             *changed = true;
                         }
                     }
@@ -607,18 +858,18 @@ impl Checker<'_> {
                 lhs,
                 rhs,
                 op: Some(BinaryOp::Assignment { .. }),
-            } => match &body[*lhs] {
-                Expr::Path(path) => {
-                    if let Some(pat) = self.frame.resolve_local(self.db, *lhs, path) {
-                        if self.declared_public.contains(&pat) && self.tainted(*rhs) {
-                            self.error(
-                                *rhs,
-                                "secret value assigned to a local declared without `secret`",
-                            );
-                        }
+            } => match value_place_root(self.db, &self.frame, *lhs) {
+                Some(pat) => {
+                    if self.declared_public.contains(&pat)
+                        && (self.tainted(*rhs) || self.secret_control.contains(&id))
+                    {
+                        self.error(
+                            *rhs,
+                            "secret value assigned to a local declared without `secret`",
+                        );
                     }
                 }
-                _ => {
+                None => {
                     if self.tainted(*rhs) {
                         self.error(
                             *rhs,

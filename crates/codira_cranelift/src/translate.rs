@@ -502,6 +502,7 @@ impl<'a, 'db> Translator<'a, 'db> {
             Expr::Tuple(_) => self.unsupported("a tuple"),
             Expr::Match { .. } => self.unsupported("`match`"),
             Expr::Unwrap { expr } => self.unwrap(id, *expr),
+            Expr::Transfer { expr } => self.expr(*expr),
             Expr::Propagate { .. } => self.unsupported("`?`"),
             Expr::Format { .. } => self.unsupported("a format spec"),
             _ => self.unsupported("this kind of expression"),
