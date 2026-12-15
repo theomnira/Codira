@@ -301,6 +301,7 @@ fn parse_query(db: &dyn AstDatabase, file_id: FileId) -> Parse<SourceFile> {
     // `table` declarations expand the same way (`crate::table_derive`).
     let derived = [
         crate::data_derive::synthesize(&text),
+        crate::lazy_derive::synthesize(&text),
         crate::table_derive::synthesize_with(&text, &|| Some(db.derived_names_used())),
     ];
     if derived.iter().any(Option::is_some) {

@@ -276,11 +276,12 @@ public let NAME: str = "limits"
   `/ %` truncate, shifts are masked, a float-to-integer `as` saturates.
   A division by zero (or the signed `MIN / -1`) is a compile-time error
   instead of a panic at every read.
-- **Not a constant**, each an error naming the binding and the reason: an
-  initializer that calls a function (it would have to run when the program
-  starts) and one whose type needs storage at run time (`String`, arrays,
-  structs, classes, enums, optionals). There are no lazily initialised
-  globals yet: compute such a value in a function and call it.
+- **Not a constant**: an initializer that calls a function, or whose type
+  needs storage at run time (`String`, a record, an optional, an enum), makes
+  the `let` *lazily initialised* (below). What stays an error naming the
+  binding and the reason: a compile-time failure of an initializer that is a
+  constant expression (a division by zero), an initializer that does not
+  type-check, and a lazy `let` that breaks one of the lazy rules.
 - **What reading one costs:** nothing; a constant has no storage. So there
   is nothing for the collector to root or trace, nothing for tasks to race
   on, and nothing for a hot reload to migrate: a reload recompiles the code
@@ -289,6 +290,64 @@ public let NAME: str = "limits"
   read it; the contract verifier knows its value.
 - **Back ends:** LLVM. `codira run --jit` refuses "a module-level
   constant" by name and the program runs on LLVM.
+
+#### Lazily initialised `let`s
+
+```codira
+func build_routes() -> Routes { .. }
+
+let ROUTES: Routes = build_routes()     // runs once, at the first read
+let GREETING: String = "hello" + ", world"
+public let LIMIT: i64 = compute_limit() // importable like a constant
+```
+
+A module-level `let` whose initializer is not a constant expression is
+initialised **at its first read**, once per process, by an ordinary function
+the compiler writes from the initializer (`__lazy_init_NAME`); every read is
+the value that one run produced. No new syntax; `var` stays refused.
+
+- **Under tasks.** The value lives in a runtime-owned cell (a GC root).
+  Exactly one reader runs the initializer; readers that arrive meanwhile wait
+  (never spinning, and never holding up a collection) and then read the same
+  value. A read of an initialised `let` is one acquire load of the cell's
+  state and a load of the value; a field of a record `let` is read in place.
+- **Cycles are errors, not hangs.** An initializer that reads its own `let`,
+  directly or through functions it calls or other lazy `let`s that read it,
+  is a compile error naming the `let`. The runtime checks the same at the
+  first read (an initializer reading its own cell, or two tasks each waiting
+  for the `let` the other is computing) and ends the program with a panic
+  that names the chain. An initializer that panics poisons its cell where the
+  panic does not end the process (every panic does today): later reads report
+  it instead of retrying.
+- **Types.** The value is shared by every task, so its type must cross tasks
+  without a copy: scalars, `str`, `String`, frozen classes, and records,
+  tuples, optionals and enums of those. Arrays and maps are not supported yet
+  (a read-only view type is planned); the error says so.
+- **What an initializer may do:** compute. It may allocate, panic (`panic`,
+  `assert`, `unwrap`, `expect`, `!`), loop, call functions and read constants
+  and other lazy `let`s. It may not block, call
+  runtime services (files, network, processes, environment, clock), call
+  `extern` code or function values, spawn, perform effects, need a capability
+  or handle secrets: each is an error naming the call. So it needs no
+  capability in `enforce` mode, and starting a program is the same every
+  time; load configuration in `main` and pass it down.
+- **Effects of a read.** A read has the effects of the initializer plus
+  *may block* (it can wait for another task), so `@noblock` and `@realtime`
+  code cannot read a lazy `let`: read it into a local first. The verifier
+  treats the value as opaque (its type, nothing about the value).
+- **Hot reload.** The value is kept across a reload while the `let`'s type,
+  its initializer and every function the initializer reaches are unchanged
+  (the compiler gives the cell a hash of exactly those); when any of them
+  changed, however deep, the cell is forgotten and the next read computes
+  the value again with the new code. Readers that already hold the old value
+  keep it. Heap snapshots do not save these values; they are computed again
+  at the first read after a restore.
+- **Back ends:** LLVM; `codira run --jit` refuses it like a constant.
+- Tests: `crates/codira/tests/lazy_globals.rs` (strings, records, options,
+  many tasks, another module, `@noblock`), `codira_hir::lazy_derive` (the
+  refusals, the hash), `codira_runtime::lazy` (the state machine, cycles,
+  poisoning, relinking) and `crates/codira_runtime/tests/lazy_globals.rs`
+  (reload: kept, forgotten two levels down, forgotten at the initializer).
 
 #### Module-level `var`: refused by design
 

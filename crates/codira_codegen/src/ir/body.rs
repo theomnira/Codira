@@ -49,6 +49,7 @@ mod fabric;
 mod format;
 mod frame;
 mod budget;
+mod lazy;
 mod merge;
 mod pipelines;
 mod propagate;
@@ -2030,6 +2031,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             // A module-level `let` is its compile-time value, emitted as the
             // literal it evaluates to (type checking rejected one that does
             // not evaluate).
+            ValueNs::ConstId(c) if codira_hir::Const::from(c).is_lazy(self.db) => {
+                self.gen_lazy_read(codira_hir::Const::from(c), expr)
+            }
             ValueNs::ConstId(c) => {
                 let literal = codira_hir::Const::from(c)
                     .value(self.db)
@@ -2093,7 +2097,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
     /// Generates IR for looking up a certain path expression.
     fn gen_path_place_expr(
-        &self,
+        &mut self,
         path: &Path,
         _expr: ExprId,
         resolver: &Resolver,
@@ -2108,6 +2112,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .pat_to_local
                 .get(&pat)
                 .expect("unresolved local binding"),
+            // A field of a lazily initialised `let` is read in place.
+            ValueNs::ConstId(c) if codira_hir::Const::from(c).is_lazy(self.db) => {
+                self.gen_lazy_place(codira_hir::Const::from(c))
+            }
             ValueNs::FunctionId(_) | ValueNs::StructId(_) | ValueNs::ConstId(_) => {
                 panic!("no support for module definitions")
             }

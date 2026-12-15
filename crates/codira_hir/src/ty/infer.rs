@@ -109,6 +109,9 @@ pub struct InferenceResult {
     /// value rather than called.
     pub(crate) fn_values: FxHashMap<ExprId, FunctionId>,
 
+    /// Path expressions that read a module-level `let`, with the `let`.
+    pub(crate) const_reads: FxHashMap<ExprId, crate::ids::ConstId>,
+
     /// Calls through a value of function type: `f(x)` with `f` a function
     /// value, and `obj.f(x)` with `f` a field of function type.
     pub(crate) indirect_calls: FxHashSet<ExprId>,
@@ -234,6 +237,18 @@ impl InferenceResult {
     /// Creating such a value allocates, like creating a closure does.
     pub fn function_value(&self, expr: ExprId) -> Option<Function> {
         self.fn_values.get(&expr).map(|&id| Function::from(id))
+    }
+
+    /// The module-level `let` a path expression reads, if it reads one.
+    pub fn const_read(&self, expr: ExprId) -> Option<crate::Const> {
+        self.const_reads.get(&expr).map(|&id| crate::Const::from(id))
+    }
+
+    /// Every path expression of the body that reads a module-level `let`.
+    pub fn const_reads(&self) -> impl Iterator<Item = (ExprId, crate::Const)> + '_ {
+        self.const_reads
+            .iter()
+            .map(|(&e, &c)| (e, crate::Const::from(c)))
     }
 
     /// The type of every expression that has one.
@@ -455,6 +470,7 @@ impl InferenceResult {
                 })
                 .collect(),
             fn_values: self.fn_values.clone(),
+            const_reads: self.const_reads.clone(),
             indirect_calls: self.indirect_calls.clone(),
             field_calls: self.field_calls.clone(),
             iterator_nexts: self.iterator_nexts.clone(),
@@ -583,6 +599,7 @@ struct InferenceResultBuilder<'a> {
     closure_frames: Vec<closures::ClosureFrame>,
     closures: FxHashMap<ExprId, ClosureInfo>,
     fn_values: FxHashMap<ExprId, FunctionId>,
+    const_reads: FxHashMap<ExprId, crate::ids::ConstId>,
     indirect_calls: FxHashSet<ExprId>,
     field_calls: FxHashSet<ExprId>,
     /// Expressions implicitly wrapped into an optional
@@ -638,6 +655,7 @@ impl<'a> InferenceResultBuilder<'a> {
             closure_frames: Vec::new(),
             closures: FxHashMap::default(),
             fn_values: FxHashMap::default(),
+            const_reads: FxHashMap::default(),
             indirect_calls: FxHashSet::default(),
             field_calls: FxHashSet::default(),
 
@@ -3001,7 +3019,10 @@ impl InferenceResultBuilder<'_> {
                     Some(ty)
                 }
                 // A module-level `let`: its declared type.
-                ValueNs::ConstId(c) => Some(crate::Const::from(c).ty(self.db)),
+                ValueNs::ConstId(c) => {
+                    self.const_reads.insert(id, c);
+                    Some(crate::Const::from(c).ty(self.db))
+                }
                 ValueNs::StructId(s) => {
                     if check_params.is_unit_struct {
                         self.check_unit_struct_lit(id, s.into());
@@ -3142,6 +3163,7 @@ impl InferenceResultBuilder<'_> {
             effects: self.effects,
             closures,
             fn_values: self.fn_values,
+            const_reads: self.const_reads,
             indirect_calls: self.indirect_calls,
             field_calls: self.field_calls,
 

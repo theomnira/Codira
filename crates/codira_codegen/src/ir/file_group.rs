@@ -354,6 +354,20 @@ pub(crate) fn gen_file_group_ir<'ink>(
         );
     }
 
+    // A read of a lazily initialised `let` calls the runtime to claim or wait
+    // for its initialisation.
+    if units.iter().any(|unit| {
+        unit.infer
+            .const_reads()
+            .any(|(_, read)| read.is_lazy(code_gen.db))
+    }) {
+        intrinsics::collect_lazy(
+            code_gen.context,
+            code_gen.target_machine.get_target_data(),
+            &mut intrinsics_map,
+        );
+    }
+
     // The closures and named functions the group turns into function values
     // (see `ir::closures`). A thunk may box value-struct arguments for a
     // call through the dispatch table, which allocates.

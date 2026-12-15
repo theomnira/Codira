@@ -46,6 +46,9 @@ use crate::assembly::Assembly;
 pub(crate) struct FnCells {
     /// Boxed so a cell's address never changes.
     cells: HashMap<String, Box<AtomicPtr<c_void>>>,
+    /// The cells of lazily initialised `let`s (see `lazy`), linked the same
+    /// way.
+    pub(crate) lazy: crate::lazy::LazyCells,
 }
 
 impl FnCells {

@@ -21,6 +21,7 @@ mod builtins;
 mod catalogue_tests;
 mod dispatch_table;
 mod fn_cells;
+mod lazy;
 mod fuel;
 mod function_info;
 pub mod heap_policy;
@@ -517,6 +518,15 @@ pub fn generated_code_functions() -> Vec<FunctionDefinition> {
     functions.push(IntoFunctionDefinition::into(
         fuel::budget_exit as extern "C" fn(),
         "codira.budget_exit",
+    ));
+    // Reads of lazily initialised module-level `let`s.
+    functions.push(IntoFunctionDefinition::into(
+        lazy::lazy_enter as extern "C" fn(*mut u8) -> u32,
+        "codira.lazy_enter",
+    ));
+    functions.push(IntoFunctionDefinition::into(
+        lazy::lazy_done as extern "C" fn(*mut u8),
+        "codira.lazy_done",
     ));
     functions.push(IntoFunctionDefinition::into(
         fuel::budget_alloc as extern "C" fn(),

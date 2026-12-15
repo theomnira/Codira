@@ -311,6 +311,11 @@ impl Assembly {
                 **dispatch_ptr = fn_cells.cell_for(key);
                 return false;
             }
+            // A lazily initialised `let`'s cell (see `lazy`).
+            if let Some(spec) = fn_prototype.name().strip_prefix(abi::LAZY_CELL_PREFIX) {
+                **dispatch_ptr = fn_cells.lazy.cell_for(spec);
+                return false;
+            }
             match resolve_native_symbol(library, fn_prototype.name()) {
                 Some(address) => {
                     // SAFETY: the dispatch slot holds a function pointer, and
