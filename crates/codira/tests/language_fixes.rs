@@ -455,6 +455,68 @@ public func main() {
     assert_eq!(stdout, "8000\nfalse true -5\n8\nfalse\ntrue\nAcqRel\n");
 }
 
+/// A method's receiver on a value type is a copy of the caller's value, so
+/// an assignment to it (or to a field of it) that nothing reads afterwards
+/// is lost: an error naming both fixes. Assignments whose value is read
+/// (returned, passed on, a loop's condition) and writes into shared
+/// storage (a class's field, an array element) are not.
+#[test]
+fn lost_writes_to_a_receiver_are_errors() {
+    let lost = r#"
+struct S { x: i64, xs: [i64] }
+extend S {
+    func reset(self) { self.x = 0 }
+    func bump(mut self) { self.x = self.x + 1 }
+    func replace(var self) { self = S { x: 0, xs: [] } }
+    func next(var self) -> i64 {
+        let v = self.x
+        self.x += 1
+        v
+    }
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", lost)]);
+    assert!(!ok);
+    assert_eq!(
+        stderr.matches("error: this assignment is lost: the receiver of `").count(),
+        4,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "declare the receiver `inout self` to change the caller's variable, or return the \
+             changed value (`-> S`, ending with `self`)"
+        ),
+        "{stderr}"
+    );
+
+    let kept = r#"
+struct S { x: i64, xs: [i64] }
+class C { n: i64 }
+struct H { c: C }
+extend S {
+    func bumped(var self) -> S { self.x += 1; self }
+    func scaled_sum(var self, k: i64) -> i64 { self.x = self.x * k; self.x + 1 }
+    func set_first(self) { self.xs[0] = 7 }
+    func drain(var self) -> i64 {
+        var total = 0
+        while self.x > 0 { total += self.x; self.x -= 1 }
+        total
+    }
+}
+extend H {
+    func touch(self) { self.c.n = 1 }
+}
+extend C {
+    func reset(self) { self.n = 0 }
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", kept)]);
+    assert!(ok, "{stderr}");
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the

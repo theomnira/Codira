@@ -2240,6 +2240,16 @@ extend Actor {
 }
 ```
 
+`Actor` is a class, so `self` is the caller's instance and the change is
+seen. The receiver of a method on a value type (a struct that is not a
+class, a tuple, a number, an enum) is a **copy** of the caller's value,
+whether written `self`, `var self` or `mut self`: assigning it, or a field
+of it, changes the copy only. An assignment to such a receiver that nothing
+reads afterwards is an error ("this assignment is lost"): return the
+changed value (`func bumped(var self) -> Counter { self.n += 1; self }`)
+instead. A field of a class or an element of an array reached from the
+receiver is shared storage, and writing it is seen by the caller.
+
 ### Enums & pattern matching
 
 ```codira
