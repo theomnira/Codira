@@ -630,6 +630,27 @@ public func main() {}
     );
 }
 
+/// The parameter conventions are contextual words: one followed by `:` is
+/// the parameter's name (`func f(inout: i64)`), and stays usable as a name
+/// in the body.
+#[test]
+fn convention_words_can_name_parameters() {
+    let main = r#"
+func f(inout: i64, read: bool, out: i64) -> i64 {
+    if read { inout + out } else { 0 }
+}
+func g(inout n: i64) { n += 1 }
+public func main() {
+    var m: i64 = 1
+    g(m)
+    println(f(m, true, 40))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "42\n");
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the
