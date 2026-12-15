@@ -1,27 +1,36 @@
 // std/ffi/cstring.code
-// C-compatible string type for Codira foreign function interface.
-// CString wraps a raw pointer to a null-terminated sequence of bytes,
-// enabling interop with C libraries and system calls.
+// A null-terminated byte string for the foreign function interface.
+//
+// A CString holds its bytes in a growable array (`[u8]`) with a trailing
+// 0x00, and the length without it. It is built from a `String`, from bytes,
+// or from a raw address a C library handed over; it converts back to a
+// `String` (copying, and checking UTF-8). The array is a garbage-collected
+// object, so there is no stable C address of it to hand out: passing one to
+// C is the planned `std.ffi`'s job, not this module's.
+
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+}
 
 // ---------------------------------------------------------------------------
 // CString
-// Represents an owned, null-terminated C string stored on the heap.
-// The underlying memory is a contiguous array of u8 values terminated by 0x00.
+// An owned, null-terminated byte string.
 // ---------------------------------------------------------------------------
 public class CString {
-    _data: Array[u8],   // includes the trailing null byte
-    _len: usize,        // length excluding the null terminator
+    _data: [u8],   // includes the trailing null byte
+    _len: usize,   // length excluding the null terminator
 }
 
 // ---------------------------------------------------------------------------
 // from_string
-// Creates a CString from a Codira String. The data is copied and a null
-// terminator is appended.
+// Creates a CString from a String. The bytes are copied and a null
+// terminator is appended; interior null bytes are kept (the logical length
+// is the whole string).
 // ---------------------------------------------------------------------------
 public func cstring_from_string(s: String) -> CString {
-    let bytes: Array[u8] = s.as_bytes();
-    let mut data: Array[u8] = Array.with_capacity(bytes.len() + 1);
-    let mut i: usize = 0;
+    let bytes: [u8] = s.bytes();
+    var data: [u8] = [];
+    var i: usize = 0;
     while i < bytes.len() {
         data.push(bytes[i]);
         i = i + 1;
@@ -32,14 +41,12 @@ public func cstring_from_string(s: String) -> CString {
 
 // ---------------------------------------------------------------------------
 // from_bytes
-// Creates a CString from a raw byte array. A null terminator is appended
-// if one is not already present. Any interior null bytes are preserved
-// but the logical length is measured up to the first null.
+// Creates a CString from bytes. The logical length is measured up to the
+// first null byte, and a null terminator is appended after it.
 // ---------------------------------------------------------------------------
-public func cstring_from_bytes(bytes: Array[u8]) -> CString {
-    // Find the first null byte to determine logical length.
-    let mut logical_len: usize = bytes.len();
-    let mut i: usize = 0;
+public func cstring_from_bytes(bytes: [u8]) -> CString {
+    var logical_len: usize = bytes.len();
+    var i: usize = 0;
     while i < bytes.len() {
         if bytes[i] == 0 {
             logical_len = i;
@@ -48,7 +55,7 @@ public func cstring_from_bytes(bytes: Array[u8]) -> CString {
         i = i + 1;
     }
 
-    let mut data: Array[u8] = Array.with_capacity(logical_len + 1);
+    var data: [u8] = [];
     i = 0;
     while i < logical_len {
         data.push(bytes[i]);
@@ -59,20 +66,20 @@ public func cstring_from_bytes(bytes: Array[u8]) -> CString {
 }
 
 // ---------------------------------------------------------------------------
-// from_ptr
-// Creates a CString by copying data from a raw pointer until a null
-// terminator is found. Unsafe: the pointer must be valid and the data
-// must be null-terminated.
+// from_address
+// Creates a CString by copying the bytes at `addr` until a null terminator
+// is found. Unsafe: the address must be valid and the data null-terminated;
+// nothing checks either.
 // ---------------------------------------------------------------------------
-public func cstring_from_ptr(ptr: RawPointer[u8]) -> CString {
-    let mut len: usize = 0;
-    while ptr.offset(len).read() != 0 {
+public func cstring_from_address(addr: usize) -> CString {
+    var len: usize = 0;
+    while load_u8(addr + len) != 0 {
         len = len + 1;
     }
-    let mut data: Array[u8] = Array.with_capacity(len + 1);
-    let mut i: usize = 0;
+    var data: [u8] = [];
+    var i: usize = 0;
     while i < len {
-        data.push(ptr.offset(i).read());
+        data.push(load_u8(addr + i));
         i = i + 1;
     }
     data.push(0);
@@ -81,31 +88,22 @@ public func cstring_from_ptr(ptr: RawPointer[u8]) -> CString {
 
 // ---------------------------------------------------------------------------
 // to_string
-// Converts the CString to a Codira String (copies the data, excludes
-// the null terminator).
+// Converts the CString to a String (copies the data, excludes the null
+// terminator), or `nil` when the bytes are not valid UTF-8.
 // ---------------------------------------------------------------------------
-public func cstring_to_string(this: CString) -> String {
-    let mut bytes: Array[u8] = Array.with_capacity(this._len);
-    let mut i: usize = 0;
+public func cstring_to_string(this: CString) -> String? {
+    var bytes: [u8] = [];
+    var i: usize = 0;
     while i < this._len {
         bytes.push(this._data[i]);
         i = i + 1;
     }
-    return String.from_bytes(bytes);
-}
-
-// ---------------------------------------------------------------------------
-// as_ptr
-// Returns a raw pointer to the underlying null-terminated data.
-// The pointer is valid for the lifetime of this CString.
-// ---------------------------------------------------------------------------
-public func cstring_as_ptr(this: CString) -> RawPointer[u8] {
-    return this._data.as_ptr();
+    return string_from_utf8(bytes);
 }
 
 // ---------------------------------------------------------------------------
 // len
-// Returns the length of the string in bytes, excluding the null terminator.
+// The length in bytes, excluding the null terminator.
 // ---------------------------------------------------------------------------
 public func cstring_len(this: CString) -> usize {
     return this._len;
@@ -113,7 +111,7 @@ public func cstring_len(this: CString) -> usize {
 
 // ---------------------------------------------------------------------------
 // is_empty
-// Returns true if the string has zero length (just a null terminator).
+// True if the string has zero length (just a null terminator).
 // ---------------------------------------------------------------------------
 public func cstring_is_empty(this: CString) -> bool {
     return this._len == 0;
@@ -121,24 +119,25 @@ public func cstring_is_empty(this: CString) -> bool {
 
 // ---------------------------------------------------------------------------
 // byte_at
-// Returns the byte at `index`. Panics if index >= len.
+// The byte at `index`, or `nil` when `index >= len`. The terminator is not
+// reachable.
 // ---------------------------------------------------------------------------
-public func cstring_byte_at(this: CString, index: usize) -> u8 {
+public func cstring_byte_at(this: CString, index: usize) -> u8? {
     if index >= this._len {
-        panic("CString.byte_at: index out of bounds");
+        return nil;
     }
     return this._data[index];
 }
 
 // ---------------------------------------------------------------------------
 // equals
-// Returns true if two CStrings have identical content.
+// True if two CStrings have identical content.
 // ---------------------------------------------------------------------------
 public func cstring_equals(a: CString, b: CString) -> bool {
     if a._len != b._len {
         return false;
     }
-    let mut i: usize = 0;
+    var i: usize = 0;
     while i < a._len {
         if a._data[i] != b._data[i] {
             return false;
@@ -154,8 +153,8 @@ public func cstring_equals(a: CString, b: CString) -> bool {
 // ---------------------------------------------------------------------------
 public func cstring_concat(a: CString, b: CString) -> CString {
     let new_len: usize = a._len + b._len;
-    let mut data: Array[u8] = Array.with_capacity(new_len + 1);
-    let mut i: usize = 0;
+    var data: [u8] = [];
+    var i: usize = 0;
     while i < a._len {
         data.push(a._data[i]);
         i = i + 1;
@@ -171,11 +170,10 @@ public func cstring_concat(a: CString, b: CString) -> CString {
 
 // ---------------------------------------------------------------------------
 // null_cstring
-// Returns an empty CString (just a null terminator). Useful as a
-// sentinel / default value.
+// The empty CString (just a null terminator). A sentinel / default value.
 // ---------------------------------------------------------------------------
 public func null_cstring() -> CString {
-    let mut data: Array[u8] = Array.with_capacity(1);
+    var data: [u8] = [];
     data.push(0);
     return CString { _data: data, _len: 0 };
 }
