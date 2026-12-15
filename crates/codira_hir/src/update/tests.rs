@@ -338,9 +338,9 @@ fn contract_refinement_checks_both_directions() {
 }
 
 #[test]
-fn a_heap_writer_is_not_admitted_by_its_contract() {
+fn a_heap_writer_with_a_declared_frame_is_not_admitted_by_its_contract() {
     // Callers rely on a callee's frame as much as on its `ensures`, and
-    // frames are not compared across versions.
+    // declared frames (`modifies`) are not compared across versions.
     let source = "class Counter { n: i64 }
         pub func set(c: Counter, v: i64) -> i64
             modifies c
@@ -357,6 +357,107 @@ fn a_heap_writer_is_not_admitted_by_its_contract() {
     );
     assert!(matches!(pre, ContractQuery::Undecided(_)), "{pre:?}");
     assert!(matches!(post, ContractQuery::Undecided(_)), "{post:?}");
+}
+
+fn refine(old: &str, new: &str, name: &str) -> (ContractQuery, ContractQuery) {
+    let (old_db, _) = MockDatabase::with_single_file(old);
+    let (new_db, _) = MockDatabase::with_single_file(new);
+    contract_refinement(
+        &old_db,
+        function(&old_db, name),
+        &new_db,
+        function(&new_db, name),
+        RLIMIT,
+    )
+}
+
+const STEP: &str = "class Counter { n: i64, m: i64 }
+    pub func step(c: Counter, d: Counter) -> i64
+        requires c.n >= 0
+        ensures c.n == old(c.n) + 1
+        ensures result >= 1
+    BODY";
+
+fn step(body: &str) -> String {
+    STEP.replace("BODY", body)
+}
+
+fn step_with(clauses: &str, body: &str) -> String {
+    format!(
+        "class Counter {{ n: i64, m: i64 }}
+        pub func step(c: Counter, d: Counter) -> i64 {clauses} {body}"
+    )
+}
+
+#[test]
+fn a_heap_writer_refines_through_its_inferred_frame_and_heap_clauses() {
+    let old = step("{ c.n = c.n + 1; c.n }");
+    // The same frame, another body.
+    let new = step("{ let k = c.n; c.n = k + 1; k + 1 }");
+    let (pre, post) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+    // A smaller frame: it writes nothing (and promises a different heap,
+    // which the post query refutes).
+    let new = step_with(
+        "requires c.n >= 0 ensures c.n == old(c.n) ensures result >= 1",
+        "{ c.n + 1 }",
+    );
+    let (pre, post) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    // A weaker heap promise is refuted; a stronger requires too.
+    let new = step_with(
+        "requires c.n >= 0 ensures c.n > old(c.n) ensures result >= 1",
+        "{ c.n = c.n + 2; c.n }",
+    );
+    let (_, post) = refine(&old, &new, "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    let new = step_with(
+        "requires c.n >= 1 ensures c.n == old(c.n) + 1 ensures result >= 1",
+        "{ c.n = c.n + 1; c.n }",
+    );
+    let (pre, _) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Fails(_)), "{pre:?}");
+}
+
+#[test]
+fn a_heap_writer_whose_frame_grows_is_refused_with_the_extra_write() {
+    let old = step("{ c.n = c.n + 1; c.n }");
+    for (body, named) in [
+        // Another field of the same object.
+        ("{ c.n = c.n + 1; c.m = 0; c.n }", "`Counter.m` of `c`"),
+        // The same field of another object.
+        ("{ c.n = c.n + 1; d.n = 0; c.n }", "`Counter.n` of `d`"),
+    ] {
+        let (pre, post) = refine(&old, &step(body), "step");
+        for query in [pre, post] {
+            let ContractQuery::Undecided(why) = query else {
+                panic!("{body}: {query:?}")
+            };
+            assert!(why.contains(named), "{body}: {why}");
+        }
+    }
+    // A write the old frame covers only as a whole component is within it.
+    let old = step("{ let cs = [c, d]; cs[0].n = cs[0].n + 1; c.n = c.n; cs[0].n }");
+    let (pre, post) = refine(&old, &step("{ c.n = c.n + 1; d.n = d.n; c.n }"), "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+}
+
+#[test]
+fn heap_contracts_are_not_compared_across_a_layout_change() {
+    // `n` may mean something else in the new layout (a migration relates
+    // the two), so the old clause cannot be read in the new heap.
+    let old = step("{ c.n = c.n + 1; c.n }");
+    let new = step("{ c.n = c.n + 1; c.n }").replace("m: i64 }", "m: i64, k: i64 }");
+    let (pre, post) = refine(&old, &new, "step");
+    for query in [pre, post] {
+        let ContractQuery::Undecided(why) = query else {
+            panic!("{query:?}")
+        };
+        assert!(why.contains("`Counter` changed its layout"), "{why}");
+    }
 }
 
 #[test]

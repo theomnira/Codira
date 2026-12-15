@@ -197,6 +197,9 @@ enum Gen<'ctx> {
     Havoc { prev: u32, set: Rc<WriteSet> },
     /// `sel ? a : b`.
     Merge { sel: BoolExpr<'ctx>, a: u32, b: u32 },
+    /// A heap every model of the context shares: each component's array
+    /// is the constant `<name>@<tag>` (see [`HeapModel::named`]).
+    Named(Rc<str>),
 }
 
 /// The heap at one program point: a generation and the components written
@@ -267,8 +270,21 @@ impl<'ctx> HeapModel<'ctx> {
         if let Some(a) = self.memo.borrow().get(&(gen, loc.clone())) {
             return *a;
         }
+        let named = match &self.gens.borrow()[gen as usize] {
+            Gen::Named(tag) => Some(Rc::clone(tag)),
+            _ => None,
+        };
+        if let Some(tag) = named {
+            let value = match self.ctx.var(&format!("{name}@{tag}"), sort) {
+                Term::Array(a) => a,
+                _ => unreachable!("a component's sort is an array sort"),
+            };
+            self.memo.borrow_mut().insert((gen, loc.clone()), value);
+            return value;
+        }
         let step = match &self.gens.borrow()[gen as usize] {
             Gen::Entry => None,
+            Gen::Named(_) => unreachable!("handled above"),
             Gen::Havoc { prev, set } => Some((*prev, Some(Rc::clone(set)), None)),
             Gen::Merge { sel, a, b } => Some((*a, None, Some((*sel, *b)))),
         };
@@ -297,6 +313,19 @@ impl<'ctx> HeapModel<'ctx> {
         };
         self.memo.borrow_mut().insert((gen, loc.clone()), value);
         value
+    }
+
+    /// A heap shared by every model of the context that names its
+    /// components the same way: a component's array in it is determined by
+    /// its name, its sort and `tag`. Two versions of a function's contract
+    /// read the same heap through two models this way.
+    pub(crate) fn named(&self, tag: &str) -> HeapState<'ctx> {
+        let mut gens = self.gens.borrow_mut();
+        gens.push(Gen::Named(Rc::from(tag)));
+        HeapState {
+            gen: u32::try_from(gens.len() - 1).expect("fewer than 2^32 generations"),
+            overrides: FxHashMap::default(),
+        }
     }
 
     /// The component's array in `state`.

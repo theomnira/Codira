@@ -1,0 +1,28 @@
+// A ledger of accounts. Version 6: `deposit` has a contract, including
+// what it does to the account's balance.
+
+public class Account {
+    balance: i32,
+    id: i64,
+}
+
+public func open(id: i64) -> Account {
+    Account { balance: 0, id: id }
+}
+
+public func deposit(a: Account, amount: i32)
+    requires amount >= 0 && amount <= 1000000
+    requires a.balance >= 0 && a.balance <= 1000000000
+    ensures a.balance == old(a.balance) + amount
+{
+    a.balance = a.balance + amount;
+}
+
+// Two deposits, as a caller relies on them: through `deposit`'s contract.
+public func deposit_twice(a: Account, amount: i32)
+    requires amount >= 0 && amount <= 1000000
+    requires a.balance >= 0 && a.balance <= 1000000
+{
+    deposit(a, amount);
+    deposit(a, amount);
+}
