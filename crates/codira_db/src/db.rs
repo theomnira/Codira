@@ -674,10 +674,43 @@ impl<'db> Txn<'db> {
         reverse: bool,
         limit: usize,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if limit == 0 || !valid_range(start, end) {
-            return Vec::new();
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        self.visit(start, end, reverse, |k, v, _| {
+            out.push((k.to_vec(), v.to_vec()));
+            out.len() < limit
+        });
+        out
+    }
+
+    /// Calls `visit` with every key-value pair of the range, in key order or
+    /// in reverse, until it returns `false`. It merges the committed versions
+    /// with this transaction's writes lazily and copies nothing, so a count or
+    /// a sum over a range costs no memory for the range. The third argument
+    /// reads any key as [`Txn::get`] does, from the state the visit already
+    /// holds (calling `get` itself from inside the visit would lock it again).
+    pub fn visit(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        mut visit: impl FnMut(&[u8], &[u8], &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> bool,
+    ) {
+        if !valid_range(start, end) {
+            return;
         }
         let st = read(&self.db.state);
+        let get = |key: &[u8]| -> Option<Vec<u8>> {
+            if let Some(w) = self.writes.get(key) {
+                return w.clone();
+            }
+            st.versions
+                .get(key)
+                .and_then(|chain| visible(chain, self.snapshot))
+                .and_then(|v| v.value.clone())
+        };
         let committed = st.versions.range::<[u8], _>((start, end)).filter_map(|(k, chain)| {
             visible(chain, self.snapshot)
                 .and_then(|v| v.value.as_ref())
@@ -693,8 +726,7 @@ impl<'db> Txn<'db> {
             (Box::new(committed), Box::new(written))
         };
         let (mut x, mut y) = (a.next(), b.next());
-        let mut out = Vec::new();
-        while out.len() < limit {
+        loop {
             // Which side holds the next key in the requested order.
             let take_written = match (x, y) {
                 (None, None) => break,
@@ -715,16 +747,19 @@ impl<'db> Txn<'db> {
                     x = a.next();
                 }
                 if let Some(v) = w {
-                    out.push((ky.clone(), v.clone()));
+                    if !visit(ky, v, &get) {
+                        return;
+                    }
                 }
                 y = b.next();
             } else {
                 let (kx, v) = x.unwrap();
-                out.push((kx.clone(), v.clone()));
+                if !visit(kx, v, &get) {
+                    return;
+                }
                 x = a.next();
             }
         }
-        out
     }
 
     /// Every key-value pair with `from <= key < to`, in key order.

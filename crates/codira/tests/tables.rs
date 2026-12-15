@@ -310,6 +310,23 @@ public func shop_read() -> i64 {
     if ids(Orders.by_city_total_prefix1_ordered(txn, "oslo", false, 0)) != 0 { return 24; }
     if ids(Orders.by_city_total_between_ordered(txn, "oslo", 15, "rome", 20, true, 2)) != 45 { return 25; }
     if ids(Orders.by_city_total_between_ordered(txn, "oslo", 15, "rome", 20, false, 1)) != 3 { return 26; }
+    // Aggregates fold the range in the engine: no rows are built.
+    if Orders.all_count(txn) != 5 { return 27; }
+    if Orders.all_sum_total(txn) != 85 { return 28; }
+    if Orders.all_min_total(txn)! != 5 { return 29; }
+    if Orders.all_max_total(txn)! != 30 { return 30; }
+    if Orders.by_city_total_prefix1_count(txn, "oslo") != 3 { return 31; }
+    if Orders.by_city_total_prefix1_sum_total(txn, "oslo") != 60 { return 32; }
+    if Orders.by_city_total_prefix1_max_total(txn, "oslo")! != 30 { return 33; }
+    if Orders.by_city_total_prefix1_min_total(txn, "oslo")! != 10 { return 34; }
+    if Orders.by_city_total_between_count(txn, "oslo", 15, "rome", 20) != 4 { return 35; }
+    if Orders.by_city_total_between_sum_total(txn, "oslo", 15, "rome", 20) != 75 { return 36; }
+    if Orders.between_count(txn, 2, 4) != 3 { return 37; }
+    if Orders.between_sum_total(txn, 2, 4) != 50 { return 38; }
+    if Orders.by_city_total_count(txn, "oslo", 20) != 1 { return 39; }
+    if Orders.by_city_total_prefix1_count(txn, "nowhere") != 0 { return 40; }
+    if Orders.by_city_total_prefix1_min_total(txn, "nowhere") != nil { return 41; }
+    if Orders.by_city_total_prefix1_sum_total(txn, "nowhere") != 0 { return 42; }
     if codira_db_commit(txn) <= 0 { return 17; }
     if codira_db_close(db) != 0 { return 18; }
     0

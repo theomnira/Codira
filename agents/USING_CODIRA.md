@@ -4793,6 +4793,31 @@ that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
 exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
 side you iterate by key).
 
+**Aggregates.** Every query form (`all`, `between`, `with_<key>`, an index's
+exact, `_prefix<k>` and `_between` forms) also has aggregate methods that
+fold the range inside the engine, one entry at a time, without building the
+rows: `<form>_count(..)` and, for each `i64` and `f64` column that is not a
+key, `<form>_sum_<col>(..)`, `<form>_min_<col>(..)` and `<form>_max_<col>(..)`,
+taking the form's own arguments:
+
+```codira
+Orders.all_count(txn)                                   // i64
+Orders.all_sum_total(txn)                               // i64 (f64 for an f64 column)
+Orders.by_city_total_prefix1_max_total(txn, "oslo")     // i64? (nil when no row has a value)
+Orders.between_sum_total(txn, 2, 4)                     // a key range
+Orders.by_city_total_between_count(txn, "oslo", 15, "rome", 20)
+```
+
+A count reads no row at all (index entries are counted in place); a sum, min
+or max decodes one row after another. They see the transaction's own writes.
+`sum`, `min` and `max` skip NULLs: a sum of nothing is `0`, a min or max of
+nothing is `nil`. An `i64` sum that would overflow is an error, not a wrapped
+number (the query panics with a message, like every read of a bad
+transaction, and the service returns `DB_ERR_TOO_LARGE`). `f64` values
+compare in `f64::total_cmp` order and add in key order. There is no
+aggregate of a `String` or `bool` column, no `avg` (divide a sum by a count)
+and no grouping (aggregate each `<idx>_prefix<k>` you need).
+
 **Transactions.** `std.db.transaction.transact(db, body)` runs `body(txn)` in a
 fresh transaction and returns `Result[T, TxError[E]]`: `Ok(v)` from the body
 commits (`Result.Ok(v)`); `Err(e)` aborts (`Result.Err(TxError.Aborted(e))`);
@@ -4842,8 +4867,8 @@ program that declares more than the database has just reopens it:
   that names the column, nothing written: a column removed from the
   declaration, one whose type or optionality changed, one moved before
   another (declare new columns last), a new column with no default, a
-  different primary key. Those need rows rewritten, which is a migration the
-  program must say (not built yet: see the shape below).
+  different primary key. Rewriting rows is a migration the program must say:
+  see `migrate` below (a primary key cannot be changed).
 - All of it happens in the caller's transaction, so it commits or aborts as a
   whole: a crash during the commit leaves the old schema with its old indexes,
   or the new one with indexes that agree with the rows, never a mixture
@@ -4859,14 +4884,59 @@ A name that is a column but not an index gets a pointed error instead of
 rows up or order them by it" (a key column points at `get`, `all` and
 `between`; a column an index covers names that index).
 
+**Migrations: `migrate`.** What evolution refuses, a `migrate` block in the
+declaration says how to do, rewriting every stored row:
+
+```codira
+table People {
+    key id: i64,
+    name: String,                       // was `fullname`
+    age: String,                        // was an `i64`
+    score: i64 default 7,               // new
+    index by_city_name(city, name),
+    migrate {
+        rename fullname -> name,        // the old column's values become `name`
+        retype age: i64 via age_text,   // `age_text(old: i64) -> String`, per row
+        drop nick,                      // the values are discarded
+    }
+}
+func age_text(v: i64) -> String { f"{v}y" }
+```
+
+- **Steps**: `rename old -> new`, `retype column: OldType via function` (the
+  function takes the stored value, of the old type written, `T?` allowed, and
+  returns the declared type; it is an ordinary function, type-checked as one,
+  and runs once per row), and `drop column`. A key column can be renamed but
+  not dropped or retyped (keys are stored in their type's order).
+- **Atomic.** The plan is built in memory; nothing is written until every row
+  is converted, then every row is rewritten in the new layout, every old
+  index entry is deleted, every declared index is rebuilt and the schema
+  version rises, in your transaction, so it commits or aborts whole. A
+  conversion that panics ends the process before any write (the old table is
+  as it was); a crash during the commit leaves the old table or the new
+  one (the engine test crashes at every storage operation).
+- **Idempotent.** Steps with nothing to do are skipped: a rename whose old
+  name is gone, a drop of a column that is gone, a retype of a column that
+  already has the declared type. A stored table that already is the declared
+  one is not rewritten and its version does not change, so the block can stay
+  in the source for as long as old databases may exist.
+- **Everything else stays an error**: a removed, retyped or moved column the
+  block does not mention is refused with the step to write
+  (`migrate { retype age: i64 via <function> }`). A rename and an index on the
+  renamed column work together: declare the index on the new name; it is
+  rebuilt with the rest. Each step is checked at the declaration: a rename to
+  a column that is not declared, a `drop` of a declared column, a retype of
+  a key column, two steps for one column, two `migrate` blocks.
+- `T.schema_version(txn) -> i64` is the stored table's version (reserved
+  name).
+
 **Retrying a conflict.** `transact_retry(db, attempts, body)` is `transact`
 run again, with a new transaction and snapshot, while it ends in
 `TxError.Conflict`, up to `attempts` runs (at least one); any other outcome is
 returned at once, an `Err` from the body included. `body` runs once per
 attempt, so it must only read and write the database, or be safe to repeat.
 
-**Not here:** a query language, migrations that rewrite rows (retyping,
-dropping or renaming a column), joins other than along a reference, joins on
+**Not here:** a query language, joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
 unique indexes, and `table` in a file that cannot
 declare a struct of its own name.

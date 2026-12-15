@@ -2060,6 +2060,27 @@ fn table_column_defaults() {
 }
 
 #[test]
+fn table_migrate_blocks() {
+    // `migrate` is contextual: a block only before `{`, a column name else.
+    insta::assert_snapshot!(SourceFile::parse(
+        r#"
+        table People {
+            key id: i64,
+            name: String,
+            age: String?,
+            migrate: bool,
+            migrate {
+                rename fullname -> name,
+                retype age: i64? via age_text,
+                drop nick
+            }
+        }
+        "#,
+    )
+    .debug_dump());
+}
+
+#[test]
 fn a_malformed_table_is_an_error_not_a_panic() {
     for source in [
         "table T",
