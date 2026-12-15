@@ -951,6 +951,75 @@ fn implicit_flows_through_branches_are_tracked() {
     );
 }
 
+/// What runs only under a condition on a secret may not have an effect
+/// outside the function's locals: a store through a class field or an
+/// array element, a call whose callee (anywhere below) stores, prints or
+/// changes an array, printing, sending; and leaving early under one makes
+/// the result depend on the secret.
+#[test]
+fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
+    let diags = diagnostics(
+        r#"
+    class Acc { v: u64 }
+    func record(acc: Acc) { acc.v = 1; }
+    func deeper(acc: Acc) { record(acc); }
+    func field_store(acc: Acc, key: secret u64) { if key > 3 { acc.v = 1; } }
+    func element_store(xs: [u64], key: secret u64) { if key > 3 { xs[0] = 1; } }
+    func callee_store(acc: Acc, key: secret u64) { if key > 3 { deeper(acc); } }
+    func pushes(xs: [u64], key: secret u64) { if key > 3 { xs.push(1); } }
+    func prints(key: secret u64) { if key > 3 { println(1); } }
+    func short_circuit(acc: Acc, key: secret bool) { let _ = key && { acc.v = 2; true }; }
+    func early(key: secret u64) -> u64 { if key > 3 { return 1; } 2 }
+    "#,
+    );
+    assert_eq!(
+        diags
+            .matches("a store through a class field or an array element under a condition on a secret")
+            .count(),
+        3,
+        "{diags}"
+    );
+    assert!(
+        diags.contains("a call of `deeper` (`record` stores through a field or an element) under a condition on a secret"),
+        "{diags}"
+    );
+    assert!(diags.contains("changing an array in place (`push`) under a condition on a secret"), "{diags}");
+    assert!(diags.contains("printing under a condition on a secret"), "{diags}");
+    assert!(
+        diags.contains("leaving early under a condition on a secret makes the result depend on it"),
+        "{diags}"
+    );
+}
+
+/// A dependency that stays in the function's own locals is tracked as
+/// taint, not refused: a local, a field of a value struct held in one, a
+/// call of a function with no public side effect.
+#[test]
+fn implicit_flows_into_locals_are_tracked_not_refused() {
+    let diags = diagnostics(
+        r#"
+    struct Pair { a: u64, b: u64 }
+    func twice(x: u64) -> u64 { x * 2 }
+    func local_value(key: secret u64) -> secret u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = twice(3); }
+        p.a
+    }
+    func leaks_through_the_struct(key: secret u64) -> u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = 1; }
+        p.a
+    }
+    "#,
+    );
+    assert_eq!(
+        diags.matches("secret value returned from a function whose result is not `secret`").count(),
+        1,
+        "{diags}"
+    );
+    assert!(!diags.contains("under a condition on a secret"), "{diags}");
+}
+
 #[test]
 fn constant_time_functions_may_not_branch_index_or_divide_on_secrets() {
     let diags = diagnostics(
