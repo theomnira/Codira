@@ -220,7 +220,7 @@ flowchart TD
 
             %% Roadmap: advanced effects and proof-carrying runtime evolution.
             N3["Multi-shot continuations<br/>sample / observe; posterior checks<br/>currently fail"]
-            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>relational prover over integers, bools and the heap<br/>(fields, arrays); rollback"]
+            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>relational prover over integers, bools and the heap<br/>(fields, arrays, changed heap callees<br/>by inferred frame); rollback"]
         end
         Infer --> VERIFY
     end
