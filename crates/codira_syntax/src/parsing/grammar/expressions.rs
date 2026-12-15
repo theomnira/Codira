@@ -200,6 +200,12 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
         if op_bp < bp {
             break;
         }
+        // A `<-` that begins a line is a receive starting a new statement,
+        // never a send continuing this expression: `spawn f(a, n)` then
+        // `<-a` on the next line are two statements.
+        if op == T![<-] && p.at_start_of_line() {
+            break;
+        }
 
         let m = lhs.precede(p);
 
@@ -386,11 +392,18 @@ fn postfix_expr(
             // on the line of `x`: a `?` that begins a line is a new
             // statement, which can only be a `??` hole.
             T![?] if continues_line => propagate_expr(p, lhs),
-            // Postfix `x^` transfers the value. Disambiguated from binary XOR
-            // (`a ^ b`) by lookahead: a postfix transfer only fires when the
-            // `^` is NOT followed by another expression-start token (and is
-            // not the start of `^=`). Parse-level scaffolding only.
-            T![^] if !p.at(T![^=]) && !EXPR_FIRST.contains(p.nth(1)) => transfer_expr(p, lhs),
+            // Postfix `x^` transfers the value. Told apart from binary XOR
+            // (`a ^ b`) by what follows: it is a transfer when the next token
+            // cannot start an operand, or begins a new line (`let y = x^` at
+            // the end of a statement). `<-` (a receive, `a ^ <-c`) is two
+            // tokens, so it is tested on its own. Never the start of `^=`.
+            T![^]
+                if !p.at(T![^=])
+                    && (p.nth_at_start_of_line(1)
+                        || (!EXPR_FIRST.contains(p.nth(1)) && !p.nth_at(1, T![<-]))) =>
+            {
+                transfer_expr(p, lhs)
+            }
             _ => break,
         };
         allow_calls = true;
