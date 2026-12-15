@@ -1,0 +1,284 @@
+// =============================================================================
+// std/http/client.code — An HTTP/1.1 client over TCP
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - `get`, `post` and `fetch` for a URL ("http://host[:port]/path?query"),
+//   which connect, send one request with "Connection: close", read the whole
+//   response and close; and `send_request` for a connection kept open
+//   (`connect`, `send_request`, `close_conn`), which carries as many requests
+//   one after another as the server allows. Built on std/http/wire.code and
+//   std/http/message.code.
+//
+//     let reply = get("http://127.0.0.1:8080/hello")?
+//     // reply.status, reply.headers, reply.body
+//
+// What it does: sets `Host` (and `Connection: close` for the one-shot calls),
+// skips interim 1xx responses, reads a body by its Content-Length, as chunks or
+// until the connection closes, and refuses a body longer than `max_body`
+// (DEFAULT_MAX_BODY, 16 MiB, unless the caller passes another). Every wait is
+// bounded by a timeout (DEFAULT_TIMEOUT_MS, 30 seconds) on the socket.
+//
+// What it does not: follow redirects (the 3xx response is returned for the
+// caller to act on), speak TLS (an "https://" URL is refused: see
+// `HttpError`/`parse_url`; TLS belongs to std.net.tls when it exists), use
+// proxies, decode gzip (it never asks for it), store cookies, or use HTTP/2.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+import root.net.socket.{TcpStream, tcp_connect_timeout, set_stream_timeout, close_stream};
+import root.http.message.{HttpError, Headers, Request, Response, headers_new, parse_response_head,
+                          response_framing, serialize_request, request};
+import root.http.wire.{HttpConn, http_conn};
+
+// The longest body a client reads unless told another length: 16 MiB.
+public func DEFAULT_MAX_BODY() -> usize { return 16777216; }
+
+// How long a connect, read or write may wait unless told another time.
+public func DEFAULT_TIMEOUT_MS() -> i64 { return 30000; }
+
+// A URL split into what a connection and a request need.
+public struct Url {
+    public host: String,
+    public port: u32,
+    // The request target: "/path?query", at least "/".
+    public target: String,
+}
+
+// Splits "http://host[:port][/path][?query]" (an IPv6 host in brackets). nil for
+// anything else, including "https://": this client does not speak TLS, and
+// quietly sending a request in the clear to an https URL would be wrong.
+public func parse_url(text: String) -> Url? {
+    if !text.starts_with("http://") {
+        return nil
+    }
+    var rest = text.slice(7, text.len())
+    // Drop a fragment: it never goes on the wire.
+    if let h = rest.find("#") {
+        rest = rest.slice(0, h)
+    }
+    var authority = rest
+    var target = "/".to_string()
+    var cut = rest.len()
+    if let s = rest.find("/") {
+        cut = s
+    }
+    if let q = rest.find("?") {
+        if q < cut {
+            cut = q
+        }
+    }
+    if cut < rest.len() {
+        authority = rest.slice(0, cut)
+        let tail = rest.slice(cut, rest.len())
+        if tail.starts_with("?") {
+            target = "/".to_string() + tail
+        } else {
+            target = tail
+        }
+    }
+    if authority.len() == 0 || authority.contains("@") || authority.contains(" ") {
+        return nil
+    }
+    var host = authority
+    var port: u32 = 80
+    if authority.starts_with("[") {
+        // [::1] or [::1]:8080
+        let close = if let c = authority.find("]") { c } else { return nil }
+        host = authority.slice(1, close)
+        let after = authority.slice(close + 1, authority.len())
+        if after.len() > 0 {
+            if !after.starts_with(":") {
+                return nil
+            }
+            let p = parse_port(after.slice(1, after.len()))
+            if p < 0 {
+                return nil
+            }
+            port = p as u32
+        }
+    } else if let colon = authority.rfind(":") {
+        host = authority.slice(0, colon)
+        let p = parse_port(authority.slice(colon + 1, authority.len()))
+        if p < 0 {
+            return nil
+        }
+        port = p as u32
+    }
+    if host.len() == 0 {
+        return nil
+    }
+    Url { host: host, port: port, target: target }
+}
+
+// A port number in digits, 1 to 65535, or -1.
+func parse_port(text: String) -> i64 {
+    if text.len() == 0 || text.len() > 5 {
+        return -1
+    }
+    var i: usize = 0
+    while i < text.len() {
+        let b = text.byte_at(i)
+        if b < 48 || b > 57 {
+            return -1
+        }
+        i += 1
+    }
+    if let n = text.parse_i64() {
+        if n >= 1 && n <= 65535 {
+            return n
+        }
+    }
+    -1
+}
+
+// The `Host` header value for a URL: the host, and the port unless it is 80.
+func host_header(url: Url) -> String {
+    var host = url.host
+    if host.contains(":") {
+        host = "[".to_string() + host + "]"
+    }
+    if url.port == 80 {
+        host
+    } else {
+        let p = url.port
+        f"{host}:{p}"
+    }
+}
+
+// A connection to a server, for any number of requests.
+public func connect(host: String, port: u32) -> Result[HttpConn, HttpError] {
+    match tcp_connect_timeout(host, port, DEFAULT_TIMEOUT_MS()) {
+        Result.Ok(stream) -> {
+            match set_stream_timeout(stream, DEFAULT_TIMEOUT_MS(), DEFAULT_TIMEOUT_MS()) {
+                Result.Ok(_) -> Result.Ok(http_conn(stream)),
+                Result.Err(_) -> Result.Err(HttpError.Network(-14)),
+            }
+        },
+        Result.Err(e) -> Result.Err(net_failure(e)),
+    }
+}
+
+// Closes a connection.
+public func close_conn(conn: HttpConn) {
+    // A close that fails has nothing to tell the caller: the connection is gone.
+    match close_stream(conn.stream()) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> {},
+    }
+}
+
+// The `HttpError` for a connection failure.
+func net_failure(e: root.net.socket.NetError) -> HttpError {
+    match e {
+        root.net.socket.NetError.Resolve -> HttpError.Network(-2),
+        root.net.socket.NetError.Refused -> HttpError.Network(-3),
+        root.net.socket.NetError.TimedOut -> HttpError.Network(-4),
+        root.net.socket.NetError.Unreachable -> HttpError.Network(-12),
+        root.net.socket.NetError.PermissionDenied -> HttpError.Network(-11),
+        root.net.socket.NetError.Other(code) -> HttpError.Network(code),
+        root.net.socket.NetError.InvalidArgument -> HttpError.Network(-1),
+        root.net.socket.NetError.AddressInUse -> HttpError.Network(-5),
+        root.net.socket.NetError.Reset -> HttpError.Network(-6),
+        root.net.socket.NetError.BrokenPipe -> HttpError.Network(-7),
+        root.net.socket.NetError.BadSocket -> HttpError.Network(-8),
+        root.net.socket.NetError.NotConnected -> HttpError.Network(-10),
+        root.net.socket.NetError.TooMany -> HttpError.Network(-13),
+    }
+}
+
+// Sends `req` on `conn` and reads the response, at most `max_body` bytes of
+// body. The caller sets `Host`. The connection can carry another request
+// afterwards unless the response says "Connection: close" or ends its body by
+// closing the connection (check `keeps_alive`).
+public func send_request(conn: HttpConn, req: Request, max_body: usize) -> Result[Response, HttpError] {
+    let bytes = if let b = serialize_request(req.method, req.target, req.headers, req.body) {
+        b
+    } else {
+        return Result.Err(HttpError.BadHeader)
+    }
+    conn.write_bytes(bytes)?
+    // Interim responses (100 Continue, 103 Early Hints) come before the final one.
+    while true {
+        // A server that closes before answering has not answered.
+        let head_text = match conn.read_head() {
+            Result.Ok(text) -> text,
+            Result.Err(HttpError.Closed) -> { return Result.Err(HttpError.UnexpectedEof) },
+            Result.Err(e) -> { return Result.Err(e) },
+        }
+        let head = parse_response_head(head_text)?
+        if head.status >= 100 && head.status < 200 && head.status != 101 {
+            continue
+        }
+        let framing = response_framing(head, req.method)?
+        let body = conn.read_body(framing, max_body)?
+        return Result.Ok(Response {
+            status: head.status,
+            reason: head.reason,
+            headers: head.headers,
+            body: body,
+        })
+    }
+    Result.Err(HttpError.UnexpectedEof)
+}
+
+// Whether the connection can carry another request after `reply`: HTTP/1.1
+// says yes unless "Connection: close"; a body that ended by closing the
+// connection says no, and so does a response to a request that said close.
+public func keeps_alive(reply: Response) -> bool {
+    if let c = reply.headers.get("connection") {
+        if c.to_lower().contains("close") {
+            return false
+        }
+    }
+    true
+}
+
+// One request to the server in `url`, on a connection of its own, closed after.
+// Sets Host and "Connection: close". `headers` and `body` may be empty.
+public func fetch(method: String, url: String, headers: Headers, body: [u8], max_body: usize) -> Result[Response, HttpError] {
+    let parsed = if let u = parse_url(url) {
+        u
+    } else {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let conn = connect(parsed.host, parsed.port)?
+    let req = request(method, parsed.target)
+    var i: usize = 0
+    while i < headers.count() {
+        let field = headers.at(i)
+        req.headers.add(field.name, field.value)
+        i += 1
+    }
+    if !req.headers.has("host") {
+        req.headers.add("Host", host_header(parsed))
+    }
+    req.headers.set("Connection", "close")
+    let sending = Request {
+        method: req.method,
+        target: req.target,
+        minor: 1,
+        headers: req.headers,
+        body: body,
+    }
+    let result = send_request(conn, sending, max_body)
+    close_conn(conn)
+    result
+}
+
+// GET `url`.
+public func get(url: String) -> Result[Response, HttpError] {
+    fetch("GET", url, headers_new(), [], DEFAULT_MAX_BODY())
+}
+
+// POST `body` to `url` with the given Content-Type.
+public func post(url: String, content_type: String, body: [u8]) -> Result[Response, HttpError] {
+    let headers = headers_new()
+    headers.add("Content-Type", content_type)
+    fetch("POST", url, headers, body, DEFAULT_MAX_BODY())
+}
