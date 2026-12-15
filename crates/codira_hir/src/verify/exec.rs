@@ -1645,10 +1645,21 @@ impl<'ctx> Exec<'_, 'ctx> {
                 if let Some((crate::resolve::ValueNs::ConstId(c), _)) =
                     resolver.resolve_path_as_value_fully(self.db, path)
                 {
+                    let c = crate::Const::from(c);
+                    // A lazily initialised `let` is the result of its
+                    // initializer, run once. When that is a call of a
+                    // function with no parameters or preconditions, the
+                    // verified postconditions of the function hold of every
+                    // read; anything else about the value is unknown.
+                    if c.is_lazy(self.db) {
+                        return Some(match self.lazy_initializer_call(c) {
+                            Some(callee) => self.apply_callee(state, expr, callee, None, &[]),
+                            None => Sym::Opaque,
+                        });
+                    }
                     let frame = &self.frame;
                     return Some(
-                        crate::Const::from(c)
-                            .value(self.db)
+                        c.value(self.db)
                             .ok()
                             .and_then(|lit| self.literal(frame, expr, &lit))
                             .unwrap_or(Sym::Opaque),
@@ -3614,6 +3625,47 @@ impl<'ctx> Exec<'_, 'ctx> {
             inside = inside.and(addr.bitand(mask).eq(zero));
         }
         inside
+    }
+
+    /// The function a lazily initialised `let` is the result of, when its
+    /// initializer is exactly a call `f()` of a function with no parameters,
+    /// no preconditions and the type of the `let` as its result: the only
+    /// shape whose postconditions say something about the value that does not
+    /// depend on the state at a read.
+    fn lazy_initializer_call(&self, c: crate::Const) -> Option<Function> {
+        let init = c.lazy_init(self.db)?;
+        let frame = Frame::new(self.db, init);
+        let mut at = frame.body.body_expr();
+        // `{ f() }`: a block with only a tail.
+        while let Expr::Block {
+            statements,
+            tail: Some(tail),
+            ..
+        } = &frame.body[at]
+        {
+            if !statements.is_empty() {
+                return None;
+            }
+            at = *tail;
+        }
+        let Expr::Call { callee, args, .. } = &frame.body[at] else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let Some(crate::CallableDef::Function(f)) = frame.infer[*callee].as_callable_def() else {
+            return None;
+        };
+        let f_body = f.body(self.db);
+        if f.ret_type(self.db) != c.ty(self.db)
+            || !f_body.params().is_empty()
+            || !f_body.contracts().requires.is_empty()
+            || f.is_generic(self.db)
+        {
+            return None;
+        }
+        Some(f)
     }
 
     /// A call: the callee's `requires` and parameter refinements are

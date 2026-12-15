@@ -45,7 +45,8 @@
 //! A read has the initializer's effects plus `Block` (it may wait for
 //! another task's initialisation), so `@noblock` and `@realtime` code cannot
 //! read one; read it into a local first. The verifier assumes only its type
-//! and the initializer function's verified postconditions.
+//! and, for an initializer that is a call `f()` of a function with no
+//! parameters and no preconditions, the verified postconditions of `f`.
 //!
 //! The initializer may use literals of the integer and float types, `bool`
 //! and `str`; other constants (of this module or imported); unary `-`, `!`
@@ -89,13 +90,17 @@ impl From<ConstId> for Const {
     }
 }
 
-/// Whether `function` is `panic` or `assert` of the standard library's
-/// `sys.terminate`.
+/// Whether `function` is a standard-library function an initializer may use
+/// although it reaches `extern` code: `panic` and `assert` of `sys.terminate`
+/// (they print and end the process), and `HashKey.random` of `hashlib.hash`
+/// (the random key a new `Map` hashes with, which changes the order of
+/// iteration and nothing else).
 fn is_terminate_helper(db: &dyn HirDatabase, function: crate::Function) -> bool {
     let name = function.name(db).to_string();
     // (`Module::full_name` lists the innermost module first.)
-    matches!(name.as_str(), "panic" | "assert" | "__panic")
-        && function.module(db).full_name(db) == "terminate::sys::std"
+    let module = function.module(db).full_name(db);
+    (matches!(name.as_str(), "panic" | "assert" | "__panic") && module == "terminate::sys::std")
+        || (name == "random" && module == "hash::hashlib::std")
 }
 
 /// Why an initializer cannot be evaluated although it is a constant
@@ -283,6 +288,16 @@ impl Const {
             }
             let sources = db.effect_sources(function);
             for source in &sources.sources {
+                // What a generic function calls on its type parameter is not
+                // known until it is instantiated; an implementation that did
+                // something forbidden is an error of its own (a service
+                // call without a capability, in `enforce` mode).
+                if source
+                    .what
+                    .starts_with("a trait method called on a generic type")
+                {
+                    continue;
+                }
                 let mut bad = source.effects.without(allowed);
                 // Waiting on another lazy `let`, or on the collector while
                 // allocating, is not the blocking that is refused.

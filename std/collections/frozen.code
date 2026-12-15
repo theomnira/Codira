@@ -1,0 +1,127 @@
+// =============================================================================
+// std/collections/frozen.code — Read-only arrays and maps that tasks share
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - `FrozenArray[E]` and `FrozenMap[K, V]`: a copy of an array or a map that
+//   nothing can write, because the only reference to it is inside the
+//   frozen value and its methods only read it. `freeze_array(xs)` and
+//   `freeze_map(m)` build one (copying, once); `to_array()`, `keys()`,
+//   `values()` and `entries()` hand out fresh copies, never the stored data.
+// - Because of that, a frozen value is *shareable*: it crosses between tasks
+//   as an 8-byte reference without a copy, and a module-level `let` may hold
+//   one (`let ROUTES: FrozenMap[str, i64] = freeze_map(build())`), which is
+//   how arrays and maps become lazily initialised globals.
+//
+// How the guarantee holds. The compiler treats a class declared
+// `@frozen_container` as shareable when its type arguments are (scalars,
+// `str`, `String`, frozen classes and records, tuples, optionals and enums of
+// those, and other frozen containers). It trusts the attribute and honours it
+// only in the standard library: a frozen container's field is private, every
+// constructor here stores a fresh copy no other code references, and no method
+// writes or returns the field. A new container must keep those three
+// properties.
+//
+// What this is not: a view of the original (the original stays mutable and
+// is not affected), and not elementwise immutability: an element that is
+// itself a mutable object is shared, which is why a type argument that is an
+// array or a class with a `var` field is not shareable and the container is
+// then refused where sharing is needed.
+
+import root.collections.map.{Map};
+import root.hashlib.hash.{Hashable};
+import root.cmp.cmp.{Eq};
+
+@frozen_container
+public class FrozenArray[E] {
+    items: [E],
+}
+
+// A frozen copy of `items`.
+public func freeze_array[E](items: [E]) -> FrozenArray[E] {
+    FrozenArray { items: items.copy() }
+}
+
+extend FrozenArray[E] {
+    public func len(self) -> usize {
+        self.items.len()
+    }
+
+    public func is_empty(self) -> bool {
+        self.items.len() == 0
+    }
+
+    // The element at `index`; panics when it is out of bounds.
+    public func get(self, index: usize) -> E {
+        self.items[index]
+    }
+
+    public func first(self) -> E? {
+        if self.items.len() == 0 { nil } else { self.items[0] }
+    }
+
+    public func last(self) -> E? {
+        let n = self.items.len()
+        if n == 0 { nil } else { self.items[n - 1] }
+    }
+
+    // A fresh mutable copy of the elements.
+    public func to_array(self) -> [E] {
+        self.items.copy()
+    }
+}
+
+@frozen_container
+public class FrozenMap[K, V] {
+    map: Map[K, V],
+}
+
+// A frozen copy of `source`: the entries are inserted into a new map (which
+// draws its own hash key), so nothing that referenced `source` reaches it.
+public func freeze_map[K: Hashable + Eq, V](source: Map[K, V]) -> FrozenMap[K, V] {
+    let copy: Map[K, V] = Map.new()
+    for entry in source.entries() {
+        let _ = copy.insert(entry.0, entry.1)
+    }
+    FrozenMap { map: copy }
+}
+
+extend FrozenMap[K: Hashable + Eq, V] {
+    public func len(self) -> usize {
+        self.map.len()
+    }
+
+    public func is_empty(self) -> bool {
+        self.map.len() == 0
+    }
+
+    // The value stored for `key`, or `nil`.
+    public func get(self, key: K) -> V? {
+        self.map.get(key)
+    }
+
+    public func get_or(self, key: K, default: V) -> V {
+        self.map.get_or(key, default)
+    }
+
+    public func contains_key(self, key: K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    // Fresh arrays of the keys, the values, or the entries.
+    public func keys(self) -> [K] {
+        self.map.keys()
+    }
+
+    public func values(self) -> [V] {
+        self.map.values()
+    }
+
+    public func entries(self) -> [(K, V)] {
+        self.map.entries()
+    }
+}

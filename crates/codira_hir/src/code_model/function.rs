@@ -750,6 +750,17 @@ impl Function {
         // else there is nothing to generate code from: code generation used
         // to reach the missing body and panic.
         let data = db.fn_data(self.id);
+        // The initializer function of a lazily initialised `let` is written by
+        // the compiler from the `let`'s own initializer, whose errors the
+        // `let` reports where they are written: reporting them again here
+        // would show every one twice, at a place the programmer never wrote.
+        if data
+            .name
+            .to_string()
+            .starts_with(crate::lazy_derive::INIT_PREFIX)
+        {
+            return;
+        }
         let in_trait = matches!(
             self.id.lookup(db).container,
             crate::ids::ItemContainerId::TraitId(_)
