@@ -21,6 +21,9 @@ import root.builtin.traits.*;
 
 // A raw, unchecked pointer to a value of type T.
 // No safety guarantees.  All operations are the caller's responsibility.
+// Never crosses between tasks (`codira_hir::send`): it writes through its
+// address, so two tasks holding it would race on the pointee.
+@task_local_pointer
 public struct UnsafePointer[T] {
     _addr: usize,
 }

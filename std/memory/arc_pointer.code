@@ -43,6 +43,9 @@ struct _ArcControlBlock {
 }
 
 // An atomically reference-counted, shared-ownership heap pointer.
+// Crosses between tasks when T is shareable (`codira_hir::send`): it only
+// reads the pointee and counts atomically, so sharing it shares T.
+@shared_pointee
 public struct ArcPointer[T] {
     // Points to the start of the control block (not the payload).
     _block: UnsafePointer[_ArcControlBlock],

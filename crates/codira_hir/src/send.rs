@@ -51,6 +51,21 @@
 //! references nothing checks; a `send func` crosses, its captures checked
 //! where the closure was made),
 //! lazy pipelines, and unresolved generic parameters.
+//!
+//! Pointers of the standard library (`std.memory`) carry an address, which
+//! is a plain integer to the walk above, so it would let any pointee cross.
+//! They are judged by what they give access to instead:
+//!
+//! * `Pointer[T]` and `UnsafePointer[T]` (`@task_local_pointer`) never cross:
+//!   both write through the address (`write`, `store`), so two tasks holding
+//!   one would race on the pointee whatever `T` is.
+//! * `ArcPointer[T]` (`@shared_pointee`) crosses when `T` is *shareable*: it
+//!   only reads the pointee (`read`, `borrow`) and keeps its counts with atomic
+//!   operations, so sharing it is sharing `T`.
+//!
+//! A raw address held as a `usize` is an integer and crosses as one; turning
+//! it back into a pointer (`UnsafePointer.from_address`) in the receiving
+//! task is unchecked code, whose author answers for the race.
 use codira_syntax::ast;
 use rustc_hash::FxHashSet;
 
@@ -160,6 +175,24 @@ impl Crossing {
 
 /// How `ty` crosses between tasks, or why it cannot: the message names the
 /// part of the type that stops it.
+/// Whether `strukt` is declared in the standard library with the attribute
+/// `@name` (the pointer attributes above). Trusted, and honoured only there.
+fn has_std_attribute(db: &dyn HirDatabase, strukt: crate::Struct, name: &str) -> bool {
+    use ast::{AstNode, AttributeOwner};
+    if !strukt.module(db).package().is_std(db) {
+        return false;
+    }
+    crate::HasSource::source(&strukt, db)
+        .value
+        .attribute_list()
+        .is_some_and(|list| {
+            list.attributes().any(|attr| {
+                attr.path()
+                    .is_some_and(|p| p.syntax().text().to_string() == name)
+            })
+        })
+}
+
 pub fn crossing(db: &dyn HirDatabase, ty: &Ty) -> Result<Crossing, String> {
     crossing_in(db, ty, &GenericBounds::default())
 }
@@ -330,6 +363,42 @@ impl Judge<'_> {
                     })?);
                 }
                 Ok(total)
+            }
+            TyKind::Struct(strukt, _)
+                if has_std_attribute(self.db, *strukt, "task_local_pointer") =>
+            {
+                Err(format!(
+                    "`{}` writes through its address, so two tasks holding it would race on \
+                     what it points to: send the value itself, or share it as a frozen class",
+                    self.show(ty)
+                ))
+            }
+            TyKind::Struct(strukt, args)
+                if has_std_attribute(self.db, *strukt, "shared_pointee") =>
+            {
+                for arg in args.interned() {
+                    let shared = self.crossing(arg).and_then(|crossing| {
+                        if crossing.copies {
+                            Err("it holds an array".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    shared.map_err(|why| {
+                        format!(
+                            "`{}` shares what it points to between tasks, and `{}` cannot be \
+                             shared: {why}",
+                            self.show(ty),
+                            self.show(arg)
+                        )
+                    })?;
+                }
+                // The pointee lives outside the GC heap; the pointer itself
+                // is an address.
+                Ok(Crossing {
+                    references: false,
+                    copies: false,
+                })
             }
             TyKind::Struct(strukt, _) => {
                 let fields = crate::mono::struct_field_types(self.db, ty);
