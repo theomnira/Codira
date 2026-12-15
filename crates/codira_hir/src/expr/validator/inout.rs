@@ -14,7 +14,8 @@ use super::ExprValidator;
 use crate::{
     diagnostics::ExprError,
     expr::{Expr, ExprId},
-    ids::Lookup, CallableDef, DiagnosticSink, Function, HasSource,
+    code_model::StructMemoryKind,
+    ids::Lookup, CallableDef, DiagnosticSink, Function, HasSource, TyKind,
 };
 
 impl ExprValidator<'_> {
@@ -69,6 +70,35 @@ impl ExprValidator<'_> {
                     self.func.name(self.db)
                 ),
             );
+        }
+
+        // `inout self`: a value struct's own methods only. A class's
+        // instance is already the caller's (its fields are shared), and a
+        // trait method was refused above.
+        if self.func.data(self.db).inout_self() && !in_trait {
+            let value_struct = self.body.self_param().is_some_and(|&(pat, _)| {
+                matches!(
+                    self.infer[pat].interned(),
+                    TyKind::Struct(s, _) if s.data(self.db).memory_kind != StructMemoryKind::Gc
+                )
+            });
+            if !value_struct {
+                let source = self.func.source(self.db).value;
+                let node = codira_syntax::ast::NameOwner::name(&source).map_or_else(
+                    || codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&source)),
+                    |n| codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&n)),
+                );
+                push(
+                    sink,
+                    node,
+                    format!(
+                        "`{}` takes its receiver in place (`inout self`), which only a method of \
+                         a value struct can: a class's instance is already shared with the \
+                         caller, so plain `self` changes it",
+                        self.func.name(self.db)
+                    ),
+                );
+            }
         }
 
         for (id, expr) in self.body.exprs() {

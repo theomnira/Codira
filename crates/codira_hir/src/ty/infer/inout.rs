@@ -43,6 +43,11 @@
 //! nothing about the new value), the escape analysis lets whatever the
 //! callee stores there flow back to the caller's variable.
 //!
+//! A method of a value struct may take its receiver in place (`inout
+//! self`): the receiver of a call is then checked as one more operand
+//! passed in place, under the same five rules (and refused on a class,
+//! whose instance is shared anyway, and on a trait method).
+//!
 //! A call of a function with in-place parameters may be made from another
 //! module: the exported convention passes the place's address, and the
 //! signature records the parameter as a mutable pointer to its type, so a
@@ -74,18 +79,31 @@ impl InferenceResultBuilder<'_> {
         }
         let name = callee.name(self.db);
         let flags = data.inout_params().to_vec();
-        for (index, (&arg, &inout)) in args.iter().zip(flags.iter()).enumerate() {
+        // Every operand of the call, the receiver first; which are in place,
+        // and how a diagnostic names each.
+        let operands: Vec<(ExprId, bool, String)> = receiver
+            .map(|r| (r, data.inout_self(), "the receiver".to_owned()))
+            .into_iter()
+            .chain(args.iter().enumerate().map(|(index, &arg)| {
+                (
+                    arg,
+                    flags.get(index).copied().unwrap_or(false),
+                    format!("argument {}", index + 1),
+                )
+            }))
+            .collect();
+        for (position, (arg, inout, what)) in operands.iter().enumerate() {
             if !inout {
                 continue;
             }
+            let arg = *arg;
             let Some(root) = self.place_root_binding(arg) else {
                 self.diagnostics.push(InferenceDiagnostic::ExprError {
                     id: arg.into(),
                     message: format!(
-                        "argument {} of `{name}` is passed in place, so it must be a local \
+                        "{what} of `{name}` is passed in place, so it must be a local \
                          variable or a field of a value struct held in one (not a value, a \
-                         class field or an array element)",
-                        index + 1
+                         class field or an array element)"
                     ),
                 });
                 continue;
@@ -99,10 +117,9 @@ impl InferenceResultBuilder<'_> {
                 self.diagnostics.push(InferenceDiagnostic::ExprError {
                     id: arg.into(),
                     message: format!(
-                        "argument {} of `{name}` is passed in place, so its type must be exactly \
+                        "{what} of `{name}` is passed in place, so its type must be exactly \
                          the parameter's: the call would convert it (to a `String`, an \
-                         optional or a trait object), and a converted copy is not the variable",
-                        index + 1
+                         optional or a trait object), and a converted copy is not the variable"
                     ),
                 });
                 continue;
@@ -120,20 +137,20 @@ impl InferenceResultBuilder<'_> {
             }
             self.check_let_field_assignment(arg, arg);
             self.check_captured_assignment(arg, arg);
-            // Exclusive within the call: no other argument, and not the
-            // receiver, mentions the variable.
-            let others = args
+            // Exclusive within the call: no other operand mentions the
+            // variable.
+            let others: Vec<ExprId> = operands
                 .iter()
                 .enumerate()
-                .filter(|&(other, _)| other != index)
-                .map(|(_, &e)| e)
-                .chain(receiver);
+                .filter(|&(other, _)| other != position)
+                .map(|(_, (e, _, _))| *e)
+                .collect();
             for other in others {
                 if self.mentions_binding(other, root) {
                     self.diagnostics.push(InferenceDiagnostic::ExprError {
                         id: other.into(),
                         message: format!(
-                            "`{binding}` is passed in place to `{name}`, so no other argument of \
+                            "`{binding}` is passed in place to `{name}`, so no other operand of \
                              the call may use it: the callee must be the only code that can \
                              reach `{binding}` while it runs"
                         ),

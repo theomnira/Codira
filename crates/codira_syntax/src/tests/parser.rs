@@ -2266,3 +2266,23 @@ fn send_function_types_parse() {
         ["send func(i64) -> i64", "func(i64)", "send func()"]
     );
 }
+
+#[test]
+fn in_place_receivers_parse() {
+    use crate::ast::AstNode;
+    let source = "extend S {\n    func a(inout self, k: i64) {}\n    func b(mut self) {}\n    func c(self) {}\n}\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::SELF_PARAM),
+        ["inout self", "mut self", "self"]
+    );
+    let parse = crate::SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let inout: Vec<bool> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(crate::ast::SelfParam::cast)
+        .map(|p| p.is_inout())
+        .collect();
+    assert_eq!(inout, [true, false, false]);
+}

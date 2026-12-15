@@ -517,6 +517,119 @@ public func main() {}
     assert!(ok, "{stderr}");
 }
 
+/// `inout self`: a value struct's method that changes the caller's
+/// variable -- a counter, an iterator, a field of a struct held in a
+/// variable, and from another module -- checked at the call like any
+/// in-place argument, and refused on a class, a trait method or a receiver
+/// that is not a mutable variable of the caller's.
+#[test]
+fn in_place_receivers() {
+    let helper = r#"
+public struct Counter { public n: i64 }
+extend Counter {
+    public func bump(inout self) { self.n += 1 }
+    public func add(inout self, k: i64) -> i64 { self.n += k; self.n }
+}
+"#;
+    let main = r#"
+import helper.{Counter}
+struct Pair { a: Counter, b: Counter }
+struct Span { lo: i64, hi: i64 }
+extend Span {
+    func next(inout self) -> i64? {
+        if self.lo >= self.hi { return nil }
+        let v = self.lo
+        self.lo += 1
+        v
+    }
+}
+extend Pair {
+    func bump_both(inout self) { self.a.bump(); let _ = self.b.add(10) }
+}
+public func main() {
+    var c = Counter { n: 1 }
+    c.bump()
+    c.bump()
+    println(c.n)
+    println(c.add(5))
+    var p = Pair { a: Counter { n: 0 }, b: Counter { n: 0 } }
+    p.bump_both()
+    p.a.bump()
+    println(p.a.n * 100 + p.b.n)
+    var r = Span { lo: 3, hi: 6 }
+    var total = 0
+    while true {
+        if let v = r.next() { total += v } else { break }
+    }
+    println(total)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("helper.code", helper)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "3\n8\n210\n12\n");
+
+    let wrong = r#"
+struct Counter { n: i64 }
+class Box { n: i64 }
+trait Bumps { func bump(inout self); }
+extend Counter {
+    func add(inout self, k: i64) -> i64 { self.n += k; self.n }
+}
+extend Box {
+    func clear(inout self) { self.n = 0 }
+}
+public func main() {
+    let c = Counter { n: 1 }
+    let _ = c.add(1)
+    var d = Counter { n: 1 }
+    let _ = d.add(d.n)
+    let xs = [Counter { n: 1 }]
+    let _ = xs[0].add(1)
+}
+"#;
+    let (ok, stderr) = check(&[("mod.code", wrong)]);
+    assert!(!ok);
+    for message in [
+        "`bump` takes a parameter in place, so it cannot be a trait method yet",
+        "`clear` takes its receiver in place (`inout self`), which only a method of a value \
+         struct can",
+        "`c` is passed in place to `add`, which may change it, but it is bound with `let`",
+        "`d` is passed in place to `add`, so no other operand of the call may use it",
+        "the receiver of `add` is passed in place, so it must be a local variable or a field \
+         of a value struct held in one",
+    ] {
+        assert!(stderr.contains(message), "{message}\n{stderr}");
+    }
+
+    // The verifier knows nothing of the receiver's new value; the
+    // information-flow checker refuses a secret left in it.
+    let analyses = r#"
+struct Counter { n: i64 }
+extend Counter {
+    func bump(inout self) { self.n += 1 }
+    func leak(inout self, key: secret i64) { self.n = key }
+}
+func unknown_after() -> i64
+    ensures result == 1
+{
+    var c = Counter { n: 0 }
+    c.bump()
+    c.n
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", analyses)]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("postcondition might not hold: `result == 1`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the receiver is passed in place (`inout self`), but what it holds"),
+        "{stderr}"
+    );
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the

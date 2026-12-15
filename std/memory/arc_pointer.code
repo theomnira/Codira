@@ -192,7 +192,7 @@ extend ArcPointer[T] {
 // Otherwise, clone the payload into a new allocation and return a mutable
 // reference to that.  This implements copy-on-write (COW) semantics.
 extend ArcPointer[T: Copyable] {
-    public func make_unique(self) -> &T {
+    public func make_unique(inout self) -> &T {
         if self.is_unique() {
             return __intrinsic_addr_to_ref(self._payload_ptr().address());
         }
@@ -214,7 +214,7 @@ extend ArcPointer[T: Copyable] {
 // If this is the only strong reference, destroy the arc and return the
 // value.  Otherwise returns an error.
 extend ArcPointer[T] {
-    public func try_unwrap(self) -> Result[T, ArcPointer[T]] {
+    public func try_unwrap(inout self) -> Result[T, ArcPointer[T]] {
         if self.is_unique() {
             let val = self._payload_ptr().take_pointee();
             // Free the control block.
@@ -236,7 +236,7 @@ extend ArcPointer[T] {
 // Decrement the strong count.  If it reaches zero, destroy the payload
 // and free the allocation.
 extend ArcPointer[T] {
-    public func destroy(self) {
+    public func destroy(inout self) {
         if self._block.is_null() {
             return;
         }
@@ -270,7 +270,7 @@ extend ArcPointer[T] {
 // ArcPointer is NOT Copyable — import clone() explicitly.
 // ArcPointer IS Movable.
 extend ArcPointer[T] {
-    public func move(self) -> ArcPointer[T] {
+    public func move(inout self) -> ArcPointer[T] {
         let moved = ArcPointer[T] { _block: self._block };
         self._block = UnsafePointer.null();
         return moved;

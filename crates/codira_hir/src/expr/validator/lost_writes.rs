@@ -46,6 +46,10 @@ impl ExprValidator<'_> {
         let Some(&(receiver, _)) = self.body.self_param() else {
             return;
         };
+        // `inout self` is the caller's variable: nothing written to it is lost.
+        if self.func.data(self.db).inout_self() {
+            return;
+        }
         // A class's instance is shared: its fields are the caller's. A
         // receiver whose type is not known here (a trait's default method)
         // may be one.

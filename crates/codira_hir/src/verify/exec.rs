@@ -1114,12 +1114,20 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// argument's root variable gets a fresh value. The aliasing rule
     /// (`ty::infer::inout`) makes these the only variables the call can
     /// change.
-    fn havoc_inout_args(&mut self, state: &mut State<'ctx>, callee: Function, args: &[ExprId]) {
+    fn havoc_inout_args(
+        &mut self,
+        state: &mut State<'ctx>,
+        callee: Function,
+        receiver: Option<ExprId>,
+        args: &[ExprId],
+    ) {
         let data = callee.data(self.db);
         if !data.has_inout_params() {
             return;
         }
-        for (&arg, &inout) in args.iter().zip(data.inout_params()) {
+        let receiver = receiver.map(|r| (r, data.inout_self()));
+        let operands = args.iter().copied().zip(data.inout_params().iter().copied());
+        for (arg, inout) in receiver.into_iter().chain(operands) {
             if !inout {
                 continue;
             }
@@ -1846,7 +1854,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 Some(match self.frame.callee(*callee) {
                     Some(f) => {
                         let result = self.apply_callee(state, expr, f, None, &values);
-                        self.havoc_inout_args(state, f, args);
+                        self.havoc_inout_args(state, f, None, args);
                         result
                     }
                     None => {
@@ -1882,7 +1890,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                     Some(f) if !self.frame.infer.is_indirect_call(expr) => {
                         let result =
                             self.apply_callee(state, expr, f, Some(receiver_value), &values);
-                        self.havoc_inout_args(state, f, args);
+                        self.havoc_inout_args(state, f, Some(*receiver), args);
                         result
                     }
                     _ => {
