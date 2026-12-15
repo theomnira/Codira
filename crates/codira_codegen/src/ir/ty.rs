@@ -290,6 +290,23 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             .chain(sig.params().iter().cloned())
     }
 
+    /// For each LLVM parameter of `func` (the receiver first, for a method),
+    /// whether it is passed in place (`inout`/`mut`): as the address of the
+    /// caller's storage rather than as a value. See
+    /// `codira_hir::ty::infer::inout`.
+    pub fn inout_slots(&self, func: &Instance) -> Vec<bool> {
+        let function = func.function();
+        let data = function.data(self.db);
+        if !data.has_inout_params() {
+            return Vec::new();
+        }
+        func.self_param_ty(self.db)
+            .map(|_| false)
+            .into_iter()
+            .chain(data.inout_params().iter().copied())
+            .collect()
+    }
+
     /// Returns the type of the specified function definition
     ///
     /// A function with a `uses` clause takes one hidden evidence pointer per
@@ -299,9 +316,15 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
     pub fn get_function_type(&self, func: &Instance) -> FunctionType<'ink> {
         let ty = func.sig(self.db);
         let evidence = func.function().effects(self.db).len();
+        let inout = self.inout_slots(func);
         let param_tys: Vec<_> = self
             .receiver_and_param_tys(func, &ty)
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
+                if inout.get(i).copied().unwrap_or(false) {
+                    // Passed in place: the address of the caller's storage.
+                    return self.context.ptr_type(AddressSpace::default()).into();
+                }
                 self.get_basic_type(&p)
                     .expect("could not convert function argument to basic type")
                     .into()

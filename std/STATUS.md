@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 51 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 53 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 50 | The module's own file has diagnostics. |
+| fails | 48 | The module's own file has diagnostics. |
 | planned | 50 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 51 importable modules, 45 are run end to end by a program against
+Of the 53 importable modules, 47 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -82,6 +82,7 @@ path is given.
 | `std.bit.mask` | importable | masks, field extract/insert, bit select, single-bit ops (`std_bit_operations_are_exact`) | — | A bit position >= 64 is taken modulo 64 (shifts are masked). | L+CI |
 | `std.builtin.type_aliases` | importable | `Never` = `never` | — | — | L+CI (imported) |
 | `std.cmp.cmp` | importable | traits `Eq` and `Ord` for every integer and float type, `bool` and `str`, `Eq` for `String` (bytes compared inline, eight at a time); `min_of`, `max_of`, `str_equal`, `str_compare` (`std_collections_map_set_deque_heap_and_counter`; `std_collections_map_matches_rust_hash_map`) | — | IEEE floats: a NaN is not equal to itself, so a NaN key is never found again. | L+CI |
+| `std.core.prelude` | importable | the program prelude: `Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`, `Into`, `Iterator` in scope in every program without an import, after the program's own names (`crates/codira/tests/std_imports.rs`: `the_program_prelude_needs_no_import_and_yields_to_the_program`) | — | Loaded only when a program mentions one of its names. | L+CI |
 | `std.convert.convert` | importable | traits `From[T]` and `Into[T]` (generic traits), widening integer and float conversions; `?` passes an error on through the caller's `From[E]` (`crates/codira/tests/traits.rs`: `question_mark_converts_through_from`) | — | No blanket `Into` from `From`: a type implements each it wants. | L+CI |
 | `std.env.env` | importable | `get_var`, `var_or`, `has_var`, `set_var`, `remove_var`, `vars` (live environment), `current_dir`, `set_current_dir`, `current_exe`, `temp_dir`, `process_id`, `args`, `program_name`, errors as `EnvError` (implements `Error`) (runtime: `variables_round_trip`, `directories_and_identity`; `std_env_reads_and_changes_the_process_environment`, `crates/codira/tests/env_services.rs`, in a process of its own) | — | `set_var`, `remove_var` and `set_current_dir` change the whole process: a C library reading the environment or directory at the same moment races (documented; do it at start-up). Values and paths that are not UTF-8 are errors. Linux tested. | L+CI |
 | `std.iter.iter` | importable | the generic trait `Iterator[T]` and adapter classes (`Counter`, `Mapped`, `Filtered`, `Taken`, `Elements`): lazy sequences that can be passed and returned, and pipeline and `for` sources through a bound (`crates/codira/tests/pipelines.rs`: `iterator_trait_sources_and_returned_adapters`) | — | An adapter pulls through a function value per element; a loop through a bound counts as every effect. | L+CI |
@@ -115,6 +116,7 @@ path is given.
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
 | `std.memory.region` | importable | arenas with quotas, alloc, used, free (`a_program_uses_std_memory_region_and_its_value_struct`) | — | Untraced memory: GC references stored there are invisible to the collector; stale addresses are not caught. Passing `Region` across modules allocates (value structs are boxed across modules). | L+CI |
+| `std.process.process` | importable | `Command` (program, args, env, `clear_env`, `current_dir`, stdin/stdout/stderr inherit, pipe or null), `start`, `wait`, `try_wait`, `kill`, `detach`, `write_stdin`, `close_stdin`, `read_to_end`, `run`, `output`; `ExitStatus` (code or signal); `ProcessError` implements `Error` (runtime: four tests in `native_spawn`; `std_process_runs_and_controls_children`, `crates/codira/tests/process_services.rs`) | — | No shell: the program is started directly and arguments are passed as given. Pipes are `std.fs.fs` file handles; read output to the end before `wait` (a full pipe deadlocks); `output` captures stdout only. A child never waited for is a zombie. Tested on Linux. The runtime type-checks for `x86_64-pc-windows-gnu` but nothing here ran on Windows; there, `kill` while another task is waiting for the same child returns an error. | L+CI |
 | `std.random.rng` | importable | xoshiro256** seeded by SplitMix64, against a Rust reference implementation (`std_random_rng_is_xoshiro256_starstar`); `os_random_u64`, `os_random_bytes`, `rng_from_entropy` from the runtime's entropy service (`the_entropy_service_gives_fresh_bytes`) | — | The generator is **not cryptographic**; the `os_random_*` bytes are (the operating system's generator). | L+CI |
 | `std.result.result` | importable | `Result[T, E]` with `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`, `expect`, `unwrap`, `from_optional`; `?` on it (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `crates/codira/tests/generic_enums.rs`) | — | `unwrap`, `expect` and `expect_err` panic. Cranelift `--jit` refuses `?`. A postcondition about a returned `Result` comes back Unknown from the verifier. | L+CI |
 | `std.sys.arg` | importable | `args`, `argv`, `program_name`, `has_flag`, `get_option`, `positional_arg`, `env_get`, `env_has` as `String`/`String?` (`std_string_modules_work`) | — | Under `codira run` the arguments are the `codira` command line's, not the program's. | L+CI |
@@ -182,10 +184,8 @@ path is given.
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
 | `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
 | `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
-| `std.os.env` | fails | — | undefined type `String`; its `_platform_*` services do not exist in the runtime | — | — |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
-| `std.os.process` | fails | — | undefined type `Never` (not imported); `_platform_*` services do not exist | — | — |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
@@ -223,8 +223,8 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.io` | planned | application: `Reader`/`Writer`, buffered I/O, stdin/stdout/stderr | `Result`, growable arrays, trait objects or generic traits; runtime stdin/stdout services | — | — |
 | `std.fs` | planned | application: `File`, directories, metadata, `read_to_end`/`write_all` with `Result` (replaces `std.fs.fs`, `std.os.os`, file parts of `std.pathlib.path`) | `Result`, `String`; runtime directory services | Typed handles; `Result` errors | — |
 | `std.path` | planned | application: one `Path` type and pure path functions, per-platform separators (replaces `std.os.path`, `std.pathlib.path`) | `String` | — | — |
-| `std.env` | planned | application: arguments, environment variables, current directory (replaces `std.os.env`, `std.sys.arg`) | a current-directory service; `std.sys.arg` has arguments and environment | — | — |
-| `std.process` | planned | application: exit, abort, pid, spawning commands (replaces `std.os.process`, exit/abort of `std.sys.terminate`) | `String`, `Result`; runtime process services | — | — |
+| `std.env` | planned | application: arguments, environment variables, current directory (`std.env.env` replaced `std.os.env`, which is removed; `std.sys.arg` remains) | a current-directory service; `std.sys.arg` has arguments and environment | — | — |
+| `std.process` | planned | application: exit, abort, pid, spawning commands (`std.process.process` replaced `std.os.process`, which is removed; exit/abort stay in `std.sys.terminate` for now) | `String`, `Result`; runtime process services | — | — |
 | `std.thread` | planned | application: OS threads beyond `spawn` (names, sleep, available parallelism) | runtime thread services | — | — |
 | `std.sync` | planned | application: `Mutex`, `RwLock`, `Once`, `Condvar`, `Barrier`; also covers the proposed `concurrent` | in-place parameters or classes; runtime lock services that park for the GC | — | — |
 | `std.atomic` | planned | application: atomics with orderings (replaces `std.atomic.atomic`) | module-level constants; atomic intrinsics in the compiler | — | — |
@@ -323,6 +323,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | streaming hashes, MAC, KDF | `codira_crypto_hasher_new`, `_hmac_new`, `_update`, `_finish`, `_free`, `_hmac`, `_hmac_verify`, `_hkdf` | `std.crypto.stream`, `std.crypto.mac`, `std.crypto.kdf` |
 | AEAD | `codira_aead_seal`, `_open` | `std.crypto.aead` |
 | signatures, key exchange | `codira_ed25519_public_key`, `_sign`, `_verify`, `codira_x25519_public_key`, `_shared` | `std.crypto.ed25519`, `std.crypto.x25519` |
+| child processes | `codira_process_spawn`, `_id`, `_wait`, `_try_wait`, `_kill`, `_free` | `std.process.process` |
 | environment | `codira_env_get`, `_set`, `_remove`, `_var_count`, `_var_at`, `_cwd`, `_set_cwd`, `_exe`, `_temp_dir`, `_pid` | `std.env.env` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |

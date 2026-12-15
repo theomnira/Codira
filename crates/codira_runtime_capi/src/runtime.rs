@@ -100,7 +100,6 @@ pub struct RuntimeOptions {
 
     /// The number of functions in the [`functions`] array.
     pub num_functions: u32,
-
 }
 
 impl Default for RuntimeOptions {

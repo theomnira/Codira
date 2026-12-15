@@ -229,3 +229,78 @@ public func par_map_objects(n: i64, chunks: i64, rounds: i64) -> i64 {
     }
     total
 }
+
+// -- moved objects (Fabric v2 moves) ----------------------------------------
+
+// A pipeline of mutable objects: a source makes `n` jobs, two stages each
+// write one and move it on, the joining task sums them. Every hand-over is
+// a move: nothing is copied or shared.
+
+class Job {
+    var id: i64,
+    var acc: i64,
+}
+
+func job_source(dest: Channel[Job], n: i64) {
+    var i = 0
+    while i < n {
+        let j = Job { id: i, acc: 0 }
+        dest <- j
+        i += 1
+    }
+}
+
+func job_stage(from: Channel[Job], to: Channel[Job], factor: i64, n: i64) {
+    var i = 0
+    while i < n {
+        let j = <-from
+        j.acc = j.acc * factor + mix(j.id)
+        to <- j
+        i += 1
+    }
+}
+
+public func object_pipeline(n: i64) -> i64 {
+    scope {
+        let a = channel(64)
+        let b = channel(64)
+        let c = channel(64)
+        spawn job_source(a, n)
+        spawn job_stage(a, b, 3, n)
+        spawn job_stage(b, c, 5, n)
+        var check = 0
+        var i = 0
+        while i < n {
+            let j = <-c
+            check = check ^ (j.acc + j.id)
+            i += 1
+        }
+        check
+    }
+}
+
+// Arrays moved into tasks: `tasks` arrays of `per_task` values, each built
+// by the spawner and moved to the task that sums it (no copy at the spawn).
+
+func sum_array(xs: [i64]) -> i64 {
+    var t = 0
+    for x in xs { t += x }
+    t
+}
+
+public func move_arrays(tasks: i64, per_task: i64) -> i64 {
+    let sums = group {
+        var t = 0
+        while t < tasks {
+            var xs: [i64] = []
+            xs.reserve(per_task as usize)
+            var k = 0
+            while k < per_task { xs.push(mix(t * per_task + k)); k += 1 }
+            spawn sum_array(xs)
+            t += 1
+        }
+    }
+    var check = 0
+    for s in sums { check = check * 31 + s }
+    check
+}

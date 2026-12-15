@@ -196,6 +196,18 @@ const SOURCE: &str = r#"
         }
     }
 
+    // Passes on what it receives (it owns it), after writing it.
+    func tally_relay(source: Channel[Tally], dest: Channel[Tally], count: i64) {
+        var i = 0;
+        while i < count {
+            let t = <-source;
+            t.hits += 1;
+            let garbage = [label(i + 13)];
+            dest <- t;
+            i += 1;
+        }
+    }
+
     // Arguments that hold references, to scope and group tasks.
     func digest(xss: [[i64]], node: Node, s: String, i: i64, t: Tally) -> i64 {
         var bad = bad_chain(node, i);
@@ -233,12 +245,14 @@ const SOURCE: &str = r#"
             };
         };
         scope {
+            let raw = channel(4);
             let tallies = channel(4);
-            spawn tally_source(tallies, count);
+            spawn tally_source(raw, count);
+            spawn tally_relay(raw, tallies, count);
             var k = 0;
             while k < count {
                 let t = <-tallies;
-                if t.hits != k + 1 || t.name != label(k) { bad += 1 };
+                if t.hits != k + 2 || t.name != label(k) { bad += 1 };
                 t.name += "-seen";
                 k += 1;
             };

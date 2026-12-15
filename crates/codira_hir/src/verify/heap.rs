@@ -224,6 +224,10 @@ pub(crate) struct HeapModel<'ctx> {
     gens: RefCell<Vec<Gen<'ctx>>>,
     memo: RefCell<FxHashMap<(u32, Loc), ArrExpr<'ctx>>>,
     fresh: std::cell::Cell<u32>,
+    /// The entry generation names each component's array `<name>@entry`,
+    /// so that two models in one context (the old and the new version of a
+    /// function, in the update prover's product) start from the same heap.
+    shared_entry: bool,
 }
 
 impl<'ctx> HeapModel<'ctx> {
@@ -233,6 +237,18 @@ impl<'ctx> HeapModel<'ctx> {
             gens: RefCell::new(vec![Gen::Entry]),
             memo: RefCell::default(),
             fresh: std::cell::Cell::new(0),
+            shared_entry: false,
+        }
+    }
+
+    /// A model whose entry heap is shared with every other such model of
+    /// `ctx`: a component's entry array is determined by its name and sort
+    /// (see [`HeapModel::shared_entry`]). The caller must name components
+    /// the same way in every model.
+    pub(crate) fn with_shared_entry(ctx: &'ctx Context) -> HeapModel<'ctx> {
+        HeapModel {
+            shared_entry: true,
+            ..HeapModel::new(ctx)
         }
     }
 
@@ -257,6 +273,10 @@ impl<'ctx> HeapModel<'ctx> {
             Gen::Merge { sel, a, b } => Some((*a, None, Some((*sel, *b)))),
         };
         let value = match step {
+            None if self.shared_entry => match self.ctx.var(&format!("{name}@entry"), sort) {
+                Term::Array(a) => a,
+                _ => unreachable!("a component's sort is an array sort"),
+            },
             None => self.fresh_array(name, sort),
             Some((prev, Some(set), _)) => {
                 if *loc == Loc::Alloc {
