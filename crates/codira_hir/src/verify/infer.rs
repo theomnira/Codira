@@ -93,6 +93,11 @@ pub(crate) struct Column<'ctx> {
 pub(crate) enum ColumnTy {
     Int { signed: bool, width: u32 },
     Bool,
+    /// The identity of an array.
+    Ref,
+    /// The element store of arrays whose elements are `leaf_width` bits wide
+    /// (0 for booleans).
+    Elems { leaf_width: u32 },
 }
 
 impl ColumnTy {
@@ -111,6 +116,18 @@ impl ColumnTy {
         match self {
             ColumnTy::Int { width, .. } => Sort::Bv(width),
             ColumnTy::Bool => Sort::Bool,
+            ColumnTy::Ref => Sort::Bv(64),
+            ColumnTy::Elems { leaf_width } => Sort::Array(
+                Box::new(Sort::Bv(64)),
+                Box::new(Sort::Array(
+                    Box::new(Sort::Bv(64)),
+                    Box::new(if leaf_width == 0 {
+                        Sort::Bool
+                    } else {
+                        Sort::Bv(leaf_width)
+                    }),
+                )),
+            ),
         }
     }
 }
@@ -124,6 +141,19 @@ pub(crate) struct LoopPredicate<'ctx> {
     pub head: Vec<Term<'ctx>>,
     /// The loop condition over `head`; `None` for `loop`.
     pub cond: Option<BoolExpr<'ctx>>,
+    /// Quantified candidates (a `forall` of the contract over a prefix) with
+    /// the source text each is written as.
+    pub templated: Vec<Templated<'ctx>>,
+}
+
+/// A candidate read from a `forall` of the contract.
+pub(crate) struct Templated<'ctx> {
+    pub formula: BoolExpr<'ctx>,
+    pub text: String,
+    /// The element arrays the quantifier names, each with what it names (a
+    /// term over the columns): a quantifier's trigger needs a constant, so
+    /// the encoding gives one to every element array it reads.
+    pub named: Vec<(Term<'ctx>, Term<'ctx>)>,
 }
 
 /// Everything the executor collected: predicates, their defining clauses,
@@ -141,6 +171,17 @@ pub(crate) struct Problem<'ctx> {
     pub loop_text: Vec<String>,
     /// The function's source.
     pub function_text: String,
+    /// Facts true in every state (what the executor conjoins to every
+    /// premise): heap well-formedness and the names of element arrays.
+    pub defs: Vec<BoolExpr<'ctx>>,
+    /// The integer literals written anywhere in the function, contract
+    /// included: the constants worth comparing a column with.
+    pub constants: Vec<u128>,
+    /// Fresh-name counter for instantiations.
+    pub fresh: std::cell::Cell<u32>,
+    /// Definitions of the constants a templated candidate was instantiated
+    /// with since they were last asserted.
+    pub pending: std::cell::RefCell<Vec<BoolExpr<'ctx>>>,
 }
 
 /// What an oracle is asked: the program, where the engine is stuck, and
@@ -385,6 +426,12 @@ impl<'ctx> Problem<'ctx> {
             .map(|(l, formulas)| {
                 let mut clauses = Vec::new();
                 for conjunct in formulas {
+                    if let Some(t) = l.templated.iter().find(|t| t.formula.is_identical(conjunct)) {
+                        if !clauses.contains(&t.text) {
+                            clauses.push(t.text.clone());
+                        }
+                        continue;
+                    }
                     if let Some(text) = to_source(conjunct, &l.columns) {
                         if text != "true" && !clauses.contains(&text) {
                             clauses.push(text);
@@ -528,6 +575,7 @@ fn translate<'ctx>(term: Term<'ctx>, columns: &[Column<'ctx>]) -> Option<Tx> {
                     Some(match column.ty {
                         ColumnTy::Int { signed, width } => Tx::Int(text, signed, width),
                         ColumnTy::Bool => Tx::Bool(text),
+                        ColumnTy::Ref | ColumnTy::Elems { .. } => return None,
                     })
                 }
                 ("and" | "or", n) if n >= 1 => {
@@ -859,6 +907,14 @@ impl<'ctx> Problem<'ctx> {
         if let Some(c) = l.cond {
             collect_atoms(Term::Bool(c), &mut atoms, &mut numbers);
         }
+        for column in &l.columns {
+            if let ColumnTy::Int { width, .. } = column.ty {
+                for &value in &self.constants {
+                    let masked = if width >= 128 { value } else { value & ((1u128 << width) - 1) };
+                    numbers.push((masked, width));
+                }
+            }
+        }
         for (premise, goal) in &self.goals {
             collect_atoms(Term::Bool(*goal), &mut atoms, &mut numbers);
             collect_atoms(Term::Bool(*premise), &mut atoms, &mut numbers);
@@ -1019,13 +1075,38 @@ impl<'ctx> Problem<'ctx> {
         formula: BoolExpr<'ctx>,
         terms: &[Term<'ctx>],
     ) -> BoolExpr<'ctx> {
-        let pairs: Vec<(Term<'ctx>, Term<'ctx>)> = self.loops[k]
+        let mut pairs: Vec<(Term<'ctx>, Term<'ctx>)> = self.loops[k]
             .columns
             .iter()
             .zip(terms)
             .map(|(c, t)| (c.arg, *t))
             .collect();
+        if let Some(t) = self.loops[k]
+            .templated
+            .iter()
+            .find(|t| t.formula.is_identical(formula))
+        {
+            // Each use gets its own names for the element arrays, defined
+            // as what they name at these arguments.
+            let base = pairs.clone();
+            for (name, inner) in &t.named {
+                let n = self.fresh.get() + 1;
+                self.fresh.set(n);
+                let fresh = self.ctx.var(&format!("elems!i{n}"), &name.sort());
+                self.pending
+                    .borrow_mut()
+                    .push(fresh.eq(inner.substitute(&base)));
+                pairs.push((*name, fresh));
+            }
+        }
         formula.substitute(&pairs)
+    }
+
+    /// Asserts the definitions the instantiations since the last call made.
+    fn flush_definitions(&self, solver: &codira_smt::Solver<'ctx>) {
+        for definition in self.pending.borrow_mut().drain(..) {
+            solver.assert(definition);
+        }
     }
 
     /// The largest conjunction of candidates that is inductive for the
@@ -1036,6 +1117,11 @@ impl<'ctx> Problem<'ctx> {
         let mut survivors: Vec<Vec<BoolExpr<'ctx>>> = (0..self.loops.len())
             .map(|k| {
                 let mut c = self.candidates(k);
+                for t in &self.loops[k].templated {
+                    if !c.iter().any(|o| o.is_identical(t.formula)) {
+                        c.push(t.formula);
+                    }
+                }
                 if let Some(more) = extra.get(k) {
                     for m in more {
                         if !c.iter().any(|o| o.is_identical(*m)) {
@@ -1048,6 +1134,9 @@ impl<'ctx> Problem<'ctx> {
             .collect();
 
         let solver = ctx.solver();
+        for fact in &self.defs {
+            solver.assert(*fact);
+        }
         let heads: Vec<Option<usize>> = self
             .rules
             .iter()
@@ -1060,17 +1149,17 @@ impl<'ctx> Problem<'ctx> {
             .collect();
 
         let with_interpretations = |survivors: &[Vec<BoolExpr<'ctx>>], f: BoolExpr<'ctx>| {
-            let interps: Vec<BoolExpr<'ctx>> = survivors
-                .iter()
-                .map(|s| BoolExpr::conjunction(ctx, s))
-                .collect();
+            let sets: Vec<Vec<BoolExpr<'ctx>>> = survivors.to_vec();
             let closures: Vec<Box<dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx> + '_>> = (0..self
                 .loops
                 .len())
                 .map(|j| {
-                    let interp = interps[j];
-                    Box::new(move |args: &[Term<'ctx>]| self.instantiate(j, interp, args))
-                        as Box<dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx> + '_>
+                    let set = sets[j].clone();
+                    Box::new(move |args: &[Term<'ctx>]| {
+                        let parts: Vec<BoolExpr<'ctx>> =
+                            set.iter().map(|f| self.instantiate(j, *f, args)).collect();
+                        BoolExpr::conjunction(ctx, &parts)
+                    }) as Box<dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx> + '_>
                 })
                 .collect();
             let defs: Vec<codira_smt::Definition<'_, 'ctx>> = self
@@ -1094,18 +1183,28 @@ impl<'ctx> Problem<'ctx> {
                 let body = with_interpretations(&survivors, *body);
                 solver.push();
                 solver.assert(body);
+                self.flush_definitions(&solver);
                 let mut i = 0;
                 while i < survivors[k].len() {
                     let cand = self.instantiate(k, survivors[k][i], &head_terms);
                     solver.push();
+                    self.flush_definitions(&solver);
                     solver.assert(cand.not());
                     let outcome = solver.check_detailed();
                     let falsified: Vec<usize> = match &outcome {
                         CheckOutcome::Sat => match solver.model() {
+                            // The candidate itself fails here (a model that
+                            // cannot evaluate it, a quantifier, says nothing
+                            // for it, so it goes in any case), and so does
+                            // every other the model falsifies.
                             Some(model) => (0..survivors[k].len())
                                 .filter(|&j| {
-                                    let c = self.instantiate(k, survivors[k][j], &head_terms);
-                                    model.eval_bool(c) == Some(false)
+                                    j == i || {
+                                        let c =
+                                            self.instantiate(k, survivors[k][j], &head_terms);
+                                        self.pending.borrow_mut().clear();
+                                        model.eval_bool(c) == Some(false)
+                                    }
                                 })
                                 .collect(),
                             None => vec![i],
@@ -1142,6 +1241,7 @@ impl<'ctx> Problem<'ctx> {
             let premise = with_interpretations(&survivors, *premise);
             solver.push();
             solver.assert(premise);
+            self.flush_definitions(&solver);
             solver.assert(goal.not());
             if matches!(solver.check_detailed(), CheckOutcome::Unsat) {
                 solved += 1;

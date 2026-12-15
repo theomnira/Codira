@@ -951,6 +951,75 @@ fn implicit_flows_through_branches_are_tracked() {
     );
 }
 
+/// What runs only under a condition on a secret may not have an effect
+/// outside the function's locals: a store through a class field or an
+/// array element, a call whose callee (anywhere below) stores, prints or
+/// changes an array, printing, sending; and leaving early under one makes
+/// the result depend on the secret.
+#[test]
+fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
+    let diags = diagnostics(
+        r#"
+    class Acc { v: u64 }
+    func record(acc: Acc) { acc.v = 1; }
+    func deeper(acc: Acc) { record(acc); }
+    func field_store(acc: Acc, key: secret u64) { if key > 3 { acc.v = 1; } }
+    func element_store(xs: [u64], key: secret u64) { if key > 3 { xs[0] = 1; } }
+    func callee_store(acc: Acc, key: secret u64) { if key > 3 { deeper(acc); } }
+    func pushes(xs: [u64], key: secret u64) { if key > 3 { xs.push(1); } }
+    func prints(key: secret u64) { if key > 3 { println(1); } }
+    func short_circuit(acc: Acc, key: secret bool) { let _ = key && { acc.v = 2; true }; }
+    func early(key: secret u64) -> u64 { if key > 3 { return 1; } 2 }
+    "#,
+    );
+    assert_eq!(
+        diags
+            .matches("a store through a class field or an array element under a condition on a secret")
+            .count(),
+        3,
+        "{diags}"
+    );
+    assert!(
+        diags.contains("a call of `deeper` (`record` stores through a field or an element) under a condition on a secret"),
+        "{diags}"
+    );
+    assert!(diags.contains("changing an array in place (`push`) under a condition on a secret"), "{diags}");
+    assert!(diags.contains("printing under a condition on a secret"), "{diags}");
+    assert!(
+        diags.contains("leaving early under a condition on a secret makes the result depend on it"),
+        "{diags}"
+    );
+}
+
+/// A dependency that stays in the function's own locals is tracked as
+/// taint, not refused: a local, a field of a value struct held in one, a
+/// call of a function with no public side effect.
+#[test]
+fn implicit_flows_into_locals_are_tracked_not_refused() {
+    let diags = diagnostics(
+        r#"
+    struct Pair { a: u64, b: u64 }
+    func twice(x: u64) -> u64 { x * 2 }
+    func local_value(key: secret u64) -> secret u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = twice(3); }
+        p.a
+    }
+    func leaks_through_the_struct(key: secret u64) -> u64 {
+        var p = Pair { a: 0, b: 0 };
+        if key > 3 { p.a = 1; }
+        p.a
+    }
+    "#,
+    );
+    assert_eq!(
+        diags.matches("secret value returned from a function whose result is not `secret`").count(),
+        1,
+        "{diags}"
+    );
+    assert!(!diags.contains("under a condition on a secret"), "{diags}");
+}
+
 #[test]
 fn constant_time_functions_may_not_branch_index_or_divide_on_secrets() {
     let diags = diagnostics(
@@ -2075,5 +2144,211 @@ fn a_for_loop_without_invariants_is_as_it_was() {
         "f",
     );
     // Nothing is known about `s` after an unannotated loop.
+    assert!(!all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn an_array_for_loop_counts_with_the_ghost_index() {
+    let r = report(
+        "
+    func count(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant c == index as i64 {
+            c += 1
+        }
+        c
+    }",
+        "count",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn the_ghost_index_is_bounded_by_the_array_length() {
+    let r = report(
+        "
+    func f(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant index <= a.len() && c == index as i64 {
+            c += 1
+        }
+        c
+    }",
+        "f",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // A wrong claim about it is refuted, not accepted.
+    let r = report(
+        "
+    func g(a: [i64]) -> i64
+    {
+        var c = 0
+        for x in a invariant index < a.len() {
+            c += 1
+        }
+        c
+    }",
+        "g",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some() || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_local_called_index_cannot_be_shadowed_by_the_ghost_index() {
+    let diags = diagnostics(
+        "
+    func f(a: [i64]) -> i64 {
+        var index = 0
+        for x in a invariant index >= 0 {
+            index += 1
+        }
+        index
+    }",
+    );
+    assert!(diags.contains("rename the local"), "{diags}");
+    // Without the clause naming it, nothing is shadowed.
+    let diags = diagnostics(
+        "
+    func f(a: [i64]) -> i64 {
+        var index = 0
+        for x in a {
+            index += 1
+        }
+        index
+    }",
+    );
+    assert!(!diags.contains("rename the local"), "{diags}");
+}
+
+#[test]
+fn a_for_loop_with_continue_proves_its_invariant_at_every_back_edge() {
+    let r = report(
+        "
+    func evens(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant index <= a.len() && c == index as i64 {
+            if x < 0 {
+                c += 1
+                continue
+            }
+            c += 1
+        }
+        c
+    }",
+        "evens",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // A `continue` that skips the update breaks the invariant.
+    let r = report(
+        "
+    func skips(a: [i64]) -> i64
+    {
+        var c = 0
+        for x in a invariant c == index as i64 {
+            if x < 0 { continue }
+            c += 1
+        }
+        c
+    }",
+        "skips",
+    );
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+}
+
+#[test]
+fn a_break_leaves_no_fact_about_the_index_after_an_array_loop() {
+    let r = report(
+        "
+    func early(a: [i64]) -> i64
+        ensures result == a.len() as i64
+    {
+        var c = 0
+        for x in a invariant index <= a.len() && c == index as i64 {
+            if x < 0 { break }
+            c += 1
+        }
+        c
+    }",
+        "early",
+    );
+    assert!(!all_proven(&r), "{r:#?}");
+    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+}
+
+#[test]
+fn an_iterator_for_loop_has_an_index_but_no_known_length() {
+    // Over a pipeline the index counts from zero; how many iterations run is
+    // not known, so after the loop only what the invariant says of *some*
+    // index holds.
+    let r = report(
+        "
+    func total(a: [i64]) -> i64
+        ensures result >= 0
+    {
+        var c = 0
+        for x in a.iter() invariant c >= 0 && c == index as i64 && index <= 100 {
+            if c < 100 { c += 1 }
+        }
+        c
+    }",
+        "total",
+    );
+    let d = diagnostics(
+        "
+    func total(a: [i64]) -> i64
+        ensures result >= 0
+    {
+        var c = 0
+        for x in a.iter() invariant c >= 0 {
+            if c < 100 { c += 1 }
+        }
+        c
+    }",
+    );
+    assert!(!d.contains("rename the local"), "{d}");
+    // The claim `c == index` cannot hold: `c` stops growing at 100 while the
+    // index does not, so it is not preserved.
+    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+}
+
+#[test]
+fn the_loop_variable_is_the_element_at_the_index_when_nothing_is_written() {
+    let r = report(
+        "
+    func first_is_big(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a invariant m >= 0 {
+            m = x
+        }
+        m
+    }",
+        "first_is_big",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // A loop that writes elements gets no such fact.
+    let r = report(
+        "
+    func scribble(a: [i64]) -> i64
+        requires forall k in 0..a.len(): a[k] >= 0
+        ensures result >= 0
+    {
+        var m = 0
+        for x in a invariant m >= 0 {
+            a[0] = -1
+            m = x
+        }
+        m
+    }",
+        "scribble",
+    );
     assert!(!all_proven(&r), "{r:#?}");
 }

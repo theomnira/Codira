@@ -3736,6 +3736,14 @@ func sum_to(n: i64) -> i64
   `break` leaves from anywhere, so it recovers nothing after it. Without
   invariants every local the loop assigns is unknown after it.
 
+  Over an array or an iterator there is no loop-variable index, so inside
+  an `invariant` the name `index` is the number of iterations done (a
+  `usize`): `for x in a invariant c == index as i64 { c += 1 }`. It is zero on
+  entry, below `a.len()` at the head, one higher after the body, and
+  `a.len()` after the loop (some unknown count for an iterator). A local
+  called `index` that an invariant would silently lose to it is an error:
+  rename the local.
+
   ```codira
   func twice(n: i64) -> i64
       requires n >= 0 && n <= 1000
@@ -3771,8 +3779,9 @@ func sum_to(n: i64) -> i64
   for the `while`, `loop` and range `for` loops that have none, where that
   turns an unproved obligation into a proven one. It encodes each loop as a
   constrained Horn clause problem over the symbolic executor's own
-  obligations (array lengths, scalar fields and `old(field)` are columns
-  too), and solves it by filtering mined candidate clauses and with Z3's
+  obligations (array lengths, scalar fields, `old(field)` and the element
+  stores of arrays are columns too; a `forall` in the contract becomes a
+  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
@@ -4007,6 +4016,21 @@ public func equal(a: u64, b: u64) -> bool {
   non-secret result, parameter, `let`, field/array store or `print` without
   `declassify(..)`; values assigned under a secret `if`/`while`/`match` are
   secret too, and so are the names a pattern binds from a secret.
+- **Implicit flows.** Code that runs only under a condition on a secret (a
+  secret `if`/`while`/`match`, or the right side of `&&`/`||` after a secret
+  left side) may change the function's own locals -- they become secret,
+  including a field of a value struct held in a local -- but nothing anyone
+  else can see: a store through a class field or an array element, an
+  in-place array change (`push`, `sort`, ...), `print`, a channel send, an
+  effect, a call through a function value or a trait object, or a call of
+  a function that (anywhere below it) does any of these, is rejected ("...
+  under a condition on a secret: whether it happens reveals the secret").
+  Choose with `ct_select` and store unconditionally instead. A `return`,
+  `break`, `continue`, `?` or call of a `never` function under such a
+  condition makes everything after it depend on the secret too, so the
+  whole function is then treated as under it (a non-`secret` result is
+  rejected). The check is termination-insensitive: whether a function
+  panics or halts is not modelled.
 - In `@constant_time` / `oblivious` functions the compiler rejects branching on
   a secret (`if`, `while`, `match`/`if let`/`while let`, the left side of
   `&&`/`||`), indexing by a secret,
@@ -4703,6 +4727,50 @@ enforced on write (no foreign-key constraint: an order may name a customer
 that is not there yet), and not part of the stored schema, so adding or
 removing one is not a schema change. The join does one key lookup per row, in
 the same transaction.
+
+**Order and limit.** Every query method has an `_ordered` form that takes
+`desc: bool` and `limit: i64` after its other arguments, the `ORDER BY .. DESC
+LIMIT n` of the index the method reads: `Orders.all_ordered(txn, true, 10)`
+(the last ten by key), `Orders.by_city_total_prefix1_ordered(txn, "oslo", true,
+3)` (the three oslo orders with the highest total), `by_x_between_ordered(txn,
+lo.., hi.., desc, limit)`, `between_ordered` and `with_<key>_ordered`. A
+negative `limit` is no limit and `0` returns nothing. The scan stops after
+`limit` rows (it merges the committed rows with the transaction's own writes
+lazily), so the cost is that of the rows returned, not of the range. The order
+is the order of the index the method names: there is no ordering by a column
+that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
+exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
+side you iterate by key).
+
+**Transactions.** `std.db.transaction.transact(db, body)` runs `body(txn)` in a
+fresh transaction and returns `Result[T, TxError[E]]`: `Ok(v)` from the body
+commits (`Result.Ok(v)`); `Err(e)` aborts (`Result.Err(TxError.Aborted(e))`);
+a lost write-write race is `TxError.Conflict` with nothing applied, and a
+failed begin or commit is `TxError.Begin(code)` / `TxError.Commit(code)`, and a
+nested call is `TxError.Nested`.
+
+```codira
+import std.db.transaction.{transact, TxError, db_check}
+import std.result.result.{Result}
+
+let r = transact(db, func(txn: i64) -> Result[i64, i64] {
+    db_check(Users { id: 1, name: "ann", score: 1.0, active: true }.insert(txn))?   // -17 etc. leave
+    db_check(Orders.delete(txn, 9))?
+    Result.Ok(2)
+})
+```
+
+Everything the body writes (rows, and every index entry of every index,
+composite ones included) is held by the transaction until commit, so an abort
+leaves the table and its indexes exactly as they were. `?` and `return` inside
+the closure leave the closure, which aborts; a panic ends the process and the
+transaction is never committed (the next open sees none of it). `db_check`
+turns a `DB_ERR_*` code (`< 0`) into `Err(code)` so a write can be followed by
+`?`. Inside the body use the `txn` it is given. A `transact` inside a `transact` of the same
+database on the same thread runs nothing and returns `Err(TxError.Nested)`
+(`DB_ERR_NESTED`, `-18`, from `db_scope_enter`): call it once and pass `txn`
+down. There is no compile-time check of this. Isolation is snapshot isolation, as for any transaction;
+`transact` does not retry on `Conflict`.
 
 **Not here:** a query language, joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
@@ -5637,13 +5705,20 @@ anyway: its rejections record why, and no checker admits it.
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: allocation (struct and array literals), value-struct
-    fields, strings, `match`, methods, closures, `for`, builtins other than
-    `len`, a `while` loop that touches the heap, and a reference passed to a
-    call (callees must be pure and heap-free). These are reported as
-    unsupported and the update is refused.
+  - Allocation: class and array literals. The `k`-th object of a type that
+    each version allocates is paired with the other's `k`-th, and the final
+    heaps must be equal under that pairing. New objects differ from each
+    other and from the parameters. An object that no stored reference and no
+    result mentions is garbage and is not compared, so a temporary only one
+    version makes is no difference. After branches that allocate different
+    numbers of a type, a further allocation of it is unsupported.
+  - Not supported: value-struct fields and literals, `..` spreads, strings,
+    `match`, methods, closures, `for`, builtins other than `len`, a `while`
+    loop that touches the heap, and a reference passed to a call (callees
+    must be pure and heap-free). These are reported as unsupported and the
+    update is refused.
   - A counterexample is printed when the query used no call or loop
-    abstraction and read no array length. It is then a real input on which
+    abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
     different: `deposit(a: object #0, amount: 134217732): both return (), but
     they leave different values in `Account.balance:i32``.
@@ -5721,8 +5796,7 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** allocation and heap-touching loops in the relational
-  proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** heap-touching loops and calls in the relational proofs, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
