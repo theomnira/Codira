@@ -129,7 +129,7 @@ impl ExprValidator<'_> {
         for (expr, _) in self.body.exprs() {
             let holds_endpoint = matches!(
                 self.infer[expr].interned(),
-                TyKind::Function(substs)
+                TyKind::Function(substs, _)
                     if substs.iter().any(|ty| matches!(ty.interned(), TyKind::Session(..)))
             );
             if holds_endpoint {
@@ -512,7 +512,7 @@ impl ExprValidator<'_> {
     fn validate_spawned_call(&self, call: ExprId, in_group: bool, sink: &mut DiagnosticSink<'_>) {
         let Some(function) = self.spawned_function(call) else {
             if let Expr::Call { callee, .. } = &self.body[call] {
-                if matches!(self.infer[*callee].interned(), TyKind::Function(_)) {
+                if matches!(self.infer[*callee].interned(), TyKind::Function(..)) {
                     self.push_task_error(
                         call,
                         "`spawn` cannot run a function value: a closure may carry references \

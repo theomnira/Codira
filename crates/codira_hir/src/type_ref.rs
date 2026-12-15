@@ -49,6 +49,8 @@ pub enum TypeRef {
     Function {
         params: Vec<LocalTypeRefId>,
         ret: LocalTypeRefId,
+        /// `send func(..)`: a function value that may cross to a task.
+        send: bool,
     },
     Error,
 }
@@ -191,7 +193,11 @@ impl TypeRefMapBuilder {
                     Some(ret) => self.alloc_from_node(&ret),
                     None => self.unit(),
                 };
-                TypeRef::Function { params, ret }
+                TypeRef::Function {
+                    params,
+                    ret,
+                    send: inner.is_send(),
+                }
             }
             // `...` parses but has nothing to lower to: there is no
             // argument-pack model. `Error` rather than a silent stand-in, so

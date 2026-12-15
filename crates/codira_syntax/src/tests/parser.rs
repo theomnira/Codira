@@ -2255,3 +2255,14 @@ fn associated_type_arguments_parse() {
     );
     assert_eq!(nodes_of("func h(b: Box[i64, str]) {}", SyntaxKind::ASSOC_TYPE_ARG).len(), 0);
 }
+
+/// `send func(A) -> R` is a function type that may cross to a task; `send`
+/// is contextual, so a binding named `send` still parses.
+#[test]
+fn send_function_types_parse() {
+    let source = "func f(h: send func(i64) -> i64, g: func(i64), xs: [send func()]) {}\nfunc g(send: i64) -> i64 { send + 1 }\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::FUNCTION_TYPE),
+        ["send func(i64) -> i64", "func(i64)", "send func()"]
+    );
+}

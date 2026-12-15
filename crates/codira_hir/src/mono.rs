@@ -372,7 +372,7 @@ fn type_depth(ty: &Ty) -> usize {
         | TyKind::Enum(_, args)
         | TyKind::Tuple(_, args)
         | TyKind::FnDef(_, args)
-        | TyKind::Function(args)
+        | TyKind::Function(args, _)
         | TyKind::Dyn(_, args) => args.iter().map(type_depth).max().unwrap_or(0),
         _ => 0,
     };

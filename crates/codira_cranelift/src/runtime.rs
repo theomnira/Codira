@@ -264,7 +264,7 @@ impl Heap {
     /// opaque reference type; anything else its own descriptor.
     fn field_type(&mut self, db: &dyn HirDatabase, ty: &Ty) -> Result<Type, String> {
         match ty.interned() {
-            TyKind::Array(_) | TyKind::Function(_) => Ok(self.reference.clone()),
+            TyKind::Array(_) | TyKind::Function(..) => Ok(self.reference.clone()),
             TyKind::Struct(s, _) if s.data(db).memory_kind == HirMemoryKind::Gc => {
                 Ok(self.reference.clone())
             }

@@ -2160,7 +2160,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 | TyKind::Str
                 | TyKind::Tuple(..)
                 | TyKind::Enum(..)
-                | TyKind::Function(_)
+                | TyKind::Function(..)
                 | TyKind::Dyn(..)
                 | TyKind::Array(_)
                 | TyKind::String,
@@ -2190,7 +2190,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             }
             // A function value is a GC reference like a class instance;
             // inference admits only plain assignment for it.
-            TyKind::Function(_) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
+            TyKind::Function(..) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
             _ => {
                 let rhs_type = self.infer[rhs].clone();
                 unimplemented!(

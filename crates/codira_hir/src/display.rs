@@ -178,7 +178,10 @@ fn write_type_ref(
             }
             write!(f, ")")
         }
-        TypeRef::Function { params, ret } => {
+        TypeRef::Function { params, ret, send } => {
+            if *send {
+                write!(f, "send ")?;
+            }
             write!(f, "func(")?;
             for (idx, param) in params.iter().enumerate() {
                 if idx != 0 {

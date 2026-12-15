@@ -563,7 +563,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                     .expect("failed to branch");
                 self.builder.position_at_end(done);
             }
-            TyKind::Function(_) => self.debug_text(slot, "<func>"),
+            TyKind::Function(..) => self.debug_text(slot, "<func>"),
             TyKind::Dyn(..) => {
                 let text = format!("<{}>", codira_hir::HirDisplay::display(ty, self.db));
                 self.debug_text(slot, &text);

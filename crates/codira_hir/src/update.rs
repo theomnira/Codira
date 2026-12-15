@@ -163,7 +163,7 @@ fn named_types(db: &dyn HirDatabase, ty: &Ty, out: &mut BTreeSet<String>) {
         TyKind::Array(t) | TyKind::Optional(t) | TyKind::Iter(t) | TyKind::Channel(t) => {
             named_types(db, t, out)
         }
-        TyKind::Tuple(_, subst) | TyKind::Function(subst) | TyKind::FnDef(_, subst) => {
+        TyKind::Tuple(_, subst) | TyKind::Function(subst, _) | TyKind::FnDef(_, subst) => {
             for t in subst.interned() {
                 named_types(db, t, out);
             }
