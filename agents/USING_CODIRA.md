@@ -5647,6 +5647,13 @@ anyway: its rejections record why, and no checker admits it.
     `Account.balance:i32`. A field the update renames, retypes, adds or drops
     is therefore unrelated across the versions: the proof assumes nothing
     about it, whatever the migration does.
+  - Unless the class has a `[[type]]` relation: then, at every object of the
+    class that either version touches, the query assumes the relation and
+    both invariants on entry (not at new objects), and requires the relation
+    of what each version leaves. The query assumes `migration:<class>`.
+    With the ledger's `new.cents == old.balance`, `open` is proven without
+    being named. A call or a loop that may write a renamed, retyped, added
+    or dropped field of such a class is unsupported.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
@@ -5667,9 +5674,13 @@ anyway: its rejections record why, and no checker admits it.
     and no indexing, unless its own verified contract proves them safe.
   - Loops over the heap: a `while` loop's summary also takes the components
     the loop may touch and gives those it may write their exit values. The
-    two loops must touch the same components. The coupling query has no
-    invariant, so the loop condition must imply every index's bounds:
-    `while i >= 0 && i < a.len() as i64 { ... a[i] ... }`.
+    two loops must touch the same components.
+  - Loop invariants: each top-level loop pair gets an invariant over its
+    integer and `bool` locals from the compiler's own inference (`codira
+    infer`'s candidates, filtered by Houdini). The main query proves it
+    where the bodies reach the loop, and the coupling query proves each
+    iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
+    proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
     `match`, methods, closures, `for`, builtins other than `len`, an
     allocation inside a `while` loop, and a heap call to a callee declared
@@ -5760,7 +5771,8 @@ anyway: its rejections record why, and no checker admits it.
     code runs anywhere in the process, and otherwise by a later commit or
     the next swap. The next swap also commits the previous one.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** invariants over the heap or for inner loops in coupling
+  queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
