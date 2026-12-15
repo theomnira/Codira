@@ -1,0 +1,22 @@
+// Loops over arrays: a prefix filled so far, an index counted with a ghost.
+
+func zero(a: [i64])
+    modifies a
+    ensures forall k in 0..a.len(): a[k] == 0
+{
+    var i: usize = 0
+    while i < a.len() {
+        a[i] = 0
+        i += 1
+    }
+}
+
+func count(a: [i64]) -> i64
+    ensures result == a.len() as i64
+{
+    var c = 0
+    for x in a {
+        c += 1
+    }
+    c
+}

@@ -239,6 +239,15 @@ impl ast::Param {
             .children_with_tokens()
             .any(|it| it.kind() == T![consuming])
     }
+
+    /// Whether this parameter is passed in place (`inout x: T`, or its
+    /// synonym `mut x: T`): the callee's changes reach the caller's
+    /// variable.
+    pub fn is_inout(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|it| matches!(it.kind(), T![inout] | T![mut]))
+    }
 }
 
 impl ast::FunctionDef {

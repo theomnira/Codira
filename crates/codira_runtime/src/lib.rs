@@ -42,6 +42,7 @@ pub mod native_spawn;
 mod native_process;
 pub mod native_random;
 pub mod native_time;
+pub mod native_zone;
 mod reflection;
 pub mod string;
 pub mod tasks;
@@ -573,6 +574,8 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_env::functions());
     // Child processes for `std/process/process.code`
     functions.extend(native_spawn::functions());
+    // Calendar fields and time zones for `std/time/date.code`
+    functions.extend(native_zone::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());

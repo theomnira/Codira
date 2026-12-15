@@ -169,6 +169,7 @@ extern "C" {
     // `bool` here is C99 `_Bool`, which Rust's `bool` is ABI-compatible
     // with; Z3 >= 4.8 declares these exactly so (`Z3_bool_opt` is gone).
     pub fn Z3_solver_get_model(c: Z3_context, s: Z3_solver) -> Z3_model;
+    pub fn Z3_model_to_string(c: Z3_context, m: Z3_model) -> Z3_string;
     pub fn Z3_model_inc_ref(c: Z3_context, m: Z3_model);
     pub fn Z3_model_dec_ref(c: Z3_context, m: Z3_model);
     pub fn Z3_model_eval(

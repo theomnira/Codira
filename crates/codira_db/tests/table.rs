@@ -12,7 +12,7 @@
 use std::{ops::Bound, sync::Arc};
 
 use codira_db::{
-    table::{Column, ColumnType, Migration, Schema, Table, Value},
+    table::{Column, ColumnType, Migration, ScanOrder, Schema, Table, Value},
     Db, Error, FaultStorage, FsyncPolicy, Options,
 };
 
@@ -978,4 +978,51 @@ fn composite_indexes_survive_reopen() {
             .unwrap()),
         vec![2, 1, 5]
     );
+}
+
+#[test]
+fn scans_can_run_in_reverse_and_stop_at_a_limit() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let pairs = with_pairs(&db);
+    let mut t = db.begin();
+    let city = |s: &str| Value::Text(s.into());
+    let order = |reverse: bool, limit: usize| ScanOrder { reverse, limit };
+    let index = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&[Value]>, hi: Bound<&[Value]>| {
+        ids(&pairs.index_scan_ordered(t, "by_city_age", lo, hi, o).unwrap())
+    };
+    let all = (Bound::Unbounded, Bound::Unbounded);
+    // Ascending is the default; descending is its exact reverse.
+    assert_eq!(index(&t, order(false, usize::MAX), all.0, all.1), vec![3, 2, 1, 5, 4]);
+    assert_eq!(index(&t, order(true, usize::MAX), all.0, all.1), vec![4, 5, 1, 2, 3]);
+    // A limit takes the first (or last) rows; zero takes none.
+    assert_eq!(index(&t, order(false, 2), all.0, all.1), vec![3, 2]);
+    assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![4, 5]);
+    assert_eq!(index(&t, order(true, 0), all.0, all.1), Vec::<i64>::new());
+    assert_eq!(index(&t, order(false, 99), all.0, all.1).len(), 5);
+    // Bounded ranges obey the order and the limit.
+    let oslo = [city("oslo")];
+    let range = (Bound::Included(&oslo[..]), Bound::Included(&oslo[..]));
+    assert_eq!(index(&t, order(true, usize::MAX), range.0, range.1), vec![5, 1, 2]);
+    assert_eq!(index(&t, order(true, 1), range.0, range.1), vec![5]);
+    // The primary key, whole and by range.
+    let key = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&Value>, hi: Bound<&Value>| {
+        ids(&pairs.scan_ordered(t, lo, hi, o).unwrap())
+    };
+    assert_eq!(key(&t, order(true, 3), Bound::Unbounded, Bound::Unbounded), vec![5, 4, 3]);
+    let (two, four) = (Value::I64(2), Value::I64(4));
+    assert_eq!(key(&t, order(true, usize::MAX), Bound::Included(&two), Bound::Excluded(&four)), vec![3, 2]);
+    // The transaction's own writes merge in at their place, a delete hides a
+    // committed row, and an update moves a row to its new index position.
+    pairs.upsert(&mut t, &pair(6, "oslo", 27, None)).unwrap();
+    assert!(pairs.delete(&mut t, &Value::I64(1)).unwrap());
+    pairs.upsert(&mut t, &pair(2, "zzz", 1, None)).unwrap();
+    let forward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(false, usize::MAX)).unwrap());
+    let mut backward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(true, usize::MAX)).unwrap());
+    backward.reverse();
+    assert_eq!(forward, backward);
+    assert!(!forward.contains(&1));
+    assert_eq!(*forward.last().unwrap(), 2);
+    assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![2, 4]);
+    assert_eq!(index(&t, order(false, 3), all.0, all.1), forward[..3].to_vec());
+    assert_eq!(key(&t, order(true, 2), Bound::Unbounded, Bound::Unbounded), vec![6, 5]);
 }

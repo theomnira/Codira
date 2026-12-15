@@ -712,3 +712,40 @@ fn test_let_bindings_cannot_be_assigned() {
     "#;
     assert_eq!(let_assignments(source), ["a", "a", "p", "u", "d"]);
 }
+
+/// Postfix `^`: the transferred binding is dead afterwards; a transfer in a
+/// loop needs a binding declared in the loop; only a local binding can be
+/// transferred.
+#[test]
+fn transfer_makes_the_binding_dead() {
+    insta::assert_snapshot!(diagnostics(
+        r#"
+    func take(xs: [i64]) -> i64 { xs.len() as i64 }
+    func ok(n: i64) -> i64 {
+        let a: [i64] = [1, 2];
+        var total = take(a^);
+        var i: i64 = 0;
+        while i < n {
+            let b: [i64] = [3];
+            total += take(b^);
+            i += 1;
+        }
+        var c: [i64] = [4];
+        total += take(c^);
+        c = [5];
+        total
+    }
+    func used_after(xs: [i64]) -> i64 {
+        let t = take(xs^);
+        t + take(xs)
+    }
+    func twice(xs: [i64]) -> i64 { take(xs^) + take(xs^) }
+    func in_loop(xs: [i64], n: i64) -> i64 {
+        var t: i64 = 0;
+        while t < n { t += take(xs^); }
+        t
+    }
+    func not_local() -> i64 { take([1, 2]^) }
+    "#
+    ));
+}

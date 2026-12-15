@@ -109,6 +109,11 @@ pub struct BodyContracts {
     /// `invariant`/`decreases` clauses, keyed by the `Loop`/`While`/`For`
     /// expression they belong to.
     pub loops: FxHashMap<ExprId, LoopContract>,
+    /// The binding `index` resolves to in the `invariant` clauses of a
+    /// `for` loop over something other than a range: the number of
+    /// iterations completed so far (a `usize`). Keyed by the `For`
+    /// expression.
+    pub for_index: FxHashMap<ExprId, PatId>,
     /// `ghost let` statements, keyed by the block they appear in. Each is
     /// paired with the index of the (non-ghost) statement it precedes in that
     /// block's `statements`, so a block of `n` statements has positions
@@ -489,6 +494,11 @@ pub enum Expr {
     Unwrap {
         expr: ExprId,
     },
+    /// `x^`: transfer -- the value of the local binding `x`, which is dead
+    /// afterwards (`expr::validator::transfer`).
+    Transfer {
+        expr: ExprId,
+    },
     /// `expr?`: error propagation. The `Ok` payload of a `Result`, or an
     /// early return of its `Err` from the enclosing function; the value
     /// inside an optional, or an early `return nil`. See
@@ -847,6 +857,7 @@ impl Expr {
             | Expr::Spawn { call: expr }
             | Expr::ChannelReceive { channel: expr }
             | Expr::Unwrap { expr }
+            | Expr::Transfer { expr }
             | Expr::Propagate { expr } => f(*expr),
             Expr::Format {
                 value,
@@ -1696,10 +1707,12 @@ impl<'a> ExprCollector<'a> {
                 let inner = self.collect_expr_opt(e.expr());
                 self.alloc_expr(Expr::Propagate { expr: inner }, syntax_ptr)
             }
-            // `x^` transfer (see spec/LANGUAGE_SPEC.md section 14) is fully
-            // parsed but lowers to a `Missing` placeholder: the HIR has no
-            // move/borrow model yet.
-            ast::ExprKind::TransferExpr(_) => self.alloc_expr(Expr::Missing, syntax_ptr),
+            // `x^`: transfer. Its value is `x`'s; that `x` is dead afterwards
+            // is checked by `expr::validator::transfer`.
+            ast::ExprKind::TransferExpr(e) => {
+                let inner = self.collect_expr_opt(e.expr());
+                self.alloc_expr(Expr::Transfer { expr: inner }, syntax_ptr)
+            }
             // Synthesis holes have no code until `codira synth` writes some;
             // they lower to `Missing` and are listed in the contract table,
             // where the verifier and the synthesiser find them.
@@ -1919,6 +1932,15 @@ impl<'a> ExprCollector<'a> {
             syntax_node_ptr,
         );
         self.collect_loop_contract(id, expr.invariant_clauses(), None);
+        // A loop over an array or an iterator has no index of its own for
+        // the clauses to name: give them one.
+        if !matches!(self.exprs[iterable], Expr::Range { .. }) {
+            let index = self.pats.alloc(Pat::Bind {
+                name: Name::new("index"),
+            });
+            self.contracts.for_index.insert(id, index);
+            self.contracts.ghost_pats.insert(index);
+        }
         id
     }
 
