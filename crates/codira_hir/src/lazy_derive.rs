@@ -116,6 +116,44 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Where in the programmer's own text a node of an initializer function
+/// lies: its body is an exact copy of the `let`'s initializer, so a node in
+/// the copy is the node of the same kind at the same place in the
+/// initializer; anything else of the function (its name, its signature)
+/// is the initializer as a whole. `None` when `function` is not one, or its
+/// `let` cannot be found.
+///
+/// The function's own text is spliced onto the end of the file (see
+/// `synthesize`), past the text the programmer wrote and sees: a diagnostic
+/// must never point there.
+pub(crate) fn user_node(
+    root: &codira_syntax::SyntaxNode,
+    function: &ast::FunctionDef,
+    node: codira_syntax::SyntaxNodePtr,
+) -> Option<codira_syntax::SyntaxNodePtr> {
+    let name = function.name()?.text().to_string();
+    let name = name.strip_prefix(INIT_PREFIX)?;
+    let file = SourceFile::cast(root.clone())?;
+    let init = file.items().find_map(|item| match item.kind() {
+        ast::ModuleItemKind::ConstDef(c) if c.name().is_some_and(|n| n.text() == name) => {
+            c.initializer()
+        }
+        _ => None,
+    })?;
+    let copy = function.body()?.expr()?;
+    let (init, copy) = (init.syntax().clone(), copy.syntax().clone());
+    let whole = codira_syntax::SyntaxNodePtr::new(&init);
+    if init.text() != copy.text() || !copy.text_range().contains_range(node.range()) {
+        return Some(whole);
+    }
+    let start = node.range().start() - copy.text_range().start() + init.text_range().start();
+    let range = codira_syntax::TextRange::at(start, node.range().len());
+    let found = init
+        .descendants()
+        .find(|n| n.text_range() == range && n.kind() == node.kind());
+    Some(found.map_or(whole, |n| codira_syntax::SyntaxNodePtr::new(&n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -761,14 +761,43 @@ impl Function {
         // to reach the missing body and panic.
         let data = db.fn_data(self.id);
         // The initializer function of a lazily initialised `let` is written by
-        // the compiler from the `let`'s own initializer, whose errors the
-        // `let` reports where they are written: reporting them again here
-        // would show every one twice, at a place the programmer never wrote.
+        // the compiler from the `let`'s own initializer, and spliced onto the
+        // end of the file, past the text the programmer wrote. The `let`
+        // reports the initializer's type errors itself; what the checks of a
+        // function body find (contracts, effects, capabilities, literals,
+        // ...) is reported here, at the initializer as it is written.
         if data
             .name
             .to_string()
             .starts_with(crate::lazy_derive::INIT_PREFIX)
         {
+            let source = self.source(db);
+            let root = db.parse(source.file_id).syntax_node();
+            let mut found: Vec<(String, codira_syntax::SyntaxNodePtr)> = Vec::new();
+            {
+                let mut inner = DiagnosticSink::new(|d| {
+                    found.push((d.message(), d.source().value));
+                });
+                ExprValidator::new(self, db).validate_body(&mut inner);
+                crate::escape::region_diagnostics(db, self, &mut inner);
+            }
+            let generated = data.name.to_string();
+            let written = format!(
+                "the initializer of `{}`",
+                generated.trim_start_matches(crate::lazy_derive::INIT_PREFIX)
+            );
+            for (message, node) in found {
+                let message = message
+                    .replace(&format!("{generated}()"), &written)
+                    .replace(&generated, &written);
+                if let Some(node) = crate::lazy_derive::user_node(&root, &source.value, node) {
+                    sink.push(crate::diagnostics::ExprError {
+                        file: source.file_id,
+                        node,
+                        message,
+                    });
+                }
+            }
             return;
         }
         let in_trait = matches!(
