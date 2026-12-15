@@ -3763,6 +3763,25 @@ impl InferenceResultBuilder<'_> {
                         ),
                     });
                 }
+                // `-` applies to a number literal of a signed type only.
+                if self.body.is_negated_pat(pat) {
+                    let message = match (&literal, self.normalize(&ty).interned()) {
+                        (Literal::Int(_), TyKind::Int(int)) if int.signedness == crate::Signedness::Unsigned => {
+                            Some(format!(
+                                "a negative pattern cannot match an unsigned `{}`",
+                                ty.display(self.db)
+                            ))
+                        }
+                        (Literal::Int(_), _) => None,
+                        _ => Some("`-` in a pattern applies only to a number literal".to_owned()),
+                    };
+                    if let Some(message) = message {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: pat.into(),
+                            message,
+                        });
+                    }
+                }
                 self.set_pat_type(pat, ty);
             }
             Pat::Tuple(args) => {

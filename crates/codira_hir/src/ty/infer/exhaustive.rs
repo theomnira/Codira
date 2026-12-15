@@ -102,8 +102,10 @@ impl InferenceResultBuilder<'_> {
         match pattern {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => DPat::Wild,
             Pat::Literal(Literal::Bool(value)) => DPat::Ctor(Ctor::Bool(value), Vec::new()),
+            // `-4` and `4` are different values.
             Pat::Literal(Literal::Int(LiteralInt { value, .. })) => {
-                DPat::Ctor(Ctor::Literal(value.to_string()), Vec::new())
+                let sign = if self.body.is_negated_pat(pat) { "-" } else { "" };
+                DPat::Ctor(Ctor::Literal(format!("{sign}{value}")), Vec::new())
             }
             Pat::Literal(Literal::Float(LiteralFloat { value, .. })) => {
                 DPat::Ctor(Ctor::Literal(value.to_bits().to_string()), Vec::new())
