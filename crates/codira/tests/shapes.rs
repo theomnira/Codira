@@ -396,6 +396,24 @@ const CASES: &[Case] = &[
         code: AI_ERR_MATMUL_INNER,
     },
     Case {
+        name: "exp_ok",
+        operands: &[("a", &[2, 3])],
+        call: "ai_exp(a)",
+        code: 0,
+    },
+    Case {
+        name: "exp_then_matmul_ok",
+        operands: &[("a", &[2, 3]), ("b", &[3, 4])],
+        call: "ai_matmul(ai_exp(a), b)",
+        code: 0,
+    },
+    Case {
+        name: "exp_then_matmul",
+        operands: &[("a", &[2, 3]), ("b", &[4, 5])],
+        call: "ai_matmul(ai_exp(a), b)",
+        code: AI_ERR_MATMUL_INNER,
+    },
+    Case {
         name: "reshape_ok",
         operands: &[("a", &[2, 6])],
         call: "ai_reshape2(a, 3, 4)",

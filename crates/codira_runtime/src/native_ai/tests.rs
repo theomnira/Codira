@@ -376,6 +376,7 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_mul",
             "codira_ai_div",
             "codira_ai_neg",
+            "codira_ai_exp",
             "codira_ai_sum",
             "codira_ai_mean",
             "codira_ai_concat",
@@ -483,6 +484,14 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     assert_eq!(shape(n), [2, 3]);
     assert_eq!(read(n), [-1.0, 2.0, -3.0, -4.0, -5.0, -6.0]);
     assert_eq!(codira_ai_neg(0), i64::from(AI_ERR_BAD_HANDLE));
+    // exp keeps the shape and overflows to infinity, not an error.
+    let e = codira_ai_exp(tensor(&[0.0, 1.0, 1000.0, -1000.0], &[2, 2]));
+    assert_eq!(shape(e), [2, 2]);
+    let ev = read(e);
+    assert_eq!(ev[0], 1.0);
+    assert!((ev[1] - std::f32::consts::E).abs() < 1e-5);
+    assert_eq!((ev[2], ev[3]), (f32::INFINITY, 0.0));
+    assert_eq!(codira_ai_exp(0), i64::from(AI_ERR_BAD_HANDLE));
     // softmax: the axis must be in range.
     assert!(codira_ai_softmax(t(&[2, 3]), 1) > 0);
     assert!(codira_ai_softmax(t(&[2, 3]), 2) < 0);
