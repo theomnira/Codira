@@ -91,6 +91,46 @@ public func main() {
 }
 
 #[test]
+fn quantization_round_trips_within_half_a_step() {
+    let out = ok(r#"
+import std.ai.tensor.buffer.{tensor_f32_1d, tensor_i8}
+import std.ai.tensor.shape.{shape_1d}
+import std.ai.quantize.{quantize_symmetric, quantize_asymmetric, dequantize, quantization_error, quantized_dot}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+}
+
+public func main() {
+    let x = tensor_f32_1d(stack_alloc(16, 8), 4)
+    x.set(0, 1.27)
+    x.set(1, -1.27)
+    x.set(2, 0.0)
+    x.set(3, 0.5)
+    let q = tensor_i8(stack_alloc(4, 8), shape_1d(4))
+    let params = quantize_symmetric(x, q)
+    let q0 = q.get(0) as i32
+    let q1 = q.get(1) as i32
+    let q2 = q.get(2) as i32
+    println(f"codes {q0} {q1} {q2}")
+    let back = tensor_f32_1d(stack_alloc(16, 8), 4)
+    dequantize(q, back, params)
+    let err = quantization_error(x, back)
+    let tiny = err < 0.01
+    println(f"round trip close {tiny}")
+    let dot = quantized_dot(q, q, params, params)
+    let close = dot > 3.0 && dot < 3.5
+    println(f"dot close {close}")
+    let q2p = tensor_i8(stack_alloc(4, 8), shape_1d(4))
+    let asym = quantize_asymmetric(x, q2p)
+    let zp = asym.zero_point
+    println(f"zero point {zp}")
+}
+"#);
+    assert!(out.starts_with("codes 127 -127 0\nround trip close true\ndot close true\n"), "{out}");
+}
+
+#[test]
 fn matmul_reductions_activations_and_a_linear_layer_run() {
     let out = ok(r#"
 import std.ai.tensor.buffer.{tensor_f32_2d}
