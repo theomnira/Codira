@@ -323,18 +323,44 @@ the value that one run produced. No new syntax; `var` stays refused.
   without a copy: scalars, `str`, `String`, frozen classes, and records,
   tuples, optionals and enums of those. Arrays and maps are not supported yet
   (a read-only view type is planned); the error says so.
+- **Arrays and maps: frozen containers.** `std.collections.frozen` has
+  `FrozenArray[E]` and `FrozenMap[K, V]`: `freeze_array(xs)` and
+  `freeze_map(m)` copy the data once into a value whose only reference is
+  inside it and whose methods only read it (`len`, `get`, `first`, `last`,
+  `contains_key`, `get_or`; `to_array`, `keys`, `values` and `entries` hand
+  out fresh copies). Such a value is shareable, so it can be a lazy `let` and
+  cross to tasks as an 8-byte reference:
+
+  ```codira
+  let ROUTES: FrozenMap[str, i64] = freeze_map(build_routes())
+  let SQUARES: FrozenArray[i64] = freeze_array(squares())
+  ```
+
+  The compiler treats a class declared `@frozen_container` as shareable when
+  its type arguments are (a `FrozenArray[[i64]]` is not: the inner arrays are
+  mutable; `FrozenArray[FrozenArray[i64]]` is), trusting the attribute and
+  honouring it only in the standard library. The guarantee is encapsulation,
+  not a use-site analysis: the field is private, the constructor stores a
+  fresh copy, no method writes or returns it. The collector does not move
+  objects, so a frozen value needs no pinning.
 - **What an initializer may do:** compute. It may allocate, panic (`panic`,
   `assert`, `unwrap`, `expect`, `!`), loop, call functions and read constants
   and other lazy `let`s. It may not block, call
   runtime services (files, network, processes, environment, clock), call
-  `extern` code or function values, spawn, perform effects, need a capability
+  `extern` code (except what the standard library's `panic`, `assert` and a new
+  `Map`'s hash key use) or function values, spawn, perform effects, need a capability
   or handle secrets: each is an error naming the call. So it needs no
   capability in `enforce` mode, and starting a program is the same every
   time; load configuration in `main` and pass it down.
 - **Effects of a read.** A read has the effects of the initializer plus
   *may block* (it can wait for another task), so `@noblock` and `@realtime`
-  code cannot read a lazy `let`: read it into a local first. The verifier
-  treats the value as opaque (its type, nothing about the value).
+  code cannot read a lazy `let`: read it into a local first. **The
+  verifier** knows the type, and, when the initializer is exactly a call `f()`
+  of a function with no parameters and no `requires` (and the `let`'s type
+  as its result), `f`'s verified `ensures` and result refinement as facts
+  about every read (`let LIMIT: i64 = compute()` with `ensures result > 0`
+  on `compute` proves `LIMIT > 0` wherever it is read); about any other
+  initializer it knows nothing.
 - **Hot reload.** The value is kept across a reload while the `let`'s type,
   its initializer and every function the initializer reaches are unchanged
   (the compiler gives the cell a hash of exactly those); when any of them

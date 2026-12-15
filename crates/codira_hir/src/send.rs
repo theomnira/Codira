@@ -56,6 +56,27 @@ use crate::{
     code_model::StructMemoryKind, traits::GenericBounds, HirDatabase, HirDisplay, Ty, TyKind,
 };
 
+/// Whether `strukt` is a class of the standard library declared
+/// `@frozen_container`: a class whose only way to reach what it holds (an
+/// array, a map) is its own read-only methods, built from a private copy
+/// nobody else references, so every task may share it. The compiler trusts the
+/// attribute, and honours it only in the standard library; see
+/// `std.collections.frozen`.
+pub fn is_frozen_container(db: &dyn HirDatabase, strukt: crate::Struct) -> bool {
+    use ast::{AstNode, AttributeOwner};
+    if !strukt.module(db).package().is_std(db) {
+        return false;
+    }
+    crate::HasSource::source(&strukt, db)
+        .value
+        .attribute_list()
+        .is_some_and(|list| {
+            list.attributes().any(|attr| {
+                attr.path().is_some_and(|p| p.syntax().text().to_string() == "frozen_container")
+            })
+        })
+}
+
 /// The standard library's two marker traits for values that cross between
 /// tasks (`std.task.send`), declared `@marker(send) public trait Send {}`
 /// and `@marker(share) public trait Share {}`. Nothing implements them by
@@ -372,6 +393,30 @@ impl Judge<'_> {
 
     /// A class crosses when it is frozen (see the module documentation).
     fn frozen(&mut self, ty: &Ty, strukt: crate::Struct, field_types: &[Ty]) -> Result<(), String> {
+        // A frozen *container* of the standard library holds a mutable array
+        // or map that only it can reach and never writes: it crosses when its
+        // type arguments do.
+        if is_frozen_container(self.db, strukt) {
+            if let TyKind::Struct(_, args) = ty.interned() {
+                for arg in args.interned() {
+                    self.crossing(arg).and_then(|crossing| {
+                        if crossing.copies {
+                            Err("it holds an array".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    }).map_err(|why| {
+                        format!(
+                            "`{}` is a frozen container, whose type argument `{}` cannot be \
+                             shared: {why}",
+                            self.show(ty),
+                            self.show(arg)
+                        )
+                    })?;
+                }
+            }
+            return Ok(());
+        }
         if !self.frozen_in_progress.insert(ty.clone()) {
             return Ok(());
         }

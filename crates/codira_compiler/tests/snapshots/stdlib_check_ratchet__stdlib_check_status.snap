@@ -3,8 +3,8 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-65 of 112 std files check clean
-0 syntax, 1784 semantic
+66 of 113 std files check clean
+0 syntax, 1738 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
    0 syntax     8 semantic  ai/algorithm/reduction.code
@@ -17,7 +17,7 @@ snapshot_kind: text
    0 syntax     0 semantic  ai/tensor/buffer.code
    0 syntax     0 semantic  ai/tensor/raw.code
    0 syntax     0 semantic  ai/tensor/shape.code
-   0 syntax    23 semantic  atomic/atomic.code
+   0 syntax    17 semantic  atomic/atomic.code
    0 syntax     0 semantic  base64/base64.code
    0 syntax     0 semantic  base64/base64_string.code
    0 syntax     0 semantic  bit/bit.code
@@ -44,6 +44,7 @@ snapshot_kind: text
    0 syntax     0 semantic  collections/counter.code
    0 syntax     0 semantic  collections/deque.code
    0 syntax    80 semantic  collections/dict.code
+   0 syntax     0 semantic  collections/frozen.code
    0 syntax   101 semantic  collections/linked_list.code
    0 syntax    42 semantic  collections/list.code
    0 syntax     0 semantic  collections/map.code
@@ -74,7 +75,7 @@ snapshot_kind: text
    0 syntax     0 semantic  fs/file.code
    0 syntax     0 semantic  fs/fs.code
    0 syntax    29 semantic  gpu/globals.code
-   0 syntax    50 semantic  gpu/host_info.code
+   0 syntax    12 semantic  gpu/host_info.code
    0 syntax   145 semantic  gpu/id.code
    0 syntax   151 semantic  gpu/intrinsics.code
    0 syntax     9 semantic  gpu/profiler.code
@@ -89,7 +90,7 @@ snapshot_kind: text
    0 syntax     0 semantic  math/math.code
    0 syntax    18 semantic  math/polynomial.code
    0 syntax     0 semantic  math/sequence.code
-   0 syntax    17 semantic  memory/alloc.code
+   0 syntax    16 semantic  memory/alloc.code
    0 syntax    29 semantic  memory/arc_pointer.code
    0 syntax    22 semantic  memory/memory.code
    0 syntax     5 semantic  memory/owned_pointer.code
@@ -104,7 +105,7 @@ snapshot_kind: text
    0 syntax    31 semantic  pathlib/path.code
    0 syntax     0 semantic  prelude.code
    0 syntax     0 semantic  process/process.code
-   0 syntax    33 semantic  random/random.code
+   0 syntax    32 semantic  random/random.code
    0 syntax     0 semantic  random/rng.code
    0 syntax     0 semantic  result/result.code
    0 syntax     0 semantic  sys/arg.code

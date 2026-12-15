@@ -218,3 +218,252 @@ public func main() { println("fine") }
 "#);
     assert_eq!(out, "fine\n");
 }
+
+#[test]
+fn frozen_arrays_and_maps_are_lazily_initialised_and_shared_by_tasks() {
+    let out = ok(r#"
+import std.collections.frozen.{FrozenArray, FrozenMap, freeze_array, freeze_map}
+import std.collections.map.{Map}
+
+func squares() -> FrozenArray[i64] {
+    var xs: [i64] = []
+    var i: i64 = 0
+    while i < 10 {
+        xs.push(i * i)
+        i += 1
+    }
+    freeze_array(xs)
+}
+
+func routes() -> FrozenMap[str, i64] {
+    let m: Map[str, i64] = Map.new()
+    m.insert("home", 1)
+    m.insert("about", 2)
+    m.insert("blog", 3)
+    freeze_map(m)
+}
+
+let SQUARES: FrozenArray[i64] = squares()
+let ROUTES: FrozenMap[str, i64] = routes()
+
+func reader(results: Channel[i64]) {
+    let blog = ROUTES.get_or("blog", 0)
+    results <- SQUARES.get(9) + blog + ROUTES.len() as i64
+}
+
+public func main() {
+    let about = ROUTES.get_or("about", 0)
+    let has_nope = ROUTES.contains_key("nope")
+    let count = SQUARES.len()
+    let third = SQUARES.get(3)
+    println(f"{count} {third} {about} {has_nope}")
+    // A copy is mutable and the frozen value is not affected.
+    var copy = SQUARES.to_array()
+    copy[0] = 100
+    let original = SQUARES.get(0)
+    let changed = copy[0]
+    println(f"{changed} {original}")
+    scope {
+        let ch = channel(8)
+        var i = 0
+        while i < 8 {
+            spawn reader(ch)
+            i += 1
+        }
+        var total: i64 = 0
+        var k = 0
+        while k < 8 {
+            total += <-ch
+            k += 1
+        }
+        println(f"{total}")
+    }
+}
+"#);
+    assert_eq!(out, "10 9 2 false\n100 0\n696\n");
+}
+
+#[test]
+fn only_the_standard_librarys_containers_are_shareable() {
+    // The attribute means nothing outside the standard library: a class with
+    // an array is not shareable, so it cannot be a lazy `let`.
+    let output = run(r#"
+@frozen_container
+class Fake { items: [i64] }
+
+func make() -> Fake { Fake { items: [1, 2] } }
+let FAKE: Fake = make()
+
+public func main() { println(FAKE.items.len()) }
+"#);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("`FAKE` is lazily initialised") && err.contains("a shareable type"), "{err}");
+
+    // A frozen array of arrays is not shareable either: the inner arrays are
+    // mutable objects.
+    let output = run(r#"
+import std.collections.frozen.{FrozenArray, freeze_array}
+
+func make() -> FrozenArray[[i64]] { freeze_array([[1], [2]]) }
+let NESTED: FrozenArray[[i64]] = make()
+
+public func main() { println(NESTED.len()) }
+"#);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("`NESTED` is lazily initialised"), "{err}");
+
+    // A frozen array of frozen arrays is.
+    let out = ok(r#"
+import std.collections.frozen.{FrozenArray, freeze_array}
+
+func inner() -> FrozenArray[i64] { freeze_array([1, 2, 3]) }
+func make() -> FrozenArray[FrozenArray[i64]] { freeze_array([inner(), inner()]) }
+let NESTED: FrozenArray[FrozenArray[i64]] = make()
+
+public func main() {
+    let row = NESTED.get(1)
+    let n = row.get(2)
+    println(n)
+}
+"#);
+    assert_eq!(out, "3\n");
+}
+
+#[test]
+fn a_frozen_array_is_passed_to_tasks_without_a_copy() {
+    let out = ok(r#"
+import std.collections.frozen.{FrozenArray, freeze_array}
+
+func total(shared: FrozenArray[i64], results: Channel[i64]) {
+    var sum: i64 = 0
+    var i: usize = 0
+    while i < shared.len() {
+        sum += shared.get(i)
+        i += 1
+    }
+    results <- sum
+}
+
+public func main() {
+    var xs: [i64] = []
+    var i: i64 = 0
+    while i < 100 { xs.push(i); i += 1 }
+    let frozen = freeze_array(xs)
+    // Changing the original afterwards does not reach the frozen copy.
+    xs[0] = 1000000
+    scope {
+        let ch = channel(4)
+        spawn total(frozen, ch)
+        spawn total(frozen, ch)
+        let a = <-ch
+        let b = <-ch
+        println(f"{a} {b}")
+    }
+}
+"#);
+    assert_eq!(out, "4950 4950\n");
+}
+
+#[test]
+fn the_verifier_uses_the_initializers_verified_postconditions_and_nothing_more() {
+    // `compute()` promises a positive result, so every read of the `let` is.
+    let out = ok(r#"
+func compute() -> i64
+    ensures result > 0
+{
+    5
+}
+
+let LIMIT: i64 = compute()
+
+public func read() -> i64
+    ensures result > 0
+{
+    LIMIT
+}
+
+public func main() { println(read()) }
+"#);
+    assert_eq!(out, "5\n");
+
+    // Without the promise nothing is known about the value.
+    let output = run(r#"
+func compute() -> i64 { 5 }
+
+let LIMIT: i64 = compute()
+
+public func read() -> i64
+    ensures result > 0
+{
+    LIMIT
+}
+
+public func main() { println(read()) }
+"#);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("result > 0"), "{err}");
+
+    // An initializer that is not just such a call is opaque, however the
+    // function it wraps is specified.
+    let output = run(r#"
+func compute() -> i64
+    ensures result > 0
+{
+    5
+}
+
+let LIMIT: i64 = compute() - 10
+
+public func read() -> i64
+    ensures result > 0
+{
+    LIMIT
+}
+
+public func main() { println(read()) }
+"#);
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("result > 0"), "{err}");
+}
+
+#[test]
+fn freezing_copies_the_outer_array_and_nested_arrays_are_not_shareable() {
+    // The frozen array is a copy of the array it was made from. An element
+    // that is itself an array is still shared with whoever else holds it
+    // (that is why a `FrozenArray[[i64]]` is refused wherever sharing is
+    // needed; see `only_the_standard_librarys_containers_are_shareable`), so
+    // this test only looks at what is a copy.
+    let out = ok(r#"
+import std.collections.frozen.{FrozenArray, freeze_array}
+
+public func main() {
+    var inner: [i64] = [1, 2, 3]
+    var outer: [[i64]] = [inner]
+    let frozen = freeze_array(outer)
+    // Mutations after the freeze, through `outer` and through `inner`.
+    outer[0] = [9, 9, 9]
+    inner[0] = 100
+    // A `FrozenArray[[i64]]` is not shareable, but it is still a copy of the
+    // outer array: replacing an element of `outer` is not seen.
+    let seen = frozen.get(0)
+    println(seen.len())
+    let again = frozen.to_array()
+    println(again.len())
+
+    // Frozen elements are what a shareable frozen array holds: nothing to
+    // write through.
+    var base: [i64] = [1, 2, 3]
+    let row = freeze_array(base)
+    let rows = freeze_array([row, row])
+    base[0] = 500
+    let first = rows.get(0)
+    let value = first.get(0)
+    println(value)
+}
+"#);
+    assert_eq!(out, "3\n1\n1\n");
+}
