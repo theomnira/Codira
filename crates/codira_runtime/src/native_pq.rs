@@ -486,6 +486,41 @@ mod tests {
         }
     }
 
+    /// NIST ACVP ML-KEM-encapDecap (decapsulation), including ciphertexts the
+    /// vectors modify (implicit rejection: the expected secret is the
+    /// pseudorandom one FIPS 203 derives from `z`). The vectors give the
+    /// *expanded* decapsulation key, which `codira_mlkem_decaps` never takes
+    /// (its key is the seed), so this goes through the crate's expanded-key
+    /// constructor, a test-only path to the same `decapsulate` the service
+    /// calls.
+    #[test]
+    #[allow(deprecated)]
+    fn mlkem_decaps_matches_the_nist_vectors() {
+        macro_rules! decaps {
+            ($param:ty, $dk:expr, $ct:expr) => {{
+                let dk = ml_kem::ExpandedDecapsulationKey::<$param>::try_from($dk).unwrap();
+                let dk = DecapsulationKey::<$param>::from_expanded(&dk).unwrap();
+                let ct = ml_kem::Ciphertext::<$param>::try_from($ct).unwrap();
+                dk.decapsulate(&ct).to_vec()
+            }};
+        }
+        let all = vectors("mlkem-decaps");
+        assert_eq!(all.len(), 4);
+        let mut modified = 0;
+        for v in all {
+            let level: i32 = v[0].parse().unwrap();
+            let (dk, ct, want) = (unhex(v[1]), unhex(v[2]), unhex(v[3]));
+            let got = if level == 768 {
+                decaps!(MlKem768, dk.as_slice(), ct.as_slice())
+            } else {
+                decaps!(MlKem1024, dk.as_slice(), ct.as_slice())
+            };
+            assert_eq!(got, want, "level {level}, {}", v[4]);
+            modified += usize::from(v[4] == "modify-ciphertext");
+        }
+        assert_eq!(modified, 2);
+    }
+
     /// Key generation, encapsulation and decapsulation agree, and a forged
     /// ciphertext decapsulates to a different (implicitly rejected) secret.
     #[test]
