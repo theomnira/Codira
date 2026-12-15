@@ -122,6 +122,34 @@ same collection, counted under another cause.
 (`RuntimeBuilder::gc_growth` or `gc_policy` for other hosts). `off`
 collects only at the limit and on request.
 
+### Minor collections
+
+An object that survives a collection is *old* (a header flag). A minor
+collection keeps every old object without marking or tracing it, and
+sweeps only the young objects (allocated since the previous collection)
+that it did not mark. There is no write barrier: in its place, every old
+object whose type may hold a reference is scanned in full as a root,
+because compiled code and the host may have stored a young reference into
+it since the last collection. Old objects whose types hold no references
+(arrays of numbers, structs of scalars) are not scanned.
+Survivors of a minor collection become old too.
+
+A collection is minor only when pacing starts it (or
+`MarkSweep::collect_minor_blocking`, or three in four collections in
+stress mode), and then only if a full collection has set the ages, no
+hot-reload migration, update rollback or snapshot restore has happened
+since (they rewrite objects outside a collection), and the live bytes have
+not doubled since the last full collection. Collections at the heap limit,
+requested and explicit ones are full. Minor collections never relocate.
+Old garbage stays until the next full collection; for Cascade that only
+delays a release (its recount after a collection counts the references of
+every allocated object, so counts can only be too high).
+
+`CODIRA_GC_MINOR=0` turns minor collections off. `CODIRA_GC_MINOR_VERIFY=1`
+checks every minor collection against a full traversal before it sweeps
+(for tests: it costs a full mark). `--runtime-stats` counts minor
+collections after the causes.
+
 ## When memory cannot be reclaimed
 
 The heap never hands out memory past its limit and never reports a failed
@@ -343,10 +371,12 @@ rounds of a string workload) took 1.06, 1.08 and 1.03 s alone and 1.04,
 ## What the collector does not do
 
 - **It stops the world.** Every collection pauses every thread running
-  Codira code for the whole mark and sweep; there is no incremental,
-  concurrent or generational collection. Pauses grow with the heap: marking
-  with the live data, sweeping and the scan for rooted objects with every
-  object in the heap.
+  Codira code for the whole mark and sweep; there is no incremental or
+  concurrent collection. Minor collections (see "Pacing") skip tracing old
+  objects, but still scan every old object that may hold references and
+  sweep the whole heap. Pauses grow with the heap: marking with the live
+  data, sweeping and the scan for rooted objects with every object in the
+  heap.
 - **Bounded loops and recursion are reached by preemption only.** Polls
   sit on the back-edges of loops whose trip count the optimizer cannot
   bound on entry. Counted loops, loops over arrays or ranges, and recursion
@@ -573,8 +603,9 @@ thread's allocation cache holds a run are left alone. The words of root
 regions (task-group results, `@region` arena chunks registered as root
 spans) are read with the conservative roots, so what they refer to is
 pinned too. While Cascade is attached (`MarkSweep::enable_cascade`),
-relocation is off whatever the setting: Cascade's buffers and queues hold
-object addresses that evacuation does not rewrite. Hot-reload migration
+relocation rewrites the addresses Cascade's buffers and queues hold, and
+the objects its API mutators hold locally are pinned like stack-referenced
+ones (`CASCADE.md`). Hot-reload migration
 and heap snapshots run in their own stops and see a heap in which every
 reference is current.
 
