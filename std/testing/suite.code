@@ -1,26 +1,35 @@
 // std/testing/suite.code
 // Test suite runner for Codira.
-// Provides a TestSuite struct that collects test cases, runs them,
-// and reports results.
+// A TestSuite collects test cases, runs them, and reports results.
+//
+// A test is a function that returns `nil` when it passes and a message when
+// it fails. A panic is not caught: the language has no way to recover from
+// one (it ends the process, or the update window's rollback), so a test
+// reports a failure by returning its message, and an assertion that panics
+// ends the whole run. The `std.testing.testing` assertions panic; use them in
+// code under test that a separate process runs, and return messages here.
+
+import root.time.time.{instant_now, instant_elapsed, duration_as_nanos};
+import root.sys.terminate.{exit};
 
 // ---------------------------------------------------------------------------
 // TestResult
 // The outcome of a single test case.
 // ---------------------------------------------------------------------------
 public struct TestResult {
-    name: String,
-    passed: bool,
-    error_message: String,
-    elapsed_ns: u64,
+    public name: String,
+    public passed: bool,
+    public error_message: String,
+    public elapsed_ns: u64,
 }
 
 // ---------------------------------------------------------------------------
 // TestCase
-// A named test function.
+// A named test function: `nil` is a pass, a message is a failure.
 // ---------------------------------------------------------------------------
 public struct TestCase {
-    name: String,
-    func_ptr: func(),
+    public name: String,
+    public run: func() -> String?,
 }
 
 // ---------------------------------------------------------------------------
@@ -28,12 +37,12 @@ public struct TestCase {
 // Aggregated results from running an entire suite.
 // ---------------------------------------------------------------------------
 public struct SuiteResults {
-    suite_name: String,
-    results: Array[TestResult],
-    total: usize,
-    passed: usize,
-    failed: usize,
-    elapsed_ns: u64,
+    public suite_name: String,
+    public results: [TestResult],
+    public total: usize,
+    public passed: usize,
+    public failed: usize,
+    public elapsed_ns: u64,
 }
 
 // Returns true if every test in the suite passed.
@@ -42,12 +51,13 @@ public func suite_results_all_passed(r: SuiteResults) -> bool {
 }
 
 // Returns the names of tests that failed.
-public func suite_results_failures(r: SuiteResults) -> Array[String] {
-    let mut names: Array[String] = Array.new();
-    let mut i: usize = 0;
+public func suite_results_failures(r: SuiteResults) -> [String] {
+    var names: [String] = [];
+    var i: usize = 0;
     while i < r.results.len() {
-        if !r.results.passed {
-            names.push(r.results.name);
+        let tr: TestResult = r.results[i];
+        if !tr.passed {
+            names.push(tr.name);
         }
         i = i + 1;
     }
@@ -56,8 +66,8 @@ public func suite_results_failures(r: SuiteResults) -> Array[String] {
 
 // Formats the results as a human-readable report string.
 public func suite_results_report(r: SuiteResults) -> String {
-    let mut report: String = "=== Test Suite: " + r.suite_name + " ===\n";
-    let mut i: usize = 0;
+    var report: String = "=== Test Suite: " + r.suite_name + " ===\n";
+    var i: usize = 0;
     while i < r.results.len() {
         let tr: TestResult = r.results[i];
         if tr.passed {
@@ -65,24 +75,27 @@ public func suite_results_report(r: SuiteResults) -> String {
         } else {
             report = report + "  FAIL  " + tr.name + " -- " + tr.error_message;
         }
-        report = report + " (" + uint_to_string(tr.elapsed_ns / 1_000) + " us)\n";
+        let micros: u64 = tr.elapsed_ns / 1000;
+        report = report + " (" + micros.to_string() + " us)\n";
         i = i + 1;
     }
     report = report + "---\n";
-    report = report + "Total: " + uint_to_string(r.total as u64)
-                    + "  Passed: " + uint_to_string(r.passed as u64)
-                    + "  Failed: " + uint_to_string(r.failed as u64)
-                    + "  Time: " + uint_to_string(r.elapsed_ns / 1_000_000) + " ms\n";
+    let millis: u64 = r.elapsed_ns / 1000000;
+    report = report + "Total: " + r.total.to_string()
+                    + "  Passed: " + r.passed.to_string()
+                    + "  Failed: " + r.failed.to_string()
+                    + "  Time: " + millis.to_string() + " ms\n";
     return report;
 }
 
 // ---------------------------------------------------------------------------
 // TestSuite
-// Collects test cases and runs them.
+// Collects test cases and runs them. A class: adding a test changes the
+// suite the caller holds.
 // ---------------------------------------------------------------------------
 public class TestSuite {
-    name: String,
-    tests: Array[TestCase],
+    public name: String,
+    public tests: [TestCase],
 }
 
 // ---------------------------------------------------------------------------
@@ -92,43 +105,41 @@ public class TestSuite {
 public func test_suite_new(name: String) -> TestSuite {
     return TestSuite {
         name: name,
-        tests: Array.new(),
+        tests: [],
     };
 }
 
 // ---------------------------------------------------------------------------
 // add_test
-// Registers a test case with the suite.
+// Registers a test case with the suite: `f` returns `nil` to pass, or the
+// failure message.
 // ---------------------------------------------------------------------------
-public func test_suite_add_test(suite: mut TestSuite, name: String, f: func()) {
-    suite.tests.push(TestCase { name: name, func_ptr: f });
+public func test_suite_add_test(suite: TestSuite, name: String, f: func() -> String?) {
+    suite.tests.push(TestCase { name: name, run: f });
 }
 
 // ---------------------------------------------------------------------------
 // run
-// Executes all registered test cases and returns aggregated results.
-// Each test is run in isolation; a panic in one test does not prevent
-// subsequent tests from running.
+// Executes all registered test cases, in the order they were added, and
+// returns aggregated results.
 // ---------------------------------------------------------------------------
 public func test_suite_run(suite: TestSuite) -> SuiteResults {
-    let mut results: Array[TestResult] = Array.new();
-    let mut passed: usize = 0;
-    let mut failed: usize = 0;
-    let suite_start: u64 = _platform_perf_counter_ns();
+    var results: [TestResult] = [];
+    var passed: usize = 0;
+    var failed: usize = 0;
+    let suite_start = instant_now();
 
-    let mut i: usize = 0;
+    var i: usize = 0;
     while i < suite.tests.len() {
         let tc: TestCase = suite.tests[i];
-        let start_ns: u64 = _platform_perf_counter_ns();
-        let catch_result: CatchResult = catch_panic(tc.func_ptr);
-        let end_ns: u64 = _platform_perf_counter_ns();
-        let elapsed: u64 = end_ns - start_ns;
-
-        if catch_result.did_panic {
+        let start = instant_now();
+        let outcome: String? = tc.run();
+        let elapsed: u64 = duration_as_nanos(instant_elapsed(start));
+        if let message = outcome {
             results.push(TestResult {
                 name: tc.name,
                 passed: false,
-                error_message: catch_result.panic_message,
+                error_message: message,
                 elapsed_ns: elapsed,
             });
             failed = failed + 1;
@@ -144,14 +155,13 @@ public func test_suite_run(suite: TestSuite) -> SuiteResults {
         i = i + 1;
     }
 
-    let suite_end: u64 = _platform_perf_counter_ns();
     return SuiteResults {
         suite_name: suite.name,
         results: results,
         total: suite.tests.len(),
         passed: passed,
         failed: failed,
-        elapsed_ns: suite_end - suite_start,
+        elapsed_ns: duration_as_nanos(instant_elapsed(suite_start)),
     };
 }
 
@@ -175,34 +185,7 @@ public func test_suite_run_and_print(suite: TestSuite) -> bool {
 public func test_suite_run_and_exit(suite: TestSuite) {
     let all_passed: bool = test_suite_run_and_print(suite);
     if all_passed {
-        _platform_exit(0);
-    } else {
-        _platform_exit(1);
+        exit(0);
     }
+    exit(1);
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers / stubs.
-// ---------------------------------------------------------------------------
-func uint_to_string(value: u64) -> String {
-    if value == 0 { return "0"; }
-    let mut result: String = "";
-    let mut v: u64 = value;
-    while v > 0 {
-        let digit: u64 = v % 10;
-        result = char_from_byte((digit + 48) as u8) + result;
-        v = v / 10;
-    }
-    return result;
-}
-
-public struct CatchResult {
-    did_panic: bool,
-    panic_message: String,
-}
-
-extern func catch_panic(f: func()) -> CatchResult;
-extern func print(s: String);
-extern func char_from_byte(b: u8) -> String;
-extern func _platform_perf_counter_ns() -> u64;
-extern func _platform_exit(code: i32);
