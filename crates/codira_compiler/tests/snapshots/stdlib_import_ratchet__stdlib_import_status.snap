@@ -150,7 +150,7 @@ std.math.polynomial
 std.memory.alloc
     check (51 diagnostics): std/memory/alloc.code:59: mismatched type `0`
 std.memory.arc_pointer
-    check (72 diagnostics): std/memory/arc_pointer.code:62: undefined value `__intrinsic_sizeof`
+    check (69 diagnostics): std/memory/arc_pointer.code:62: undefined value `__intrinsic_sizeof`
 std.memory.memory
     check (37 diagnostics): std/memory/memory.code:31: undefined value `__intrinsic_memcpy`
 std.memory.owned_pointer
