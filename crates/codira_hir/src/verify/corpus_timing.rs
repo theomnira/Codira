@@ -53,6 +53,12 @@ fn corpus_proof_time() {
     let (mut int_ns, mut other_ns) = (0u128, 0u128);
     let (mut int_fns, mut other_fns, mut obligations) = (0usize, 0usize, 0usize);
     let mut unproven = 0usize;
+    // `CODIRA_PROOF_TOP=n`: the n slowest functions, by best time.
+    let top: usize = std::env::var("CODIRA_PROOF_TOP")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let mut slowest: Vec<(u128, String, bool)> = Vec::new();
     for dir in dirs.lines().filter(|l| !l.trim().is_empty()) {
         let root = Path::new(dir.trim());
         let mut fixture = String::new();
@@ -73,6 +79,7 @@ fn corpus_proof_time() {
         };
         let mut best: Vec<u128> = Vec::new();
         let mut integer_only: Vec<bool> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for round in 0..rounds {
             let db = MockDatabase::with_files(&fixture);
             let fns = functions(&db);
@@ -81,6 +88,10 @@ fn corpus_proof_time() {
             }
             if round == 0 {
                 best = vec![u128::MAX; fns.len()];
+                names = fns
+                    .iter()
+                    .map(|f| format!("{dir}: {}", f.name(&db)))
+                    .collect();
                 integer_only = fns
                     .iter()
                     .map(|f| {
@@ -110,7 +121,10 @@ fn corpus_proof_time() {
                 }
             }
         }
-        for (ns, int) in best.iter().zip(&integer_only) {
+        for ((ns, int), name) in best.iter().zip(&integer_only).zip(&names) {
+            if top > 0 {
+                slowest.push((*ns, name.clone(), *int));
+            }
             if *int {
                 int_ns += ns;
                 int_fns += 1;
@@ -119,6 +133,11 @@ fn corpus_proof_time() {
                 other_fns += 1;
             }
         }
+    }
+    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    for (ns, name, int) in slowest.iter().take(top) {
+        let kind = if *int { "integer-only" } else { "other" };
+        println!("{:9.2} ms  {kind:12}  {name}", *ns as f64 / 1e6);
     }
     println!(
         "corpus: {} integer-only functions {:.1} ms, {} other functions {:.1} ms, {} obligations, {} not proven",
