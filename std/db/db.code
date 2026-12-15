@@ -80,6 +80,8 @@ extern "C" {
     func codira_db_delete(txn: i64, key_addr: usize, key_len: usize) -> i32;
     func codira_db_commit(txn: i64) -> i64;
     func codira_db_abort(txn: i64) -> i32;
+    func codira_db_scope_enter(db: i64) -> i32;
+    func codira_db_scope_leave(db: i64) -> i32;
     func codira_db_checkpoint(db: i64) -> i32;
     func codira_db_close(db: i64) -> i32;
     func codira_db_last_os_error() -> i32;
@@ -144,6 +146,10 @@ public func DB_ERR_SCHEMA() -> i64 { return -16; }
 // A typed table's insert of a primary key the table already has. Never
 // returned by the functions of this module.
 public func DB_ERR_DUPLICATE_KEY() -> i64 { return -17; }
+
+// `transact` was called inside a `transact` of the same database on the same
+// thread. Only `db_scope_enter` returns it.
+public func DB_ERR_NESTED() -> i64 { return -18; }
 
 // Whether a result is a success (a handle, a length, a timestamp or 0), not a
 // DB_ERR_* code.
@@ -221,6 +227,16 @@ public func db_delete_str(txn: i64, key: str) -> i32 {
 // every case.
 public func db_commit(txn: i64) -> i64 {
     return codira_db_commit(txn);
+}
+
+// Mark this thread as inside a `transact` of `db`: 0, or DB_ERR_NESTED when
+// it already is. `db_scope_leave` ends the mark. Used by `transact`.
+public func db_scope_enter(db: i64) -> i32 {
+    return codira_db_scope_enter(db);
+}
+
+public func db_scope_leave(db: i64) -> i32 {
+    return codira_db_scope_leave(db);
 }
 
 // Discard the transaction. Returns 0 or DB_ERR_BAD_HANDLE.

@@ -4162,6 +4162,10 @@ impl TableColumn {
     pub fn table_reference(&self) -> Option<TableReference> {
         super::child_opt(self)
     }
+
+    pub fn table_default(&self) -> Option<TableDefault> {
+        super::child_opt(self)
+    }
 }
 
 // TableDef
@@ -4192,6 +4196,34 @@ impl ast::DocCommentsOwner for TableDef {}
 impl ast::AttributeOwner for TableDef {}
 impl TableDef {
     pub fn table_item_list(&self) -> Option<TableItemList> {
+        super::child_opt(self)
+    }
+}
+
+// TableDefault
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableDefault {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for TableDefault {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, TABLE_DEFAULT)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(TableDefault { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl TableDefault {
+    pub fn literal(&self) -> Option<Literal> {
         super::child_opt(self)
     }
 }

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -296,6 +296,9 @@ pub(crate) struct Core<O> {
     last_relocation: Mutex<RelocationReport>,
     /// Objects every relocation so far moved.
     moved_total: AtomicU64,
+    /// Objects made once per heap and rooted for its lifetime, by key
+    /// ([`MarkSweep::permanent`]).
+    permanent: RwLock<Vec<(usize, GcPtr)>>,
 }
 
 /// The collector's statistics and the state its fairness rule needs.
@@ -386,6 +389,7 @@ where
                 )),
                 last_relocation: Mutex::new(RelocationReport::default()),
                 moved_total: AtomicU64::new(0),
+                permanent: RwLock::new(Vec::new()),
             }),
             requests: Arc::new(Requests::default()),
             request_thread: Mutex::new(None),
@@ -815,6 +819,34 @@ where
     /// thread's collection ran them.
     pub fn objects_moved(&self) -> u64 {
         self.core.moved_total.load(Ordering::Relaxed)
+    }
+
+    /// The object this heap keeps for `key`, made by `make` the first time
+    /// and rooted from then on, so it lives (and, rooted, never moves) as
+    /// long as the heap. For shared immutable values, such as the buffer
+    /// every empty `String` views. The objects count as allocated memory.
+    pub fn permanent(
+        &self,
+        key: usize,
+        make: impl FnOnce() -> Result<GcPtr, AllocError>,
+    ) -> Result<GcPtr, AllocError> {
+        let find = |list: &[(usize, GcPtr)]| {
+            list.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)
+        };
+        if let Some(object) = find(&self.core.permanent.read()) {
+            return Ok(object);
+        }
+        // Made outside the lock (an allocation is a safepoint); a thread
+        // that loses the race below leaves its object unrooted, for the
+        // collector.
+        let made = make()?;
+        let mut list = self.core.permanent.write();
+        if let Some(object) = find(&list) {
+            return Ok(object);
+        }
+        self.heap.add_roots(header_of(made), 1);
+        list.push((key, made));
+        Ok(made)
     }
 
     /// Collects right away, without waiting for the mutator window: what

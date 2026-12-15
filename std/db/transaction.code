@@ -1,0 +1,100 @@
+// =============================================================================
+// std/db/transaction.code — All-or-nothing transactions
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - `transact(db, body)` runs `body` in a fresh transaction and commits it
+//   when `body` returns `Ok`, aborts it when `body` returns `Err`.
+// - Every write of a transaction (key-value puts and deletes, and typed-table
+//   rows with all their secondary indexes, composite ones included) is held
+//   by the transaction until commit, so an abort leaves rows and index
+//   entries exactly as they were. `?` and `return` inside `body` leave the
+//   closure, so they abort; a panic ends the process, so the transaction is
+//   never committed.
+// - A commit that loses a write-write conflict returns `TxError.Conflict`
+//   with nothing applied; the caller may run `transact` again.
+//
+// A `transact` inside a `transact` of the same database on the same thread
+// is `TxError.Nested` at run time and runs nothing (call it once and pass
+// `txn` down). Not here: a compile-time check of that, retrying on
+// conflict, and serializable isolation (the engine is snapshot isolation).
+
+import root.db.db.{db_begin, db_commit, db_abort, db_ok, db_scope_enter, db_scope_leave, DB_ERR_CONFLICT};
+import root.result.result.{Result};
+
+// Why `transact` did not produce a value.
+public enum TxError[E] {
+    // `transact` was called inside a `transact` of the same database (on the
+    // same thread); nothing ran. Pass the outer `txn` down instead.
+    Nested,
+    // The transaction could not start (a DB_ERR_* code from `db_begin`).
+    Begin(i64),
+    // Another transaction committed a write to a row this one wrote first;
+    // nothing was applied.
+    Conflict,
+    // The commit failed with this DB_ERR_* code; the outcome is as
+    // documented for `db_commit`.
+    Commit(i64),
+    // `body` returned this error; the transaction was aborted.
+    Aborted(E),
+}
+
+// Run `body(txn)` in a new transaction: commit on `Ok`, abort on `Err`.
+public func transact[T, E](db: i64, body: func(i64) -> Result[T, E]) -> Result[T, TxError[E]] {
+    if db_scope_enter(db) != 0 { return Result.Err(TxError.Nested) }
+    let txn = db_begin(db)
+    if !db_ok(txn) {
+        db_scope_leave(db)
+        return Result.Err(TxError.Begin(txn))
+    }
+    let outcome = match body(txn) {
+        Result.Err(e) -> {
+            db_abort(txn)
+            Result.Err(TxError.Aborted(e))
+        },
+        Result.Ok(value) -> {
+            let code = db_commit(txn)
+            if code == DB_ERR_CONFLICT() {
+                Result.Err(TxError.Conflict)
+            } else if !db_ok(code) {
+                Result.Err(TxError.Commit(code))
+            } else {
+                Result.Ok(value)
+            }
+        },
+    }
+    db_scope_leave(db)
+    outcome
+}
+
+// `Ok(())` for a table or key-value result of 0, `Err(code)` for a DB_ERR_*
+// code, so a write can be followed by `?` inside `transact`.
+public func db_check(code: i64) -> Result[i64, i64] {
+    if code < 0 { return Result.Err(code) }
+    Result.Ok(code)
+}
+
+// `transact`, run again (with a new transaction and so a new snapshot) while
+// it ends in `TxError.Conflict`, up to `attempts` runs in all (at least one).
+// Any other outcome, an `Ok` included, is returned at once. `body` runs once
+// per attempt, so it must do nothing but read and write the database, or be
+// safe to repeat: whatever it did to anything else on an attempt that
+// conflicted stays done.
+public func transact_retry[T, E](db: i64, attempts: i64, body: func(i64) -> Result[T, E]) -> Result[T, TxError[E]] {
+    var tries: i64 = 1
+    var result = transact(db, body)
+    while tries < attempts {
+        match result {
+            Result.Err(TxError.Conflict) -> {
+                result = transact(db, body)
+                tries += 1
+            },
+            _ -> { return result },
+        }
+    }
+    result
+}

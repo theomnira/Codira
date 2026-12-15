@@ -1,203 +1,156 @@
-// std/format/repr.code
-// Repr (representation) utilities for Codira.
-// Provides the Representable trait and repr function to produce
-// unambiguous, debug-friendly string representations of values.
+// =============================================================================
+// std/format/repr.code — Unambiguous, debug-friendly text for values
+// =============================================================================
+//
+// `Representable` is the trait of types that can describe themselves as
+// developer text, analogous to Python's `repr`: a string is quoted and its
+// special characters escaped, an integer is its digits. The primitive types
+// (`bool`, every integer width, `f32`, `f64`) and `String` implement it, so
+// `repr(5 as i64)` is "5" and `repr("a\"b".to_string())` is "\"a\\\"b\"". A type of
+// your own implements it with `extend Point: Representable { ... }`.
+//
+//     repr(42 as i64)                            // "42"
+//     repr_array([1 as i64, "x".to_string()])    // [1, "x"]   (mixed types: dyn)
+//     repr_optional(nil)                         // "None"
+//
+// `repr` and its siblings take a `dyn Representable`: a value of any type that
+// implements the trait, called through a vtable (see "Trait objects" in the
+// language reference), which is what lets one array hold values of different
+// types. Making a `dyn` value allocates. A bare number literal has no type yet
+// and is not converted to a `dyn` (`repr(42)` is an error): give it one,
+// `repr(42 as i64)`.
+//
+// Escapes in a quoted string: \" \\ \n \r \t \0, and \xNN (lower-case hex) for
+// every other byte below 0x20 and for 0x7F. Bytes of 0x80 and above are the
+// UTF-8 of a non-ASCII character and are copied unchanged.
+//
+// The integer and float texts are the language's own formatting (`f"{x}"`):
+// floats print the shortest text that reads back as the same value.
+// =============================================================================
 
-// ---------------------------------------------------------------------------
-// Representable trait
-// Types that implement this trait can produce a debug/developer string
-// representation of themselves, analogous to Python's __repr__.
-// ---------------------------------------------------------------------------
 public trait Representable {
     // Returns an unambiguous string representation of the value.
-    // The output should ideally be valid Codira syntax that could
-    // reconstruct the value.
     func repr(self) -> String;
 }
 
-// ---------------------------------------------------------------------------
-// repr
-// Convenience function: returns the repr string for any Representable value.
-// ---------------------------------------------------------------------------
-public func repr(value: Representable) -> String {
-    return value.repr();
+// The repr string of any Representable value.
+public func repr(value: dyn Representable) -> String {
+    value.repr()
 }
 
-// ---------------------------------------------------------------------------
-// Built-in repr implementations for primitive types.
-// ---------------------------------------------------------------------------
-
-// repr for bool
-public func repr_bool(value: bool) -> String {
-    if value {
-        return "true";
-    }
-    return "false";
+// The lower-case hex digit of 0 to 15.
+func hex_digit(value: u8) -> u8 {
+    if value < 10 { 48 + value } else { 87 + value }
 }
 
-// repr for i8
-public func repr_i8(value: i8) -> String {
-    return int_to_string(value as i64);
-}
-
-// repr for i16
-public func repr_i16(value: i16) -> String {
-    return int_to_string(value as i64);
-}
-
-// repr for i32
-public func repr_i32(value: i32) -> String {
-    return int_to_string(value as i64);
-}
-
-// repr for i64
-public func repr_i64(value: i64) -> String {
-    return int_to_string(value);
-}
-
-// repr for u8
-public func repr_u8(value: u8) -> String {
-    return uint_to_string(value as u64);
-}
-
-// repr for u16
-public func repr_u16(value: u16) -> String {
-    return uint_to_string(value as u64);
-}
-
-// repr for u32
-public func repr_u32(value: u32) -> String {
-    return uint_to_string(value as u64);
-}
-
-// repr for u64
-public func repr_u64(value: u64) -> String {
-    return uint_to_string(value);
-}
-
-// repr for f32
-public func repr_f32(value: f32) -> String {
-    return float_to_string(value as f64);
-}
-
-// repr for f64
-public func repr_f64(value: f64) -> String {
-    return float_to_string(value);
-}
-
-// repr for String – wraps the value in double quotes and escapes
-// special characters.
-public func repr_string(value: String) -> String {
-    let mut result: String = "\"";
-    let mut i: usize = 0;
-    while i < value.len() {
-        let ch: u8 = value.byte_at(i);
-        if ch == 0x22 {          // double quote
-            result = result + "\\\"";
-        } else if ch == 0x5C {   // backslash
-            result = result + "\\\\";
-        } else if ch == 0x0A {   // newline
-            result = result + "\\n";
-        } else if ch == 0x0D {   // carriage return
-            result = result + "\\r";
-        } else if ch == 0x09 {   // tab
-            result = result + "\\t";
-        } else if ch == 0x00 {   // null
-            result = result + "\\0";
-        } else if ch < 0x20 {    // other control characters
-            result = result + "\\x" + hex_byte(ch);
+// `text` in double quotes with special characters escaped (module header).
+public func repr_string(text: String) -> String {
+    let out: [u8] = []
+    out.push(34 as u8)
+    var i: usize = 0
+    let n = text.len()
+    while i < n {
+        let ch = text.byte_at(i)
+        if ch == 34 {
+            out.push(92 as u8)
+            out.push(34 as u8)
+        } else if ch == 92 {
+            out.push(92 as u8)
+            out.push(92 as u8)
+        } else if ch == 10 {
+            out.push(92 as u8)
+            out.push(110 as u8)
+        } else if ch == 13 {
+            out.push(92 as u8)
+            out.push(114 as u8)
+        } else if ch == 9 {
+            out.push(92 as u8)
+            out.push(116 as u8)
+        } else if ch == 0 {
+            out.push(92 as u8)
+            out.push(48 as u8)
+        } else if ch < 32 || ch == 127 {
+            out.push(92 as u8)
+            out.push(120 as u8)
+            out.push(hex_digit(ch / 16))
+            out.push(hex_digit(ch % 16))
         } else {
-            result = result + char_from_byte(ch);
+            out.push(ch)
         }
-        i = i + 1;
+        i += 1
     }
-    result = result + "\"";
-    return result;
+    out.push(34 as u8)
+    string_from_utf8(out)!
 }
 
-// ---------------------------------------------------------------------------
-// repr for Array<T> where T: Representable
-// Produces output like: [1, 2, 3]
-// ---------------------------------------------------------------------------
-public func repr_array(values: Array[Representable]) -> String {
-    let mut result: String = "[";
-    let mut i: usize = 0;
+extend String: Representable {
+    func repr(self) -> String {
+        repr_string(self)
+    }
+}
+
+extend bool: Representable {
+    func repr(self) -> String {
+        if self { "true".to_string() } else { "false".to_string() }
+    }
+}
+
+// repr of an integer: its decimal digits.
+public func repr_i64(value: i64) -> String {
+    f"{value}"
+}
+
+public func repr_u64(value: u64) -> String {
+    f"{value}"
+}
+
+public func repr_f64(value: f64) -> String {
+    f"{value}"
+}
+
+public func repr_bool(value: bool) -> String {
+    value.repr()
+}
+
+public func repr_i8(value: i8) -> String { repr_i64(value as i64) }
+public func repr_i16(value: i16) -> String { repr_i64(value as i64) }
+public func repr_i32(value: i32) -> String { repr_i64(value as i64) }
+public func repr_u8(value: u8) -> String { repr_u64(value as u64) }
+public func repr_u16(value: u16) -> String { repr_u64(value as u64) }
+public func repr_u32(value: u32) -> String { repr_u64(value as u64) }
+public func repr_f32(value: f32) -> String { repr_f64(value as f64) }
+
+extend i8: Representable { func repr(self) -> String { repr_i8(self) } }
+extend i16: Representable { func repr(self) -> String { repr_i16(self) } }
+extend i32: Representable { func repr(self) -> String { repr_i32(self) } }
+extend i64: Representable { func repr(self) -> String { repr_i64(self) } }
+extend u8: Representable { func repr(self) -> String { repr_u8(self) } }
+extend u16: Representable { func repr(self) -> String { repr_u16(self) } }
+extend u32: Representable { func repr(self) -> String { repr_u32(self) } }
+extend u64: Representable { func repr(self) -> String { repr_u64(self) } }
+extend f32: Representable { func repr(self) -> String { repr_f32(self) } }
+extend f64: Representable { func repr(self) -> String { repr_f64(self) } }
+
+// "[a, b, c]": the repr of each element, separated by ", ". The elements may
+// have different types.
+public func repr_array(values: [dyn Representable]) -> String {
+    var result = "[".to_string()
+    var i: usize = 0
     while i < values.len() {
         if i > 0 {
-            result = result + ", ";
+            result = result + ", "
         }
-        result = result + values.repr();
-        i = i + 1;
+        result = result + values[i].repr()
+        i += 1
     }
-    result = result + "]";
-    return result;
+    result + "]"
 }
 
-// ---------------------------------------------------------------------------
-// repr for Optional<T>
-// Produces "Some(repr)" or "None".
-// ---------------------------------------------------------------------------
-public func repr_optional(value: Optional[Representable]) -> String {
-    if value.is_some() {
-        return "Some(" + value.unwrap().repr() + ")";
+// "Some(repr)" for a value, "None" for nil.
+public func repr_optional(value: dyn Representable?) -> String {
+    if let v = value {
+        "Some(".to_string() + v.repr() + ")"
+    } else {
+        "None".to_string()
     }
-    return "None";
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-// Converts a signed integer to its decimal string representation.
-func int_to_string(value: i64) -> String {
-    if value == 0 {
-        return "0";
-    }
-    let mut result: String = "";
-    let mut v: i64 = value;
-    let is_negative: bool = v < 0;
-    if is_negative {
-        v = -v;
-    }
-    while v > 0 {
-        let digit: i64 = v % 10;
-        result = char_from_byte((digit + 48) as u8) + result;
-        v = v / 10;
-    }
-    if is_negative {
-        result = "-" + result;
-    }
-    return result;
-}
-
-// Converts an unsigned integer to its decimal string representation.
-func uint_to_string(value: u64) -> String {
-    if value == 0 {
-        return "0";
-    }
-    let mut result: String = "";
-    let mut v: u64 = value;
-    while v > 0 {
-        let digit: u64 = v % 10;
-        result = char_from_byte((digit + 48) as u8) + result;
-        v = v / 10;
-    }
-    return result;
-}
-
-// Converts a float to its string representation (basic implementation).
-func float_to_string(value: f64) -> String {
-    return _platform_float_to_string(value);
-}
-
-// Returns a two-character hex string for a byte.
-func hex_byte(value: u8) -> String {
-    let hex_chars: String = "0123456789abcdef";
-    let hi: u8 = (value >> 4) & 0x0F;
-    let lo: u8 = value & 0x0F;
-    return char_from_byte(hex_chars.byte_at(hi as usize)) + char_from_byte(hex_chars.byte_at(lo as usize));
-}
-
-// Creates a single-character string from a byte value.
-extern func char_from_byte(b: u8) -> String;
-extern func _platform_float_to_string(value: f64) -> String;
