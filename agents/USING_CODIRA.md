@@ -1557,7 +1557,8 @@ of a table hashed with it can make them all collide.
   "text")` to pass as an argument, read with `as_str()`, and kept alive
   across calls with `root()` (`RootedString`). Unrooted, it is not
   protected from a collection.
-- Strings cannot be sent between tasks (only scalars and channels cross).
+- A `String` crosses between tasks like any shareable value (see "What
+  crosses between tasks").
 
 #### Back ends
 
@@ -2447,7 +2448,26 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   promise-keeping function must call the implementation directly
   (`r.area()`), not through a bound. The verifier likewise knows nothing
   about the result of a call through a bound.
-- Not supported, each a clear error: generic methods in a trait; bounds
+- **Generic trait methods.** A trait method may take type parameters of
+  its own, with bounds, required or with a default body:
+
+  ```codira
+  trait Holder {
+      func hold[U](self, f: func(i64) -> U) -> U;
+      func pair[U, V](self, u: U, v: V) -> (U, V) { (u, v) }
+  }
+  extend Cell: Holder { func hold[R](self, f: func(i64) -> R) -> R { f(self.v) } }
+  func twice_via[H: Holder](h: H) -> String { h.hold(func(x) { f"{x}{x}" }) }
+  ```
+
+  Each call is instantiated at its type arguments, through a bound too
+  (static dispatch). An implementation takes as many type parameters as
+  the declaration -- matched by position, so names are free -- with the
+  same signature in them, and may bound them by nothing the declaration
+  does not (a call through the trait checks only the declaration's
+  bounds); fewer bounds are fine. A trait with a generic method cannot be
+  a trait object.
+- Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
   implementations); a `where` clause on a trait; bounds on a struct's own
@@ -3266,9 +3286,10 @@ may not hold an array (it would share a mutable array), so a class with
   ```
 - **The collector.** A value in flight -- a task's arguments from `spawn`
   until the task has finished, the elements queued in a channel or session
-  -- that holds references is kept in a root region
-  (`codira_memory::gc::root_region`), which the collector scans
-  conservatively, so what it refers to stays alive and is not moved while
+  -- that holds references is kept where the collector scans it
+  conservatively (a task's arguments in a root region,
+  `codira_memory::gc::root_region`; a channel's elements in its ring, whose
+  words are registered once as a root span), so what it refers to stays alive and is not moved while
   in flight; relocation moves it again once it is on the receiver's stack
   or in its heap. A transfer between a stack slot and a queue runs only on
   a running thread, never inside the blocking region a waiting task is in,
@@ -3279,9 +3300,13 @@ may not hold an array (it would share a mutable array), so a class with
   off and on (measured in the debug build: 73 rounds, 51 collections,
   3,912 objects moved, every value as sent); the gate also runs under
   `CODIRA_GC_STRESS=200` and `CODIRA_GC_ROOTS=conservative`.
-- A plain-scalar channel and a scalar task cost what they did; a channel
-  whose elements hold references, or a task whose arguments do, adds a
-  root-region slot (a lock and a copy of the words) per send or spawn.
+- A channel is a lock-free bounded ring (a multi-producer, multi-consumer
+  queue in the scheme of crossbeam's `ArrayQueue`); a send or receive takes
+  a lock only to sleep when the ring is full or empty. A channel whose
+  elements hold references costs the same per element as a scalar one: its
+  ring is registered with the collector once, when it is made. A task
+  whose arguments hold references adds a root-region slot (a lock and a
+  copy of the words) per spawn.
 
 **Measured** (same machine and method as "Measured" below: Intel Xeon @
 2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
@@ -3295,46 +3320,63 @@ all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 209.0 | 516.1 | 96.3 |
-| | 4 | 211.0 | 382.2 | 98.1 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 668.1 | |
-| | 4 | | 773.6 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.7 | 3.5 |
-| | 4 | 2.0 | 1.7 | 3.9 |
-| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.6 | 2.0 | 4.6 |
-| | 4 | 2.2 | 0.9 | 4.1 |
-| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 210.9 | 100.0 | 26.1 |
-| | 4 | 195.7 | 93.2 | 42.2 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 238.9 | 104.9 | 165.0 |
-| | 4 | 175.4 | 68.4 | 64.2 |
-| building the 1M objects alone | 1 | 39.5 | 50.3 | 35.0 |
-| | 4 | 38.4 | 48.5 | 20.6 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 298.3 | 511.8 | 96.5 |
+| | 4 | 268.8 | 378.0 | 89.7 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 650.4 | |
+| | 4 | | 834.8 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.6 | 3.6 |
+| | 4 | 1.8 | 1.6 | 3.7 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.5 | 1.7 | 4.2 |
+| | 4 | 1.7 | 0.9 | 3.6 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 141.0 | 88.8 | 26.3 |
+| | 4 | 89.6 | 77.6 | 44.0 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 201.1 | 87.1 | 155.6 |
+| | 4 | 140.2 | 62.9 | 55.4 |
+| building the 1M objects alone | 1 | 32.8 | 46.5 | 38.8 |
+| | 4 | 34.1 | 47.2 | 20.9 |
+
+The channels in these runs are the lock-free ring. Against the
+mutex-guarded queue it replaced, the three channel workloads, run
+alternately with the two runtimes on the same day (9 runs each, median,
+milliseconds, 1 / 4 workers; the spread on this shared VM is wide, so the
+minimum and maximum are given too):
+
+| workload | mutex-guarded queue | lock-free ring |
+|---|---:|---:|
+| `object_pipeline_200k` | 267.0 / 267.1 (min 185.0 / 183.6, max 315.1 / 328.3) | 144.6 / 123.6 (min 110.9 / 95.7, max 177.6 / 173.8) |
+| `pipeline_1m` (scalars) | 155.9 / 149.2 (min 123.8 / 134.4, max 177.2 / 184.3) | 137.1 / 147.1 (min 83.4 / 76.8, max 274.8 / 178.6) |
+| `strings_pipeline_1m` | 246.4 / 230.9 (min 179.1 / 179.2, max 367.6 / 368.4) | 270.8 / 302.8 (min 195.2 / 33.8, max 399.8 / 388.9) |
 
 What the numbers say, losses first:
 
-- **A pipeline of mutable objects: 2.1x Rust, 4.6-8.1x Go.** Every job is
-  moved, never copied; the cost is the channel. Three channels carry
-  600,000 hand-overs, each a mutex-guarded queue operation plus, because a
-  `Job` holds references, a root-region slot (a second lock and a copy of
-  the word); the scalar `pipeline` row in "Measured" shows the channel
-  alone is 2.4-6.2x Rust and 3.4x Go here. A lock-free channel is not done.
-- **Parallel map over objects: 2.3-2.6x Rust, 1.4-2.7x Go.** The crossing
+- **Strings through a channel are slower with the ring: 1.1-1.3x the
+  mutex-guarded queue** (medians above; in the table's run 298.3 / 268.8
+  ms against 209.0 / 211.0 measured on December 14). Not explained: each
+  string is still one 24-byte element, the ring takes no lock and no
+  root-region slot per element, and the scalar and object pipelines got
+  faster. Not profiled; the next candidates are the producer and consumer
+  now running at once on two workers (each allocating or reading strings
+  from its own plan buffers) where the queue's lock used to serialise them.
+  Against the other languages: 3.0-3.1x Go, 0.58-0.71x crossbeam and
+  0.32-0.46x tokio.
+- **A pipeline of mutable objects: 1.2-1.6x Rust, 2.0-5.4x Go.** Every job
+  is moved, never copied; the cost is the channel. The ring halved it (267
+  to 145 / 124 ms, medians above): a send no longer takes a lock, and an
+  element no longer takes a root-region slot (a second lock and a copy of
+  its words). The rest is the channel against Go's: the scalar pipeline
+  in the same run took 167.0 / 191.8 ms, 2.8-8.6x crossbeam and 4.2-4.6x
+  Go.
+- **The scalar pipeline barely moved** (156 / 149 to 137 / 147 ms, inside
+  the spread). Where its time goes is not profiled; Rust's crossbeam is
+  60 / 22 ms on the same machine.
+- **Parallel map over objects: 2.2-2.3x Rust, 1.3-2.5x Go.** The crossing
   is not the cost (the objects are shared, each slice is made once and,
   fresh, not copied again). Measured earlier with one worker on the
   collector before main's December 15 changes: 3 paced collections per
   call, each marking the million live objects, were about 190 of 340 ms.
-  The first measurement of this table, before those changes and without
-  the collection before the clock, gave 384 / 321 ms; both changed at
-  once, so how much of the difference is the collector is not separated.
   Go paces on the live heap (`GOGC`).
-- **Strings through a channel: 2.2x Go**, and faster than Rust here
-  (0.41-0.55x of crossbeam, 0.27-0.31x of tokio). Where Rust's time goes
-  is not profiled; it allocates a `String` per message (glibc's allocator)
-  and frees it on the other thread, where Codira's strings come from its
-  plan buffers and cross as a 24-byte element plus a root-region slot,
-  with no copy.
-- **Arrays moved into tasks: 0.8x Rust with one worker, 2.6x with four;
-  0.36-0.53x Go.** The move is what makes it cheap: the same program with
+- **Arrays moved into tasks: 0.9x Rust with one worker, 1.8x with four;
+  0.4-0.5x Go.** The move is what makes it cheap: the same program with
   each array read again after its `spawn` (so it is copied, not moved)
   took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
   5, measured separately). With four workers Codira does not get faster:
@@ -3343,12 +3385,10 @@ What the numbers say, losses first:
 - **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
-- **Tasks and channels of scalars cost what they did.** Against `main`
-  just before this work, on the same machine, the same day: the scalar
-  `pipeline_1m` took 189.7 / 184.5 ms there and 183.5 / 180.3 ms here (1 /
-  4 workers); `spawn_join_100k`, 9 alternating runs each, medians 88.5 /
-  114.4 ms there and 86.5 / 106.8 ms here (the 4-worker runs spread from
-  88 to 140 ms on both).
+- **Tasks of scalars cost what they did** before this work. Against `main`
+  just before it, on the same machine, the same day: `spawn_join_100k`, 9
+  alternating runs each, medians 88.5 / 114.4 ms there and 86.5 / 106.8 ms
+  here (the 4-worker runs spread from 88 to 140 ms on both).
 
 **Generic code: `Send` and `Share`.** `std.task.send` declares two marker
 traits that name the judgement above, so generic code can cross:
@@ -3509,11 +3549,13 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   into one fresh 1M-element array -- one copy per chunk, on one thread,
   first-touching 8 MB -- takes about 5.7 ms. rayon writes its result in
   place, in parallel.
-- **Channels** are 2.6-5.2x slower than crossbeam's and 3.7x Go's: a
-  channel is a mutex-guarded queue with condition variables (the `select`
-  and GC protocols are built on it); a lock-free channel is not done. A
-  send or receive tries for a few microseconds before it sleeps (before
-  that change the pipeline took 534 ms and 400,000 futex calls; now 68).
+- **Channels** were 2.6-5.2x slower than crossbeam's and 3.7x Go's in
+  this table, measured with a mutex-guarded queue; a channel is now a
+  lock-free ring ("What crosses between tasks" has the measurements:
+  2.8-8.6x crossbeam and 4.2-4.6x Go on December 15, the spread on this VM
+  being wide). A send or receive tries for a few microseconds before it
+  sleeps (before that change the pipeline took 534 ms and 400,000 futex
+  calls; then 68).
 
 #### `select`: wait on several channel operations
 
@@ -3736,6 +3778,14 @@ func sum_to(n: i64) -> i64
   `break` leaves from anywhere, so it recovers nothing after it. Without
   invariants every local the loop assigns is unknown after it.
 
+  Over an array or an iterator there is no loop-variable index, so inside
+  an `invariant` the name `index` is the number of iterations done (a
+  `usize`): `for x in a invariant c == index as i64 { c += 1 }`. It is zero on
+  entry, below `a.len()` at the head, one higher after the body, and
+  `a.len()` after the loop (some unknown count for an iterator). A local
+  called `index` that an invariant would silently lose to it is an error:
+  rename the local.
+
   ```codira
   func twice(n: i64) -> i64
       requires n >= 0 && n <= 1000
@@ -3771,8 +3821,9 @@ func sum_to(n: i64) -> i64
   for the `while`, `loop` and range `for` loops that have none, where that
   turns an unproved obligation into a proven one. It encodes each loop as a
   constrained Horn clause problem over the symbolic executor's own
-  obligations (array lengths, scalar fields and `old(field)` are columns
-  too), and solves it by filtering mined candidate clauses and with Z3's
+  obligations (array lengths, scalar fields, `old(field)` and the element
+  stores of arrays are columns too; a `forall` in the contract becomes a
+  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
@@ -4686,7 +4737,7 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
 or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
 table or to a column that is not its single-column key, or of another type, a
-reserved name, a table with no columns. A declaration with an error expands to nothing (its
+reserved name, a `default` of another type or on a key column, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4719,11 +4770,96 @@ that is not there yet), and not part of the stored schema, so adding or
 removing one is not a schema change. The join does one key lookup per row, in
 the same transaction.
 
-**Not here:** a query language, joins other than along a reference, joins on
+**Order and limit.** Every query method has an `_ordered` form that takes
+`desc: bool` and `limit: i64` after its other arguments, the `ORDER BY .. DESC
+LIMIT n` of the index the method reads: `Orders.all_ordered(txn, true, 10)`
+(the last ten by key), `Orders.by_city_total_prefix1_ordered(txn, "oslo", true,
+3)` (the three oslo orders with the highest total), `by_x_between_ordered(txn,
+lo.., hi.., desc, limit)`, `between_ordered` and `with_<key>_ordered`. A
+negative `limit` is no limit and `0` returns nothing. The scan stops after
+`limit` rows (it merges the committed rows with the transaction's own writes
+lazily), so the cost is that of the rows returned, not of the range. The order
+is the order of the index the method names: there is no ordering by a column
+that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
+exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
+side you iterate by key).
+
+**Transactions.** `std.db.transaction.transact(db, body)` runs `body(txn)` in a
+fresh transaction and returns `Result[T, TxError[E]]`: `Ok(v)` from the body
+commits (`Result.Ok(v)`); `Err(e)` aborts (`Result.Err(TxError.Aborted(e))`);
+a lost write-write race is `TxError.Conflict` with nothing applied, and a
+failed begin or commit is `TxError.Begin(code)` / `TxError.Commit(code)`, and a
+nested call is `TxError.Nested`.
+
+```codira
+import std.db.transaction.{transact, TxError, db_check}
+import std.result.result.{Result}
+
+let r = transact(db, func(txn: i64) -> Result[i64, i64] {
+    db_check(Users { id: 1, name: "ann", score: 1.0, active: true }.insert(txn))?   // -17 etc. leave
+    db_check(Orders.delete(txn, 9))?
+    Result.Ok(2)
+})
+```
+
+Everything the body writes (rows, and every index entry of every index,
+composite ones included) is held by the transaction until commit, so an abort
+leaves the table and its indexes exactly as they were. `?` and `return` inside
+the closure leave the closure, which aborts; a panic ends the process and the
+transaction is never committed (the next open sees none of it). `db_check`
+turns a `DB_ERR_*` code (`< 0`) into `Err(code)` so a write can be followed by
+`?`. Inside the body use the `txn` it is given. A `transact` inside a `transact` of the same
+database on the same thread runs nothing and returns `Err(TxError.Nested)`
+(`DB_ERR_NESTED`, `-18`, from `db_scope_enter`): call it once and pass `txn`
+down. There is no compile-time check of this. Isolation is snapshot isolation, as for any transaction;
+`transact` does not retry on `Conflict`.
+
+**Schema evolution.** `Users.create_table(txn)` also brings a table that is
+already stored to the declaration, in the transaction you pass it, so a
+program that declares more than the database has just reopens it:
+
+- **A new column** declared after every stored one: `qty: i64 default 5`,
+  `note: String?` (a nullable column defaults to NULL). Rows already stored
+  are not rewritten; they read the default. The default is an integer, float,
+  `true`/`false` or plain string literal of the column's type (`default -1`,
+  `default "none"`), never on a key column. A new non-null column with no
+  default is refused.
+- **A new index**, simple or composite: built from the rows already stored,
+  in the same transaction. **A dropped index**: its entries are deleted. An
+  index with the same name on other columns is dropped and rebuilt.
+- Each change bumps the table's **schema version** (stored with the table, and
+  in every row); a declaration equal to the stored table changes nothing.
+- **Refused**, with `DB_ERR_SCHEMA` (`-16`) and a message on standard error
+  that names the column, nothing written: a column removed from the
+  declaration, one whose type or optionality changed, one moved before
+  another (declare new columns last), a new column with no default, a
+  different primary key. Those need rows rewritten, which is a migration the
+  program must say (not built yet: see the shape below).
+- All of it happens in the caller's transaction, so it commits or aborts as a
+  whole: a crash during the commit leaves the old schema with its old indexes,
+  or the new one with indexes that agree with the rows, never a mixture
+  (`a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one` crashes
+  at every storage operation). Another transaction that evolves the same
+  table first makes this one's commit a conflict (`-3`); evolve in a
+  `transact_retry`. Handles and cached schemas of other transactions go stale
+  at the version change, as for any schema change.
+
+A name that is a column but not an index gets a pointed error instead of
+"method does not exist": `Users.age(txn, 3)` or `Users.age_ordered(..)` says
+"field `age` is not indexed; add `index by_age(age)` to `table Users` to look
+rows up or order them by it" (a key column points at `get`, `all` and
+`between`; a column an index covers names that index).
+
+**Retrying a conflict.** `transact_retry(db, attempts, body)` is `transact`
+run again, with a new transaction and snapshot, while it ends in
+`TxError.Conflict`, up to `attempts` runs (at least one); any other outcome is
+returned at once, an `Err` from the body included. `body` runs once per
+attempt, so it must only read and write the database, or be safe to repeat.
+
+**Not here:** a query language, migrations that rewrite rows (retyping,
+dropping or renaming a column), joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
-unique indexes, migrations (the engine's add-column migration is not exposed:
-a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
-adding an index to an existing table, and `table` in a file that cannot
+unique indexes, and `table` in a file that cannot
 declare a struct of its own name.
 
 **Design notes.** There are no generic traits yet, so a library `Table[Row]`
@@ -5590,6 +5726,17 @@ under a wall-clock deadline (`--portfolio-timeout`), so what they prove at
 the margin can vary with load, unlike Z3's `rlimit`. Two solvers that
 contradict each other (one `unsat`, one `sat`) make the obligation unproven
 and the message says so. A counterexample always comes from Z3.
+
+**Two Z3 solvers.** Each obligation is first decided by one solver the
+function's obligations share, under push/pop, with a small budget (20 000
+resource units): it has no set-up cost, so it is fastest for the many easy
+goals. One that runs out moves to a fresh solver with the whole budget,
+whose non-incremental bit-vector pipeline is far faster on hard arithmetic
+(64-bit multiplication, division, shifts by a variable). A function whose
+clauses hold quantifiers, and a checked index (`a[i]`), go straight to a
+fresh solver. Both budgets are deterministic, so the verdict does not depend
+on the machine. On `eval/workloads` this cut proof time by 40% against one
+shared solver, with the same verdicts.
 
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe

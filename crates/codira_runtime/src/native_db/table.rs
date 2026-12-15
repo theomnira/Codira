@@ -12,7 +12,11 @@
 //!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter
 //!   is a nullable column); the primary-key columns, comma separated, in key
 //!   order; indexes as `index:column` or `index:column+column` for several
-//!   columns (the last part may be empty or missing). The descriptor is parsed on every call, so nothing outlives a
+//!   columns (the last part may be empty or missing). A column may end in
+//!   `=default` (see `parse_default`): what rows stored before the column
+//!   existed read as. `codira_dbt_ensure` creates the table, or brings a
+//!   stored one to the descriptor (new columns, new and dropped indexes) or
+//!   refuses with a message naming the column. The descriptor is parsed on every call, so nothing outlives a
 //!   transaction and a stale descriptor cannot be trusted by accident.
 //! - Rows cross the boundary as *row handles*: a generation-checked handle
 //!   on a vector of column values, filled and read one column at a time.
@@ -28,7 +32,7 @@
 use std::ops::Bound;
 
 use codira_db::{
-    table::{Column, ColumnType, Schema, Table, Value},
+    table::{Column, ColumnType, ScanOrder, Schema, Table, Value},
     Error,
 };
 use parking_lot::Mutex;
@@ -51,6 +55,9 @@ pub const DBT_LO_EXCLUSIVE: i32 = 2;
 pub const DBT_HAS_HI: i32 = 4;
 /// `query` flag: the upper bound is excluded.
 pub const DBT_HI_EXCLUSIVE: i32 = 8;
+/// Flag of `codira_dbt_query` and `codira_dbt_prefix`: rows in descending
+/// order.
+pub const DBT_DESC: i32 = 16;
 
 /// The most columns in a table, and the most bytes in one text value, a row
 /// handle holds: bounds on what one program can ask the runtime to keep.
@@ -102,6 +109,43 @@ fn to_values(row: &Row) -> Result<Vec<Value>, i32> {
         .collect()
 }
 
+/// The value of a descriptor's `=default` part for a column of type `ty`.
+fn parse_default(ty: ColumnType, text: &str) -> Option<Value> {
+    Some(match ty {
+        ColumnType::I64 => Value::I64(text.parse().ok()?),
+        ColumnType::F64 => Value::F64(text.parse().ok()?),
+        ColumnType::Bool => Value::Bool(match text {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        }),
+        ColumnType::Text => {
+            if text.len() % 2 != 0 {
+                return None;
+            }
+            let bytes: Option<Vec<u8>> = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+                .collect();
+            Value::Text(String::from_utf8(bytes?).ok()?)
+        }
+        // The language has no byte-string column.
+        ColumnType::Bytes => return None,
+    })
+}
+
+thread_local! {
+    /// Why this thread's last `codira_dbt_ensure` refused a stored table.
+    static LAST_SCHEMA_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Reports why a stored table was refused: to standard error, where the
+/// program's author sees it, and as this thread's last schema error.
+fn report_schema_error(message: &str) {
+    eprintln!("error: {message}");
+    LAST_SCHEMA_ERROR.with(|last| *last.borrow_mut() = message.to_string());
+}
+
 /// Parses a schema descriptor (see the module docs).
 fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     // Safety: the program passes the descriptor text it owns.
@@ -113,6 +157,13 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     let mut columns = Vec::new();
     for column in parts.next().ok_or_else(bad)?.split(',') {
         let (cname, ty) = column.split_once(':').ok_or_else(bad)?;
+        // `name:t=hex`: a default (the value rows written before the column
+        // existed read as): decimal for `i`, `f` as written by Rust's `{:?}`,
+        // `0`/`1` for `b`, the UTF-8 bytes in hex for `t`.
+        let (ty, default) = match ty.split_once('=') {
+            Some((ty, default)) => (ty, Some(default)),
+            None => (ty, None),
+        };
         let (ty, nullable) = match ty {
             "i" => (ColumnType::I64, false),
             "f" => (ColumnType::F64, false),
@@ -124,11 +175,15 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
             "T" => (ColumnType::Text, true),
             _ => return Err(bad()),
         };
-        columns.push(if nullable {
+        let mut column = if nullable {
             Column::nullable(cname, ty)
         } else {
             Column::new(cname, ty)
-        });
+        };
+        if let Some(text) = default {
+            column = column.defaulting_to(parse_default(ty, text).ok_or_else(bad)?);
+        }
+        columns.push(column);
         if columns.len() > MAX_COLUMNS {
             return Err(bad());
         }
@@ -355,9 +410,16 @@ pub extern "C" fn codira_dbt_ensure(txn: i64, schema_addr: usize, schema_len: us
         };
         with_txn(txn, |txn| {
             if Table::open(txn, schema.name()).is_ok() {
-                return match open_table(txn, &schema) {
+                // The table exists: bring it to the declared schema (new
+                // columns, new and dropped indexes), or refuse, writing
+                // nothing, what needs a migration.
+                return match Table::evolve(txn, &schema) {
                     Ok(_) => 0,
-                    Err(code) => code,
+                    Err(Error::Schema(message)) => {
+                        report_schema_error(&message);
+                        refuse(DB_ERR_SCHEMA)
+                    }
+                    Err(error) => table_error(&error),
                 };
             }
             match Table::create(txn, schema) {
@@ -472,6 +534,15 @@ pub extern "C" fn codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: us
     })
 }
 
+/// The order a query asks for: descending when `DBT_DESC` is set, and at most
+/// `limit` rows (a negative limit is no limit).
+fn scan_order(flags: i32, limit: i64) -> ScanOrder {
+    ScanOrder {
+        reverse: flags & DBT_DESC != 0,
+        limit: usize::try_from(limit).unwrap_or(usize::MAX),
+    }
+}
+
 /// The rows whose value in the column of `index` (the primary key, when the
 /// index name is empty) is within the range the flags and the one-column
 /// rows `lo` and `hi` describe, in order. Returns a row-set handle, or a
@@ -486,8 +557,10 @@ pub extern "C" fn codira_dbt_query(
     lo: i64,
     hi: i64,
     flags: i32,
+    limit: i64,
 ) -> i64 {
     guarded(|| {
+        let order = scan_order(flags, limit);
         let schema = match parse_schema(schema_addr, schema_len) {
             Ok(schema) => schema,
             Err(code) => return i64::from(code),
@@ -538,11 +611,11 @@ pub extern "C" fn codira_dbt_query(
             let rows = if index.is_empty() {
                 // The primary key of a single-column key: one value a side.
                 match (first(edge(&lo)), first(edge(&hi))) {
-                    (Ok(lo), Ok(hi)) => table.scan(txn, lo, hi),
+                    (Ok(lo), Ok(hi)) => table.scan_ordered(txn, lo, hi, order),
                     _ => return i64::from(refuse(DB_ERR_INVALID_ARGUMENT)),
                 }
             } else {
-                table.index_scan_prefix(txn, &index, edge(&lo), edge(&hi))
+                table.index_scan_ordered(txn, &index, edge(&lo), edge(&hi), order)
             };
             match rows {
                 Ok(rows) => ROW_SETS
@@ -563,8 +636,11 @@ pub extern "C" fn codira_dbt_prefix(
     schema_addr: usize,
     schema_len: usize,
     prefix: i64,
+    flags: i32,
+    limit: i64,
 ) -> i64 {
     guarded(|| {
+        let order = scan_order(flags, limit);
         let schema = match parse_schema(schema_addr, schema_len) {
             Ok(schema) => schema,
             Err(code) => return i64::from(code),
@@ -582,7 +658,7 @@ pub extern "C" fn codira_dbt_prefix(
                 Ok(table) => table,
                 Err(code) => return i64::from(code),
             };
-            match table.scan_prefix(txn, &prefix) {
+            match table.scan_prefix_ordered(txn, &prefix, order) {
                 Ok(rows) => ROW_SETS
                     .lock()
                     .insert(rows.into_iter().map(from_values).collect())
@@ -639,7 +715,7 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(codira_dbt_row_text_push as extern "C" fn(i64, i64, i32) -> i32, "codira_dbt_row_text_push"),
         IntoFunctionDefinition::into(codira_dbt_row_set_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_set_null"),
         IntoFunctionDefinition::into(codira_dbt_row_is_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_is_null"),
-        IntoFunctionDefinition::into(codira_dbt_prefix as extern "C" fn(i64, usize, usize, i64) -> i64, "codira_dbt_prefix"),
+        IntoFunctionDefinition::into(codira_dbt_prefix as extern "C" fn(i64, usize, usize, i64, i32, i64) -> i64, "codira_dbt_prefix"),
         IntoFunctionDefinition::into(codira_dbt_row_i64 as extern "C" fn(i64, i64) -> i64, "codira_dbt_row_i64"),
         IntoFunctionDefinition::into(codira_dbt_row_f64 as extern "C" fn(i64, i64) -> f64, "codira_dbt_row_f64"),
         IntoFunctionDefinition::into(codira_dbt_row_bool as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_bool"),
@@ -651,7 +727,7 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(codira_dbt_get as extern "C" fn(i64, usize, usize, i64) -> i64, "codira_dbt_get"),
         IntoFunctionDefinition::into(codira_dbt_delete as extern "C" fn(i64, usize, usize, i64) -> i32, "codira_dbt_delete"),
         IntoFunctionDefinition::into(
-            codira_dbt_query as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32) -> i64,
+            codira_dbt_query as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32, i64) -> i64,
             "codira_dbt_query",
         ),
         IntoFunctionDefinition::into(codira_dbt_rows_len as extern "C" fn(i64) -> i64, "codira_dbt_rows_len"),
@@ -719,6 +795,17 @@ mod tests {
 
     /// The ids of the rows of a query, in order.
     fn ids(txn: i64, index: &str, lo: Option<i64>, hi: Option<i64>, flags: i32) -> Vec<i64> {
+        ids_limited(txn, index, lo, hi, flags, -1)
+    }
+
+    fn ids_limited(
+        txn: i64,
+        index: &str,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        flags: i32,
+        limit: i64,
+    ) -> Vec<i64> {
         let (schema_addr, schema_len) = text(SCHEMA);
         let (index_addr, index_len) = text(index);
         let rows = codira_dbt_query(
@@ -730,6 +817,7 @@ mod tests {
             lo.unwrap_or(0),
             hi.unwrap_or(0),
             flags,
+            limit,
         );
         assert!(rows > 0, "query: {rows}");
         let ids = (0..codira_dbt_rows_len(rows))
@@ -745,6 +833,35 @@ mod tests {
     }
 
     #[test]
+    fn queries_can_be_descending_and_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let txn = codira_db_begin(db);
+        let (schema, schema_len) = text(SCHEMA);
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
+        for (id, name) in [(1, "c"), (2, "a"), (3, "b"), (4, "a")] {
+            assert_eq!(insert(txn, person(id, name, 0.0, true)), 0);
+        }
+        // The primary key and an index, ascending and descending.
+        assert_eq!(ids_limited(txn, "", None, None, 0, -1), vec![1, 2, 3, 4]);
+        assert_eq!(ids_limited(txn, "", None, None, DBT_DESC, -1), vec![4, 3, 2, 1]);
+        assert_eq!(ids_limited(txn, "", None, None, DBT_DESC, 2), vec![4, 3]);
+        assert_eq!(ids_limited(txn, "by_name", None, None, 0, 3), vec![2, 4, 3]);
+        assert_eq!(ids_limited(txn, "by_name", None, None, DBT_DESC, 3), vec![1, 3, 4]);
+        // Zero takes none; a negative limit is no limit.
+        assert_eq!(ids_limited(txn, "by_name", None, None, 0, 0), Vec::<i64>::new());
+        assert_eq!(ids_limited(txn, "by_name", None, None, 0, -5).len(), 4);
+        // A composite-key prefix scan takes the same flags.
+        let (addr, len) = text(SCHEMA);
+        let rows = codira_dbt_prefix(txn, addr, len, 0, DBT_DESC, 1);
+        assert!(rows > 0);
+        assert_eq!(codira_dbt_rows_len(rows), 1);
+        assert_eq!(codira_dbt_rows_free(rows), 0);
+        assert_eq!(codira_db_abort(txn), 0);
+        assert_eq!(codira_db_close(db), 0);
+    }
+
+    #[test]
     fn composite_index_descriptors_are_parsed_and_checked() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
@@ -756,9 +873,10 @@ mod tests {
         let composite = "People;id:i,name:t,score:f,ok:b;id;by_ns:name+score";
         assert_eq!(ensure(composite), 0);
         assert_eq!(ensure(composite), 0);
-        // The same columns in another order, or a different set, are another schema.
-        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
-        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
+        // The same columns in another order, or a different set, redefine the
+        // index: its entries are rebuilt (here there are no rows).
+        assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
+        assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
         // Unknown, repeated, key and empty column lists are refused.
         for bad in ["name+nope", "name+name", "name+id", "name+", "+name"] {
             let schema = format!("Other;id:i,name:t,score:f,ok:b;id;by_x:{bad}");
@@ -846,7 +964,6 @@ mod tests {
         assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
         for other in [
             "People;id:i,name:t,score:i,ok:b;id;by_name:name,by_score:score",
-            "People;id:i,name:t,score:f,ok:b;id;by_name:name",
             "People;id:i,name:t,score:f;id;by_name:name,by_score:score",
             "People;id:i,name:t,score:f,ok:b;name;by_score:score",
         ] {
@@ -857,6 +974,59 @@ mod tests {
             codira_dbt_row_free(row);
         }
         assert_eq!(ids(txn, "", None, None, 0), Vec::<i64>::new());
+        codira_db_abort(txn);
+        codira_db_close(db);
+    }
+
+    #[test]
+    fn a_stored_table_is_evolved_to_the_declaration_when_that_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let txn = codira_db_begin(db);
+        let (schema, schema_len) = text(SCHEMA);
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
+        assert_eq!(insert(txn, person(1, "ann", 1.5, true)), 0);
+        assert_eq!(insert(txn, person(2, "bob", 0.5, false)), 0);
+        // A new column with a default, a new composite index and a dropped
+        // one; the text default is "hi" in hex.
+        let next = "People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;\
+                    by_name:name,by_ok_name:ok+name";
+        let (addr, len) = text(next);
+        assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
+        // Again: nothing to do.
+        assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
+        // The old declaration is now the one that differs.
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), DB_ERR_SCHEMA);
+        let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+        assert!(last.contains("column `rank` is in the database but not in the declaration"), "{last}");
+        // Old rows read the defaults.
+        let key = key(1);
+        let row = codira_dbt_get(txn, addr, len, key);
+        codira_dbt_row_free(key);
+        assert!(row > 0, "{row}");
+        assert_eq!(codira_dbt_row_i64(row, 4), 7);
+        assert_eq!(codira_dbt_row_text_len(row, 5), 2);
+        assert_eq!(codira_dbt_row_text_byte(row, 5, 0), i32::from(b'h'));
+        assert_eq!(codira_dbt_row_is_null(row, 6), 1);
+        codira_dbt_row_free(row);
+        // The index built from the old rows.
+        let rows = {
+            let (index_addr, index_len) = text("by_ok_name");
+            codira_dbt_query(txn, addr, len, index_addr, index_len, 0, 0, 0, -1)
+        };
+        assert_eq!(codira_dbt_rows_len(rows), 2);
+        codira_dbt_rows_free(rows);
+        // Refusals say which column.
+        for (bad, needle) in [
+            ("People;id:i,name:i,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;", "column `name`"),
+            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869;id;", "column `tag`"),
+            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T,more:i;id;", "new column `more` has no default"),
+        ] {
+            let (addr, len) = text(bad);
+            assert_eq!(codira_dbt_ensure(txn, addr, len), DB_ERR_SCHEMA, "{bad}");
+            let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+            assert!(last.contains(needle), "{bad}: {last}");
+        }
         codira_db_abort(txn);
         codira_db_close(db);
     }
@@ -876,6 +1046,9 @@ mod tests {
             "People;id:i,name:t;id;by_id:id",
             "People;id:i,name:t;id;a:name,a:name",
             "People;id:i;id;;extra",
+            "People;id:i,n:i=x;id;",
+            "People;id:i,n:t=6;id;",
+            "People;id:i,n:b=2;id;",
             "People;score:f;score;",
         ] {
             let (addr, len) = text(bad);
@@ -923,7 +1096,7 @@ mod tests {
         // An unknown index.
         let (index, index_len) = text("by_nothing");
         assert_eq!(
-            codira_dbt_query(txn, schema, schema_len, index, index_len, 0, 0, 0),
+            codira_dbt_query(txn, schema, schema_len, index, index_len, 0, 0, 0, -1),
             i64::from(DB_ERR_SCHEMA)
         );
         // After the transaction ends its handle is refused.
@@ -994,7 +1167,7 @@ mod tests {
         assert_eq!(put(event(1, "a", None)), 0);
         assert_eq!(put(event(1, "a", Some("q"))), DB_ERR_DUPLICATE_KEY);
         // Every row, in key order.
-        let rows = codira_dbt_prefix(txn, schema, schema_len, 0);
+        let rows = codira_dbt_prefix(txn, schema, schema_len, 0, 0, -1);
         assert!(rows > 0);
         assert_eq!(codira_dbt_rows_len(rows), 3);
         let first = codira_dbt_rows_row(rows, 0);
@@ -1006,7 +1179,7 @@ mod tests {
         // A one-column prefix, and a whole key.
         let day = codira_dbt_row_new(1);
         codira_dbt_row_set_i64(day, 0, 1);
-        let rows = codira_dbt_prefix(txn, schema, schema_len, day);
+        let rows = codira_dbt_prefix(txn, schema, schema_len, day, 0, -1);
         assert_eq!(codira_dbt_rows_len(rows), 2);
         codira_dbt_rows_free(rows);
         codira_dbt_row_free(day);

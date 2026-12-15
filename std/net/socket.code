@@ -1,0 +1,366 @@
+// =============================================================================
+// std/net/socket.code — TCP and UDP with typed sockets and Result errors
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - The `Result` layer over std/net/net.code: `TcpStream`, `TcpListener` and
+//   `UdpSocket` values, and functions that connect, listen, accept, read and
+//   write byte arrays, read to the end of a stream, send and receive
+//   datagrams, bound waits with timeouts, and close. Errors are `NetError`
+//   values, which implement std.error.error's `Error`.
+//
+//     let conn = tcp_connect("example.org", 80)?
+//     write_all_bytes(conn, request)?
+//     let reply = read_to_end(conn)?
+//     close_stream(conn)
+//
+// Everything that waits waits in the runtime's blocking-I/O pool (see
+// std/net/net.code): a task blocked here releases its worker. Sockets are not
+// closed for you: close each with `close_stream`, `close_listener` or
+// `close_udp`. There is no TLS here.
+//
+// A stream read returns an array of at most `max` bytes; an EMPTY array means
+// end-of-file (the peer shut down its writing side), never "nothing yet": a
+// read waits for at least one byte unless a timeout is set, in which case it
+// returns `NetError.TimedOut`.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+import root.net.net.{net_tcp_connect, net_tcp_listen, net_tcp_accept, net_read, net_write_all,
+                     net_shutdown, net_set_timeout, net_set_nodelay, net_local_port,
+                     net_local_addr, net_peer_addr, net_udp_bind, net_udp_send_to,
+                     net_udp_recv_from, net_close, NET_SHUT_WRITE, NET_SHUT_BOTH};
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+    func load_u64(addr: usize) -> u64;
+    func string_data(s: String) -> usize;
+}
+
+// Why a network call failed.
+public enum NetError {
+    InvalidArgument
+    // The host name did not resolve.
+    Resolve
+    // Nothing is listening there, or the peer refused.
+    Refused
+    TimedOut
+    AddressInUse
+    // The peer reset or aborted the connection.
+    Reset
+    // The connection is closed for writing.
+    BrokenPipe
+    // The socket was closed already.
+    BadSocket
+    NotConnected
+    PermissionDenied
+    Unreachable
+    // A runtime table is full.
+    TooMany
+    // Any other code.
+    Other(i64)
+}
+
+extend NetError: Error {
+    func message(self) -> String {
+        match self {
+            NetError.InvalidArgument -> "invalid argument".to_string(),
+            NetError.Resolve -> "host name did not resolve".to_string(),
+            NetError.Refused -> "connection refused".to_string(),
+            NetError.TimedOut -> "timed out".to_string(),
+            NetError.AddressInUse -> "address in use".to_string(),
+            NetError.Reset -> "connection reset".to_string(),
+            NetError.BrokenPipe -> "broken pipe".to_string(),
+            NetError.BadSocket -> "socket closed or not valid".to_string(),
+            NetError.NotConnected -> "not connected".to_string(),
+            NetError.PermissionDenied -> "permission denied".to_string(),
+            NetError.Unreachable -> "network unreachable".to_string(),
+            NetError.TooMany -> "too many sockets".to_string(),
+            NetError.Other(code) -> f"network error {code}",
+        }
+    }
+}
+
+// The `NetError` for a negative NET_ERR_* code.
+public func net_error(code: i64) -> NetError {
+    if code == -1 { NetError.InvalidArgument }
+    else if code == -2 { NetError.Resolve }
+    else if code == -3 { NetError.Refused }
+    else if code == -4 { NetError.TimedOut }
+    else if code == -5 { NetError.AddressInUse }
+    else if code == -6 { NetError.Reset }
+    else if code == -7 { NetError.BrokenPipe }
+    else if code == -8 { NetError.BadSocket }
+    else if code == -9 { NetError.BadSocket }
+    else if code == -10 { NetError.NotConnected }
+    else if code == -11 { NetError.PermissionDenied }
+    else if code == -12 { NetError.Unreachable }
+    else if code == -13 { NetError.TooMany }
+    else { NetError.Other(code) }
+}
+
+// A TCP connection.
+public struct TcpStream {
+    public fd: i64,
+}
+
+// A TCP listener.
+public struct TcpListener {
+    public fd: i64,
+}
+
+// A UDP socket.
+public struct UdpSocket {
+    public fd: i64,
+}
+
+// A received datagram and the "host:port" it came from.
+public struct Datagram {
+    public data: [u8],
+    public from: String,
+}
+
+func code_result(code: i64) -> Result[i64, NetError] {
+    if code < 0 {
+        Result.Err(net_error(code))
+    } else {
+        Result.Ok(code)
+    }
+}
+
+// Connects to `host:port`, waiting as long as the system does.
+public func tcp_connect(host: str, port: u32) -> Result[TcpStream, NetError] {
+    tcp_connect_timeout(host, port, 0)
+}
+
+// Connects, giving up after `timeout_ms` milliseconds (per address tried).
+public func tcp_connect_timeout(host: str, port: u32, timeout_ms: i64) -> Result[TcpStream, NetError] {
+    let fd = net_tcp_connect(host, port, timeout_ms)
+    if fd < 0 {
+        Result.Err(net_error(fd))
+    } else {
+        Result.Ok(TcpStream { fd: fd })
+    }
+}
+
+// Listens on `host:port` ("127.0.0.1" for this machine only, "0.0.0.0" for
+// every interface; port 0 picks a free one: `listener_port`).
+public func tcp_listen(host: str, port: u32) -> Result[TcpListener, NetError] {
+    let fd = net_tcp_listen(host, port)
+    if fd < 0 {
+        Result.Err(net_error(fd))
+    } else {
+        Result.Ok(TcpListener { fd: fd })
+    }
+}
+
+// Waits for the next connection.
+public func accept(listener: TcpListener) -> Result[TcpStream, NetError] {
+    let fd = net_tcp_accept(listener.fd)
+    if fd < 0 {
+        Result.Err(net_error(fd))
+    } else {
+        Result.Ok(TcpStream { fd: fd })
+    }
+}
+
+// The port a listener is on.
+public func listener_port(listener: TcpListener) -> Result[i64, NetError] {
+    code_result(net_local_port(listener.fd))
+}
+
+// The port of a connection on this side.
+public func stream_local_port(conn: TcpStream) -> Result[i64, NetError] {
+    code_result(net_local_port(conn.fd))
+}
+
+func text_of_addr(call_result: i64, buf: usize) -> Result[String, NetError] {
+    if call_result < 0 {
+        return Result.Err(net_error(call_result))
+    }
+    let n = call_result as usize
+    let bytes = array_filled(0 as u8, n)
+    var i: usize = 0
+    while i < n {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    if let text = string_from_utf8(bytes) {
+        Result.Ok(text)
+    } else {
+        Result.Err(NetError.InvalidArgument)
+    }
+}
+
+// The peer's "host:port".
+public func peer_addr(conn: TcpStream) -> Result[String, NetError] {
+    let buf = stack_alloc(64, 8)
+    text_of_addr(net_peer_addr(conn.fd, buf, 64), buf)
+}
+
+// This side's "host:port".
+public func local_addr(conn: TcpStream) -> Result[String, NetError] {
+    let buf = stack_alloc(64, 8)
+    text_of_addr(net_local_addr(conn.fd, buf, 64), buf)
+}
+
+// Reads up to `max` bytes (at least one unless at end-of-file; an empty array
+// is end-of-file).
+public func read_bytes(conn: TcpStream, max: usize) -> Result[[u8], NetError] {
+    let buf = stack_alloc(max, 8)
+    let n = net_read(conn.fd, buf, max)
+    if n < 0 {
+        return Result.Err(net_error(n))
+    }
+    let bytes = array_filled(0 as u8, n as usize)
+    var i: usize = 0
+    while i < n as usize {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    Result.Ok(bytes)
+}
+
+// Reads until the peer shuts down its writing side.
+public func read_to_end(conn: TcpStream) -> Result[[u8], NetError] {
+    let all: [u8] = []
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    var going = true
+    var failure: i64 = 0
+    while going {
+        let n = net_read(conn.fd, buf, chunk)
+        if n < 0 {
+            failure = n
+            going = false
+        } else if n == 0 {
+            going = false
+        } else {
+            var i: usize = 0
+            while i < n as usize {
+                all.push(load_u8(buf + i))
+                i += 1
+            }
+        }
+    }
+    if failure < 0 {
+        Result.Err(net_error(failure))
+    } else {
+        Result.Ok(all)
+    }
+}
+
+// Writes every byte of `bytes`.
+public func write_all_bytes(conn: TcpStream, bytes: [u8]) -> Result[i64, NetError] {
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    let size = bytes.len()
+    var done: usize = 0
+    while done < size {
+        let want = if size - done < chunk { size - done } else { chunk }
+        var i: usize = 0
+        while i < want {
+            store_u8(buf + i, bytes[done + i])
+            i += 1
+        }
+        let put = net_write_all(conn.fd, buf, want)
+        if put < 0 {
+            return Result.Err(net_error(put))
+        }
+        done += want
+    }
+    Result.Ok(size as i64)
+}
+
+// Writes every byte of `text`.
+public func write_all_string(conn: TcpStream, text: String) -> Result[i64, NetError] {
+    code_result(net_write_all(conn.fd, string_data(text), text.len()))
+}
+
+// Tells the peer we will write no more (it reads end-of-file); we can still
+// read.
+public func shutdown_write(conn: TcpStream) -> Result[i64, NetError] {
+    code_result(net_shutdown(conn.fd, NET_SHUT_WRITE()) as i64)
+}
+
+// Bounds reads and writes on the connection (milliseconds; 0 for none).
+public func set_stream_timeout(conn: TcpStream, read_ms: i64, write_ms: i64) -> Result[i64, NetError] {
+    code_result(net_set_timeout(conn.fd, read_ms, write_ms) as i64)
+}
+
+// No waiting to batch small writes.
+public func set_nodelay(conn: TcpStream, on: bool) -> Result[i64, NetError] {
+    code_result(net_set_nodelay(conn.fd, on) as i64)
+}
+
+public func close_stream(conn: TcpStream) -> Result[i64, NetError] {
+    code_result(net_close(conn.fd) as i64)
+}
+
+// Closes a listener; an `accept` blocked on it in another task returns an
+// error.
+public func close_listener(listener: TcpListener) -> Result[i64, NetError] {
+    code_result(net_close(listener.fd) as i64)
+}
+
+// Binds a datagram socket to `host:port` (port 0 picks a free one).
+public func udp_bind(host: str, port: u32) -> Result[UdpSocket, NetError] {
+    let fd = net_udp_bind(host, port)
+    if fd < 0 {
+        Result.Err(net_error(fd))
+    } else {
+        Result.Ok(UdpSocket { fd: fd })
+    }
+}
+
+// The port a datagram socket is on.
+public func udp_port(sock: UdpSocket) -> Result[i64, NetError] {
+    code_result(net_local_port(sock.fd))
+}
+
+// Sends one datagram to `host:port`.
+public func send_to(sock: UdpSocket, host: str, port: u32, bytes: [u8]) -> Result[i64, NetError] {
+    let size = bytes.len()
+    let buf = stack_alloc(size + 1, 8)
+    var i: usize = 0
+    while i < size {
+        store_u8(buf + i, bytes[i])
+        i += 1
+    }
+    code_result(net_udp_send_to(sock.fd, host, port, buf, size))
+}
+
+// Receives one datagram of at most `max` bytes (a longer one is cut).
+public func recv_from(sock: UdpSocket, max: usize) -> Result[Datagram, NetError] {
+    let buf = stack_alloc(max + 1, 8)
+    let from = stack_alloc(64, 8)
+    let from_len = stack_alloc(8, 8)
+    let n = net_udp_recv_from(sock.fd, buf, max, from, 64, from_len)
+    if n < 0 {
+        return Result.Err(net_error(n))
+    }
+    let data = array_filled(0 as u8, n as usize)
+    var i: usize = 0
+    while i < n as usize {
+        data[i] = load_u8(buf + i)
+        i += 1
+    }
+    let from_text = text_of_addr(load_u64(from_len) as i64, from)?
+    Result.Ok(Datagram { data: data, from: from_text })
+}
+
+// Bounds datagram reads and writes (milliseconds; 0 for none).
+public func set_udp_timeout(sock: UdpSocket, read_ms: i64, write_ms: i64) -> Result[i64, NetError] {
+    code_result(net_set_timeout(sock.fd, read_ms, write_ms) as i64)
+}
+
+public func close_udp(sock: UdpSocket) -> Result[i64, NetError] {
+    code_result(net_close(sock.fd) as i64)
+}
