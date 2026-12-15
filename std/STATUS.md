@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 65 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 67 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 47 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 65 importable modules, 59 are run end to end by a program against
+Of the 67 importable modules, 61 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -160,7 +160,7 @@ path is given.
 | `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
 | `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
 | `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
-| `std.atomic.atomic` | fails | — | its orderings are module-level `let`s of a struct type (`RELAXED: MemoryOrder`), which are not constants; *needs: struct-typed constants (or orderings as integer constants), `String`, and in-place parameters (`mut`)* | No atomic intrinsics are declared to the compiler yet. | — |
+| `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
 | `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
@@ -187,7 +187,7 @@ path is given.
 | `std.gpu.intrinsics` | fails | — | 638 diagnostics (undefined type `StringLiteral` first) | — | — |
 | `std.gpu.profiler` | fails | — | undefined type `String` | — | — |
 | `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
-| `std.hashlib.hasher` | fails | — | undefined type `Array[u8]`; *needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`* | `AHasher` uses fixed seeds: not DoS-resistant. | — |
+| `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
 | `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
 | `std.memory.arc_pointer` | fails | — | undefined `__intrinsic_sizeof` | Counts change only on explicit `clone`/`destroy`; copies are uncounted. | — |
