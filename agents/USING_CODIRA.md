@@ -4737,7 +4737,7 @@ before `0.0`). The names `create_table`, `insert`, `upsert`, `get`, `delete`,
 `key`s, a `key` of type `f64`, an unsupported column type, a duplicate column
 or index, an index on an unknown column or on the key, an index naming a column twice, a reference to an unknown
 table or to a column that is not its single-column key, or of another type, a
-reserved name, a table with no columns. A declaration with an error expands to nothing (its
+reserved name, a `default` of another type or on a key column, a table with no columns. A declaration with an error expands to nothing (its
 type then does not exist, which the later errors say).
 
 **What it expands to**, and so what a program contains: a struct named like
@@ -4814,11 +4814,52 @@ database on the same thread runs nothing and returns `Err(TxError.Nested)`
 down. There is no compile-time check of this. Isolation is snapshot isolation, as for any transaction;
 `transact` does not retry on `Conflict`.
 
-**Not here:** a query language, joins other than along a reference, joins on
+**Schema evolution.** `Users.create_table(txn)` also brings a table that is
+already stored to the declaration, in the transaction you pass it, so a
+program that declares more than the database has just reopens it:
+
+- **A new column** declared after every stored one: `qty: i64 default 5`,
+  `note: String?` (a nullable column defaults to NULL). Rows already stored
+  are not rewritten; they read the default. The default is an integer, float,
+  `true`/`false` or plain string literal of the column's type (`default -1`,
+  `default "none"`), never on a key column. A new non-null column with no
+  default is refused.
+- **A new index**, simple or composite: built from the rows already stored,
+  in the same transaction. **A dropped index**: its entries are deleted. An
+  index with the same name on other columns is dropped and rebuilt.
+- Each change bumps the table's **schema version** (stored with the table, and
+  in every row); a declaration equal to the stored table changes nothing.
+- **Refused**, with `DB_ERR_SCHEMA` (`-16`) and a message on standard error
+  that names the column, nothing written: a column removed from the
+  declaration, one whose type or optionality changed, one moved before
+  another (declare new columns last), a new column with no default, a
+  different primary key. Those need rows rewritten, which is a migration the
+  program must say (not built yet: see the shape below).
+- All of it happens in the caller's transaction, so it commits or aborts as a
+  whole: a crash during the commit leaves the old schema with its old indexes,
+  or the new one with indexes that agree with the rows, never a mixture
+  (`a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one` crashes
+  at every storage operation). Another transaction that evolves the same
+  table first makes this one's commit a conflict (`-3`); evolve in a
+  `transact_retry`. Handles and cached schemas of other transactions go stale
+  at the version change, as for any schema change.
+
+A name that is a column but not an index gets a pointed error instead of
+"method does not exist": `Users.age(txn, 3)` or `Users.age_ordered(..)` says
+"field `age` is not indexed; add `index by_age(age)` to `table Users` to look
+rows up or order them by it" (a key column points at `get`, `all` and
+`between`; a column an index covers names that index).
+
+**Retrying a conflict.** `transact_retry(db, attempts, body)` is `transact`
+run again, with a new transaction and snapshot, while it ends in
+`TxError.Conflict`, up to `attempts` runs (at least one); any other outcome is
+returned at once, an `Err` from the body included. `body` runs once per
+attempt, so it must only read and write the database, or be safe to repeat.
+
+**Not here:** a query language, migrations that rewrite rows (retyping,
+dropping or renaming a column), joins other than along a reference, joins on
 indexes or on composite keys, foreign-key enforcement,
-unique indexes, migrations (the engine's add-column migration is not exposed:
-a declaration that differs from the stored table is `DB_ERR_SCHEMA`),
-adding an index to an existing table, and `table` in a file that cannot
+unique indexes, and `table` in a file that cannot
 declare a struct of its own name.
 
 **Design notes.** There are no generic traits yet, so a library `Table[Row]`

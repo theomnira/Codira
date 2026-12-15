@@ -12,7 +12,11 @@
 //!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter
 //!   is a nullable column); the primary-key columns, comma separated, in key
 //!   order; indexes as `index:column` or `index:column+column` for several
-//!   columns (the last part may be empty or missing). The descriptor is parsed on every call, so nothing outlives a
+//!   columns (the last part may be empty or missing). A column may end in
+//!   `=default` (see `parse_default`): what rows stored before the column
+//!   existed read as. `codira_dbt_ensure` creates the table, or brings a
+//!   stored one to the descriptor (new columns, new and dropped indexes) or
+//!   refuses with a message naming the column. The descriptor is parsed on every call, so nothing outlives a
 //!   transaction and a stale descriptor cannot be trusted by accident.
 //! - Rows cross the boundary as *row handles*: a generation-checked handle
 //!   on a vector of column values, filled and read one column at a time.
@@ -105,6 +109,43 @@ fn to_values(row: &Row) -> Result<Vec<Value>, i32> {
         .collect()
 }
 
+/// The value of a descriptor's `=default` part for a column of type `ty`.
+fn parse_default(ty: ColumnType, text: &str) -> Option<Value> {
+    Some(match ty {
+        ColumnType::I64 => Value::I64(text.parse().ok()?),
+        ColumnType::F64 => Value::F64(text.parse().ok()?),
+        ColumnType::Bool => Value::Bool(match text {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        }),
+        ColumnType::Text => {
+            if text.len() % 2 != 0 {
+                return None;
+            }
+            let bytes: Option<Vec<u8>> = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+                .collect();
+            Value::Text(String::from_utf8(bytes?).ok()?)
+        }
+        // The language has no byte-string column.
+        ColumnType::Bytes => return None,
+    })
+}
+
+thread_local! {
+    /// Why this thread's last `codira_dbt_ensure` refused a stored table.
+    static LAST_SCHEMA_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Reports why a stored table was refused: to standard error, where the
+/// program's author sees it, and as this thread's last schema error.
+fn report_schema_error(message: &str) {
+    eprintln!("error: {message}");
+    LAST_SCHEMA_ERROR.with(|last| *last.borrow_mut() = message.to_string());
+}
+
 /// Parses a schema descriptor (see the module docs).
 fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     // Safety: the program passes the descriptor text it owns.
@@ -116,6 +157,13 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     let mut columns = Vec::new();
     for column in parts.next().ok_or_else(bad)?.split(',') {
         let (cname, ty) = column.split_once(':').ok_or_else(bad)?;
+        // `name:t=hex`: a default (the value rows written before the column
+        // existed read as): decimal for `i`, `f` as written by Rust's `{:?}`,
+        // `0`/`1` for `b`, the UTF-8 bytes in hex for `t`.
+        let (ty, default) = match ty.split_once('=') {
+            Some((ty, default)) => (ty, Some(default)),
+            None => (ty, None),
+        };
         let (ty, nullable) = match ty {
             "i" => (ColumnType::I64, false),
             "f" => (ColumnType::F64, false),
@@ -127,11 +175,15 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
             "T" => (ColumnType::Text, true),
             _ => return Err(bad()),
         };
-        columns.push(if nullable {
+        let mut column = if nullable {
             Column::nullable(cname, ty)
         } else {
             Column::new(cname, ty)
-        });
+        };
+        if let Some(text) = default {
+            column = column.defaulting_to(parse_default(ty, text).ok_or_else(bad)?);
+        }
+        columns.push(column);
         if columns.len() > MAX_COLUMNS {
             return Err(bad());
         }
@@ -358,9 +410,16 @@ pub extern "C" fn codira_dbt_ensure(txn: i64, schema_addr: usize, schema_len: us
         };
         with_txn(txn, |txn| {
             if Table::open(txn, schema.name()).is_ok() {
-                return match open_table(txn, &schema) {
+                // The table exists: bring it to the declared schema (new
+                // columns, new and dropped indexes), or refuse, writing
+                // nothing, what needs a migration.
+                return match Table::evolve(txn, &schema) {
                     Ok(_) => 0,
-                    Err(code) => code,
+                    Err(Error::Schema(message)) => {
+                        report_schema_error(&message);
+                        refuse(DB_ERR_SCHEMA)
+                    }
+                    Err(error) => table_error(&error),
                 };
             }
             match Table::create(txn, schema) {
@@ -814,9 +873,10 @@ mod tests {
         let composite = "People;id:i,name:t,score:f,ok:b;id;by_ns:name+score";
         assert_eq!(ensure(composite), 0);
         assert_eq!(ensure(composite), 0);
-        // The same columns in another order, or a different set, are another schema.
-        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
-        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
+        // The same columns in another order, or a different set, redefine the
+        // index: its entries are rebuilt (here there are no rows).
+        assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
+        assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
         // Unknown, repeated, key and empty column lists are refused.
         for bad in ["name+nope", "name+name", "name+id", "name+", "+name"] {
             let schema = format!("Other;id:i,name:t,score:f,ok:b;id;by_x:{bad}");
@@ -904,7 +964,6 @@ mod tests {
         assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
         for other in [
             "People;id:i,name:t,score:i,ok:b;id;by_name:name,by_score:score",
-            "People;id:i,name:t,score:f,ok:b;id;by_name:name",
             "People;id:i,name:t,score:f;id;by_name:name,by_score:score",
             "People;id:i,name:t,score:f,ok:b;name;by_score:score",
         ] {
@@ -915,6 +974,59 @@ mod tests {
             codira_dbt_row_free(row);
         }
         assert_eq!(ids(txn, "", None, None, 0), Vec::<i64>::new());
+        codira_db_abort(txn);
+        codira_db_close(db);
+    }
+
+    #[test]
+    fn a_stored_table_is_evolved_to_the_declaration_when_that_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let txn = codira_db_begin(db);
+        let (schema, schema_len) = text(SCHEMA);
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), 0);
+        assert_eq!(insert(txn, person(1, "ann", 1.5, true)), 0);
+        assert_eq!(insert(txn, person(2, "bob", 0.5, false)), 0);
+        // A new column with a default, a new composite index and a dropped
+        // one; the text default is "hi" in hex.
+        let next = "People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;\
+                    by_name:name,by_ok_name:ok+name";
+        let (addr, len) = text(next);
+        assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
+        // Again: nothing to do.
+        assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
+        // The old declaration is now the one that differs.
+        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), DB_ERR_SCHEMA);
+        let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+        assert!(last.contains("column `rank` is in the database but not in the declaration"), "{last}");
+        // Old rows read the defaults.
+        let key = key(1);
+        let row = codira_dbt_get(txn, addr, len, key);
+        codira_dbt_row_free(key);
+        assert!(row > 0, "{row}");
+        assert_eq!(codira_dbt_row_i64(row, 4), 7);
+        assert_eq!(codira_dbt_row_text_len(row, 5), 2);
+        assert_eq!(codira_dbt_row_text_byte(row, 5, 0), i32::from(b'h'));
+        assert_eq!(codira_dbt_row_is_null(row, 6), 1);
+        codira_dbt_row_free(row);
+        // The index built from the old rows.
+        let rows = {
+            let (index_addr, index_len) = text("by_ok_name");
+            codira_dbt_query(txn, addr, len, index_addr, index_len, 0, 0, 0, -1)
+        };
+        assert_eq!(codira_dbt_rows_len(rows), 2);
+        codira_dbt_rows_free(rows);
+        // Refusals say which column.
+        for (bad, needle) in [
+            ("People;id:i,name:i,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;", "column `name`"),
+            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869;id;", "column `tag`"),
+            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T,more:i;id;", "new column `more` has no default"),
+        ] {
+            let (addr, len) = text(bad);
+            assert_eq!(codira_dbt_ensure(txn, addr, len), DB_ERR_SCHEMA, "{bad}");
+            let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+            assert!(last.contains(needle), "{bad}: {last}");
+        }
         codira_db_abort(txn);
         codira_db_close(db);
     }
@@ -934,6 +1046,9 @@ mod tests {
             "People;id:i,name:t;id;by_id:id",
             "People;id:i,name:t;id;a:name,a:name",
             "People;id:i;id;;extra",
+            "People;id:i,n:i=x;id;",
+            "People;id:i,n:t=6;id;",
+            "People;id:i,n:b=2;id;",
             "People;score:f;score;",
         ] {
             let (addr, len) = text(bad);
