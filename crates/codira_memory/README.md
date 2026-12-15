@@ -136,7 +136,7 @@ Survivors of a minor collection become old too.
 
 A collection is minor only when pacing starts it (or
 `MarkSweep::collect_minor_blocking`, or three in four collections in
-stress mode), and then only if a full collection has set the ages, no
+stress mode unless relocation is on), and then only if a full collection has set the ages, no
 hot-reload migration, update rollback or snapshot restore has happened
 since (they rewrite objects outside a collection), and the live bytes have
 not doubled since the last full collection. Collections at the heap limit,

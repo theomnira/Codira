@@ -886,11 +886,13 @@ where
     /// stress mode (`frames::set_stress`) does at a safepoint. Counted as an
     /// explicit collection. Three in four are minor where they may be (see
     /// [`MarkSweep::collect_minor_blocking`]), so stress mode exercises
-    /// both kinds.
+    /// both kinds; with relocation on all are full, since minor collections
+    /// never relocate and old garbage kept between full ones leaves few
+    /// sparse blocks to evacuate.
     #[doc(hidden)]
     pub fn stress_collect(&self) {
         static STRESS_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
-        if STRESS_COLLECTIONS.fetch_add(1, Ordering::Relaxed) % 4 != 3 {
+        if !self.compaction() && STRESS_COLLECTIONS.fetch_add(1, Ordering::Relaxed) % 4 != 3 {
             self.core.minor_requested.store(true, Ordering::Release);
         }
         let _refused = self
