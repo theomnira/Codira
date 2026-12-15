@@ -2481,6 +2481,28 @@ impl<'ctx> Exec<'_, 'ctx> {
         })
     }
 
+    /// Whether `ty` is `usize` or `isize`: a source type of its own, though
+    /// it has the width of one fixed-width type.
+    fn is_pointer_sized(&self, ty: &Ty) -> bool {
+        match unalias(self.db, ty).interned() {
+            TyKind::Int(int) => int.bitness == crate::IntBitness::Xsize,
+            _ => false,
+        }
+    }
+
+    /// `ty` of a column read from the local `pat`, with its source type's
+    /// pointer-sizedness.
+    fn tagged(&self, ty: ColumnTy, source_ty: &Ty) -> ColumnTy {
+        match ty {
+            ColumnTy::Int { signed, width, .. } => ColumnTy::Int {
+                signed,
+                width,
+                tag: self.is_pointer_sized(source_ty),
+            },
+            other => other,
+        }
+    }
+
     /// Whether a `break` occurs anywhere below `root`.
     fn contains_break(&self, root: ExprId) -> bool {
         let mut stack = vec![root];
@@ -2678,14 +2700,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
                 continue;
             };
+            let binder_is_size = self.is_pointer_sized(&self.frame.infer[*binder]);
             // The ranges to try: the prefix `lo..c`, the suffix `c..hi` and
             // the stretch `c..d`, for named integer columns `c`, `d` of the
             // binder's type.
             let usable: Vec<(&str, BvExpr<'ctx>)> = columns
                 .iter()
                 .filter_map(|column| match (&column.name, column.ty, column.arg) {
-                    (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound))
-                        if signed == int.signedness.is_signed() && width == int_width(int) =>
+                    (Some(name), ColumnTy::Int { signed, width, tag }, Term::Bv(bound))
+                        if signed == int.signedness.is_signed()
+                            && width == int_width(int)
+                            && tag == binder_is_size =>
                     {
                         Some((name.as_str(), bound))
                     }
@@ -2769,6 +2794,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             let Some(ty) = ColumnTy::of(&sym) else {
                 continue;
             };
+            let ty = self.tagged(ty, &self.frame.infer[pat]);
             let mut add = |source, name, ty: ColumnTy| {
                 let arg = self
                     .ctx
@@ -2790,13 +2816,17 @@ impl<'ctx> Exec<'_, 'ctx> {
             add(ColumnSource::Var(pat), name.clone(), ty);
             // An unsigned loop index is also offered as a signed number, so
             // it can be compared with the signed locals it counts.
-            if let (Some(name), ColumnTy::Int { signed: false, width }, true) =
+            if let (Some(name), ColumnTy::Int { signed: false, width, .. }, true) =
                 (name, ty, loop_var == Some(pat))
             {
                 add(
                     ColumnSource::AsSigned(pat),
                     Some(format!("({name} as i{width})")),
-                    ColumnTy::Int { signed: true, width },
+                    ColumnTy::Int {
+                        signed: true,
+                        width,
+                        tag: false,
+                    },
                 );
             }
             if let Some(entry) = self.entry_vars.get(&pat) {
@@ -2807,7 +2837,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                 };
                 if let (false, Some(entry_ty)) = (same && !assigned.contains(&pat), ColumnTy::of(entry))
                 {
-                    add(ColumnSource::Entry(pat), None, entry_ty);
+                    add(
+                        ColumnSource::Entry(pat),
+                        None,
+                        self.tagged(entry_ty, &self.frame.infer[pat]),
+                    );
                 }
             }
         }
@@ -2894,6 +2928,23 @@ impl<'ctx> Exec<'_, 'ctx> {
                         .and_then(|sym| ColumnTy::of(&sym))
                     else {
                         continue;
+                    };
+                    let ty = match (&source, ty) {
+                        // `a.len()` is a `usize`; its signed twin is spelt `as iN`.
+                        (ColumnSource::Len { signed, .. }, ColumnTy::Int { signed: s, width, .. }) => {
+                            ColumnTy::Int {
+                                signed: s,
+                                width,
+                                tag: !*signed,
+                            }
+                        }
+                        (ColumnSource::Field { class, field, .. } | ColumnSource::OldField { class, field, .. }, ty) => {
+                            match class.strukt.fields(self.db).into_iter().nth(*field as usize) {
+                                Some(f) => self.tagged(ty, &f.ty(self.db)),
+                                None => ty,
+                            }
+                        }
+                        (_, ty) => ty,
                     };
                     let arg = self
                         .ctx
