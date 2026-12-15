@@ -498,6 +498,27 @@ fn prove(args: ProveArgs) -> anyhow::Result<ExitStatus> {
         };
         env.callees.insert(name.clone(), model);
     }
+    // The declared relations of layout-changed classes: the relational
+    // verifier relies on them at the objects a function touches (the
+    // migration obligation proves them of every migrated object) and
+    // requires functions to keep them.
+    let parse = |text: &str| -> anyhow::Result<Pred> {
+        Ok(to_pred(
+            &codira_update::intent::parse_expr(text).map_err(anyhow::Error::msg)?,
+        ))
+    };
+    for t in &intent.types {
+        if let Some(relation) = &t.relation {
+            env.relations.insert(
+                t.name.clone(),
+                prover::TypeRelation {
+                    relation: parse(relation)?,
+                    old_invariant: t.old_invariant.as_deref().map(parse).transpose()?,
+                    new_invariant: t.new_invariant.as_deref().map(parse).transpose()?,
+                },
+            );
+        }
+    }
 
     // Layouts and the types that changed.
     let old_layouts = layouts_of(&old);

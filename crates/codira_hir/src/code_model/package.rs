@@ -21,6 +21,16 @@ impl Package {
         db.packages().iter().map(|id| Package { id }).collect()
     }
 
+    /// Whether this is the standard library: the package the compiler
+    /// registers under the name `std` for the library root it found (see
+    /// `Driver::refresh_std_package`). A program's own package is never
+    /// named, and a program that defines a module called `std` of its own
+    /// gets no standard-library package at all, so nothing in a program can
+    /// make itself this package.
+    pub fn is_std(self, db: &dyn HirDatabase) -> bool {
+        db.packages().by_name("std") == Some(self.id)
+    }
+
     /// Returns the root module of the package (represented by the `mod.rs` in
     /// the source root)
     pub fn root_module(self, db: &dyn HirDatabase) -> Module {

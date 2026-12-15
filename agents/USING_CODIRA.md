@@ -4653,19 +4653,52 @@ uses the file system, but holds no `Fs` capability"), and a build that has any
 writes no library. The capability types are the package's own (or a library's:
 the match is by name, and only the host or a `@mints` function can make a
 value), so a program with `fn main(fs: Fs)` is one whose host decided what it
-may touch. The standard library's modules are not gated yet; gating
-`std.fs` is a change of its surface that belongs with its owner.
+may touch. `std.cap.cap` defines the six, `Fs`, `Clock`, `Process`, `Env`,
+`Net` and `Ffi`, for programs and libraries to share.
 
-**Limits.** The check is by *type*: two capabilities of one type are
-interchangeable, so a program that must tell `/tmp` from `/` gives them
-different types, or one type and attenuating `@mints` functions. A `@gated`
-declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
-`extern` with no gate is an effect this system does not see (the envelope's
-`foreign: none` does). A capability captured by a closure is passed by
-capturing it. Nothing is enforced at run time, and a host calling in through the
-runtime is trusted to pass only the capabilities the program should have.
-The standard library's modules are not gated yet; the package mode above gates
-the runtime's services in the packages that ask for it.
+**The standard library in enforce mode.** The standard library is trusted: its
+own functions are not checked, because they are what the capabilities guard
+(it is the library root the compiler found, `Package::is_std`; a program that
+defines a module called `std` of its own gets no standard library, and its
+functions are checked like any other). A call of a standard-library function
+is checked instead, at the caller: it needs every capability of every service
+the function reaches, directly or through the standard-library functions it
+calls (worked out by the compiler from the `extern` services, so nothing in
+the library is annotated and a function that begins to use a service later is
+gated at once). So with `import std.net.socket.*`:
+
+```codira
+import std.cap.cap.{Net}
+func fetch(net: Net) -> Result[TcpStream, NetError] { tcp_connect("a.example", 80) }  // fine
+func sneaky()        -> Result[TcpStream, NetError] { tcp_connect("a.example", 80) }
+// error: `sneaky` calls the standard-library function `tcp_connect`, which uses
+//        the network, but holds no `Net` capability
+```
+
+The two modes have the same signatures. `tcp_connect(host, port)` takes the
+same arguments in a package that is not in enforce mode, which holds no
+capability and is not checked; in enforce mode the capability is not an extra
+argument of the library function but a parameter of the *calling* function,
+which holds it because its own caller passed it, down from the entry point the
+host started. A function that calls two services (`fetch_to_file`) holds two.
+
+For a call of a standard-library function the capability must be `std.cap.cap`'s
+own type: a `Net` or `Fs` that the program declares itself does not count
+there, so a lookalike cannot stand in for the real one. (For a runtime service
+the program calls itself, through its own `extern`, the match stays by name:
+the program may declare the types.) Nothing can launder a call: **naming** a
+standard-library function as a value (`let f = tcp_connect`, or passing it on)
+needs what it reaches, at the function that names it, as a call would; and
+making a value into a `dyn Trait` whose vtable runs a standard-library method
+that reaches a service needs it at the function that makes the object. The
+check follows these and direct and method calls. It does not follow a call
+through a generic parameter's trait method (the implementation is not known at
+the call), and it enforces nothing at run time.
+`@gated(C)` on a standard-library function is honoured the same way, in enforce
+mode only; outside it the standard library's gates are not checked, where a
+program's own `@gated` functions are always checked.
+The package mode above gates the runtime's services, and the standard library's
+reach to them, in the packages that ask for it.
 
 **Design notes.** A capability is an ordinary nominal type, so passing, storing
 and attenuating it use no new machinery; only construction and gated calls are
@@ -5888,6 +5921,13 @@ anyway: its rejections record why, and no checker admits it.
     `Account.balance:i32`. A field the update renames, retypes, adds or drops
     is therefore unrelated across the versions: the proof assumes nothing
     about it, whatever the migration does.
+  - Unless the class has a `[[type]]` relation: then, at every object of the
+    class that either version touches, the query assumes the relation and
+    both invariants on entry (not at new objects), and requires the relation
+    of what each version leaves. The query assumes `migration:<class>`.
+    With the ledger's `new.cents == old.balance`, `open` is proven without
+    being named. A call or a loop that may write a renamed, retyped, added
+    or dropped field of such a class is unsupported.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
@@ -5908,9 +5948,13 @@ anyway: its rejections record why, and no checker admits it.
     and no indexing, unless its own verified contract proves them safe.
   - Loops over the heap: a `while` loop's summary also takes the components
     the loop may touch and gives those it may write their exit values. The
-    two loops must touch the same components. The coupling query has no
-    invariant, so the loop condition must imply every index's bounds:
-    `while i >= 0 && i < a.len() as i64 { ... a[i] ... }`.
+    two loops must touch the same components.
+  - Loop invariants: each top-level loop pair gets an invariant over its
+    integer and `bool` locals from the compiler's own inference (`codira
+    infer`'s candidates, filtered by Houdini). The main query proves it
+    where the bodies reach the loop, and the coupling query proves each
+    iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
+    proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
     `match`, methods, closures, `for`, builtins other than `len`, an
     allocation inside a `while` loop, and a heap call to a callee declared
@@ -6001,7 +6045,8 @@ anyway: its rejections record why, and no checker admits it.
     code runs anywhere in the process, and otherwise by a later commit or
     the next swap. The next swap also commits the previous one.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** loop invariants in coupling queries, effect-trace comparison, automatic rollback on a fault, quiescence
+- **Not built:** invariants over the heap or for inner loops in coupling
+  queries, effect-trace comparison, automatic rollback on a fault, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
