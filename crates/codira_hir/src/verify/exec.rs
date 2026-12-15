@@ -343,6 +343,9 @@ struct QuantFrame<'ctx> {
 enum FrameItem<'ctx> {
     /// An array's elements and length.
     Array(BvExpr<'ctx>, Ty),
+    /// An array's elements, not its length (an inferred frame's element
+    /// writes).
+    Elems(BvExpr<'ctx>, Ty),
     /// One top-level field of one object.
     Field(BvExpr<'ctx>, heap::ClassTy, u32),
     /// Every field of one object.
@@ -437,6 +440,10 @@ struct Exec<'a, 'ctx> {
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
+    /// Frames inferred for callees without `modifies` clauses
+    /// (`frame_infer`), by function.
+    inferred_frames:
+        RefCell<FxHashMap<Function, Option<std::rc::Rc<super::frame_infer::InferredFrame>>>>,
     /// The heap slots the region's invariant ranges over (computed once,
     /// see `region_slots`).
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
@@ -938,6 +945,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             regions: Vec::new(),
             region_escapes,
             region_slots: RefCell::default(),
+            inferred_frames: RefCell::default(),
         }
     }
 }
@@ -3573,11 +3581,27 @@ impl<'ctx> Exec<'_, 'ctx> {
                     }
                     self.havoc_heap(state, WriteSet::default());
                 }
-                None => {
-                    let set = (*self.write_set_of(callee)).clone();
-                    self.oblige_call_frame(state, call, &callee_name, &set);
-                    self.havoc_heap(state, set);
-                }
+                // Without them, the frame inferred from its body, when there
+                // is one (`frame_infer`): the objects it names, read in the
+                // state the call is made in, and the components it cannot
+                // name. Else every component its write set covers.
+                None => match self.inferred_frame_of(callee) {
+                    Some(inferred) => {
+                        let (items, rest) =
+                            self.instantiate_frame(&inferred, args, receiver, state);
+                        self.oblige_items_in_frame(state, call, &items);
+                        self.oblige_call_frame(state, call, &callee_name, &rest);
+                        for item in &items {
+                            self.havoc_item(state, item);
+                        }
+                        self.havoc_heap(state, rest);
+                    }
+                    None => {
+                        let set = (*self.write_set_of(callee)).clone();
+                        self.oblige_call_frame(state, call, &callee_name, &set);
+                        self.havoc_heap(state, set);
+                    }
+                },
             }
         }
 

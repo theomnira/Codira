@@ -1650,3 +1650,174 @@ fn a_region_survives_loops_that_allocate() {
         assert!(cex.is_some(), "{name}: not refuted");
     }
 }
+
+// ---- inferred frames
+// ---------------------------------------------------------
+
+const CELLS: &str = "
+    class Cell { v: i64 }
+    class Pair { a: Cell, b: Cell, n: i64 }
+    func set(c: Cell, x: i64) { c.v = x }
+";
+
+/// The verdict of `func`'s only postcondition.
+fn post(source: &str, func: &str) -> Verdict {
+    let r = report(&format!("{CELLS}{source}"), func);
+    r.obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::Postcondition)
+        .unwrap_or_else(|| panic!("{func}: no postcondition: {r:#?}"))
+        .verdict
+        .clone()
+}
+
+/// A callee without `modifies` clauses loses its caller only the objects
+/// its body writes, named from its parameters: an object the caller
+/// allocated keeps its fields. One the caller cannot tell apart from the
+/// written one does not.
+#[test]
+fn an_inferred_frame_keeps_other_objects() {
+    let fresh = "
+    func keep(c: Cell) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        set(c, 1)
+        k.v
+    }";
+    assert_eq!(post(fresh, "keep"), Verdict::Proven);
+    let aliased = "
+    func alias(c: Cell, d: Cell) -> i64 requires d.v == 5 ensures result == 5 {
+        set(c, 1)
+        d.v
+    }";
+    assert!(matches!(post(aliased, "alias"), Verdict::Refuted(_)));
+    // Through a field nothing writes, and through a callee of the callee.
+    let path = "
+    func set_a(p: Pair) { p.a.v = 7 }
+    func set_a_via(p: Pair) { set(p.a, 7) }
+    func keep(p: Pair) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        set_a(p)
+        set_a_via(p)
+        k.v
+    }";
+    assert_eq!(post(path, "keep"), Verdict::Proven);
+    let written = "
+    func set_a(p: Pair) { p.a.v = 7 }
+    func touch(p: Pair, d: Cell) -> i64 requires p.a.v == 5 ensures result == 5 {
+        set_a(p)
+        p.a.v
+    }";
+    assert!(matches!(post(written, "touch"), Verdict::Refuted(_)));
+    // Arrays: the array written, not every array of its type.
+    let arrays = "
+    func put(a: [i64]) requires a.len() > 0 { a[0] = 1 }
+    func keep(a: [i64]) -> i64 requires a.len() > 0 ensures result == 5 {
+        let b = [5, 6]
+        put(a)
+        b[0]
+    }";
+    assert_eq!(post(arrays, "keep"), Verdict::Proven);
+}
+
+/// A path through a field the callee itself writes may name another
+/// object by the time the write happens: the write is then counted for
+/// every object of its class, the caller's own included.
+#[test]
+fn a_path_through_a_written_field_is_not_trusted() {
+    let source = "
+    func swap_in(p: Pair) {
+        p.a = Cell { v: 0 }
+        p.a.v = 7
+    }
+    func keep(p: Pair) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        swap_in(p)
+        k.v
+    }";
+    assert_ne!(post(source, "keep"), Verdict::Proven);
+}
+
+/// Recursion, mutual included: the frame is a fixpoint, so a write two
+/// calls deep is in the frame of the function that starts the chain.
+#[test]
+fn an_inferred_frame_is_a_fixpoint_over_recursion() {
+    let defs = "
+    func zero(c: Cell, d: i64) requires d >= 0 decreases d {
+        c.v = 0
+        if d > 0 { zero(c, d - 1) }
+    }
+    func ping(c: Cell, d: i64) requires d >= 0 decreases d {
+        if d > 0 { pong(c, d - 1) }
+    }
+    func pong(c: Cell, d: i64) requires d >= 0 decreases d {
+        c.v = 1
+        if d > 0 { ping(c, d - 1) }
+    }";
+    let keep = format!(
+        "{defs}
+    func keep(c: Cell) -> i64 ensures result == 5 {{
+        let k = Cell {{ v: 5 }}
+        zero(c, 3)
+        ping(c, 3)
+        k.v
+    }}"
+    );
+    assert_eq!(post(&keep, "keep"), Verdict::Proven);
+    let lost = format!(
+        "{defs}
+    func lost(c: Cell) -> i64 requires c.v == 5 ensures result == 5 {{
+        ping(c, 3)
+        c.v
+    }}"
+    );
+    assert!(matches!(post(&lost, "lost"), Verdict::Refuted(_)));
+}
+
+/// Inference refuses code it cannot see into -- here a call through a
+/// function value -- and the call loses every object of the types it may
+/// write, as before.
+#[test]
+fn an_opaque_callee_gets_no_inferred_frame() {
+    let source = "
+    func apply(c: Cell, f: func(Cell) -> i64) -> i64 { f(c) }
+    func one(c: Cell) -> i64 { c.v = 1; 1 }
+    func keep(c: Cell) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        apply(c, one)
+        k.v
+    }";
+    assert_ne!(post(source, "keep"), Verdict::Proven);
+}
+
+/// A caller with `modifies` clauses can check a callee without them
+/// against its frame now: the callee's inferred items, not a type-level set
+/// no frame can admit.
+#[test]
+fn an_inferred_frame_is_checked_against_the_callers() {
+    let modifies = |source: &str, func: &str| -> Vec<Verdict> {
+        let r = report(&format!("{CELLS}{source}"), func);
+        r.obligations
+            .iter()
+            .filter(|o| o.kind == ObligationKind::Modifies)
+            .map(|o| o.verdict.clone())
+            .collect()
+    };
+    let inside = modifies(
+        "
+    func outer(c: Cell) modifies c { set(c, 2) }",
+        "outer",
+    );
+    assert!(
+        !inside.is_empty() && inside.iter().all(|v| *v == Verdict::Proven),
+        "{inside:?}"
+    );
+    let outside = modifies(
+        "
+    func outer(c: Cell, d: Cell) modifies c { set(d, 2) }",
+        "outer",
+    );
+    assert!(
+        outside.iter().any(|v| matches!(v, Verdict::Refuted(_))),
+        "{outside:?}"
+    );
+}
