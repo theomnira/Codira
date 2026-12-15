@@ -584,33 +584,44 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
         }
     }
 
-    /// Returns a `TypeInfo` for the specified `ty`
-    /// The type ids of `function`'s value parameters as its exported
-    /// signature has them: a parameter passed in place (`inout`) is a
-    /// mutable pointer to its type, so a reload that changes whether one
-    /// is in place changes the signature.
+    /// The type ids of `function`'s parameters as its exported signature
+    /// has them, in the order its entry point takes them: a method's
+    /// receiver first, then the value parameters. One passed in place
+    /// (`inout`, `inout self`) is a mutable pointer to its type. The
+    /// runtime links a dispatch-table slot only to a function whose
+    /// prototype has these types, so a reload that changes a method's
+    /// receiver, or whether any parameter is in place, is refused as a
+    /// signature change instead of being called with the old convention.
     pub fn param_type_ids(&self, function: codira_hir::Function) -> Vec<Arc<TypeId>> {
         let sig = function.ty(self.db).callable_sig(self.db).unwrap();
         let data = function.data(self.db);
-        sig.params()
-            .iter()
-            .enumerate()
-            .map(|(i, ty)| {
+        let in_place = |id: Arc<TypeId>| {
+            Arc::new(TypeId {
+                name: format!("inout {}", id.name),
+                data: crate::type_info::TypeIdData::Pointer(crate::type_info::PointerTypeId {
+                    pointee: id,
+                    mutable: true,
+                }),
+            })
+        };
+        let receiver = function.self_param_ty(self.db).map(|ty| {
+            let id = self.type_id(&ty);
+            if data.inout_self() {
+                in_place(id)
+            } else {
+                id
+            }
+        });
+        receiver
+            .into_iter()
+            .chain(sig.params().iter().enumerate().map(|(i, ty)| {
                 let id = self.type_id(ty);
                 if data.inout_params().get(i).copied().unwrap_or(false) {
-                    Arc::new(TypeId {
-                        name: format!("inout {}", id.name),
-                        data: crate::type_info::TypeIdData::Pointer(
-                            crate::type_info::PointerTypeId {
-                                pointee: id,
-                                mutable: true,
-                            },
-                        ),
-                    })
+                    in_place(id)
                 } else {
                     id
                 }
-            })
+            }))
             .collect()
     }
 

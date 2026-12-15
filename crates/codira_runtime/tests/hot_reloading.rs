@@ -522,3 +522,72 @@ fn in_place_parameters_across_a_reloaded_module() {
     );
     assert_invoke_eq!(i64, 1113, driver, "main");
 }
+
+/// A method's exported prototype names its receiver, and whether it is
+/// passed in place: the runtime links a dispatch-table slot only to a
+/// function with the same prototype, so a reload that toggles `inout self`
+/// is a signature change, never a call with the old convention.
+#[test]
+fn in_place_receiver_is_part_of_the_signature() {
+    let mut driver = CompileAndRunTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    import root.foo.{Counter}
+    public func main() -> i64 {
+        var c = Counter { n: 1 }
+        c.bump()
+        c.n
+    }
+
+    //- /src/foo.code
+    public struct Counter { public n: i64 }
+    extend Counter {
+        public func bump(inout self) { self.n += 1 }
+    }
+    "#,
+        |builder| builder,
+    )
+    .expect("Failed to build test driver");
+    assert_invoke_eq!(i64, 2, driver, "main");
+    let arg_types = |driver: &CompileAndRunTestDriver| {
+        let names: Vec<String> = driver
+            .runtime
+            .get_function_definition("foo::Counter::bump")
+            .expect("the method is exported")
+            .prototype
+            .signature
+            .arg_types
+            .iter()
+            .map(|ty| ty.name().to_owned())
+            .collect();
+        names
+    };
+    assert_eq!(arg_types(&driver), ["*mut foo::Counter"]);
+
+    driver.update_file(
+        "foo.code",
+        r#"
+    public struct Counter { public n: i64 }
+    extend Counter {
+        public func bump(self) -> Counter { Counter { n: self.n + 10 } }
+    }
+    "#,
+    );
+    driver.update_file(
+        "mod.code",
+        r#"
+    import root.foo.{Counter}
+    public func main() -> i64 {
+        let c = Counter { n: 1 }
+        c.bump().n
+    }
+    "#,
+    );
+    assert_invoke_eq!(i64, 11, driver, "main");
+    assert_eq!(arg_types(&driver), ["foo::Counter"]);
+}
