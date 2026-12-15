@@ -43,6 +43,10 @@ aes-gcm = { workspace = true }
 # Signatures and key exchange (`native_sign`): the dalek-cryptography crates.
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
+# Post-quantum key encapsulation and signatures (`native_pq`): RustCrypto's
+# ML-KEM (FIPS 203) and ML-DSA (FIPS 204). Not audited.
+ml-kem = { workspace = true }
+ml-dsa = { workspace = true }
 # Calendar and time zones (`native_zone`): jiff, with the system's tz database.
 jiff = { workspace = true }
 # TLS (`native_tls`): rustls with the ring provider (no C library to build beyond
@@ -77,6 +81,9 @@ cc = "1.2.2"
 [dev-dependencies]
 # Test certificates for `native_tls`, made with the ring backend only.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+# Interoperability tests against independent implementations of FIPS 203/204.
+fips203 = { workspace = true }
+fips204 = { workspace = true }
 codira_compiler = { path = "../codira_compiler" }
 codira_test = { path = "../codira_test" }
 tempfile = { workspace = true }

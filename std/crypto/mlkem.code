@@ -1,0 +1,91 @@
+// =============================================================================
+// std/crypto/mlkem.code — ML-KEM key encapsulation (FIPS 203)
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - ML-KEM-768 and ML-KEM-1024 (FIPS 203): key generation, encapsulation and
+//   decapsulation over the runtime's services (codira_runtime::native_pq).
+//
+// UNAUDITED. Nothing here, and nothing in the runtime, implements the scheme.
+// The runtime calls the RustCrypto `ml-kem` crate, pinned to one version.
+// Neither this project nor (by the crate's own statement) its authors have
+// audited it: do not use it where an audited post-quantum implementation is
+// required. It is checked here against NIST ACVP known-answer vectors and
+// against the independent `fips203` crate (crates/codira_runtime/src/
+// native_pq.rs), and run end to end by a Codira program
+// (crates/codira/tests/crypto_services.rs).
+//
+// A decapsulation key is its 64-byte *seed* `d || z` (the form FIPS 203
+// recommends storing); `mlkem_keygen` writes the encapsulation key from it.
+// Keys and the 32 bytes of message randomness `m` are NOT made here: draw
+// them from the operating system with `std.random.rng.os_random_bytes`
+// (a function that takes the bytes is deterministic).
+//
+// `mlkem_decaps` never fails on a well-formed ciphertext: a forged one
+// decapsulates to a pseudorandom secret (FIPS 203 implicit rejection), so the
+// two sides disagreeing is how a forgery shows. `mlkem_encaps` refuses an
+// encapsulation key that fails the FIPS 203 check. The shared secret is NOT
+// yet a key: derive keys from it with std.crypto.kdf, binding the ciphertext
+// and the encapsulation key into `info`, and authenticate the exchange (for
+// example with std.crypto.mldsa): a KEM alone does not authenticate the peer.
+// Results are 0 or MLKEM_ERR_INVALID_ARGUMENT (-1: a null pointer, an unknown
+// level, a bad encapsulation key).
+//
+// Capabilities: a pure computation over memory the caller owns, as the other
+// std.crypto modules; it needs no capability. Secrets: the seed and the shared
+// secret are raw memory, not `secret`-typed, and the runtime does not wipe
+// its copies (the crate zeroizes its own keys when dropped); clearing the
+// caller's buffers is the caller's job.
+// =============================================================================
+
+
+extern "C" {
+    func codira_mlkem_keygen(level: i32, seed_addr: usize, ek_addr: usize) -> i32;
+    func codira_mlkem_encaps(level: i32, ek_addr: usize, m_addr: usize, ct_addr: usize, ss_addr: usize) -> i32;
+    func codira_mlkem_decaps(level: i32, seed_addr: usize, ct_addr: usize, ss_addr: usize) -> i32;
+}
+
+public func MLKEM_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+
+// The decapsulation key (seed), the message `m` of `mlkem_encaps` and the
+// shared secret, in bytes. The same at every level.
+public func MLKEM_SEED_LEN() -> usize { return 64; }
+public func MLKEM_MESSAGE_LEN() -> usize { return 32; }
+public func MLKEM_SECRET_LEN() -> usize { return 32; }
+
+// The encapsulation key and the ciphertext at `level` (768 or 1024), in
+// bytes; 0 for another level.
+public func mlkem_encapsulation_key_len(level: i32) -> usize {
+    if level == 768 { return 1184; }
+    if level == 1024 { return 1568; }
+    return 0;
+}
+
+public func mlkem_ciphertext_len(level: i32) -> usize {
+    if level == 768 { return 1088; }
+    if level == 1024 { return 1568; }
+    return 0;
+}
+
+// Writes the encapsulation key of the 64-byte seed at `seed` to `ek`
+// (`mlkem_encapsulation_key_len(level)` bytes).
+public func mlkem_keygen(level: i32, seed: usize, ek: usize) -> i32 {
+    return codira_mlkem_keygen(level, seed, ek);
+}
+
+// Encapsulates to `ek` with the 32 bytes at `m`: writes the ciphertext to
+// `ct` (`mlkem_ciphertext_len(level)` bytes) and the 32-byte shared secret
+// to `ss`.
+public func mlkem_encaps(level: i32, ek: usize, m: usize, ct: usize, ss: usize) -> i32 {
+    return codira_mlkem_encaps(level, ek, m, ct, ss);
+}
+
+// Decapsulates the ciphertext at `ct` with the key of the seed at `seed`;
+// writes the 32-byte shared secret to `ss`.
+public func mlkem_decaps(level: i32, seed: usize, ct: usize, ss: usize) -> i32 {
+    return codira_mlkem_decaps(level, seed, ct, ss);
+}

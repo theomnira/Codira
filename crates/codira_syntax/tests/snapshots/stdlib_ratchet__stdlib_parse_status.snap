@@ -60,6 +60,8 @@ ok    std/crypto/ed25519.code
 ok    std/crypto/hash.code
 ok    std/crypto/kdf.code
 ok    std/crypto/mac.code
+ok    std/crypto/mldsa.code
+ok    std/crypto/mlkem.code
 ok    std/crypto/stream.code
 ok    std/crypto/x25519.code
 ok    std/db/db.code

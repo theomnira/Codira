@@ -39,6 +39,7 @@ pub mod native_hash;
 pub mod native_json;
 pub mod native_memory;
 pub mod native_net;
+pub mod native_pq;
 pub mod native_sign;
 pub mod native_spawn;
 mod native_process;
@@ -586,6 +587,7 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_aead::functions());
     // Signatures and key exchange for `std/crypto/{ed25519,x25519}.code`
     functions.extend(native_sign::functions());
+    functions.extend(native_pq::functions());
     // Environment variables, current directory and process identity for
     // `std/env/env.code`
     functions.extend(native_env::functions());
