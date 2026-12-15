@@ -3906,7 +3906,12 @@ func sum_to(n: i64) -> i64
   nothing wraps. Dropping the bit-vector re-check is faster than that but
   still slower than the baseline, and loses invariants the checker then
   rejects. Caching solver queries and batching candidates into one query per
-  clause were also slower. Do not retry these without a new idea.
+  clause were also slower. Encoding the same checks at a narrower width
+  (proving from the range facts that no value needs 64 bits) was measured
+  and is not worth building: the step check of `s <= i * 1000` takes the
+  same time at 20, 24, 32 and 64 bits (about 73 ms each; 16 bits is wrong,
+  the product wraps), so the width is not what the solver pays for. Do not
+  retry these without a new idea.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
