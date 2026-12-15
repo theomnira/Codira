@@ -654,6 +654,9 @@ pub(crate) struct ContractTerms<'ctx> {
     pub requires: Vec<(String, Result<BoolExpr<'ctx>, String>)>,
     /// `ensures` clauses, then the return type's refinement.
     pub ensures: Vec<(String, Result<BoolExpr<'ctx>, String>)>,
+    /// Over the heap: the components (name and sort) the clauses read in
+    /// the heap the call returns to.
+    pub post_reads: Vec<(String, Sort)>,
 }
 
 /// The constant named `name` standing for a value of type `ty`: a
@@ -690,7 +693,8 @@ pub(crate) fn contract_terms<'ctx>(
 /// contract encoded this way in `ctx` (see [`HeapModel::named`]), a
 /// component being named by its class and field (or element type), so
 /// two versions' clauses over the same fields read the same arrays.
-/// Nothing relates the two heaps: no frame is assumed.
+/// Nothing here relates the two heaps; the caller may (a frame axiom over
+/// `post_reads`).
 pub(crate) fn contract_terms_over_heap<'ctx>(
     db: &dyn HirDatabase,
     func: Function,
@@ -774,7 +778,16 @@ fn contract_terms_in<'ctx>(
         let encoded = refinement::encode(ctx, &refinement, result);
         ensures.push((refinement.text, encoded));
     }
-    ContractTerms { requires, ensures }
+    let post_reads = if heaps.is_some() {
+        exec.heap.named_reads("post")
+    } else {
+        Vec::new()
+    };
+    ContractTerms {
+        requires,
+        ensures,
+        post_reads,
+    }
 }
 
 /// What a function can return, as symbolic values over its parameters.

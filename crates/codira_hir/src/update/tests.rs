@@ -446,6 +446,51 @@ fn a_heap_writer_whose_frame_grows_is_refused_with_the_extra_write() {
 }
 
 #[test]
+fn what_the_new_frame_leaves_alone_keeps_its_value_in_post() {
+    // The old version promised more than the new one states: that it
+    // leaves `o.m` and `c.m` alone. The new frame (`c.n` of `c`) says so.
+    let source = |clauses: &str, body: &str| {
+        format!(
+            "class Counter {{ n: i64, m: i64 }}
+            class Other {{ m: i64 }}
+            pub func step(c: Counter, d: Counter, o: Other) {clauses} {body}"
+        )
+    };
+    let body = "{ c.n = c.n + 1 }";
+    let new = source("ensures c.n == old(c.n) + 1", body);
+    for kept in ["o.m == old(o.m)", "c.m == old(c.m)"] {
+        let old = source(&format!("ensures c.n == old(c.n) + 1 ensures {kept}"), body);
+        let (_, post) = refine(&old, &new, "step");
+        assert!(matches!(post, ContractQuery::Holds(_)), "{kept}: {post:?}");
+    }
+    // `d` may be `c`: its `n` is not known to be kept.
+    let old = source("ensures c.n == old(c.n) + 1 ensures d.n == old(d.n)", body);
+    let (_, post) = refine(&old, &new, "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    // Nor is anything of a component the frame writes at any object.
+    let wide = "{ let cs = [c]; cs[0].n = cs[0].n + 1 }";
+    let old = source("ensures o.m == old(o.m) ensures d.m == old(d.m)", wide);
+    let (_, post) = refine(&old, &source("ensures o.m == old(o.m)", wide), "step");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+    let old = source("ensures d.n == old(d.n) ensures o.m == old(o.m)", wide);
+    let (_, post) = refine(&old, &source("", wide), "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+
+    // An object the frame names through a field: the rest of it is kept.
+    let source = |clauses: &str| {
+        format!(
+            "class Inner {{ n: i64, m: i64 }}
+            class Outer {{ inner: Inner }}
+            pub func bump(a: Outer) {clauses} {{ let i = a.inner; i.n = i.n + 1 }}"
+        )
+    };
+    let old = source("ensures a.inner.n == old(a.inner.n) + 1 ensures a.inner.m == old(a.inner.m)");
+    let new = source("ensures a.inner.n == old(a.inner.n) + 1");
+    let (_, post) = refine(&old, &new, "bump");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+}
+
+#[test]
 fn heap_contracts_are_not_compared_across_a_layout_change() {
     // `n` may mean something else in the new layout (a migration relates
     // the two), so the old clause cannot be read in the new heap.
