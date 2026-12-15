@@ -1,0 +1,8 @@
+[update]
+name = "deposit bonus"
+
+# Wrong: the bonus changes the balance written. Refused, with an account
+# and an amount on which the two versions leave different balances.
+[[function]]
+name = "deposit"
+relation = "equal"

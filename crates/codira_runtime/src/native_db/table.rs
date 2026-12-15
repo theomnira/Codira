@@ -11,8 +11,8 @@
 //!   the form `Users;id:i,name:T,age:i;id;by_age:age` -- name; columns
 //!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter
 //!   is a nullable column); the primary-key columns, comma separated, in key
-//!   order; indexes as `index:column` (the last part may be empty or
-//!   missing). The descriptor is parsed on every call, so nothing outlives a
+//!   order; indexes as `index:column` or `index:column+column` for several
+//!   columns (the last part may be empty or missing). The descriptor is parsed on every call, so nothing outlives a
 //!   transaction and a stale descriptor cannot be trusted by accident.
 //! - Rows cross the boundary as *row handles*: a generation-checked handle
 //!   on a vector of column values, filled and read one column at a time.
@@ -137,7 +137,8 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
     let mut indexes = Vec::new();
     if let Some(list) = parts.next().filter(|l| !l.is_empty()) {
         for index in list.split(',') {
-            indexes.push(index.split_once(':').ok_or_else(bad)?);
+            let (name, columns) = index.split_once(':').ok_or_else(bad)?;
+            indexes.push((name, columns.split('+').collect::<Vec<&str>>()));
         }
     }
     if parts.next().is_some() {
@@ -152,7 +153,7 @@ fn parse_schema(addr: usize, len: usize) -> Result<Schema, i32> {
                 Ok(schema)
             }
         })
-        .and_then(|schema| schema.with_indexes(&indexes))
+        .and_then(|schema| schema.with_composite_indexes(&indexes))
         .map_err(|_| bad())
 }
 
@@ -417,16 +418,6 @@ fn key_values(row: i64) -> Result<Vec<Value>, i32> {
     to_values(cells)
 }
 
-/// The one value of a one-column row, for a range bound.
-fn key_value(row: i64) -> Result<Value, i32> {
-    let mut values = key_values(row)?;
-    if values.len() == 1 {
-        Ok(values.remove(0))
-    } else {
-        Err(refuse(DB_ERR_INVALID_ARGUMENT))
-    }
-}
-
 /// The row whose primary key is the one in the row `key` (one value per key
 /// column, in key order): a new row handle, or `DB_ERR_NOT_FOUND`.
 pub extern "C" fn codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i64 {
@@ -509,11 +500,13 @@ pub extern "C" fn codira_dbt_query(
             Ok(index) => index.to_string(),
             Err(code) => return code,
         };
-        let bound = |has: i32, exclusive: i32, row: i64| -> Result<Option<(Value, bool)>, i32> {
+        // A bound is the values of the leading columns of the index (one
+        // value for the primary key or a single-column index).
+        let bound = |has: i32, exclusive: i32, row: i64| -> Result<Option<(Vec<Value>, bool)>, i32> {
             if flags & has == 0 {
                 return Ok(None);
             }
-            Ok(Some((key_value(row)?, flags & exclusive != 0)))
+            Ok(Some((key_values(row)?, flags & exclusive != 0)))
         };
         let (lo, hi) = match (
             bound(DBT_HAS_LO, DBT_LO_EXCLUSIVE, lo),
@@ -522,11 +515,19 @@ pub extern "C" fn codira_dbt_query(
             (Ok(lo), Ok(hi)) => (lo, hi),
             (Err(code), _) | (_, Err(code)) => return i64::from(code),
         };
-        fn edge(b: &Option<(Value, bool)>) -> Bound<&Value> {
+        fn edge(b: &Option<(Vec<Value>, bool)>) -> Bound<&[Value]> {
             match b {
                 None => Bound::Unbounded,
-                Some((value, true)) => Bound::Excluded(value),
-                Some((value, false)) => Bound::Included(value),
+                Some((values, true)) => Bound::Excluded(values.as_slice()),
+                Some((values, false)) => Bound::Included(values.as_slice()),
+            }
+        }
+        fn first(b: Bound<&[Value]>) -> Result<Bound<&Value>, ()> {
+            match b {
+                Bound::Unbounded => Ok(Bound::Unbounded),
+                Bound::Included([v]) => Ok(Bound::Included(v)),
+                Bound::Excluded([v]) => Ok(Bound::Excluded(v)),
+                _ => Err(()),
             }
         }
         with_txn(txn, |txn| {
@@ -535,9 +536,13 @@ pub extern "C" fn codira_dbt_query(
                 Err(code) => return i64::from(code),
             };
             let rows = if index.is_empty() {
-                table.scan(txn, edge(&lo), edge(&hi))
+                // The primary key of a single-column key: one value a side.
+                match (first(edge(&lo)), first(edge(&hi))) {
+                    (Ok(lo), Ok(hi)) => table.scan(txn, lo, hi),
+                    _ => return i64::from(refuse(DB_ERR_INVALID_ARGUMENT)),
+                }
             } else {
-                table.index_scan(txn, &index, edge(&lo), edge(&hi))
+                table.index_scan_prefix(txn, &index, edge(&lo), edge(&hi))
             };
             match rows {
                 Ok(rows) => ROW_SETS
@@ -737,6 +742,30 @@ mod tests {
             .collect();
         assert_eq!(codira_dbt_rows_free(rows), 0);
         ids
+    }
+
+    #[test]
+    fn composite_index_descriptors_are_parsed_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let txn = codira_db_begin(db);
+        let ensure = |schema: &str| {
+            let (addr, len) = text(schema);
+            codira_dbt_ensure(txn, addr, len)
+        };
+        let composite = "People;id:i,name:t,score:f,ok:b;id;by_ns:name+score";
+        assert_eq!(ensure(composite), 0);
+        assert_eq!(ensure(composite), 0);
+        // The same columns in another order, or a different set, are another schema.
+        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
+        assert_ne!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
+        // Unknown, repeated, key and empty column lists are refused.
+        for bad in ["name+nope", "name+name", "name+id", "name+", "+name"] {
+            let schema = format!("Other;id:i,name:t,score:f,ok:b;id;by_x:{bad}");
+            assert_ne!(ensure(&schema), 0, "{bad}");
+        }
+        assert!(codira_db_commit(txn) > 0);
+        assert_eq!(codira_db_close(db), 0);
     }
 
     #[test]

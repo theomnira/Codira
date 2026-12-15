@@ -1,0 +1,29 @@
+// A ledger of accounts. Version 5: a deposit of 100 or more earns a
+// bonus of one, which the update wrongly declares equal.
+
+public class Account {
+    balance: i32,
+    id: i64,
+}
+
+public func open(id: i64) -> Account {
+    Account { balance: 0, id: id }
+}
+
+public func deposit(a: Account, amount: i32) {
+    if amount <= 0 {
+        return;
+    }
+    if amount >= 100 {
+        a.balance += 1;
+    }
+    a.balance += amount;
+}
+
+// The fee on a transfer of `amount`: one percent, rounded down.
+public func fee(amount: i64) -> i64
+    requires amount >= 0
+    ensures result >= 0 && result <= amount
+{
+    amount / 100
+}
