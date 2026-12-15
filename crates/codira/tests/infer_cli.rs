@@ -127,3 +127,21 @@ fn infer_refuses_a_directory_whose_imports_do_not_resolve() {
         assert!(stdout(&out).is_empty(), "{}", stdout(&out));
     }
 }
+
+#[test]
+fn suggest_ensures_proves_a_bound_and_edits_nothing() {
+    let source = "public func clamp(x: i64, hi: i64) -> i64 {\n    if x > hi { hi } else { x }\n}\n\npublic func twice(x: i64) -> i64 {\n    x * 2\n}\n";
+    let dir = source_dir(source);
+    let out = infer(dir.path(), &["--suggest-ensures"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    // `clamp` is never above `hi`; nothing is provable of `twice`.
+    assert!(text.contains("`clamp`"), "{text}");
+    assert!(text.contains("ensures result <= hi"), "{text}");
+    assert!(!text.contains("`twice`"), "{text}");
+    assert!(text.contains("unproved obligations in the package"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mod.code")).unwrap(),
+        source
+    );
+}

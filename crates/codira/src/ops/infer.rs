@@ -76,6 +76,14 @@ pub struct Args {
     #[clap(long)]
     suggest_requires: bool,
 
+    /// Suggest `ensures` clauses for public functions with an integer result
+    /// and none (not negative, ordered against a parameter, bounded by an
+    /// array's length), prove each with the checker, and count the
+    /// obligations of the package they would discharge. Prints only:
+    /// nothing is written and nothing is applied
+    #[clap(long)]
+    suggest_ensures: bool,
+
     /// Only list every unproved obligation (function, kind, verdict, clause)
     /// and do not infer anything
     #[clap(long)]
@@ -160,6 +168,10 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
     };
 
     refuse_unresolved_imports(&driver, args.path.is_some())?;
+    if args.suggest_ensures {
+        super::suggest_ensures::suggest_ensures(&mut driver, args.function.as_deref());
+        return Ok(ExitStatus::Success);
+    }
     if args.suggest_requires {
         super::suggest::suggest_requires(&mut driver, args.function.as_deref());
         return Ok(ExitStatus::Success);
