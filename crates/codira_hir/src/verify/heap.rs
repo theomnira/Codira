@@ -479,12 +479,21 @@ pub(crate) fn invoked_params(db: &dyn HirDatabase, func: Function) -> Vec<u32> {
     let infer = db.infer(owner);
     let params: Vec<PatId> = body.params().iter().map(|(pat, _)| *pat).collect();
     let inside = inside_closures(&body);
+    // A call a `spawn` makes runs as a task: not a direct call here. (The
+    // task checker rejects spawning a function value anyway.)
+    let spawned: FxHashSet<ExprId> = body
+        .exprs()
+        .filter_map(|(_, expr)| match expr {
+            Expr::Spawn { call } => Some(*call),
+            _ => None,
+        })
+        .collect();
     // Per parameter: (direct calls, other mentions).
     let mut uses = vec![(0usize, 0usize); params.len()];
     let mut callee_positions = FxHashSet::default();
     for (id, expr) in body.exprs() {
         if let Expr::Call { callee, .. } = expr {
-            if infer.is_indirect_call(id) && !inside.contains(&id) {
+            if infer.is_indirect_call(id) && !inside.contains(&id) && !spawned.contains(&id) {
                 callee_positions.insert(*callee);
             }
         }
