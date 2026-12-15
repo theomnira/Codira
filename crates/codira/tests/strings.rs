@@ -557,6 +557,8 @@ public func main() {
     println(f"missing = {nope}")
     println(f"unbalanced {p.x")
     println(f"call {f(1)}")
+    println(f"stray } brace")
+    println(f"empty {} hole")
 }
 "#,
     );
@@ -573,11 +575,24 @@ public func main() {
         "{out}"
     );
     assert!(out.contains("error: cannot find value"), "{out}");
-    assert_eq!(
-        out.matches("error: invalid literal value").count(),
-        2,
+    assert!(
+        out.contains("error: unclosed hole `{p.x` in an interpolated string"),
         "{out}"
     );
+    assert!(
+        out.contains(
+            "error: a hole of an interpolated string names a variable, optionally followed by \
+             fields (`{p.x}`), not an expression like `{f(1)}`: bind it to a `let` first \
+             (`let v = f(1)`, then `{v}`)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("error: unmatched `}` in an interpolated string"),
+        "{out}"
+    );
+    assert!(out.contains("error: an empty hole `{}`"), "{out}");
+    assert!(!out.contains("invalid literal value"), "{out}");
 }
 
 /// `String`s run on the Cranelift backend and print what LLVM prints; a
