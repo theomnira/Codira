@@ -688,6 +688,7 @@ impl Elaborator<'_> {
             Expr::MethodCall { .. }
             | Expr::Match { .. }
             | Expr::Unwrap { .. }
+            | Expr::Transfer { .. }
             | Expr::Propagate { .. }
             | Expr::Format { .. }
             | Expr::Index { .. }
