@@ -828,6 +828,51 @@ fn an_ensures_with_a_division_or_an_index_is_assumed_where_it_is_defined() {
 }
 
 #[test]
+fn a_requires_that_reads_the_heap_bounds_the_inputs() {
+    // The versions differ only where `c.n <= 0`, which `requires` excludes.
+    let old =
+        heap("pub func f(c: Counter) -> i64 requires c.n > 0 { if c.n > 0 { 1 } else { 2 } }");
+    let new = heap("pub func f(c: Counter) -> i64 requires c.n > 0 { 1 }");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Without it, they differ.
+    let old = heap("pub func f(c: Counter) -> i64 { if c.n > 0 { 1 } else { 2 } }");
+    let new = heap("pub func f(c: Counter) -> i64 { 1 }");
+    assert!(!prove(&old, &new, "f").is_proven());
+
+    // A heap `requires` of the caller establishes what a changed callee's
+    // `ensures` needs at the call.
+    let old_take =
+        "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { c.n = a[0] }";
+    let new_take = "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { let x = a[0]; c.n = x }";
+    let caller = "pub func g(c: Counter, a: [i64]) -> i64 requires a.len() > 0 { take(c, a); c.n }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+}
+
+#[test]
+fn an_ill_defined_requires_does_not_rule_out_where_it_is_undefined() {
+    // `a[0] > 0` says nothing of an empty array, where the versions differ.
+    let old = "pub func f(a: [i64]) -> i64 requires a[0] > 0 { if a.len() > 0 { 1 } else { 2 } }";
+    let new = "pub func f(a: [i64]) -> i64 requires a[0] > 0 { 1 }";
+    assert!(!prove(old, new, "f").is_proven());
+    let old = "pub func f(a: [i64]) -> i64 requires a.len() > 0 && a[0] > 0 { if a.len() > 0 { 1 } else { 2 } }";
+    let new = "pub func f(a: [i64]) -> i64 requires a.len() > 0 && a[0] > 0 { 1 }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // In the encoding `10 / 0` is -1, so `10 / c.n == 5` is false at
+    // `c.n == 0`; assumed there, it would hide the inputs where the
+    // versions differ.
+    let old = heap(
+        "pub func f(c: Counter) -> i64 requires 10 / c.n == 5 { if c.n == 0 { 1 } else { 2 } }",
+    );
+    let new = heap("pub func f(c: Counter) -> i64 requires 10 / c.n == 5 { 2 }");
+    assert!(!prove(&old, &new, "f").is_proven());
+}
+
+#[test]
 fn an_ill_defined_ensures_does_not_hide_its_own_side_condition() {
     // At `k == 0`, `k / k == 1` is false in the encoding. Assumed there, it
     // would rule those inputs out and the goal that `k` is not 0 with them.
