@@ -6013,9 +6013,20 @@ anyway: its rejections record why, and no checker admits it.
     proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
     `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, and a heap call to a callee declared
-    `refines`/`replaces` or `equal` only under `when`. These are reported as
-    unsupported and the update is refused.
+    allocation inside a `while` loop, a heap call to a callee `equal` only
+    under `when`, and a heap call to a changed callee that may write
+    anything. These are reported as unsupported and the update is refused.
+  - Heap calls to changed callees (`replaces`, `added`): each side havocs
+    its own version's frame, using `verify::frame_infer`'s inferred frame
+    (fields of objects named from the arguments, whole components
+    elsewhere) or the type-level write set. Each side then assumes its own
+    version's `ensures`, evaluated after the call with `old(e)` read before
+    it. Two implementations of `ensures c.n == old(c.n) + 1` make their
+    callers equal. A `refines` heap callee is refused by its own contract
+    refinement, since frames are not compared.
+  - Declared relations are assumed only at objects that certainly existed
+    on entry: parameters, and objects reached before any call or loop
+    summary that may allocate.
   - A counterexample is printed when the query used no call or loop
     abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
