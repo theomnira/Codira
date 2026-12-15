@@ -294,6 +294,8 @@ pub(crate) struct Core<O> {
     compaction: AtomicBool,
     /// What the last collection's relocation did.
     last_relocation: Mutex<RelocationReport>,
+    /// Objects every relocation so far moved.
+    moved_total: AtomicU64,
 }
 
 /// The collector's statistics and the state its fairness rule needs.
@@ -383,6 +385,7 @@ where
                     Ok("1")
                 )),
                 last_relocation: Mutex::new(RelocationReport::default()),
+                moved_total: AtomicU64::new(0),
             }),
             requests: Arc::new(Requests::default()),
             request_thread: Mutex::new(None),
@@ -752,9 +755,7 @@ where
                         || {
                             let result = self.heap.alloc(ty, layout);
                             if let Ok(header) = result {
-                                unsafe { header.as_ref() }
-                                    .roots
-                                    .fetch_add(1, Ordering::AcqRel);
+                                self.heap.add_roots(header, 1);
                             }
                             result
                         },
@@ -808,6 +809,12 @@ where
     /// Returns what the last collection's relocation did.
     pub fn last_relocation(&self) -> RelocationReport {
         *self.core.last_relocation.lock()
+    }
+
+    /// Returns how many objects all relocations so far moved, whichever
+    /// thread's collection ran them.
+    pub fn objects_moved(&self) -> u64 {
+        self.core.moved_total.load(Ordering::Relaxed)
     }
 
     /// Collects right away, without waiting for the mutator window: what
@@ -1122,17 +1129,16 @@ where
 
         // Mark all roots
         let mut stack: Vec<NonNull<ObjectHeader>> = Vec::new();
-        inner.for_each_object(|object| {
-            let header = object.as_ptr();
-            unsafe {
-                if (*header).roots.load(std::sync::atomic::Ordering::Acquire) > 0
-                    && (*header).color == COLOR_WHITE
-                {
+        // Safety: the world is stopped and the heap's lock held.
+        unsafe {
+            self.heap.rooted_objects(&inner, |object| {
+                let header = object.as_ptr();
+                if (*header).color == COLOR_WHITE {
                     (*header).color = COLOR_BLACK;
                     stack.push(object);
                 }
-            }
-        });
+            });
+        }
 
         // With Cascade attached, the objects its API mutators hold are
         // pinned like stack-referenced ones, and every other address it
@@ -1247,6 +1253,7 @@ where
 
         let committed = inner.committed();
         drop(inner);
+        self.moved_total.fetch_add(moved as u64, Ordering::Relaxed);
         *self.last_relocation.lock() = RelocationReport {
             pause: start.elapsed(),
             moved,
@@ -1494,9 +1501,7 @@ where
     }
 
     fn root(&self, handle: GcPtr) {
-        unsafe { header_of(handle).as_ref() }
-            .roots
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.heap.add_roots(header_of(handle), 1);
     }
 
     fn unroot(&self, handle: GcPtr) {

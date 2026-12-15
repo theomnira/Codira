@@ -25,6 +25,8 @@ UPDATES = [
     ("Rate limiter: cosmetic (v2 to v4)", "rate_limiter/v2", "rate_limiter/v4_cosmetic"),
     ("Ledger: layout change (v1 to v2)", "ledger/v1", "ledger/v2"),
     ("Ledger: units change (v1 to v3)", "ledger/v1", "ledger/v3_units"),
+    ("Ledger: heap refactor (v1 to v4)", "ledger/v1", "ledger/v4_refactor"),
+    ("Ledger: changed write (v1 to v5)", "ledger/v1", "ledger/v5_bonus"),
 ]
 
 

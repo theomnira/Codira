@@ -70,7 +70,10 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
   changed ones keep their declared contracts, and live objects migrate under
   declared invariants. A runtime built with
   `UpdatePolicy::RequireCertificate` re-checks it with Z3 and swaps only
-  then. Integer and `bool` code only for now: no heap model, no rollback.
+  then. The prover covers integer and `bool` code and reads and writes of
+  class fields and array elements. It does not cover allocation or loops
+  that touch the heap. A swapped update can be rolled back until it is
+  committed.
 
 - **A verifying optimizer** - Eidos optimizes with equality saturation and
   checks its transformations by translation validation; library authors can
@@ -216,7 +219,7 @@ flowchart TD
 
             %% Roadmap: advanced effects and proof-carrying runtime evolution.
             N3["Multi-shot continuations<br/>sample / observe; posterior checks<br/>currently fail"]
-            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>integer/bool relational prover; no heap model,<br/>no rollback yet"]
+            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>relational prover over integers, bools and the heap<br/>(fields, arrays); rollback"]
         end
         Infer --> VERIFY
     end

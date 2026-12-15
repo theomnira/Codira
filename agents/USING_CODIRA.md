@@ -3640,9 +3640,28 @@ func sum_to(n: i64) -> i64
   is unknown at its head. A `while`/`loop` recovers facts through its
   `invariant`s, which must hold at the end of the body and at every
   `continue`; its `decreases` measure must drop on both paths too. A `for`
-  loop takes no clauses: inside it the variable is known to lie in its range
-  (an array element is unknown), and after it every local it assigns is
-  unknown.
+  loop takes `invariant` clauses (no `decreases`: its iteration count is fixed
+  before it starts). Inside the loop the variable is known to lie in its range
+  (an array element is unknown). Over a range, the loop variable in an
+  `invariant` means the index of the *next* iteration: the invariant must hold
+  with it at `start` on entry, and again with it one higher at the end of the
+  body and at every `continue`. After the loop it holds with the index at
+  `end` (`end + 1` for `a..=b`; `start` when the range is empty). A loop with a
+  `break` leaves from anywhere, so it recovers nothing after it. Without
+  invariants every local the loop assigns is unknown after it.
+
+  ```codira
+  func twice(n: i64) -> i64
+      requires n >= 0 && n <= 1000
+      ensures result == 2 * n
+  {
+      var s = 0
+      for i in 0..n invariant s == 2 * i {
+          s += 2
+      }
+      s
+  }
+  ```
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
@@ -3662,6 +3681,23 @@ func sum_to(n: i64) -> i64
   Anything that mentions a string, a float, an enum, an optional, a field of
   a generic class or a call (other than `readable`/`writable`, below) is
   reported as uncheckable (an error).
+- **Inferred loop invariants.** `codira infer` proposes `invariant` clauses
+  for the `while`, `loop` and range `for` loops that have none, where that
+  turns an unproved obligation into a proven one. It encodes each loop as a
+  constrained Horn clause problem over the symbolic executor's own
+  obligations (array lengths, scalar fields and `old(field)` are columns
+  too), and solves it by filtering mined candidate clauses and with Z3's
+  Spacer. Nothing it says is trusted: every proposal is spliced into an
+  in-memory copy of the source and checked by the ordinary checker, and is
+  shown only if it proves every inferred clause and strictly fewer
+  obligations fail. Nothing is written without `--apply` (which asks first;
+  `--yes` skips the question). A loop with a `break` is left alone.
+  `codira check --infer` checks the source as if those clauses were written
+  and lists them as inferred; `codira build --certify --infer` marks them as
+  inferred in the certificate. `--oracle "<command>"` also asks an external
+  program for candidate clauses (one boolean expression per line, over the
+  variables the prompt lists); the engine keeps only the inductive ones, and
+  without an oracle everything still works.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -5486,21 +5522,39 @@ anyway: its rejections record why, and no checker admits it.
   - Supported: integer and `bool` parameters, locals and results; `let`,
     assignment, operators, casts, `if`, `return`; `while` without
     `break`/`continue`/`return` inside; calls to named functions.
+  - Heap level: references to non-generic class instances and to arrays of
+    integers or `bool`s, as parameters, locals and results; reading and
+    writing their fields and elements; `a.len()`. Both versions start from the
+    same heap. The heap each one leaves is part of what must be equal, as is
+    its result. Two reference parameters may be the same object. Every index
+    must be in bounds on both sides.
+  - Heap components are named by class path, field name and field type, as in
+    `Account.balance:i32`. A field the update renames, retypes, adds or drops
+    is therefore unrelated across the versions: the proof assumes nothing
+    about it, whatever the migration does.
   - Calls: an unchanged callee is one shared uninterpreted function (it must be
     pure: in the fragment, no trapping division). A `refines`/`replaces` callee
     is its own `ensures` on each side.
   - Loops: paired `while` loops are cut by shared summaries, and a separate
     iteration query per pair justifies each summary.
-  - Not supported: fields, arrays, strings, `match`, methods, closures, `for`,
-    builtins. They are reported as unsupported and the update is refused; there
-    is no heap model yet.
-  - A counterexample is printed when the query used no call or loop abstraction
-    (it is then a real input on which the versions differ).
+  - Not supported: allocation (struct and array literals), value-struct
+    fields, strings, `match`, methods, closures, `for`, builtins other than
+    `len`, a `while` loop that touches the heap, and a reference passed to a
+    call (callees must be pure and heap-free). These are reported as
+    unsupported and the update is refused.
+  - A counterexample is printed when the query used no call or loop
+    abstraction and read no array length. It is then a real input on which
+    the versions differ, and it names the heap components they leave
+    different: `deposit(a: object #0, amount: 134217732): both return (), but
+    they leave different values in `Account.balance:i32``.
   - 64-bit multiplication and division often exhaust the rlimit; such an update
     is refused as undecided.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
+    A new version that may write the heap is not admitted by its contract,
+    because frames (`modifies`) are not compared across versions. Declare it
+    `equal`, or `replaces` with the callers' obligations.
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -5567,10 +5621,11 @@ anyway: its rejections record why, and no checker admits it.
     migrated object's new payload (conservative).
   - `Runtime::commit_update()`, or the next swap, releases everything.
   - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
-- **Not built:** heap-aware relational proofs, effect-trace comparison,
-  automatic rollback on a fault, quiescence by affected frame,
-  user-written migration functions.
-- **Case studies:** `examples/updates/{rate_limiter,ledger}`; tests in
+- **Not built:** allocation and heap-touching loops in the relational
+  proofs, effect-trace comparison, automatic rollback on a fault, quiescence
+  by affected frame, user-written migration functions.
+- **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
+  `v4_refactor` and `v5_bonus` are the heap-level ones); tests in
   `crates/codira/tests/update.rs`; `python3 examples/updates/measure.py
   <codira>` measures them.
 
