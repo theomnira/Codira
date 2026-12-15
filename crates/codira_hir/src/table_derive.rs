@@ -742,6 +742,7 @@ fn resolve_references(parsed: &mut [Parsed]) {
 fn emit_aggregates(
     out: &mut String,
     t: &Table,
+    wanted: &Wanted,
     form: &str,
     params: &str,
     call: &dyn Fn(i32, i64) -> String,
@@ -749,11 +750,13 @@ fn emit_aggregates(
     use std::fmt::Write as _;
     let vis = t.visibility;
     let sig = if params.is_empty() { "txn: i64".to_string() } else { format!("txn: i64, {params}") };
-    let _ = writeln!(out, "    {vis}func {form}_count({sig}) -> i64 {{");
-    let _ = writeln!(out, "        let r = {};", call(0, 0));
-    let _ = writeln!(out, "        let n = codira_dbt_row_i64(r, 0);");
-    let _ = writeln!(out, "        codira_dbt_row_free(r);");
-    let _ = writeln!(out, "        n\n    }}");
+    if wanted.has(&format!("{form}_count")) {
+        let _ = writeln!(out, "    {vis}func {form}_count({sig}) -> i64 {{");
+        let _ = writeln!(out, "        let r = {};", call(0, 0));
+        let _ = writeln!(out, "        let n = codira_dbt_row_i64(r, 0);");
+        let _ = writeln!(out, "        codira_dbt_row_free(r);");
+        let _ = writeln!(out, "        n\n    }}");
+    }
     for (at, c) in t.columns.iter().enumerate() {
         if t.keys.contains(&at) || !matches!(c.ty, ColumnTy::I64 | ColumnTy::F64) {
             continue;
@@ -761,12 +764,17 @@ fn emit_aggregates(
         let ty = c.ty.codira();
         let read = c.ty.get("r", 1);
         let cname = &c.name;
-        let _ = writeln!(out, "    {vis}func {form}_sum_{cname}({sig}) -> {ty} {{");
-        let _ = writeln!(out, "        let r = {};", call(1, at as i64));
-        let _ = writeln!(out, "        let v = {read};");
-        let _ = writeln!(out, "        codira_dbt_row_free(r);");
-        let _ = writeln!(out, "        v\n    }}");
+        if wanted.has(&format!("{form}_sum_{cname}")) {
+            let _ = writeln!(out, "    {vis}func {form}_sum_{cname}({sig}) -> {ty} {{");
+            let _ = writeln!(out, "        let r = {};", call(1, at as i64));
+            let _ = writeln!(out, "        let v = {read};");
+            let _ = writeln!(out, "        codira_dbt_row_free(r);");
+            let _ = writeln!(out, "        v\n    }}");
+        }
         for (kind, word) in [(2, "min"), (3, "max")] {
+            if !wanted.has(&format!("{form}_{word}_{cname}")) {
+                continue;
+            }
             let _ = writeln!(out, "    {vis}func {form}_{word}_{cname}({sig}) -> {ty}? {{");
             let _ = writeln!(out, "        let r = {};", call(kind, at as i64));
             let _ = writeln!(out, "        var v: {ty}? = nil;");
@@ -839,6 +847,47 @@ pub(crate) fn unindexed_column_message(
 /// The source text a file's valid `table` declarations expand to, to be
 /// appended to the file's own text; `None` when it has none.
 pub(crate) fn synthesize(text: &str) -> Option<String> {
+    synthesize_with(text, &|| None)
+}
+
+/// Which of the derived query methods (the `_ordered` and the aggregate
+/// forms) to generate: all of them, or only those whose name some source file
+/// of the program mentions. Their number grows with the columns and indexes of
+/// a table, and each is a function to parse and check, so a program that
+/// never names one does not pay for it.
+pub(crate) struct Wanted(Option<std::sync::Arc<std::collections::BTreeSet<String>>>);
+
+impl Wanted {
+    fn has(&self, method: &str) -> bool {
+        self.0.as_ref().map_or(true, |names| names.contains(method))
+    }
+}
+
+/// Whether `word` could be the name of a derived query method; the words of
+/// a program that could are what [`mentioned_names`] collects.
+fn could_be_derived(word: &str) -> bool {
+    word.ends_with("_ordered")
+        || word.ends_with("_count")
+        || word.contains("_sum_")
+        || word.contains("_min_")
+        || word.contains("_max_")
+}
+
+/// The words of `text` that could name a derived query method.
+pub(crate) fn mentioned_names(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty() && could_be_derived(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`synthesize`] generating the derived query methods only for the names
+/// `mentioned` returns (called when `text` declares a table; `None` means all
+/// of them).
+pub(crate) fn synthesize_with(
+    text: &str,
+    mentioned: &dyn Fn() -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+) -> Option<String> {
     if !text.contains("table") {
         return None;
     }
@@ -850,10 +899,11 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
     if tables.is_empty() {
         return None;
     }
+    let wanted = Wanted(mentioned());
     let mut out = String::new();
     out.push_str(&prelude(text));
     for table in &tables {
-        expand(table, &mut out);
+        expand(table, &mut out, &wanted);
     }
     Some(out)
 }
@@ -942,7 +992,7 @@ fn literal(text: &str) -> String {
     format!("\"{text}\"")
 }
 
-fn expand(t: &Table, out: &mut String) {
+fn expand(t: &Table, out: &mut String, wanted: &Wanted) {
     use std::fmt::Write;
     let name = &t.name;
     let vis = t.visibility;
@@ -1245,9 +1295,11 @@ fn expand(t: &Table, out: &mut String) {
     // `limit: i64` (negative: no limit) after its other arguments.
     let _ = writeln!(out, "    {vis}func all(txn: i64) -> [{name}] {{");
     let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, 0, -1)\n    }}");
-    let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
-    let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
-    emit_aggregates(out, t, "all", "", &|kind, col| format!("__dbt_{name}_aggp(txn, 0, {kind}, {col})"));
+    if wanted.has("all_ordered") {
+        let _ = writeln!(out, "    {vis}func all_ordered(txn: i64, desc: bool, limit: i64) -> [{name}] {{");
+        let _ = writeln!(out, "        __dbt_{name}_prefix(txn, 0, __dbt_{name}_dir(desc), limit)\n    }}");
+    }
+    emit_aggregates(out, t, wanted, "all", "", &|kind, col| format!("__dbt_{name}_aggp(txn, 0, {kind}, {col})"));
     if n_keys == 1 {
         let c = key_columns[0];
         let ty = c.ty.codira();
@@ -1259,15 +1311,17 @@ fn expand(t: &Table, out: &mut String) {
             out,
             "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5, -1)\n    }}"
         );
-        let _ = writeln!(
-            out,
-            "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
-        );
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
-        );
-        emit_aggregates(out, t, "between", &format!("lo: {ty}, hi: {ty}"), &|kind, col| {
+        if wanted.has("between_ordered") {
+            let _ = writeln!(
+                out,
+                "    {vis}func between_ordered(txn: i64, lo: {ty}, hi: {ty}, desc: bool, limit: i64) -> [{name}] {{"
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), 5 + __dbt_{name}_dir(desc), limit)\n    }}"
+            );
+        }
+        emit_aggregates(out, t, wanted, "between", &format!("lo: {ty}, hi: {ty}"), &|kind, col| {
             format!("__dbt_{name}_agg(txn, \"\", __dbt_{name}_key1(lo), __dbt_{name}_key1(hi), {}, {col})", 5 + (kind << 8))
         });
     } else {
@@ -1291,21 +1345,24 @@ fn expand(t: &Table, out: &mut String) {
                 "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), 0, -1)\n    }}",
                 args.join(", ")
             );
-            let _ = writeln!(
-                out,
-                "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
-                names.join("_"),
-                params.join(", ")
-            );
-            let _ = writeln!(
-                out,
-                "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
-                args.join(", ")
-            );
+            if wanted.has(&format!("with_{}_ordered", names.join("_"))) {
+                let _ = writeln!(
+                    out,
+                    "    {vis}func with_{}_ordered(txn: i64, {}, desc: bool, limit: i64) -> [{name}] {{",
+                    names.join("_"),
+                    params.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "        __dbt_{name}_prefix(txn, __dbt_{name}_key{n}({}), __dbt_{name}_dir(desc), limit)\n    }}",
+                    args.join(", ")
+                );
+            }
             let key_call = format!("__dbt_{name}_key{n}({})", args.join(", "));
             emit_aggregates(
                 out,
                 t,
+                wanted,
                 &format!("with_{}", names.join("_")),
                 &params.join(", "),
                 &|kind, col| format!("__dbt_{name}_aggp(txn, {key_call}, {kind}, {col})"),
@@ -1344,15 +1401,17 @@ fn expand(t: &Table, out: &mut String) {
             bound(n, ""),
             bound(n, "")
         );
-        let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-            literal(iname),
-            bound(n, ""),
-            bound(n, "")
-        );
-        emit_aggregates(out, t, iname, &params(n, ""), &|kind, col| {
+        if wanted.has(&format!("{iname}_ordered")) {
+            let _ = writeln!(out, "    {vis}func {iname}_ordered(txn: i64, {}) -> [{name}] {{", extra(params(n, "")));
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                literal(iname),
+                bound(n, ""),
+                bound(n, "")
+            );
+        }
+        emit_aggregates(out, t, wanted, iname, &params(n, ""), &|kind, col| {
             format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(n, ""), bound(n, ""), 5 + (kind << 8))
         });
         // Every row whose first `k` indexed columns are these.
@@ -1369,19 +1428,21 @@ fn expand(t: &Table, out: &mut String) {
                 bound(k, ""),
                 bound(k, "")
             );
-            let _ = writeln!(
-                out,
-                "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
-                extra(params(k, ""))
-            );
-            let _ = writeln!(
-                out,
-                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-                literal(iname),
-                bound(k, ""),
-                bound(k, "")
-            );
-            emit_aggregates(out, t, &format!("{iname}_prefix{k}"), &params(k, ""), &|kind, col| {
+            if wanted.has(&format!("{iname}_prefix{k}_ordered")) {
+                let _ = writeln!(
+                    out,
+                    "    {vis}func {iname}_prefix{k}_ordered(txn: i64, {}) -> [{name}] {{",
+                    extra(params(k, ""))
+                );
+                let _ = writeln!(
+                    out,
+                    "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                    literal(iname),
+                    bound(k, ""),
+                    bound(k, "")
+                );
+            }
+            emit_aggregates(out, t, wanted, &format!("{iname}_prefix{k}"), &params(k, ""), &|kind, col| {
                 format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(k, ""), bound(k, ""), 5 + (kind << 8))
             });
         }
@@ -1395,15 +1456,17 @@ fn expand(t: &Table, out: &mut String) {
             bound(n, "lo_"),
             bound(n, "hi_")
         );
-        let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both.clone()));
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
-            literal(iname),
-            bound(n, "lo_"),
-            bound(n, "hi_")
-        );
-        emit_aggregates(out, t, &format!("{iname}_between"), &both, &|kind, col| {
+        if wanted.has(&format!("{iname}_between_ordered")) {
+            let _ = writeln!(out, "    {vis}func {iname}_between_ordered(txn: i64, {}) -> [{name}] {{", extra(both.clone()));
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, {dir}, limit)\n    }}",
+                literal(iname),
+                bound(n, "lo_"),
+                bound(n, "hi_")
+            );
+        }
+        emit_aggregates(out, t, wanted, &format!("{iname}_between"), &both, &|kind, col| {
             format!("__dbt_{name}_agg(txn, {}, {}, {}, {}, {col})", literal(iname), bound(n, "lo_"), bound(n, "hi_"), 5 + (kind << 8))
         });
     }
@@ -1802,6 +1865,34 @@ mod tests {
         assert!(problems(two).iter().any(|m| m.contains("two `migrate` blocks")));
         // `migrate` is a name everywhere but before `{` in a table.
         assert_eq!(diagnostics("table T { key id: i64, migrate: bool }"), "");
+    }
+
+    #[test]
+    fn derived_methods_are_generated_only_for_the_names_a_program_mentions() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        let all = synthesize(SHOP).unwrap();
+        let names = |words: &[&str]| -> Option<Arc<BTreeSet<String>>> {
+            Some(Arc::new(words.iter().map(|w| w.to_string()).collect()))
+        };
+        let some = synthesize_with(SHOP, &|| names(&["all_count", "by_city_total_prefix1_ordered", "all_sum_total"])).unwrap();
+        // The plain methods are always there; only the derived ones are chosen.
+        for plain in ["func all(", "func by_city_total(", "func by_city_total_prefix1(", "func by_city_total_between("] {
+            assert!(some.contains(plain), "{plain}");
+        }
+        for wanted in ["func all_count(", "func by_city_total_prefix1_ordered(", "func all_sum_total("] {
+            assert!(some.contains(wanted), "{wanted}");
+        }
+        for unwanted in ["func all_ordered(", "func all_min_total(", "func by_city_total_ordered(", "func by_city_total_between_ordered(", "func between_count("] {
+            assert!(!some.contains(unwanted), "{unwanted}");
+        }
+        assert!(some.len() * 3 < all.len() * 2, "{} vs {}", some.len(), all.len());
+        // Nothing mentioned: none of them.
+        let none = synthesize_with(SHOP, &|| names(&[])).unwrap();
+        assert!(!none.contains("_ordered(") && !none.contains("_count(") && !none.contains("_sum_"));
+        // The words a file mentions are those that could name one.
+        let words = mentioned_names("let a = Orders.all_count(txn) + Orders.by_x_sum_total(txn); let b = other(1);");
+        assert_eq!(words.into_iter().collect::<Vec<_>>(), ["all_count", "by_x_sum_total"]);
     }
 
     #[test]

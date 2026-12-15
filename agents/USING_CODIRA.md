@@ -4765,6 +4765,8 @@ that has no index (`Users.by_age_ordered(..)` is the ordinary "method does not
 exist" error; declare `index by_age(age)`), and no ordering of a join (sort the result, or order the
 side you iterate by key).
 
+**Which methods exist.** The plain query methods (`get`, `all`, `between`, `with_..`, each index's three) are always generated. The derived ones (every `_ordered` form and every aggregate: `_count`, `_sum_<col>`, `_min_<col>`, `_max_<col>`) are generated only when the name appears somewhere in a source file of the program (in any file of any package of the build: the words of every file are scanned), so a table's expansion does not grow with its columns for programs that never use them. A name you build some other way does not exist; there is no dynamic lookup to miss.
+
 **Aggregates.** Every query form (`all`, `between`, `with_<key>`, an index's
 exact, `_prefix<k>` and `_between` forms) also has aggregate methods that
 fold the range inside the engine, one entry at a time, without building the
