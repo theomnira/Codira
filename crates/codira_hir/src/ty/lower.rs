@@ -157,7 +157,7 @@ impl Ty {
                     return TyKind::Unknown.intern();
                 };
                 let trait_ = crate::Trait::from(id);
-                let mut lower = |arg: LocalTypeRefId, diagnostics: &mut Vec<LowerDiagnostic>| {
+                let lower = |arg: LocalTypeRefId, diagnostics: &mut Vec<LowerDiagnostic>| {
                     Self::from_hir_with_diagnostics(db, resolver, type_ref_map, diagnostics, arg)
                 };
                 let own: Vec<Ty> = args.iter().map(|arg| lower(*arg, diagnostics)).collect();
