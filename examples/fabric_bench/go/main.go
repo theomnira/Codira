@@ -10,6 +10,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -182,8 +183,66 @@ func parMapObjects(n, chunks, rounds int64) int64 {
 	return total
 }
 
+type job struct{ id, acc int64 }
+
+// A pipeline of *job over buffered channels of 64, one goroutine per stage.
+func objectPipeline(n int64) int64 {
+	a := make(chan *job, 64)
+	b := make(chan *job, 64)
+	c := make(chan *job, 64)
+	go func() {
+		for i := int64(0); i < n; i++ {
+			a <- &job{id: i}
+		}
+	}()
+	stage := func(from, to chan *job, factor int64) {
+		for i := int64(0); i < n; i++ {
+			j := <-from
+			j.acc = j.acc*factor + mix(j.id)
+			to <- j
+		}
+	}
+	go stage(a, b, 3)
+	go stage(b, c, 5)
+	var check int64
+	for i := int64(0); i < n; i++ {
+		j := <-c
+		check ^= j.acc + j.id
+	}
+	return check
+}
+
+// Slices built by the spawner and handed to goroutines that sum them.
+func moveArrays(tasks, perTask int64) int64 {
+	sums := make([]int64, tasks)
+	var wg sync.WaitGroup
+	wg.Add(int(tasks))
+	for t := int64(0); t < tasks; t++ {
+		xs := make([]int64, 0, perTask)
+		for k := int64(0); k < perTask; k++ {
+			xs = append(xs, mix(t*perTask+k))
+		}
+		go func(t int64, xs []int64) {
+			var s int64
+			for _, x := range xs {
+				s += x
+			}
+			sums[t] = s
+			wg.Done()
+		}(t, xs)
+	}
+	wg.Wait()
+	var check int64
+	for _, s := range sums {
+		check = check*31 + s
+	}
+	return check
+}
+
 func timeIt(name string, f func() int64) {
 	f()
+	// As the Codira host does: earlier workloads' garbage is collected first.
+	runtime.GC()
 	start := time.Now()
 	check := f()
 	fmt.Printf("%s %d %d\n", name, time.Since(start).Nanoseconds(), check)
@@ -198,4 +257,6 @@ func main() {
 	timeIt("fan_in_arrays_64x16k", func() int64 { return fanInArrays(64, 16_384) })
 	timeIt("par_map_objects_1m_x10", func() int64 { return parMapObjects(1_000_000, 64, 10) })
 	timeIt("build_objects_1m", func() int64 { return parMapObjects(1_000_000, 64, 0) })
+	timeIt("object_pipeline_200k", func() int64 { return objectPipeline(200_000) })
+	timeIt("move_arrays_64x16k", func() int64 { return moveArrays(64, 16_384) })
 }

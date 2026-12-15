@@ -3218,46 +3218,62 @@ may not hold an array (it would share a mutable array), so a class with
 
 **Measured** (same machine and method as "Measured" below: Intel Xeon @
 2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
-release compiler and runtime; Rust 1.97 `opt-level = 3` with rayon 1.10,
-crossbeam-channel 0.5.17 and tokio 1.47.1; Go 1.24.7; median of 7
-alternating runs, milliseconds, each a warm call; `examples/fabric_bench`,
+release compiler and runtime, with main's collector as of December 15
+(reference-free objects not traced, large heaps marked in parallel); Rust
+1.97 `opt-level = 3` with rayon 1.10, crossbeam-channel 0.5.17 and tokio
+1.47.1; Go 1.24.7; median of 7 alternating runs, milliseconds, each a warm
+call, with a collection -- Codira's and Go's -- before the clock starts, so
+that no workload pays for an earlier one's garbage; `examples/fabric_bench`,
 all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 240.3 | 468.5 | 126.8 |
-| | 4 | 263.3 | 454.4 | 126.4 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 915.6 | |
-| | 4 | | 1020.1 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.5 | 3.0 | 11.3 |
-| | 4 | 2.8 | 1.9 | 4.3 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 384.2 | 126.0 | 140.6 |
-| | 4 | 320.6 | 79.2 | 77.6 |
-| building the 1M objects alone | 1 | 56.8 | 55.7 | 42.6 |
-| | 4 | 110.2 | 59.4 | 31.5 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 209.0 | 516.1 | 96.3 |
+| | 4 | 211.0 | 382.2 | 98.1 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 668.1 | |
+| | 4 | | 773.6 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.7 | 3.5 |
+| | 4 | 2.0 | 1.7 | 3.9 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.6 | 2.0 | 4.6 |
+| | 4 | 2.2 | 0.9 | 4.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 210.9 | 100.0 | 26.1 |
+| | 4 | 195.7 | 93.2 | 42.2 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 238.9 | 104.9 | 165.0 |
+| | 4 | 175.4 | 68.4 | 64.2 |
+| building the 1M objects alone | 1 | 39.5 | 50.3 | 35.0 |
+| | 4 | 38.4 | 48.5 | 20.6 |
 
 What the numbers say, losses first:
 
-- **Parallel map over objects: 3-4x slower than Rust and Go**, and it
-  hardly scales (1.20x from 1 to 4 workers). The crossing is not the cost:
-  the objects are shared and the slices are made once. The collector is:
-  with a million objects live, each round's 16 MB of slices and results
-  triggers paced collections that mark all of them -- measured with one
-  worker, 3 collections per call, about 63 ms each, about 190 ms of the
-  340 ms. Pacing on allocated payload with a large live heap is the
-  collector's known weakness (see "String Fabric"); Go paces on the live
-  heap (`GOGC`). Building the objects costs what Rust's boxes cost with one
-  worker, and twice as much with four; the build runs on one thread, and
-  why four idle workers double it is not profiled (no `perf` on the
-  benchmark machine).
-- **Strings through a channel: 1.9-2.1x Go**, and faster than Rust here
-  (0.51-0.58x of crossbeam, 0.26x of tokio). Where Rust's time goes is
-  not profiled; it allocates a `String` per message (glibc's allocator)
+- **A pipeline of mutable objects: 2.1x Rust, 4.6-8.1x Go.** Every job is
+  moved, never copied; the cost is the channel. Three channels carry
+  600,000 hand-overs, each a mutex-guarded queue operation plus, because a
+  `Job` holds references, a root-region slot (a second lock and a copy of
+  the word); the scalar `pipeline` row in "Measured" shows the channel
+  alone is 2.4-6.2x Rust and 3.4x Go here. A lock-free channel is not done.
+- **Parallel map over objects: 2.3-2.6x Rust, 1.4-2.7x Go.** The crossing
+  is not the cost (the objects are shared, each slice is made once and,
+  fresh, not copied again). Measured earlier with one worker on the
+  collector before main's December 15 changes: 3 paced collections per
+  call, each marking the million live objects, were about 190 of 340 ms.
+  The first measurement of this table, before those changes and without
+  the collection before the clock, gave 384 / 321 ms; both changed at
+  once, so how much of the difference is the collector is not separated.
+  Go paces on the live heap (`GOGC`).
+- **Strings through a channel: 2.2x Go**, and faster than Rust here
+  (0.41-0.55x of crossbeam, 0.27-0.31x of tokio). Where Rust's time goes
+  is not profiled; it allocates a `String` per message (glibc's allocator)
   and frees it on the other thread, where Codira's strings come from its
   plan buffers and cross as a 24-byte element plus a root-region slot,
-  with no copy. Go's channel is cheaper than Codira's, a mutex-guarded
-  queue (the scalar `pipeline` row in "Measured" shows the same).
-- **Fan-out/fan-in returning arrays: 1.15-1.46x rayon, 0.31-0.66x Go.**
+  with no copy.
+- **Arrays moved into tasks: 0.8x Rust with one worker, 2.6x with four;
+  0.36-0.53x Go.** The move is what makes it cheap: the same program with
+  each array read again after its `spawn` (so it is copied, not moved)
+  took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
+  5, measured separately). With four workers Codira does not get faster:
+  the spawner builds every array on one thread, and the tasks are too
+  short to overlap with it.
+- **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks and channels of scalars cost what they did.** Against `main`
