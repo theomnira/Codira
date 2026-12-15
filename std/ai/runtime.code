@@ -37,7 +37,7 @@
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
 // language guide): `ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_sum`/`ai_mean` (and their `_keep` forms), `ai_relu`, `ai_softmax`,
-// `ai_transpose` and `ai_reshape2`/`ai_reshape3` follow the rule of the
+// `ai_transpose`, `ai_concat` and `ai_reshape2`/`ai_reshape3` follow the rule of the
 // runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
 // they build, and a Linear layer handle carries the shape of its weight
 // `(in_dim, out_dim)`, which `ai_linear_forward` and `ai_linear_mse_sgd_step`
@@ -82,6 +82,7 @@ extern "C" {
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
     func codira_ai_sum(tensor: i64, axis: usize, keep: usize) -> i64;
     func codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64;
+    func codira_ai_concat(a: i64, b: i64, axis: usize) -> i64;
     func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
     func codira_ai_softmax(tensor: i64, axis: usize) -> i64;
@@ -256,6 +257,15 @@ public func ai_mean(tensor: i64, axis: usize) -> i64 {
 @shape_op(reduce_keep)
 public func ai_mean_keep(tensor: i64, axis: usize) -> i64 {
     return codira_ai_mean(tensor, axis, 1);
+}
+
+// `a` and `b` joined along `axis`: every other dimension must be equal, and
+// the extent along `axis` is the sum of theirs. A new handle, or an AI_ERR_*
+// code (AI_ERR_OUT_OF_RANGE for an axis outside a's rank, AI_ERR_SHAPE for
+// a different rank or a different dimension elsewhere).
+@shape_op(concat)
+public func ai_concat(a: i64, b: i64, axis: usize) -> i64 {
+    return codira_ai_concat(a, b, axis);
 }
 
 // `max(x, 0)`. Returns a new handle or AI_ERR_BAD_HANDLE.

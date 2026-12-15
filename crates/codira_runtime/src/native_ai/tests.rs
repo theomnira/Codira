@@ -376,6 +376,7 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_mul",
             "codira_ai_sum",
             "codira_ai_mean",
+            "codira_ai_concat",
             "codira_ai_transpose",
             "codira_ai_relu",
             "codira_ai_softmax",
@@ -533,6 +534,32 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     let m = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     assert_eq!(read(codira_ai_sum(m, 0, 0)), [4.0, 6.0]);
     assert_eq!(read(codira_ai_mean(m, 1, 0)), [1.5, 3.5]);
+
+    // concat: the other dimensions must agree; the axis extents add.
+    for (a, b, axis, want) in [
+        (&[2usize, 3][..], &[4usize, 3][..], 0usize, Some(&[6usize, 3][..])),
+        (&[2, 3], &[2, 5], 1, Some(&[2, 8])),
+        (&[5, 2, 3], &[5, 2, 1], 2, Some(&[5, 2, 4])),
+        (&[3], &[2], 0, Some(&[5])),
+        (&[2, 3], &[2, 4], 0, None),
+        (&[2, 3], &[2, 3, 1], 0, None),
+        (&[2, 3], &[3], 0, None),
+    ] {
+        let r = codira_ai_concat(t(a), t(b), axis);
+        match want {
+            Some(want) => {
+                assert!(r > 0, "concat {a:?} {b:?} axis {axis}");
+                assert_eq!(&shape(r)[..], want, "concat {a:?} {b:?} axis {axis}");
+            }
+            None => assert_eq!(r, i64::from(AI_ERR_SHAPE), "concat {a:?} {b:?} axis {axis}"),
+        }
+    }
+    assert_eq!(codira_ai_concat(t(&[2, 3]), t(&[2, 3]), 2), i64::from(AI_ERR_OUT_OF_RANGE));
+    // The values land where the row-major layout puts them.
+    let l = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    let r = tensor(&[5.0, 6.0], &[2, 1]);
+    assert_eq!(read(codira_ai_concat(l, r, 1)), [1.0, 2.0, 5.0, 3.0, 4.0, 6.0]);
+    assert_eq!(read(codira_ai_concat(l, l, 0)), [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
 
     // transpose: swaps the dimensions at two axes that must be in range.
     for (from, a, b, want) in [

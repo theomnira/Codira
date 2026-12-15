@@ -4640,9 +4640,13 @@ result has the first argument's shape: `relu`), `softmax` (as `same`, and a
 literal axis must be within the rank) and `reshape` (the literal arguments
 after the first are the new dimensions, and their product must equal the
 first argument's element count) and `transpose` (`(tensor, a, b)` swaps the
-dimensions at the literal axes `a` and `b`, which must be within the rank).
+dimensions at the literal axes `a` and `b`, which must be within the rank), `reduce` / `reduce_keep` (`(tensor, axis)` drops the
+dimension at the literal axis, or sets it to `1`) and `concat` (`(a, b, axis)`
+joins along the literal axis: the other dimensions must be equal and the extent
+along the axis is the sum).
 `std/ai/runtime.code` declares the runtime's tensor services this way
-(`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`, `ai_transpose`,
+(`ai_matmul`, `ai_add`, `ai_sub`, `ai_mul`, `ai_sum`, `ai_mean` (and
+`_keep` forms), `ai_concat`, `ai_relu`, `ai_softmax`, `ai_transpose`,
 `ai_reshape2`, `ai_reshape3`) and gives its constructors (`ai_tensor_1d`,
 `ai_tensor_2d`) the shape they build. A Linear layer handle carries the
 shape of its weight: `ai_linear_new(i, o, seed)` is `shape(i, o)`, and
