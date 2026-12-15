@@ -63,6 +63,7 @@ extern "C" {
 }
 
 extern "codira-intrinsic" {
+    func readable(base: usize, len: usize) -> bool;
     func stack_alloc(size: usize, align: usize) -> usize;
     func load_u8(addr: usize) -> u8;
     func load_u64(addr: usize) -> u64;
@@ -269,7 +270,10 @@ public func start(cmd: Command) -> Result[Child, ProcessError] {
     })
 }
 
-func load_i64_at(addr: usize) -> i64 {
+func load_i64_at(addr: usize) -> i64
+    requires readable(addr, 8)
+    requires addr % 8 == 0
+{
     load_u64(addr) as i64
 }
 

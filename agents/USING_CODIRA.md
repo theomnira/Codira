@@ -3980,6 +3980,23 @@ func sum_to(n: i64) -> i64
   program for candidate clauses (one boolean expression per line, over the
   variables the prompt lists); the engine keeps only the inductive ones, and
   without an oracle everything still works.
+  Speed: an inference run is dominated by the few candidate checks that
+  involve a 64-bit multiplication (`s <= i * c`), 100-400 ms each. Checking
+  candidates over unbounded integers first (with a no-overflow side
+  condition) and re-checking the survivors in bit-vectors was tried and is
+  slower (about 2.5x on `examples/inference`: 37-40 s against 14.7 s): the
+  candidates that need the expensive check are the true ones, which survive
+  the integer pass and must be re-proved in bit-vectors anyway, while the
+  integer pass adds its own cost and keeps some candidates that only hold if
+  nothing wraps. Dropping the bit-vector re-check is faster than that but
+  still slower than the baseline, and loses invariants the checker then
+  rejects. Caching solver queries and batching candidates into one query per
+  clause were also slower. Encoding the same checks at a narrower width
+  (proving from the range facts that no value needs 64 bits) was measured
+  and is not worth building: the step check of `s <= i * 1000` takes the
+  same time at 20, 24, 32 and 64 bits (about 73 ms each; 16 bits is wrong,
+  the product wraps), so the width is not what the solver pays for. Do not
+  retry these without a new idea.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
@@ -6273,9 +6290,60 @@ anyway: its rejections record why, and no checker admits it.
     pending afterwards. What the swap kept is released then if no Codira
     code runs anywhere in the process, and otherwise by a later commit or
     the next swap. The next swap also commits the previous one.
-  - There is no automatic trigger (fault, fuel, panic) yet: the host calls it.
+  - **Probation (automatic rollback on a fault):**
+    `RuntimeBuilder::update_probation(Probation::Calls(n) | Probation::Duration(d))`
+    (C: `codira_runtime_set_update_probation(runtime, calls, millis)`) puts
+    every swap on probation, and implies `update_rollback`.
+    - During the window, every `invoke` runs behind a guard. The window is
+      the first `n` calls after the swap, or the calls that start within
+      `d` of it.
+    - A panic or trap (division by zero, index out of bounds, `panic`) in a
+      function the update replaced does not end the process. The faulting
+      call returns `Err`, with `InvokeErr::fault()` naming the function and
+      the panic report. It is not retried. Its arguments are not dropped,
+      what it did before the panic stays done, and memory its frames held
+      is leaked.
+    - From the fault until the rollback, `invoke` refuses every call, so no
+      new call runs the faulty code. The next `Runtime::update()` rolls the
+      update back. Calls already running on other threads finish on the new
+      code first, as for any rollback: `update` retries while one runs.
+    - The next call runs the old code. `Runtime::last_fault()` (C:
+      `codira_runtime_last_fault`) and `fault_rollbacks()` (C:
+      `codira_runtime_fault_rollbacks`) report it, and so does the log, at
+      error level.
+    - A window that ends without a fault commits the swap at the next
+      `update`.
+    - A gated update's replaced functions are those its certificate does
+      not prove by identity. An ungated update replaces every function of
+      the reloaded libraries.
+    - A panic is attributed to the nearest preceding function start the
+      dispatch table knows, so code the table does not list (a closure)
+      counts as the function before it.
+    - A panic in code the update did not replace, or after the window, ends
+      the process as always.
+    - What the jump leaves behind is handled (see the `probation` module):
+      - A panic is taken only if no Rust frame that called back into Codira
+        code lies between the guard and the panic. Such frames (a task run
+        inline, a host mutator) hold a mutator guard, so a deeper guard
+        depth means the panic ends the process instead.
+      - Runtime builtins release their locks before they return and never
+        call back into Codira code.
+      - Task scopes and groups the call opened are cancelled and joined
+        before the jump. A running task finishes on the new code, and a
+        panic inside a task is not guarded.
+      - Transactions the call began are aborted before the jump.
+      - After the jump, the safepoint state and the frame-record chain
+        head, the `@budget` and debug-format stacks, the `transact` marks,
+        and the current task and priority are restored.
+    - Hard rule for runtime changes: nothing on the jump path (the guard's
+      thunk, the invoke closure, `InvokeArgs::invoke`) may own a value with
+      a destructor. A compile-time assertion checks the closure.
+    - Only Unix targets guard calls (`sigsetjmp` in
+      `native/fault_guard.c`). Elsewhere a panic ends the process, and the
+      window only delays the commit. Hardware traps (`llvm.trap` from
+      checked entry conditions) are not caught.
 - **Not built:** invariants over the heap or for inner loops in coupling
-  queries, effect-trace comparison, automatic rollback on a fault, quiescence
+  queries, effect-trace comparison, catching hardware traps during probation, quiescence
   by affected frame, user-written migration functions.
 - **Case studies:** `examples/updates/{rate_limiter,ledger}` (the ledger's
   `v4_refactor` and `v5_bonus` are the heap-level ones); tests in

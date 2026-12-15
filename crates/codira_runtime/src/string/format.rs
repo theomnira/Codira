@@ -557,6 +557,17 @@ extern "C" fn debug_newline(
     }
 }
 
+/// How many debug forms are being written on this thread.
+pub(crate) fn debug_depth() -> usize {
+    IN_PROGRESS.with(|stack| stack.borrow().len())
+}
+
+/// Forgets the debug forms started after `depth`: their writers were
+/// abandoned by a probation fault (see `probation`).
+pub(crate) fn truncate_debug(depth: usize) {
+    IN_PROGRESS.with(|stack| stack.borrow_mut().truncate(depth));
+}
+
 /// Starts the debug form of the class instance `object`: 1 when it is not
 /// already being written further up this thread's stack (it is then
 /// recorded, and [`debug_leave`] must follow), 0 when it is -- a reference

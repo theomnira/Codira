@@ -1,0 +1,12 @@
+[update]
+name = "scale rounds odd readings up"
+
+# Both are new code with no contract: the certificate makes no claim about
+# them, so a runtime that puts the update on probation watches them.
+[[function]]
+name = "scale"
+relation = "replaces"
+
+[[function]]
+name = "version"
+relation = "replaces"

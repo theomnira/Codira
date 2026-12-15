@@ -1,0 +1,15 @@
+// A small service. Version 1.
+
+// The scale of a reading.
+public func scale(x: i64) -> i64 {
+    x * 2
+}
+
+// The ratio of 100 to a reading; a zero reading is a fault (it panics).
+public func ratio(x: i64) -> i64 {
+    100 / x
+}
+
+public func version() -> i64 {
+    1
+}
