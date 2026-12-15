@@ -434,6 +434,9 @@ struct Exec<'a, 'ctx> {
     /// The heap slots the region's invariant ranges over (computed once,
     /// see `region_slots`).
     region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
+    /// While inferring: the upper bound to put in place of the next
+    /// quantifier's own (see `quantifier_templates`).
+    quant_hi: Cell<Option<BvExpr<'ctx>>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -468,6 +471,10 @@ enum ColumnSource {
     Entry(PatId),
     /// A local read as the signed integer of its width (`x as i64`).
     AsSigned(PatId),
+    /// The identity of the array a local holds.
+    RefOf(PatId),
+    /// The element store of every array of this element type.
+    Elems(Ty),
     /// The length of the array a local holds, in the state's heap.
     Len {
         pat: PatId,
@@ -921,6 +928,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             quantified: Cell::new(false),
             receiver: None,
             infer: None,
+            quant_hi: Cell::new(None),
             regions: Vec::new(),
             region_escapes,
             region_slots: RefCell::default(),
@@ -1446,6 +1454,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             cur = *body;
         }
         let predicate = cur;
+        let override_hi = self.quant_hi.take();
         let mut vars = env.vars.clone();
         let mut bound = Vec::new();
         let mut names = Vec::new();
@@ -1481,10 +1490,13 @@ impl<'ctx> Exec<'_, 'ctx> {
             || {
                 let mut guard = self.ctx.bool_true();
                 for (pos, (_, start, end, inclusive)) in binders.iter().enumerate() {
-                    let (Sym::Int(lo, _), Sym::Int(hi, _)) = (
-                        self.pure(frame, inner, *start)?,
-                        self.pure(frame, inner, *end)?,
-                    ) else {
+                    let upper = match (pos, override_hi) {
+                        (0, Some(hi)) => Sym::Int(hi, ints[0]),
+                        _ => self.pure(frame, inner, *end)?,
+                    };
+                    let (Sym::Int(lo, _), Sym::Int(hi, _)) =
+                        (self.pure(frame, inner, *start)?, upper)
+                    else {
                         return Err(format!(
                             "`{}`: a quantifier's range must be integers",
                             frame.text(self.db, expr)
@@ -2491,6 +2503,18 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     /// The value of a column of an inferred loop in `state`.
     fn column_term(&self, source: &ColumnSource, state: &State<'ctx>) -> Option<Term<'ctx>> {
+        match source {
+            ColumnSource::RefOf(pat) => {
+                return match state.vars.get(pat)? {
+                    Sym::Ref(r, _) => Some(Term::Bv(*r)),
+                    _ => None,
+                };
+            }
+            ColumnSource::Elems(ty) => {
+                return Some(Term::Array(self.read_loc(&state.heap, &Loc::Elems(ty.clone()))));
+            }
+            _ => {}
+        }
         match self.column_sym(source, state)? {
             Sym::Int(bv, _) => Some(Term::Bv(bv)),
             Sym::Bool(b) => Some(Term::Bool(b)),
@@ -2502,6 +2526,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let sym = match source {
             ColumnSource::Var(pat) => *state.vars.get(pat)?,
             ColumnSource::Entry(pat) => *self.entry_vars.get(pat)?,
+            ColumnSource::RefOf(_) | ColumnSource::Elems(_) => return None,
             ColumnSource::AsSigned(pat) => match *state.vars.get(pat)? {
                 Sym::Int(bv, int) => Sym::Int(
                     bv,
@@ -2554,6 +2579,141 @@ impl<'ctx> Exec<'_, 'ctx> {
             .iter()
             .map(|source| self.column_term(source, state))
             .collect()
+    }
+
+    /// The `forall` quantifiers of the contract that range over one integer
+    /// from a lower to an upper bound: what a loop's invariant over a prefix
+    /// of the range looks like once its upper bound is a counter.
+    fn quantifier_templates(&self) -> Vec<ExprId> {
+        let contracts = self.frame.body.contracts();
+        let mut out = Vec::new();
+        let mut stack: Vec<ExprId> = contracts
+            .requires
+            .iter()
+            .chain(contracts.ensures.iter())
+            .copied()
+            .collect();
+        while let Some(expr) = stack.pop() {
+            let node = &self.frame.body[expr];
+            if let Expr::Quantifier {
+                kind: crate::expr::QuantifierKind::Forall,
+                body,
+                ..
+            } = node
+            {
+                if !matches!(self.frame.body[*body], Expr::Quantifier { .. }) {
+                    out.push(expr);
+                }
+            }
+            node.walk_child_exprs(|child| stack.push(child));
+        }
+        out.sort_by_key(|e| u32::from(e.into_raw()));
+        out
+    }
+
+    /// Each template with the upper bound of its range replaced by each
+    /// named integer column of the right type, as a formula over the
+    /// columns and the source text it is written as.
+    fn instantiate_templates(
+        &self,
+        state: &State<'ctx>,
+        templates: &[ExprId],
+        columns: &[Column<'ctx>],
+        sources: &[ColumnSource],
+    ) -> Vec<infer::Templated<'ctx>> {
+        let mut out = Vec::new();
+        if templates.is_empty() {
+            return out;
+        }
+        // The state the clauses are read in: the columns' own constants.
+        let mut vars = state.vars.clone();
+        let mut heap = HeapState::entry();
+        for (column, source) in columns.iter().zip(sources) {
+            match (source, column.arg) {
+                (ColumnSource::Var(pat), Term::Bv(b)) => {
+                    if let Some(Sym::Int(_, int)) = state.vars.get(pat) {
+                        vars.insert(*pat, Sym::Int(b, *int));
+                    }
+                }
+                (ColumnSource::Var(pat), Term::Bool(b)) => {
+                    vars.insert(*pat, Sym::Bool(b));
+                }
+                (ColumnSource::RefOf(pat), Term::Bv(b)) => {
+                    if let Some(Sym::Ref(_, ty)) = state.vars.get(pat) {
+                        vars.insert(*pat, Sym::Ref(b, *ty));
+                    }
+                }
+                (ColumnSource::Elems(ty), Term::Array(a)) => {
+                    self.heap.write(&mut heap, Loc::Elems(ty.clone()), a);
+                }
+                _ => {}
+            }
+        }
+        let env = Env {
+            vars: &vars,
+            heap: Some(&heap),
+            old: None,
+        };
+        for &template in templates {
+            let Expr::Quantifier {
+                binder,
+                start,
+                inclusive,
+                body,
+                ..
+            } = &self.frame.body[template]
+            else {
+                continue;
+            };
+            let Kind::Int(int) = kind_of(self.db, &self.frame.infer[*binder]) else {
+                continue;
+            };
+            let Pat::Bind { name: binder_name } = &self.frame.body[*binder] else {
+                continue;
+            };
+            for column in columns {
+                let (Some(name), ColumnTy::Int { signed, width }, Term::Bv(bound)) =
+                    (&column.name, column.ty, column.arg)
+                else {
+                    continue;
+                };
+                if signed != int.signedness.is_signed() || width != int_width(int) {
+                    continue;
+                }
+                let (defs_before, named_before) = (
+                    self.defs.borrow().len(),
+                    self.named_arrays.borrow().len(),
+                );
+                self.quant_hi.set(Some(bound));
+                let formula = self.pure(&self.frame, env, template);
+                self.quant_hi.set(None);
+                // The element arrays the quantifier named belong to the
+                // candidate, not to every premise after it.
+                let named: Vec<(Term<'ctx>, Term<'ctx>)> = self
+                    .named_arrays
+                    .borrow()
+                    .iter()
+                    .skip(named_before)
+                    .map(|(inner, name)| (Term::Array(*name), Term::Array(*inner)))
+                    .collect();
+                self.defs.borrow_mut().truncate(defs_before);
+                self.named_arrays.borrow_mut().truncate(named_before);
+                if let Ok(Sym::Bool(formula)) = formula {
+                    let text = format!(
+                        "forall {binder_name} in {}..{}{name}: {}",
+                        self.frame.text(self.db, *start),
+                        if *inclusive { "=" } else { "" },
+                        self.frame.text(self.db, *body),
+                    );
+                    out.push(infer::Templated {
+                        formula,
+                        text,
+                        named,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Declares the predicate of a loop that has no invariant and records
@@ -2716,6 +2876,54 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
         }
+        // Quantified facts about the elements of arrays: the arrays' element
+        // stores and identities are columns too, and each `forall` in the
+        // contract is a template whose upper bound is a counter.
+        let templates = if self.heap_on {
+            self.quantifier_templates()
+        } else {
+            Vec::new()
+        };
+        if !templates.is_empty() {
+            let mut stores: Vec<Ty> = Vec::new();
+            let mut refs: Vec<(PatId, u32)> = state
+                .vars
+                .iter()
+                .filter_map(|(pat, sym)| match sym {
+                    Sym::Ref(_, ty) => Some((*pat, *ty)),
+                    _ => None,
+                })
+                .collect();
+            refs.sort_by_key(|(pat, _)| u32::from(pat.into_raw()));
+            for (pat, ty_idx) in refs {
+                let Some(elem) = self.array_elem(ty_idx) else {
+                    continue;
+                };
+                let leaf_width = match self.shape(&elem) {
+                    heap_ops::Shape::Int(int) => int_width(int),
+                    heap_ops::Shape::Bool => 0,
+                    _ => continue,
+                };
+                let mut push = |source: ColumnSource, ty: ColumnTy| {
+                    let arg = self
+                        .ctx
+                        .var(&format!("col!{index}!{}", columns.len()), &ty.sort());
+                    sorts.push(ty.sort());
+                    columns.push(Column {
+                        name: None,
+                        ty,
+                        arg,
+                    });
+                    sources.push(source);
+                };
+                push(ColumnSource::RefOf(pat), ColumnTy::Ref);
+                if !stores.contains(&elem) {
+                    stores.push(elem.clone());
+                    push(ColumnSource::Elems(elem), ColumnTy::Elems { leaf_width });
+                }
+            }
+        }
+        let templated = self.instantiate_templates(state, &templates, &columns, &sources);
         let rel = self.ctx.func(&format!("inv!{index}"), &sorts, &Sort::Bool);
         let terms: Vec<Term<'ctx>> = sources
             .iter()
@@ -2729,6 +2937,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             columns,
             head: Vec::new(),
             cond: None,
+            templated,
         });
         infer.sources.push(sources);
         infer.sites.push(site);
@@ -3623,6 +3832,8 @@ pub(crate) fn infer_loops(
         goal_text: clauses.clone(),
         loop_text,
         function_text: super::synth::function_text(db, func),
+        fresh: std::cell::Cell::new(0),
+        pending: std::cell::RefCell::default(),
     };
     let answer = problem.solve(oracle);
     infer::InferOutcome {

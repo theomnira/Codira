@@ -578,3 +578,40 @@ fn an_array_for_loop_gets_an_invariant_over_its_index() {
         &["index"],
     );
 }
+
+// ---- quantified facts about array elements ----------------------------------
+
+const ZERO_FILL: &str = r#"
+    func zero(a: [i64])
+        modifies a
+        ensures forall k in 0..a.len(): a[k] == 0
+    {
+        var i: usize = 0
+        while i < a.len() {
+            a[i] = 0
+            i += 1
+        }
+    }"#;
+
+#[test]
+fn a_prefix_initialisation_loop_is_proved_by_inference_alone() {
+    let r = run(ZERO_FILL, "zero");
+    assert!(!proven(&r.before), "{:?}", r.before);
+    assert!(
+        proven(&r.after),
+        "inferred {:?}\n{}\n{:?}",
+        r.outcome,
+        r.text,
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.clause, &o.verdict))
+            .collect::<Vec<_>>()
+    );
+    assert!(r.text.contains("forall k in 0..i"), "{}", r.text);
+}
+
+#[test]
+fn a_prefix_loop_that_stores_the_wrong_value_gets_no_proof() {
+    let r = run(&ZERO_FILL.replace("a[i] = 0", "a[i] = 1"), "zero");
+    assert!(!proven(&r.after), "{}", r.text);
+}
