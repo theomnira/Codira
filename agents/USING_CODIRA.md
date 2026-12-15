@@ -4213,7 +4213,7 @@ func sum_to(n: i64) -> i64
       public func len(self) -> usize { self.n }
 
       public func get(self, i: usize) -> u8
-          requires i < self.len()
+          requires i < self.n
       {
           load_u8(self.data + i)                // proven from the invariant
       }
@@ -4239,14 +4239,13 @@ func sum_to(n: i64) -> i64
   caller); the verifier trusts it for as long as the value exists and does
   **not** check that the memory stays allocated: freeing it while a value
   still points into it is not caught.
-- **Calls in contract clauses.** A clause may call a function whose whole
-  body is one expression (`self.n`, `self.shape.element_count()`, an
-  `if`/`else` expression, a record literal), not generic and not `extern`;
-  the clause reads that expression with the arguments in place (nested up to
-  four deep). A call of such a function in code has that expression's value
-  too, so `if i < v.len() { v.get(i) }` proves `get`'s `requires i <
-  self.len()`. A function with statements, a `return` or a loop cannot be
-  called in a clause (the clause is reported uncheckable). A read of a lazily
+- **Calls of one-expression functions.** A call, in code, of a function
+  whose whole body is one expression (`self.n`, an `if`/`else` expression, a
+  record literal; not generic, not `extern`) has that expression's value, so
+  `if i < v.len() { v.get(i) }` proves `get`'s `requires i < self.n` when
+  `len` is `{ self.n }`. Contract clauses themselves still may not call
+  functions (they are erased before code generation, so the front end
+  rejects any call in one); write the field instead. A read of a lazily
   initialised `let` is not unfolded: it has its initializer's postconditions
   and nothing more.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
