@@ -161,6 +161,9 @@ pub struct RuntimeOptions {
     /// What a rebuilt library needs before it is swapped in. See
     /// [`RuntimeBuilder::update_policy`].
     pub update_policy: UpdatePolicy,
+    /// The lowest prover revision an update certificate may have been
+    /// written at. See [`RuntimeBuilder::update_min_prover_revision`].
+    pub update_min_prover_revision: u32,
     /// Whether a swap can be rolled back until it is committed. See
     /// [`RuntimeBuilder::update_rollback`].
     pub update_rollback: bool,
@@ -634,6 +637,7 @@ impl RuntimeBuilder {
                 update_policy: UpdatePolicy::Unchecked,
                 update_rollback: false,
                 update_probation: None,
+                update_min_prover_revision: 0,
             },
         }
     }
@@ -708,6 +712,14 @@ impl RuntimeBuilder {
     /// refused.
     pub fn update_policy(mut self, policy: UpdatePolicy) -> Self {
         self.options.update_policy = policy;
+        self
+    }
+
+    /// Refuses an update whose certificate was written at a prover revision
+    /// below `revision` (`codira_update::PROVER_REVISION` says what each
+    /// revision assumes). 0, the default, admits every revision.
+    pub fn update_min_prover_revision(mut self, revision: u32) -> Self {
+        self.options.update_min_prover_revision = revision;
         self
     }
 
@@ -833,6 +845,8 @@ pub struct Runtime {
     fn_cells: fn_cells::FnCells,
     /// What a rebuilt library needs before it is swapped in.
     update_policy: UpdatePolicy,
+    /// See [`RuntimeBuilder::update_min_prover_revision`].
+    update_min_prover_revision: u32,
     /// The bytes of each loaded library as it was loaded (or last updated):
     /// what the next update's certificate is checked against, since the
     /// file on disk may already have been overwritten by the new build.
@@ -969,6 +983,7 @@ impl Runtime {
             fuel: fuel::FuelCounter::new(options.fuel),
             fn_cells: fn_cells::FnCells::default(),
             update_policy: options.update_policy,
+            update_min_prover_revision: options.update_min_prover_revision,
             library_bytes: HashMap::new(),
             last_update_refusal: None,
             update_decisions: 0,
@@ -1406,7 +1421,8 @@ impl Runtime {
                     old_path.display()
                 )]);
             };
-            let admission = update_gate::admit(old, new_path).map_err(|reasons| {
+            let min = self.update_min_prover_revision;
+            let admission = update_gate::admit(old, new_path, min).map_err(|reasons| {
                 reasons
                     .into_iter()
                     .map(|r| format!("{}: {r}", new_path.display()))
@@ -1422,6 +1438,12 @@ impl Runtime {
     /// every library it loads, so the policy can be set after it started.
     pub fn set_update_policy(&mut self, policy: UpdatePolicy) {
         self.update_policy = policy;
+    }
+
+    /// Changes the lowest prover revision an update certificate may have
+    /// been written at (see [`RuntimeBuilder::update_min_prover_revision`]).
+    pub fn set_update_min_prover_revision(&mut self, revision: u32) {
+        self.update_min_prover_revision = revision;
     }
 
     /// Whether the last swap can still be rolled back (see
