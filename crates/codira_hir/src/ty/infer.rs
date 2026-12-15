@@ -3612,7 +3612,22 @@ impl InferenceResultBuilder<'_> {
     ) -> Ty {
         let scrutinee_ty = self.infer_expr(scrutinee, &Expectation::none());
         let scrutinee_ty = self.normalize(&scrutinee_ty);
-        for arm in arms {
+        for (index, arm) in arms.iter().enumerate() {
+            // `if let _ = maybe` (and `while let _`) asks whether a value is
+            // present, as `if let x = maybe` does: the pattern written there
+            // matches the payload. (A `match` arm `_` matches the optional
+            // itself, `nil` included, and so does the `_` arm an `if let`
+            // is lowered with.)
+            if source == crate::expr::MatchSource::IfLet
+                && index == 0
+                && matches!(self.body[arm.pat], Pat::Wild)
+            {
+                if let TyKind::Optional(payload) = scrutinee_ty.interned() {
+                    let payload = payload.clone();
+                    self.infer_match_pat(arm.pat, &payload);
+                    continue;
+                }
+            }
             self.infer_match_pat(arm.pat, &scrutinee_ty);
         }
 

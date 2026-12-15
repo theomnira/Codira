@@ -2705,6 +2705,13 @@ let missing = find(xs, 8) == nil  // `==`/`!=` work; optionals are not ordered
 while let v = next() { }          // loops while present
 ```
 
+`if let <pattern> = maybe` (and `while let`) means "is present and
+matches": the pattern is tested on the payload, so `if let _ = maybe` is a
+presence test like `if let x = maybe`, and `if let (_, y) = pair` or `if
+let Shape.Circle(_) = s` needs a value too. In a `match` arm, `nil` and `_`
+match the optional itself (`match maybe { nil -> .., _ -> .. }`), and any
+other pattern its payload.
+
 `T?` is a value -- a present flag plus the payload, no allocation. A `T` is
 accepted wherever a `T?` is expected. `nil` needs an optional type from
 context (`let x = nil` alone is an error: annotate it).
