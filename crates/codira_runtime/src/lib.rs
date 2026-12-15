@@ -37,6 +37,7 @@ mod native_handles;
 pub mod native_hash;
 pub mod native_json;
 pub mod native_memory;
+pub mod native_net;
 pub mod native_sign;
 pub mod native_spawn;
 mod native_process;
@@ -576,6 +577,8 @@ fn native_services() -> Vec<FunctionDefinition> {
     functions.extend(native_spawn::functions());
     // Calendar fields and time zones for `std/time/date.code`
     functions.extend(native_zone::functions());
+    // TCP and UDP for `std/net/net.code`
+    functions.extend(native_net::functions());
     // Entropy for `std/random/rng.code` and hash-table keys for
     // `std/hashlib/hash.code`
     functions.extend(native_random::functions());
