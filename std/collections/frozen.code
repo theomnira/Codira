@@ -32,10 +32,22 @@
 // array or a class with a `var` field is not shareable and the container is
 // then refused where sharing is needed.
 
-import root.collections.map.{Map};
+import root.collections.map.{Map, MapIter};
 import root.hashlib.hash.{Hashable};
 import root.cmp.cmp.{Eq};
 
+// The sharing of this class rests on exactly three properties; an edit that
+// breaks one breaks every program that shares a `FrozenArray` between tasks,
+// and nothing but this comment says so:
+//   1. `items` is private to this module (a field without `public`).
+//   2. `freeze_array` is the only place that builds one, and it stores a fresh
+//      copy (`items.copy()`): no other reference to that array exists.
+//   3. No method returns, stores or passes on `self.items`, or writes to it:
+//      every method reads elements (a value or a shared reference) or returns
+//      `self.items.copy()`.
+// An element that is itself a mutable object is shared, which is why the
+// compiler (`send::is_frozen_container`) shares a container only when its
+// type arguments are shareable.
 @frozen_container
 public class FrozenArray[E] {
     items: [E],
@@ -73,8 +85,42 @@ extend FrozenArray[E] {
     public func to_array(self) -> [E] {
         self.items.copy()
     }
+
+    // An iterator over the elements, in order; `for x in frozen.iter() {
+    // .. }` loops over them. Each iterator is its own object (it is not
+    // shared: it has a position), and reads the frozen array only.
+    public func iter(self) -> FrozenArrayIter[E] {
+        FrozenArrayIter { source: self, at: 0 }
+    }
 }
 
+public class FrozenArrayIter[E] {
+    source: FrozenArray[E],
+    at: usize,
+}
+
+extend FrozenArrayIter[E] {
+    // The next element, or `nil` after the last.
+    public func next(self) -> E? {
+        let at = self.at
+        if at >= self.source.len() {
+            return nil
+        }
+        self.at = at + 1
+        self.source.get(at)
+    }
+}
+
+// The sharing of this class rests on exactly three properties (see
+// `FrozenArray`), and an edit that breaks one breaks every program that
+// shares a `FrozenMap` between tasks:
+//   1. `map` is private to this module.
+//   2. `freeze_map` is the only place that builds one, and it stores a new
+//      map it filled itself: no other reference to it exists.
+//   3. No method returns, stores or passes on `self.map` (the iterator below
+//      reads it and is never shared), or calls a method of `Map` that
+//      writes: only `len`, `get`, `get_or`, `contains_key`, `keys`, `values`,
+//      `entries` and `iter` are used.
 @frozen_container
 public class FrozenMap[K, V] {
     map: Map[K, V],
@@ -123,5 +169,22 @@ extend FrozenMap[K: Hashable + Eq, V] {
 
     public func entries(self) -> [(K, V)] {
         self.map.entries()
+    }
+
+    // An iterator over the `(key, value)` pairs, in table order; `for (k, v)
+    // in frozen.iter() { .. }` loops over them. The map never changes, so
+    // the "resized while iterating" check of `Map.iter` cannot fire.
+    public func iter(self) -> FrozenMapIter[K, V] {
+        FrozenMapIter { inner: self.map.iter() }
+    }
+}
+
+public class FrozenMapIter[K, V] {
+    inner: MapIter[K, V],
+}
+
+extend FrozenMapIter[K: Hashable + Eq, V] {
+    public func next(self) -> (K, V)? {
+        self.inner.next()
     }
 }

@@ -61,7 +61,11 @@ use crate::{
 /// array, a map) is its own read-only methods, built from a private copy
 /// nobody else references, so every task may share it. The compiler trusts the
 /// attribute, and honours it only in the standard library; see
-/// `std.collections.frozen`.
+/// `std.collections.frozen`. The trust rests on exactly three properties of
+/// the class, written out where each one is declared: the field that holds the
+/// array or map is private; the only constructor stores a fresh copy no other
+/// code references; and no method returns, stores, passes on or writes it. A
+/// class that loses one of them must lose the attribute.
 pub fn is_frozen_container(db: &dyn HirDatabase, strukt: crate::Struct) -> bool {
     use ast::{AstNode, AttributeOwner};
     if !strukt.module(db).package().is_std(db) {
