@@ -989,3 +989,142 @@ fn a_codira_server_with_a_task_per_connection_serves_many_clients_at_once() {
         "{stdout}"
     );
 }
+
+const SLOW: &str = r#"
+import std.net.socket.*
+import std.http.message.*
+import std.http.server.*
+import std.result.result.{Result}
+
+func app(req: Request) -> Response {
+    let r = text_response(200, "hello\n".to_string())
+    r
+}
+
+public func main() {
+    // A third of a second to arrive; two seconds idle. Short, so the test is fast.
+    let config = ServerConfig {
+        max_body: 1048576,
+        read_timeout_ms: 2000,
+        write_timeout_ms: 5000,
+        request_timeout_ms: 600,
+        max_requests: 1000,
+    }
+    match tcp_listen("127.0.0.1", {port}) {
+        Result.Ok(listener) -> {
+            match serve_sequential(listener, app, config, {connections}) {
+                Result.Ok(n) -> println(f"served {n} connections"),
+                Result.Err(_) -> println("accept failed"),
+            }
+        },
+        Result.Err(_) -> println("listen failed"),
+    }
+}
+"#;
+
+#[test]
+fn a_codira_server_ends_slow_requests_and_idle_connections() {
+    let port = free_port();
+    let connections = 8;
+    let program = SLOW
+        .replace("{port}", &port.to_string())
+        .replace("{connections}", &connections.to_string());
+    let server = Server::start(&program, port);
+
+    // 1. Silence mid-head: a partial head, then nothing. 408 within the budget.
+    let mut stream = conn(port);
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\nX: pa")
+        .unwrap();
+    let started = Instant::now();
+    let r = read_reply(&mut stream, false);
+    assert_eq!(r.status, 408);
+    assert_eq!(r.header("connection"), Some("close"));
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(closed(&mut stream));
+
+    // 2. A trickle: one byte every 150 ms, each read well inside any per-read
+    // timeout. Only a limit on the whole request ends it.
+    let mut stream = conn(port);
+    let started = Instant::now();
+    let mut sent = 0;
+    let head = b"GET /hello HTTP/1.1\r\nHost: x\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let writer = {
+        let mut stream = stream.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for byte in head.iter() {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        })
+    };
+    let r = read_reply(&mut stream, false);
+    assert_eq!(r.status, 408, "a trickling client must be cut off");
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    // It was cut off long before the trickle would have finished its head.
+    assert!(
+        took < Duration::from_millis(150 * head.len() as u64 - 1000),
+        "{took:?}"
+    );
+    sent += 1;
+    let _ = sent;
+    drop(stream);
+    writer.join().unwrap();
+
+    // 3. A body that stops: the head says 100 bytes, 10 arrive.
+    let mut stream = conn(port);
+    stream
+        .write_all(b"POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n0123456789")
+        .unwrap();
+    let started = Instant::now();
+    let r = read_reply(&mut stream, false);
+    assert_eq!(r.status, 408);
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(stream);
+
+    // 4. An idle connection that never sends a byte is closed quietly after the
+    // idle timeout (2 s), with no 408: nothing was being sent.
+    let mut stream = conn(port);
+    let started = Instant::now();
+    assert!(closed(&mut stream));
+    let idle = started.elapsed();
+    assert!(
+        idle >= Duration::from_millis(1500) && idle < Duration::from_secs(5),
+        "{idle:?}"
+    );
+
+    // 5. A fast, whole request on a connection that was idle between requests
+    // is not affected by the request budget: the clock only runs while one arrives.
+    let mut stream = conn(port);
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_reply(&mut stream, false).status, 200);
+    std::thread::sleep(Duration::from_millis(900));
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let r = read_reply(&mut stream, false);
+    assert_eq!(
+        r.status, 200,
+        "an idle gap longer than the request budget is not a slow request"
+    );
+
+    while connections_made() < connections {
+        drop(conn(port));
+    }
+    let (ok, stdout, stderr) = server.finish();
+    assert!(ok, "{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), format!("served {connections} connections"));
+}

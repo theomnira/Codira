@@ -17,6 +17,36 @@
 //! the new value. Reading one has no effect at all -- `@noalloc`, `@nopanic`
 //! and `@realtime` code may read it -- and the verifier knows its value.
 //!
+//! # Lazily initialised `let`s
+//!
+//! A `let` whose initializer is *not* a constant expression -- it calls a
+//! function, or its type (`String`, a record, an enum, an optional) needs
+//! storage -- is *lazily initialised*: its initializer runs once, at the
+//! first read, and every read is the value that run produced. The front end
+//! splices `func __lazy_init_NAME() -> T { initializer }` onto the file
+//! (`lazy_derive`); that function is what runs. Rules, each a compile error
+//! that names the `let`:
+//!
+//! - The type must be *shareable* (`send::is_shareable`): every task reads
+//!   the same value, so it must cross tasks without a copy (scalars, `str`,
+//!   `String`, frozen classes, and records, tuples, optionals and enums of
+//!   those). Arrays and maps are not supported yet.
+//! - The initializer only computes: it may allocate, panic and loop, and
+//!   read other lazy `let`s, but it may not block, call runtime services
+//!   (files, network, processes, environment, clock, `extern` code), spawn,
+//!   perform effects, need a capability or handle secrets. So it needs no
+//!   capability in `enforce` mode, and start-up is the same on every run.
+//! - No initialization cycle: the initializer must not read its own `let`,
+//!   directly or through the functions it calls or other lazy `let`s that
+//!   read it (found as recursion of the initializer functions in the
+//!   effect analysis; the run-time wait-for check catches what goes through
+//!   function values).
+//!
+//! A read has the initializer's effects plus `Block` (it may wait for
+//! another task's initialisation), so `@noblock` and `@realtime` code cannot
+//! read one; read it into a local first. The verifier assumes only its type
+//! and the initializer function's verified postconditions.
+//!
 //! The initializer may use literals of the integer and float types, `bool`
 //! and `str`; other constants (of this module or imported); unary `-`, `!`
 //! and `~`; the arithmetic, bitwise, shift, comparison and logical
@@ -25,9 +55,8 @@
 //! truncating `/` and `%`, masked shifts, saturating float-to-integer
 //! casts); a division by zero, or the signed `MIN / -1`, is a compile-time
 //! error rather than a panic at every read. Anything else -- a call, an
-//! allocation, a value of a struct, array or `String` type -- is an error
-//! that says so: such a binding would need storage and a lazy initializer,
-//! which this version does not have.
+//! allocation, a value of a struct or `String` type -- is a *lazily
+//! initialised* `let` (above); an array is an error that says so.
 use std::sync::Arc;
 
 use codira_hir_input::FileId;
@@ -59,6 +88,24 @@ impl From<ConstId> for Const {
         Const { id }
     }
 }
+
+/// Whether `function` is `panic` or `assert` of the standard library's
+/// `sys.terminate`.
+fn is_terminate_helper(db: &dyn HirDatabase, function: crate::Function) -> bool {
+    let name = function.name(db).to_string();
+    // (`Module::full_name` lists the innermost module first.)
+    matches!(name.as_str(), "panic" | "assert" | "__panic")
+        && function.module(db).full_name(db) == "terminate::sys::std"
+}
+
+/// Why an initializer cannot be evaluated although it is a constant
+/// expression of its kind: such a `let` is an error, not a lazy one.
+const INVALID: &[&str] = &[
+    "it divides by zero",
+    "its division overflows",
+    "it reads constants too deeply (or in a cycle)",
+    "its initializer does not type-check",
+];
 
 /// How deeply one constant's initializer may read others before evaluation
 /// gives up (a cycle is reported on its own, by item-tree lowering).
@@ -100,25 +147,175 @@ impl Const {
         eval_const(db, self, 0).map(|v| v.into_literal())
     }
 
+    /// The function that computes this `let` when it is lazily initialised
+    /// (spliced onto the file by `lazy_derive`), or `None` when the `let` is a
+    /// constant (or has no such function).
+    pub fn lazy_init(self, db: &dyn HirDatabase) -> Option<crate::Function> {
+        let want = format!("{}{}", crate::lazy_derive::INIT_PREFIX, self.name(db));
+        if matches!(self.value(db), Ok(_)) {
+            return None;
+        }
+        self.module(db)
+            .declarations(db)
+            .into_iter()
+            .find_map(|def| match def {
+                super::ModuleDef::Function(f) if f.name(db).to_string() == want => Some(f),
+                _ => None,
+            })
+    }
+
+    /// The key of this `let`'s run-time cell: its module path and name.
+    pub fn lazy_key(self, db: &dyn HirDatabase) -> String {
+        format!("{}::{}", self.module(db).full_name(db), self.name(db))
+    }
+
+    /// A hash of what the value of this lazily initialised `let` depends on:
+    /// its type and the source of its initializer and of every function the
+    /// initializer reaches, however deep. A hot reload that changes any of
+    /// them changes the hash, which is what makes the runtime run the
+    /// initializer again; one that changes none keeps the value.
+    pub fn lazy_hash(self, db: &dyn HirDatabase) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        crate::HirDisplay::display(&self.ty(db), db).to_string().hash(&mut hasher);
+        if let Some(init) = self.lazy_init(db) {
+            let mut seen = vec![init];
+            let mut next = 0;
+            while next < seen.len() {
+                let f = seen[next];
+                next += 1;
+                f.module(db).full_name(db).hash(&mut hasher);
+                f.name(db).to_string().hash(&mut hasher);
+                crate::HasSource::source(&f, db)
+                    .value
+                    .syntax()
+                    .text()
+                    .to_string()
+                    .hash(&mut hasher);
+                for call in &db.effect_sources(f).calls {
+                    if !seen.contains(&call.callee) {
+                        seen.push(call.callee);
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Whether this `let` is lazily initialised: its initializer is not a
+    /// constant expression, for a reason other than being invalid (a division
+    /// by zero is an error at every read, not a lazy panic).
+    pub fn is_lazy(self, db: &dyn HirDatabase) -> bool {
+        match self.value(db) {
+            Ok(_) => false,
+            Err(reason) => !INVALID.contains(&reason.as_str()) && self.lazy_init(db).is_some(),
+        }
+    }
+
     /// Reports the initializer's type errors, and an initializer that is not
-    /// a constant expression.
+    /// a constant expression and cannot be lazily initialised.
     pub fn diagnostics(self, db: &dyn HirDatabase, sink: &mut DiagnosticSink<'_>) {
         let infer = self.infer(db);
         infer.add_diagnostics(db, DefWithBodyId::ConstId(self.id), sink);
         if !infer.diagnostics.is_empty() {
             return;
         }
-        if let Err(message) = self.value(db) {
-            let source = self.id.lookup(db).source(db);
+        let Err(message) = self.value(db) else {
+            return;
+        };
+        let source = self.id.lookup(db).source(db);
+        let mut report = |message: String| {
             sink.push(TraitError {
                 file: source.file_id,
                 node: SyntaxNodePtr::new(source.value.syntax()),
-                message: format!(
-                    "the module-level `let` `{}` is not a constant: {message}",
-                    self.name(db)
-                ),
+                message,
             });
+        };
+        if INVALID.contains(&message.as_str()) || self.lazy_init(db).is_none() {
+            report(format!(
+                "the module-level `let` `{}` is not a constant: {message}",
+                self.name(db)
+            ));
+            return;
         }
+        for problem in self.lazy_problems(db) {
+            report(format!(
+                "the module-level `let` `{}` is lazily initialised (its initializer is not a \
+                 constant: {message}), which needs {problem}",
+                self.name(db)
+            ));
+        }
+    }
+
+    /// Why this lazily initialised `let` cannot be: the unmet requirements, as
+    /// noun phrases after "which needs".
+    fn lazy_problems(self, db: &dyn HirDatabase) -> Vec<String> {
+        use crate::realtime::{Effect, EffectSet};
+        let mut problems = Vec::new();
+        let ty = self.ty(db);
+        if !crate::send::is_shareable(db, &ty) {
+            problems.push(format!(
+                "a shareable type, because every task reads the same value (scalars, `str`, \
+                 `String`, frozen classes, and records, tuples, optionals and enums of those); \
+                 `{}` is not (arrays and maps are not supported yet)",
+                crate::HirDisplay::display(&ty, db)
+            ));
+        }
+        let Some(init) = self.lazy_init(db) else {
+            return problems;
+        };
+        // What the initializer may do: compute. Waiting on another lazy
+        // `let` is fine.
+        let allowed = EffectSet::of(&[Effect::Alloc, Effect::Panic, Effect::Unbounded]);
+        let mut seen = vec![init];
+        let mut next = 0;
+        let mut forbidden: Vec<String> = Vec::new();
+        while next < seen.len() {
+            let function = seen[next];
+            next += 1;
+            // The standard library's `panic` and `assert` print a message
+            // and end the process through `extern` code the analysis cannot
+            // see; they compute nothing and never return, so an initializer
+            // may use them (and so may `unwrap` and `expect`, which call
+            // them).
+            if is_terminate_helper(db, function) {
+                continue;
+            }
+            let sources = db.effect_sources(function);
+            for source in &sources.sources {
+                let mut bad = source.effects.without(allowed);
+                // Waiting on another lazy `let`, or on the collector while
+                // allocating, is not the blocking that is refused.
+                if source.what == crate::realtime::LAZY_READ
+                    || source.effects.contains(Effect::Alloc)
+                {
+                    bad = bad.without(EffectSet::of(&[Effect::Block]));
+                }
+                if !bad.is_empty() {
+                    forbidden.push(format!("{} ({})", source.what, bad.verbs()));
+                }
+            }
+            for call in &sources.calls {
+                if !seen.contains(&call.callee) {
+                    seen.push(call.callee);
+                }
+            }
+        }
+        forbidden.dedup();
+        for what in forbidden.into_iter().take(3) {
+            problems.push(format!(
+                "an initializer that only computes (it may allocate, panic and loop, and read \
+                 other lazy `let`s), but it does this: {what}"
+            ));
+        }
+        if db.effect_summary(init).recursion.is_some() {
+            problems.push(
+                "no initialization cycle, but its initializer reads this `let` again (directly, \
+                 through a function it calls, or through another lazy `let`)"
+                    .to_owned(),
+            );
+        }
+        problems
     }
 }
 
@@ -205,6 +402,18 @@ fn eval_const(db: &dyn HirDatabase, c: Const, depth: usize) -> Result<Value, Str
     let infer = c.infer(db);
     if !infer.diagnostics.is_empty() {
         return Err("its initializer does not type-check".to_owned());
+    }
+    // A value of any other type needs storage, whatever the initializer is
+    // (`let S: String = "x"` is a `str` literal converted at run time).
+    let declared = c.ty(db);
+    if !matches!(
+        declared.interned(),
+        TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Str
+    ) {
+        return Err(format!(
+            "a value of type `{}` needs storage at run time",
+            crate::HirDisplay::display(&declared, db)
+        ));
     }
     let mut eval = Eval {
         db,

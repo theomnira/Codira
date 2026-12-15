@@ -57,6 +57,7 @@ extern "C" {
 }
 
 extern "codira-intrinsic" {
+    func readable(base: usize, len: usize) -> bool;
     func stack_alloc(size: usize, align: usize) -> usize;
     func load_u8(addr: usize) -> u8;
     func load_u64(addr: usize) -> u64;
@@ -151,11 +152,17 @@ public struct Resolved {
     public offset_secs: i64,
 }
 
-func i64_at(addr: usize) -> i64 {
+func i64_at(addr: usize) -> i64
+    requires readable(addr, 8)
+    requires addr % 8 == 0
+{
     load_u64(addr) as i64
 }
 
-func text_at(buf: usize, n: usize) -> String {
+func text_at(buf: usize, n: usize) -> String
+    requires readable(buf, n)
+    requires n <= 1 << 40
+{
     let bytes = array_filled(0 as u8, n)
     var i: usize = 0
     while i < n {

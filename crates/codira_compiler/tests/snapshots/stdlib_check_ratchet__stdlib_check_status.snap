@@ -4,7 +4,7 @@ expression: summary
 snapshot_kind: text
 ---
 69 of 116 std files check clean
-0 syntax, 1784 semantic
+0 syntax, 1771 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
    0 syntax     8 semantic  ai/algorithm/reduction.code
@@ -17,7 +17,7 @@ snapshot_kind: text
    0 syntax     0 semantic  ai/tensor/buffer.code
    0 syntax     0 semantic  ai/tensor/raw.code
    0 syntax     0 semantic  ai/tensor/shape.code
-   0 syntax    23 semantic  atomic/atomic.code
+   0 syntax    17 semantic  atomic/atomic.code
    0 syntax     0 semantic  base64/base64.code
    0 syntax     0 semantic  base64/base64_string.code
    0 syntax     0 semantic  bit/bit.code
@@ -25,7 +25,7 @@ snapshot_kind: text
    0 syntax     2 semantic  builtin/bool.code
    0 syntax   213 semantic  builtin/dtype.code
    0 syntax    11 semantic  builtin/error.code
-   0 syntax    34 semantic  builtin/int.code
+   0 syntax    37 semantic  builtin/int.code
    0 syntax    23 semantic  builtin/range.code
    0 syntax    61 semantic  builtin/simd.code
    0 syntax    11 semantic  builtin/slice.code
@@ -74,11 +74,11 @@ snapshot_kind: text
    0 syntax     0 semantic  fs/file.code
    0 syntax     0 semantic  fs/fs.code
    0 syntax    29 semantic  gpu/globals.code
-   0 syntax    50 semantic  gpu/host_info.code
+   0 syntax    12 semantic  gpu/host_info.code
    0 syntax   145 semantic  gpu/id.code
    0 syntax   151 semantic  gpu/intrinsics.code
    0 syntax     9 semantic  gpu/profiler.code
-   0 syntax    76 semantic  gpu/warp.code
+   0 syntax    78 semantic  gpu/warp.code
    0 syntax     0 semantic  hashlib/hash.code
    0 syntax    33 semantic  hashlib/hasher.code
    0 syntax     0 semantic  hashlib/string_hash.code
@@ -93,7 +93,7 @@ snapshot_kind: text
    0 syntax     0 semantic  math/math.code
    0 syntax    18 semantic  math/polynomial.code
    0 syntax     0 semantic  math/sequence.code
-   0 syntax    17 semantic  memory/alloc.code
+   0 syntax    16 semantic  memory/alloc.code
    0 syntax    29 semantic  memory/arc_pointer.code
    0 syntax    22 semantic  memory/memory.code
    0 syntax     5 semantic  memory/owned_pointer.code
@@ -108,12 +108,12 @@ snapshot_kind: text
    0 syntax    31 semantic  pathlib/path.code
    0 syntax     0 semantic  prelude.code
    0 syntax     0 semantic  process/process.code
-   0 syntax    33 semantic  random/random.code
+   0 syntax    32 semantic  random/random.code
    0 syntax     0 semantic  random/rng.code
    0 syntax     0 semantic  result/result.code
    0 syntax     0 semantic  sys/arg.code
    0 syntax     0 semantic  sys/assert_compare.code
-   0 syntax    54 semantic  sys/info.code
+   0 syntax    82 semantic  sys/info.code
    0 syntax    67 semantic  sys/intrinsics.code
    0 syntax     0 semantic  sys/terminate.code
    0 syntax     0 semantic  task/send.code

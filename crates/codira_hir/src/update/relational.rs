@@ -2991,7 +2991,7 @@ fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
         Sym::Ref(r, _) => model
             .eval_bv_bits(r)
             .map_or_else(|| "?".to_string(), |bits| format!("object #{bits}")),
-        Sym::Opaque | Sym::Struct(_) => "?".to_string(),
+        Sym::Opaque | Sym::Struct(_) | Sym::Text(_) => "?".to_string(),
     }
 }
 

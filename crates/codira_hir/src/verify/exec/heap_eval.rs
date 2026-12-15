@@ -211,6 +211,13 @@ impl<'ctx> Exec<'_, 'ctx> {
         if takes_fn {
             self.unknown_code(state, expr, "a function value called by a builtin");
         }
+        // `s.len()` of a `str` or `String` is the count the value's region
+        // has.
+        if let (BuiltinFn::String(crate::StringOp::Len), Sym::Text(idx)) = (builtin, receiver) {
+            if let Some(len) = self.text_part(state, idx, true, &ty) {
+                return len;
+            }
+        }
         let array = match receiver {
             Sym::Ref(r, t) => self.array_elem(t).map(|elem| (r, elem)),
             _ => None,

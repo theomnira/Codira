@@ -52,6 +52,7 @@ extern "codira-intrinsic" {
     func __intrinsic_bitcast_f64_u64(value: f64) -> u64;
     func stack_alloc(size: usize, align: usize) -> usize;
     func memcpy(dst: usize, src: usize, len: usize);
+    func readable(base: usize, len: usize) -> bool;
     func load_u64(addr: usize) -> u64;
     func string_data(s: String) -> usize;
 }
@@ -262,7 +263,10 @@ func mix(value: u64) -> u64 {
 }
 
 // FNV-1a 64 of the `len` bytes at `data`.
-func fnv1a(data: usize, len: usize) -> u64 {
+func fnv1a(data: usize, len: usize) -> u64
+    requires readable(data, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
     var h: u64 = 0xCBF29CE484222325;
     var i: usize = 0;
     while i < len {
@@ -387,7 +391,10 @@ func sip13_word(k0: u64, k1: u64, m: u64) -> u64 {
 }
 
 // SipHash-c-d of the `len` bytes at `data` under `(k0, k1)`.
-func sip_bytes(k0: u64, k1: u64, data: usize, len: usize, c: u32, d: u32) -> u64 {
+func sip_bytes(k0: u64, k1: u64, data: usize, len: usize, c: u32, d: u32) -> u64
+    requires readable(data, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
     var s = sip_init(k0, k1);
     // A word read from an arbitrary address: copied to an aligned slot,
     // which LLVM turns into one unaligned load.
@@ -526,7 +533,10 @@ extend SipHasher13 {
     }
 
     // The bytes at `data` in words, then the length.
-    func write_raw(self, data: usize, len: usize) -> SipHasher13 {
+    func write_raw(self, data: usize, len: usize) -> SipHasher13
+    requires readable(data, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
         var s = self.state;
         var words = self.words;
         let word = stack_alloc(8, 8);
@@ -674,10 +684,9 @@ extend String: Hashable {
         fnv1a(string_data(self), len)
     }
     func hash_keyed(self, key: HashKey) -> u64 {
-        let len = self.len();
-        if len == 0 {
-            return sip_bytes(key.k0, key.k1, 0, 0, 1, 3);
-        }
-        sip_bytes(key.k0, key.k1, string_data(self), len, 1, 3)
+        // No early return for the empty string: `sip_bytes` reads no byte of
+        // a zero-length region, so the result is the same, and the address
+        // it is given is the string's own, which is a region.
+        sip_bytes(key.k0, key.k1, string_data(self), self.len(), 1, 3)
     }
 }

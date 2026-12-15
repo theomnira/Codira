@@ -114,6 +114,14 @@ runtime_functions! {
     /// handler returns, execution continues with the counter still negative.
     pub fn fuel_exhausted() -> () = "codira.fuel_exhausted";
 
+    /// The first step of a read of a lazily initialised `let` that is not
+    /// done: `1` to run its initializer, `0` once the value is there.
+    pub fn lazy_enter(cell: *mut u8) -> u32 = "codira.lazy_enter";
+
+    /// Publishes the value of a lazily initialised `let` after its
+    /// initializer ran.
+    pub fn lazy_done(cell: *mut u8) -> () = "codira.lazy_done";
+
     /// Opens the run-time budget of a `@budget(.., check: runtime)` function
     /// (`--enforce-budgets`): `alloc_limit` allocating operations, or none
     /// enforced when it is negative.
@@ -518,6 +526,8 @@ pub fn runtime_function_declarations() -> Vec<&'static dyn Intrinsic> {
         &budget_enter,
         &budget_exit,
         &budget_alloc,
+        &lazy_enter,
+        &lazy_done,
         &gc_foreign_enter,
         &gc_foreign_leave,
     ];
