@@ -645,3 +645,66 @@ public func wrong(txn: i64) -> i64 {{
     assert!(at_name.contains("mod.code:") && !at_name.contains("mod.code:1:"), "{out}");
     assert_eq!(build(project.path()), codira::ExitStatus::Error);
 }
+
+/// Derived query methods (`_ordered`, the aggregates) are generated for the
+/// names a program mentions, in whichever of its files: here the table is
+/// declared in one file and the methods are named in another.
+#[test]
+fn derived_methods_named_in_another_file_are_generated() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("codira.toml"),
+        "[package]\nname=\"tables\"\nauthors=[]\nversion=\"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/model.code"),
+        "public table Orders { key id: i64, total: i64, index by_total(total) }\n",
+    )
+    .unwrap();
+    let main = format!(
+        r#"
+import model.{{Orders}}
+
+extern "C" {{
+    func codira_db_open(path_addr: usize, path_len: usize, fsync: u32, checkpoint_wal_bytes: i64) -> i64;
+    func codira_db_begin(db: i64) -> i64;
+    func codira_db_commit(txn: i64) -> i64;
+    func codira_db_close(db: i64) -> i32;
+}}
+extern "codira-intrinsic" {{
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}}
+
+public func from_other_file() -> i64 {{
+    let dir = "{}/x";
+    let db = codira_db_open(str_data(dir), str_len(dir), 2, 0);
+    if db <= 0 {{ return 1; }}
+    let txn = codira_db_begin(db);
+    if Orders.create_table(txn) != 0 {{ return 2; }}
+    let a = Orders {{ id: 1, total: 5 }};
+    let b = Orders {{ id: 2, total: 7 }};
+    if a.insert(txn) != 0 {{ return 3; }}
+    if b.insert(txn) != 0 {{ return 4; }}
+    if Orders.all_count(txn) != 2 {{ return 5; }}
+    if Orders.all_sum_total(txn) != 12 {{ return 6; }}
+    if Orders.by_total_count(txn, 7) != 1 {{ return 7; }}
+    if Orders.all_ordered(txn, true, 1).len() != 1 {{ return 8; }}
+    if codira_db_commit(txn) <= 0 {{ return 9; }}
+    if codira_db_close(db) != 0 {{ return 10; }}
+    0
+}}
+"#,
+        literal(data.path())
+    );
+    std::fs::write(dir.path().join("src/mod.code"), main).unwrap();
+    assert_eq!(build(dir.path()), codira::ExitStatus::Success);
+    let library = dir.path().join("target/mod.codiralib");
+    // Safety: the library was compiled by this test.
+    let runtime = unsafe { Runtime::builder(&library).finish() }.unwrap();
+    let step: i64 = runtime.invoke("from_other_file", ()).unwrap();
+    assert_eq!(step, 0, "step {step}");
+}
