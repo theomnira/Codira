@@ -176,16 +176,22 @@ impl<'ctx> Exec<'_, 'ctx> {
     pub(super) fn new_text(&self, hint: &str) -> Sym<'ctx> {
         let data = self.ctx.bv_var(&self.fresh_name(&format!("{hint}_data")), 64);
         let len = self.ctx.bv_var(&self.fresh_name(&format!("{hint}_len")), 64);
+        // True in every state, so in every premise (a loop's included): the
+        // length is at most `isize::MAX` and the bytes do not wrap the
+        // address space.
+        let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+        self.defs.borrow_mut().push(len.ule(max));
+        self.defs.borrow_mut().push(data.ule(data.add(len)));
         let mut texts = self.texts.borrow_mut();
         texts.push((data, len));
         Sym::Text(texts.len() as u32 - 1)
     }
 
     /// The address (`want_len` false) or byte count of the text value `idx`,
-    /// as a `usize` result; the bound on the length is assumed on `state`.
+    /// as a `usize` result.
     pub(super) fn text_part(
         &self,
-        state: &mut State<'ctx>,
+        _state: &mut State<'ctx>,
         idx: u32,
         want_len: bool,
         ty: &Ty,
@@ -197,8 +203,6 @@ impl<'ctx> Exec<'_, 'ctx> {
         if super::int_width(int) != 64 {
             return None;
         }
-        let max = self.ctx.bv_lit(i64::MAX as u128, 64);
-        state.pc = state.pc.and(len.ule(max));
         Some(Sym::Int(if want_len { len } else { data }, int))
     }
 

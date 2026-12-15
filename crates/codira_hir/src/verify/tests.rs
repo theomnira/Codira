@@ -2436,3 +2436,58 @@ fn a_text_that_is_reassigned_is_a_different_text() {
         "{r:#?}"
     );
 }
+
+#[test]
+fn a_loop_over_the_shorter_of_two_texts_stays_inside_both() {
+    // The loop reads `str_data(a) + i` and `str_data(b) + i` for `i` below
+    // the smaller length: inside both regions, with no invariant written.
+    let r = report(
+        r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+func differ(a: str, b: str) -> bool {
+    let n = if str_len(a) < str_len(b) { str_len(a) } else { str_len(b) }
+    let pa = str_data(a)
+    let pb = str_data(b)
+    var i: usize = 0
+    while i < n {
+        if load_u8(pa + i) != load_u8(pb + i) {
+            return true
+        }
+        i += 1
+    }
+    false
+}"#,
+        "differ",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // Reading up to the larger length is not inside the shorter text.
+    let r = report(
+        r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+func overrun(a: str, b: str) -> bool {
+    let n = if str_len(a) < str_len(b) { str_len(b) } else { str_len(a) }
+    let pa = str_data(a)
+    var i: usize = 0
+    while i < n {
+        if load_u8(pa + i) != 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}"#,
+        "overrun",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::MemoryAccess).is_some() || !all_proven(&r),
+        "{r:#?}"
+    );
+}
