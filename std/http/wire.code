@@ -24,11 +24,18 @@
 // dropped); a body at most the `max_body` the caller passes; so a peer that
 // sends without end is refused after a known number of bytes, not buffered
 // without end. A read that waits is bounded by the socket's timeout
-// (`set_stream_timeout`), which the client and the server set.
+// (`set_stream_timeout`), which the client and the server set; and a server can
+// also bound the time a whole request (head and body) may take to arrive
+// (`set_limits`): a client that sends one byte a second keeps every single read
+// within its timeout, and only a limit on the total stops it (the "slowloris"
+// attack, which holds a connection, and the task serving it, for as long as the
+// client likes). The clock starts when the first byte of a request arrives and
+// stops at `end_request`; the wait for a request to begin is the idle timeout.
 // =============================================================================
 
 import root.result.result.{Result};
-import root.net.socket.{TcpStream, NetError, read_bytes, write_all_bytes};
+import root.net.socket.{TcpStream, NetError, read_bytes, write_all_bytes, set_stream_timeout};
+import root.time.time.{Instant, instant_now, instant_elapsed, duration_as_millis};
 import root.http.message.{HttpError, Framing, MAX_HEAD_BYTES, parse_chunk_size};
 
 // One read from the network asks for this many bytes.
@@ -42,10 +49,18 @@ public class HttpConn {
     pos: usize,
     // Whether the peer has closed its writing side.
     eof: bool,
+    // The longest a request may take from its first byte to its last, in
+    // milliseconds (0: no limit), and the timeouts of a read waiting for a
+    // request to begin and of a write.
+    budget_ms: i64,
+    idle_ms: i64,
+    write_ms: i64,
+    // When the request in progress began, if there is one.
+    started: Instant?,
 }
 
 public func http_conn(stream: TcpStream) -> HttpConn {
-    HttpConn { stream: stream, buf: [], pos: 0, eof: false }
+    HttpConn { stream: stream, buf: [], pos: 0, eof: false, budget_ms: 0, idle_ms: 0, write_ms: 0, started: nil }
 }
 
 // The `HttpError` for a network error.
@@ -73,6 +88,45 @@ extend HttpConn {
         self.stream
     }
 
+    // Sets how long a read may wait for a request to begin (`idle_ms`), how long a
+    // whole request may take to arrive once it has begun (`request_ms`, 0 for no
+    // limit) and how long a write may wait; the socket's timeouts are set to match.
+    public func set_limits(self, idle_ms: i64, request_ms: i64, write_ms: i64) {
+        self.idle_ms = idle_ms
+        self.budget_ms = request_ms
+        self.write_ms = write_ms
+        self.started = nil
+        match set_stream_timeout(self.stream, idle_ms, write_ms) {
+            Result.Ok(_) -> {},
+            Result.Err(_) -> {},
+        }
+    }
+
+    // Whether a request has begun and not ended: its clock is running.
+    public func in_request(self) -> bool {
+        self.started != nil
+    }
+
+    // Ends the request in progress: the clock stops, and the next wait is for
+    // the next request to begin (the idle timeout).
+    public func end_request(self) {
+        if self.started != nil {
+            self.started = nil
+            match set_stream_timeout(self.stream, self.idle_ms, self.write_ms) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> {},
+            }
+        }
+    }
+
+    // Starts the clock if a limit is set and bytes are already buffered (the
+    // next request was pipelined behind the last one).
+    func start_clock_if_buffered(self) {
+        if self.budget_ms > 0 && self.started == nil && self.buffered() > 0 {
+            self.started = instant_now()
+        }
+    }
+
     // How many bytes are buffered and not used.
     public func buffered(self) -> usize {
         self.buf.len() - self.pos
@@ -96,6 +150,18 @@ extend HttpConn {
         if self.eof {
             return Result.Ok(false)
         }
+        // A request that has begun may take only what is left of its budget.
+        if let began = self.started {
+            let elapsed = duration_as_millis(instant_elapsed(began)) as i64
+            let left = self.budget_ms - elapsed
+            if left <= 0 {
+                return Result.Err(HttpError.Network(-4))
+            }
+            match set_stream_timeout(self.stream, left, self.write_ms) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> {},
+            }
+        }
         match read_bytes(self.stream, READ_CHUNK()) {
             Result.Ok(bytes) -> {
                 if bytes.len() == 0 {
@@ -103,6 +169,10 @@ extend HttpConn {
                     return Result.Ok(false)
                 }
                 self.buf.append(bytes)
+                // The first byte of a request starts its clock.
+                if self.budget_ms > 0 && self.started == nil {
+                    self.started = instant_now()
+                }
                 Result.Ok(true)
             },
             Result.Err(e) -> Result.Err(network_error(e)),
@@ -141,6 +211,7 @@ extend HttpConn {
     // `HeadTooLarge` when the head is too long. Blank lines before the start line
     // are skipped (RFC 9112 section 2.2).
     public func read_head(self) -> Result[String, HttpError] {
+        self.start_clock_if_buffered()
         // Skip empty lines left between messages.
         var searched = self.pos
         while true {

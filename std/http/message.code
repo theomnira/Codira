@@ -146,8 +146,7 @@ extend Headers {
 
     // Whether a field called `name` is present.
     public func has(self, name: String) -> bool {
-        // Not `if let _ = self.get(name)`: that takes its branch for nil too.
-        self.count_of(name) > 0
+        if let _ = self.get(name) { true } else { false }
     }
 
     // How many fields are called `name`.
@@ -491,8 +490,7 @@ public func request_framing(head: RequestHead) -> Result[Framing, HttpError] {
     let chunked = is_chunked(head.headers)?
     let length = content_length(head.headers)?
     if chunked {
-        // `length != nil`, not `if let _ = length`, which is true for nil.
-        if length != nil {
+        if let _ = length {
             return Result.Err(HttpError.ConflictingLength)
         }
         // HTTP/1.0 has no chunked coding.
@@ -521,8 +519,7 @@ public func response_framing(head: ResponseHead, request_method: String) -> Resu
     let chunked = is_chunked(head.headers)?
     let length = content_length(head.headers)?
     if chunked {
-        // `length != nil`, not `if let _ = length`, which is true for nil.
-        if length != nil {
+        if let _ = length {
             return Result.Err(HttpError.ConflictingLength)
         }
         if head.minor == 0 {

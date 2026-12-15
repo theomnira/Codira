@@ -61,21 +61,34 @@ import root.net.socket.{TcpStream, TcpListener, accept, close_stream, set_stream
 import root.http.message.{HttpError, Request, Response, Headers, headers_new, parse_request_head,
                           request_framing, serialize_response, text_response, Framing};
 import root.http.wire.{HttpConn, http_conn};
+import root.time.time.{instant_now, instant_elapsed, duration_as_millis};
 
 // Limits and timeouts of a server.
 public struct ServerConfig {
     // The longest request body read, in bytes; a longer one is answered 413.
     public max_body: usize,
-    // How long a read may wait, in milliseconds (0 or less: for ever).
+    // How long a connection may wait, in milliseconds, for a request to begin
+    // (0 or less: for ever), and how long a write may wait.
     public read_timeout_ms: i64,
     public write_timeout_ms: i64,
+    // The longest a request may take to arrive once its first byte has (its head
+    // and its body together; 0: no limit). A client that trickles bytes keeps each
+    // read inside its timeout, and this limit is what ends it: it is answered 408.
+    public request_timeout_ms: i64,
     // The requests one connection may carry before the server closes it.
     public max_requests: i64,
 }
 
-// 1 MiB of body, 30 seconds, 1000 requests per connection.
+// 1 MiB of body, 30 seconds idle, 30 seconds for a request to arrive, 30 seconds
+// for a write, 1000 requests per connection.
 public func server_config() -> ServerConfig {
-    ServerConfig { max_body: 1048576, read_timeout_ms: 30000, write_timeout_ms: 30000, max_requests: 1000 }
+    ServerConfig {
+        max_body: 1048576,
+        read_timeout_ms: 30000,
+        write_timeout_ms: 30000,
+        request_timeout_ms: 30000,
+        max_requests: 1000,
+    }
 }
 
 // The status the server answers a message it cannot read with.
@@ -131,7 +144,10 @@ func linger(conn: HttpConn) {
         Result.Err(_) -> { return },
     }
     var drained: usize = 0
-    while drained < 1048576 {
+    let began = instant_now()
+    // At most 1 MiB and at most 2 seconds in all: a client that trickles bytes to
+    // keep the connection open does not hold it open through this either.
+    while drained < 1048576 && duration_as_millis(instant_elapsed(began)) < 2000 {
         match read_bytes(stream, 65536) {
             Result.Ok(bytes) -> {
                 if bytes.len() == 0 {
@@ -194,13 +210,24 @@ enum Step {
     Reject(i64)
 }
 
-// The status for an error, or Stop for a connection that is merely gone.
-func step_for(e: HttpError) -> Step {
+// The status for an error, or Stop for a connection that is merely gone. A
+// timeout while a request is arriving is answered 408; one while waiting for a
+// request to begin (an idle connection) just ends it.
+func step_for(e: HttpError, in_request: bool) -> Step {
     match e {
+        // `Network(-4)` would be the natural pattern, but the compiler matches a
+        // negative literal pattern against the positive value (reported); so the
+        // code is tested by hand: -4 is a timeout (NET_ERR_TIMED_OUT).
+        HttpError.Network(code) -> {
+            if code == -4 && in_request {
+                Step.Reject(408)
+            } else {
+                Step.Stop
+            }
+        },
         // The peer closed between requests, or in the middle of one, or is gone.
         HttpError.Closed -> Step.Stop,
         HttpError.UnexpectedEof -> Step.Stop,
-        HttpError.Network(_) -> Step.Stop,
         _ -> Step.Reject(status_for(e)),
     }
 }
@@ -209,15 +236,15 @@ func step_for(e: HttpError) -> Step {
 func read_request(conn: HttpConn, config: ServerConfig) -> Step {
     let head_text = match conn.read_head() {
         Result.Ok(text) -> text,
-        Result.Err(e) -> { return step_for(e) },
+        Result.Err(e) -> { return step_for(e, conn.in_request()) },
     }
     let head = match parse_request_head(head_text) {
         Result.Ok(h) -> h,
-        Result.Err(e) -> { return step_for(e) },
+        Result.Err(e) -> { return step_for(e, conn.in_request()) },
     }
     let framing = match request_framing(head) {
         Result.Ok(f) -> f,
-        Result.Err(e) -> { return step_for(e) },
+        Result.Err(e) -> { return step_for(e, conn.in_request()) },
     }
     // A client that waits for permission before sending its body.
     var has_body = true
@@ -237,7 +264,7 @@ func read_request(conn: HttpConn, config: ServerConfig) -> Step {
     }
     let body = match conn.read_body(framing, config.max_body) {
         Result.Ok(b) -> b,
-        Result.Err(e) -> { return step_for(e) },
+        Result.Err(e) -> { return step_for(e, conn.in_request()) },
     }
     Step.Got(Request {
         method: head.method,
@@ -253,10 +280,7 @@ func read_request(conn: HttpConn, config: ServerConfig) -> Step {
 // answered. Never fails: what goes wrong on one connection ends that connection.
 public func serve_connection(stream: TcpStream, handler: func(Request) -> Response, config: ServerConfig) -> i64 {
     let conn = http_conn(stream)
-    match set_stream_timeout(stream, config.read_timeout_ms, config.write_timeout_ms) {
-        Result.Ok(_) -> {},
-        Result.Err(_) -> {},
-    }
+    conn.set_limits(config.read_timeout_ms, config.request_timeout_ms, config.write_timeout_ms)
     var served: i64 = 0
     var open = true
     while open && served < config.max_requests {
@@ -268,6 +292,9 @@ public func serve_connection(stream: TcpStream, handler: func(Request) -> Respon
                 open = false
             },
             Step.Got(req) -> {
+                // The request has arrived: its clock stops, and the connection is idle
+                // again while the handler works and the next request is awaited.
+                conn.end_request()
                 let reply = handler(req)
                 served += 1
                 let closing = wants_close(req) || served >= config.max_requests
