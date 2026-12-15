@@ -139,6 +139,12 @@ thread_local! {
     static LAST_SCHEMA_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// Exchanges the thread's last schema error with `state`: a switch to or
+/// from a fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_schema_error(state: &mut String) {
+    LAST_SCHEMA_ERROR.with(|last| std::mem::swap(&mut *last.borrow_mut(), state));
+}
+
 /// Reports why a stored table was refused: to standard error, where the
 /// program's author sees it, and as this thread's last schema error.
 fn report_schema_error(message: &str) {

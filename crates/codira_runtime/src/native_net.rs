@@ -96,6 +96,12 @@ thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
 }
 
+/// Exchanges the thread's last OS error with `state`: a switch to or from a
+/// fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_os_error(state: &mut i32) {
+    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
+}
+
 fn error_code(error: &io::Error) -> i32 {
     LAST_OS_ERROR.with(|last| last.set(error.raw_os_error().unwrap_or(0)));
     use io::ErrorKind::*;
