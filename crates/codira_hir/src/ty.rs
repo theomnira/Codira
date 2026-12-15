@@ -742,8 +742,20 @@ impl HirDisplay for Ty {
             TyKind::Dyn(trait_, args) => {
                 write!(f, "dyn {}", trait_.name(f.db))?;
                 if !args.is_empty() {
+                    // Its own arguments, then its associated types by name
+                    // (`dyn Source[Item = i64]`).
+                    let data = trait_.data(f.db);
+                    let own = data.generic_params.len();
                     write!(f, "[")?;
-                    f.write_joined(args.iter(), ", ")?;
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        if let Some(name) = i.checked_sub(own).and_then(|k| data.assoc_types.get(k)) {
+                            write!(f, "{name} = ")?;
+                        }
+                        write!(f, "{}", arg.display(f.db))?;
+                    }
                     write!(f, "]")?;
                 }
                 Ok(())

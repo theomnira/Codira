@@ -92,6 +92,16 @@ pub(super) fn opt_generic_arg_list(p: &mut Parser<'_>) {
 /// here is what lets that spelling parse; the bound is recorded and not yet
 /// checked, exactly as on a declaration.
 fn generic_arg(p: &mut Parser<'_>) {
+    // `Item = i64`: an associated type given its value (`dyn Source[Item =
+    // i64]`).
+    if p.at(crate::SyntaxKind::IDENT) && p.nth_at(1, T![=]) && !p.nth_at(1, T![==]) {
+        let m = p.start();
+        super::name_ref(p);
+        p.bump(T![=]);
+        types::type_(p);
+        m.complete(p, crate::SyntaxKind::ASSOC_TYPE_ARG);
+        return;
+    }
     if p.at(crate::SyntaxKind::INT_NUMBER) {
         let m = p.start();
         p.bump(crate::SyntaxKind::INT_NUMBER);

@@ -180,7 +180,20 @@ fn assoc_params_of(
         let Some((trait_id, _)) = resolver.resolve_path_as_trait(db, &path) else {
             continue;
         };
+        // `I: Source[Item = i64]` gives `Item`: no parameter stands for it.
+        let written: Vec<Name> = match bound.kind() {
+            ast::TypeRefKind::PathType(p) => p
+                .generic_arg_list()
+                .into_iter()
+                .flat_map(|list| list.assoc_type_args())
+                .filter_map(|arg| arg.name_ref().map(|n| n.as_name()))
+                .collect(),
+            _ => Vec::new(),
+        };
         for assoc in &db.trait_data(trait_id).assoc_types {
+            if written.contains(assoc) {
+                continue;
+            }
             if params
                 .iter()
                 .any(|p| p.param as usize == index && &p.assoc == assoc)

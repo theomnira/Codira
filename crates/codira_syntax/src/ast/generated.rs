@@ -100,6 +100,38 @@ impl ArrayType {
     }
 }
 
+// AssocTypeArg
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AssocTypeArg {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for AssocTypeArg {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, ASSOC_TYPE_ARG)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(AssocTypeArg { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl AssocTypeArg {
+    pub fn name_ref(&self) -> Option<NameRef> {
+        super::child_opt(self)
+    }
+
+    pub fn type_ref(&self) -> Option<TypeRef> {
+        super::child_opt(self)
+    }
+}
+
 // Attribute
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1745,6 +1777,10 @@ impl AstNode for GenericArgList {
 }
 impl GenericArgList {
     pub fn generic_args(&self) -> impl Iterator<Item = TypeRef> {
+        super::children(self)
+    }
+
+    pub fn assoc_type_args(&self) -> impl Iterator<Item = AssocTypeArg> {
         super::children(self)
     }
 }

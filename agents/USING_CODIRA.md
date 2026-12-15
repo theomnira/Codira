@@ -2570,11 +2570,13 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   instantiation is static. A trait may have parameters and associated
   types both (`trait Convert[T] { type Output; .. }`). Each implementation
   gives every associated type exactly once; there are no defaults (`type
-  Item = T` in the trait). Not yet: a trait with associated types as a
-  trait object, as a supertrait, or bounding an `extend` block's
-  parameters (bound a function's own parameter instead), and naming one
-  by its value (`[S: Source[Item = i64]]`: write `where` bounds on
-  `S.Item`, or a generic trait `Source[T]`, instead).
+  Item = T` in the trait). A bound may give one by value, `[S:
+  Source[Item = i64]]` (then `S.Item` is `i64`), and a trait object gives
+  each of them, `dyn Source[Item = i64]`: values of any types implementing
+  `Source` with that `Item` share one object type (`[dyn Source[Item =
+  i64]]`). Not yet: a trait with associated types as a supertrait or
+  bounding an `extend` block's parameters (bound a function's own
+  parameter instead).
 - Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the

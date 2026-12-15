@@ -146,9 +146,9 @@ impl Ty {
                     }
                 }
             }
-            // `dyn Trait[A..]`: the trait, its arguments, and whether it can
-            // be made into an object at all.
-            TypeRef::Dyn(path, args) => {
+            // `dyn Trait[A.., Item = T..]`: the trait, its arguments and
+            // associated types, and whether it can be made into an object.
+            TypeRef::Dyn(path, args, assoc) => {
                 let Some((id, _)) = resolver.resolve_path_as_trait(db, path) else {
                     diagnostics.push(LowerDiagnostic::DynError {
                         id: type_ref,
@@ -157,42 +157,60 @@ impl Ty {
                     return TyKind::Unknown.intern();
                 };
                 let trait_ = crate::Trait::from(id);
-                let args: crate::Substitution = args
-                    .iter()
-                    .map(|arg| {
-                        Self::from_hir_with_diagnostics(
-                            db,
-                            resolver,
-                            type_ref_map,
-                            diagnostics,
-                            *arg,
-                        )
-                    })
-                    .collect();
-                if !trait_.data(db).assoc_types.is_empty() {
-                    diagnostics.push(LowerDiagnostic::DynError {
-                        id: type_ref,
-                        message: format!(
-                            "`{}` has associated types, so it cannot be a trait object yet: \
-                             take a generic parameter bounded by it instead (`[T: {}]`)",
-                            trait_.name(db),
-                            trait_.name(db)
-                        ),
-                    });
-                    return TyKind::Unknown.intern();
-                }
+                let mut lower = |arg: LocalTypeRefId, diagnostics: &mut Vec<LowerDiagnostic>| {
+                    Self::from_hir_with_diagnostics(db, resolver, type_ref_map, diagnostics, arg)
+                };
+                let own: Vec<Ty> = args.iter().map(|arg| lower(*arg, diagnostics)).collect();
                 let arity = trait_.data(db).generic_params.len();
-                if args.len() != arity {
+                if own.len() != arity {
                     diagnostics.push(LowerDiagnostic::DynError {
                         id: type_ref,
                         message: format!(
                             "the trait `{}` takes {arity} type argument(s), and this `dyn` gives {}",
                             trait_.name(db),
-                            args.len()
+                            own.len()
                         ),
                     });
                     return TyKind::Unknown.intern();
                 }
+                // `dyn Source[Item = i64]`: every associated type is given,
+                // once; an object fixes them, as an implementation does.
+                let assoc_names = trait_.data(db).assoc_types.clone();
+                for (name, _) in assoc {
+                    if !assoc_names.contains(name) {
+                        diagnostics.push(LowerDiagnostic::DynError {
+                            id: type_ref,
+                            message: format!(
+                                "`{name}` is not an associated type of `{}`",
+                                trait_.name(db)
+                            ),
+                        });
+                        return TyKind::Unknown.intern();
+                    }
+                    if assoc.iter().filter(|(n, _)| n == name).count() > 1 {
+                        diagnostics.push(LowerDiagnostic::DynError {
+                            id: type_ref,
+                            message: format!("the associated type `{name}` is given twice"),
+                        });
+                        return TyKind::Unknown.intern();
+                    }
+                }
+                let mut values: Vec<Ty> = Vec::new();
+                for name in &assoc_names {
+                    let Some((_, arg)) = assoc.iter().find(|(n, _)| n == name) else {
+                        diagnostics.push(LowerDiagnostic::DynError {
+                            id: type_ref,
+                            message: format!(
+                                "a trait object of `{0}` gives each of its associated types: \
+                                 write `dyn {0}[{name} = T]`",
+                                trait_.name(db)
+                            ),
+                        });
+                        return TyKind::Unknown.intern();
+                    };
+                    values.push(lower(*arg, diagnostics));
+                }
+                let args: crate::Substitution = own.into_iter().chain(values).collect();
                 let trait_ref = crate::traits::TraitRef { trait_, args };
                 if let Err(why) = crate::traits::dyn_methods(db, &trait_ref) {
                     diagnostics.push(LowerDiagnostic::DynError {
@@ -428,10 +446,21 @@ fn assoc_type(db: &dyn HirDatabase, base: TypeNs, name: &crate::Name) -> Option<
             }
             crate::ids::GenericDefId::FunctionId(id) => {
                 let data = db.fn_data(id);
-                let j = data
+                let Some(j) = data
                     .assoc_params()
                     .iter()
-                    .position(|p| p.param == param.index && &p.assoc == name)?;
+                    .position(|p| p.param == param.index && &p.assoc == name)
+                else {
+                    // `[S: Source[Item = i64]]`: the bound gives it.
+                    return db.function_bounds(id).bounds.iter().find_map(|bound| {
+                        if bound.param != param {
+                            return None;
+                        }
+                        let data = bound.trait_.data(db);
+                        let k = data.assoc_types.iter().position(|n| n == name)?;
+                        bound.args.get(data.generic_params.len() + k).cloned()
+                    });
+                };
                 Some(
                     TyKind::TypeParam(
                         crate::ids::TypeParamId {
