@@ -81,3 +81,41 @@ public func main() {
 "#);
     assert_eq!(out, "2 true 104 true false true\n");
 }
+
+#[test]
+fn math_sequences_iota_arange_and_linspace() {
+    let out = ok(r#"
+import std.math.sequence.{iota, arange, linspace}
+
+public func main() {
+    let a = iota(5, 4)
+    let n = a.len()
+    let last = a[3]
+    println(f"iota {n} {last}")
+    let r = arange(0.0, 1.0, 0.25)
+    let rn = r.len()
+    let r2 = r[2]
+    println(f"arange {rn} {r2}")
+    let down = arange(1.0, 0.0, -0.5)
+    let dn = down.len()
+    println(f"down {dn}")
+    let none = arange(0.0, 1.0, 0.0)
+    let nn = none.len()
+    println(f"zero step {nn}")
+    let l = linspace(0.0, 1.0, 5)
+    let ln = l.len()
+    let l3 = l[3]
+    println(f"linspace {ln} {l3}")
+    let one = linspace(2.0, 9.0, 1)
+    let o0 = one[0]
+    println(f"one {o0}")
+    let empty = linspace(0.0, 1.0, 0)
+    let en = empty.len()
+    println(f"empty {en}")
+}
+"#);
+    assert_eq!(
+        out,
+        "iota 4 8\narange 4 0.5\ndown 2\nzero step 0\nlinspace 5 0.75\none 2.0\nempty 0\n"
+    );
+}
