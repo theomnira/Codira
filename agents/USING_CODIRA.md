@@ -4012,7 +4012,13 @@ func sum_to(n: i64) -> i64
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
   obligations fail. Nothing is written without `--apply` (which asks first;
-  `--yes` skips the question). A loop with a `break` is left alone.
+  `--yes` skips the question). A loop with a `break` is left alone, and
+  supporting it converts nothing today: std has 16 `break`s, the examples and
+  `eval/workloads` none, and no loop with one has an unproved obligation, so
+  do not build that analysis without a new case. For a package of several
+  files give `--manifest-path`; `--path` loads a directory without its
+  module graph, and `codira infer` stops with the checker's `unresolved
+  import` instead of reporting on code it could not read.
   `codira check --infer` checks the source as if those clauses were written
   and lists them as inferred; `codira build --certify --infer` marks them as
   inferred in the certificate. `--oracle "<command>"` also asks an external

@@ -113,6 +113,35 @@ pub(crate) struct Options<'a> {
     pub attempts: usize,
 }
 
+/// Stops before inferring anything when a file's imports do not resolve.
+/// Everything the engines would then say is about types the checker could
+/// not read (a field of an unresolved class is `Unknown`), so it would look
+/// like a verification result and be none. The usual cause is `--path` on a
+/// package of several files, which loads the directory without its module
+/// graph; `--manifest-path` loads the package.
+fn refuse_unresolved_imports(driver: &Driver, by_path: bool) -> anyhow::Result<()> {
+    for file in driver.collect_diagnostics() {
+        if let Some(d) = file
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("unresolved import"))
+        {
+            anyhow::bail!(
+                "{}:{}: {}; nothing can be inferred over code that does not resolve{}",
+                file.relative_path,
+                d.line,
+                d.message,
+                if by_path {
+                    " (`--path` loads a directory without its module graph: use `--manifest-path` for a package of several files)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
     let config = Config {
         target: Target::host_target().expect("unable to determine host target"),
@@ -130,6 +159,7 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         (Driver::with_package_path(&manifest, config)?.1, dir)
     };
 
+    refuse_unresolved_imports(&driver, args.path.is_some())?;
     if args.suggest_requires {
         super::suggest::suggest_requires(&mut driver, args.function.as_deref());
         return Ok(ExitStatus::Success);
