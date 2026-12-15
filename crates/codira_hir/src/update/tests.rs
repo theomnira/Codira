@@ -285,7 +285,7 @@ fn what_is_outside_the_fragment_is_unsupported_and_named() {
     };
     assert!(construct.contains("parameter of type `P`"), "{construct}");
 
-    let old = "pub func f(x: i64) -> i64 { let a = [x]; a[0] }";
+    let old = "pub func f(x: i64) -> i64 { let s = \"a\"; x }";
     assert!(matches!(
         prove(old, old, "f"),
         Equivalence::Unsupported { .. }
@@ -511,10 +511,10 @@ fn heap_constructs_outside_the_level_are_unsupported() {
         "func g(c: Counter) -> i64 { c.n }\npub func f(c: Counter) -> i64 { g(c) + 0 }",
         "f"
     ));
-    // Allocation.
+    // A literal with a spread.
     assert!(unsupported(
-        "pub func f() -> i64 { let c = Counter { n: 1 }; c.n }",
-        "pub func f() -> i64 { 1 }",
+        "pub func f(c: Counter) -> Counter { Counter { ..c } }",
+        "pub func f(c: Counter) -> Counter { Counter { n: c.n } }",
         "f"
     ));
     // A loop over the heap.
@@ -523,4 +523,78 @@ fn heap_constructs_outside_the_level_are_unsupported() {
         "pub func f(c: Counter) { while c.n > 0 { c.n = c.n - 1 } }",
         "f"
     ));
+}
+
+// ---- allocation
+// -----------------------------------------------------------------
+
+#[test]
+fn a_temporary_object_is_not_observable() {
+    let old = heap("pub func f(x: i64) -> i64 { let c = Counter { n: x }; c.n = c.n + 1; c.n }");
+    let new = heap("pub func f(x: i64) -> i64 { x + 1 }");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+}
+
+#[test]
+fn returned_objects_are_paired_by_allocation_order() {
+    // The same object built two ways.
+    let old = heap("pub func mk(a: i64, b: i64) -> Pair { Pair { a: a, b: b } }");
+    let new =
+        heap("pub func mk(a: i64, b: i64) -> Pair { let p = Pair { a: 0, b: b }; p.a = a; p }");
+    let outcome = prove(&old, &new, "mk");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A different field value is not.
+    let new = heap("pub func mk(a: i64, b: i64) -> Pair { Pair { a: b, b: a } }");
+    assert!(!prove(&old, &new, "mk").is_proven());
+    // A fresh object is not one of the arguments.
+    let old = heap("pub func g(c: Counter) -> i64 { let d = Counter { n: 1 }; c.n = 2; d.n }");
+    let new = heap("pub func g(c: Counter) -> i64 { c.n = 2; 1 }");
+    assert!(prove(&old, &new, "g").is_proven());
+}
+
+#[test]
+fn a_stored_object_is_compared() {
+    // `link` stores a new object into the argument: it escapes, and its
+    // fields are part of the final heap.
+    let classes = "class Node { v: i64, next: Node }\nclass Holder { node: Node }";
+    let old = format!(
+        "{classes}\npub func link(h: Holder, n: Node, v: i64) {{ h.node = Node {{ v: v, next: n }} }}"
+    );
+    let same = format!(
+        "{classes}\npub func link(h: Holder, n: Node, v: i64) {{ let m = Node {{ v: 0, next: n }}; m.v = v; h.node = m }}"
+    );
+    let other = format!(
+        "{classes}\npub func link(h: Holder, n: Node, v: i64) {{ h.node = Node {{ v: v + 1, next: n }} }}"
+    );
+    assert!(prove(&old, &same, "link").is_proven());
+    assert!(!prove(&old, &other, "link").is_proven());
+    // An object stored by one version only is not garbage on that side.
+    let old = format!("{classes}\npub func link(h: Holder, n: Node, v: i64) {{ h.node = n }}");
+    let new = format!(
+        "{classes}\npub func link(h: Holder, n: Node, v: i64) {{ h.node = Node {{ v: 0, next: n }} }}"
+    );
+    assert!(!prove(&old, &new, "link").is_proven());
+}
+
+#[test]
+fn array_literals_have_their_length_and_elements() {
+    let old = "pub func f(i: i64) -> i64 { let a = [10, 20, 30]; if i >= 0 && i < 3 { a[i] } else { a.len() as i64 } }";
+    let new = "pub func f(i: i64) -> i64 { if i == 0 { 10 } else if i == 1 { 20 } else if i == 2 { 30 } else { 3 } }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+}
+
+#[test]
+fn branches_that_allocate_differently_stop_later_allocation() {
+    let old = heap(
+        "pub func f(b: bool) -> i64 { if b { let c = Counter { n: 1 }; } let d = Counter { n: 2 }; d.n }",
+    );
+    let outcome = prove(&old, &old, "f");
+    assert!(
+        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different numbers")),
+        "{outcome:?}"
+    );
 }
