@@ -467,3 +467,60 @@ public func main() {
 "#);
     assert_eq!(out, "3\n1\n1\n");
 }
+
+#[test]
+fn what_a_frozen_value_hands_out_is_a_fresh_copy_and_it_iterates() {
+    let out = ok(r#"
+import std.collections.frozen.{FrozenArray, FrozenMap, freeze_array, freeze_map}
+import std.collections.map.{Map}
+
+public func main() {
+    // `to_array` is a copy: writing it leaves the frozen value alone.
+    let frozen = freeze_array([1, 2, 3])
+    var copy = frozen.to_array()
+    copy[0] = 100
+    copy.push(4)
+    let again = frozen.to_array()
+    let a = frozen.get(0)
+    let n = frozen.len()
+    let m = again.len()
+    println(f"{a} {n} {m}")
+
+    let source: Map[i64, i64] = Map.new()
+    let _ = source.insert(1, 10)
+    let _ = source.insert(2, 20)
+    let map = freeze_map(source)
+    // `keys`, `values` and `entries` are copies too.
+    var keys = map.keys()
+    var values = map.values()
+    var entries = map.entries()
+    keys[0] = 99
+    values[0] = 99
+    entries[0] = (99, 99)
+    keys.push(5)
+    let mut_keys = keys.len()
+    let k_total = map.keys().len()
+    var sum_values: i64 = 0
+    for v in map.values() { sum_values += v }
+    var key_sum: i64 = 0
+    for k in map.keys() { key_sum += k }
+    println(f"{mut_keys} {k_total} {sum_values} {key_sum}")
+    // The source map is separate: changing it does not reach the frozen one.
+    let _ = source.insert(3, 30)
+    let after = map.len()
+    println(f"{after}")
+
+    // `for x in frozen.iter()` and the same for a map.
+    var total: i64 = 0
+    for x in frozen.iter() { total += x }
+    var pairs: i64 = 0
+    for (k, v) in map.iter() { pairs += k * v }
+    println(f"{total} {pairs}")
+}
+"#);
+    assert_eq!(out, "1 3 3
+3 2 30 3
+2
+6 50
+");
+}
