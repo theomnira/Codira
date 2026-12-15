@@ -257,9 +257,10 @@ public func tls_read_bytes(stream: TlsStream, max: usize) -> Result[[u8], TlsErr
     if n < 0 {
         return Result.Err(tls_error(n))
     }
-    let bytes = array_filled(0 as u8, n as usize)
+    let got = if n as usize > room { room } else { n as usize }
+    let bytes = array_filled(0 as u8, got)
     var i: usize = 0
-    while i < n as usize {
+    while i < got {
         bytes[i] = load_u8(buf + i)
         i += 1
     }
