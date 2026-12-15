@@ -1,0 +1,293 @@
+// =============================================================================
+// std/time/date.code — Calendar dates, time zones and RFC 3339 text
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 14, 2026
+//
+// Functionality:
+// - An instant (seconds since the Unix epoch) to the calendar fields of a
+//   time zone (`time_in_zone`, `local_time`, `utc_time`): year to second,
+//   weekday, day of the year, UTC offset, daylight saving, and the zone's
+//   abbreviation; calendar fields back to an instant (`instant_in_zone`),
+//   with the hours a zone skips or repeats reported, not hidden; the
+//   system's zone (`system_zone`); RFC 3339 text for an instant and back
+//   (`format_rfc3339`, `parse_rfc3339`); and the wall clock as an instant
+//   (`now_unix`). Over the runtime's zone services
+//   (codira_runtime::native_zone).
+//
+// No calendar or zone rule is written in Codira or in the runtime: both are
+// the `jiff` crate, reading the IANA time-zone database the operating system
+// keeps (/usr/share/zoneinfo on Unix; bundled on Windows). If a Unix system
+// has no database, only "UTC" is known: other names are `TimeError.UnknownZone`.
+// The calendar is the proleptic Gregorian one, years -9999 to 9999.
+//
+// A zone is a `str`: an IANA name ("Europe/Paris"), "UTC", or "" for the
+// system's zone. An instant is an `i64` count of seconds (and, where it
+// matters, nanoseconds 0 to 999,999,999 that count forward from those seconds,
+// so an instant before 1970 has a negative second count and non-negative
+// nanoseconds).
+//
+// Gaps and folds. When a zone's clocks go forward some civil times never
+// happen (a gap); when they go back some happen twice (a fold).
+// `instant_in_zone` returns a time in a gap read with the offset from before
+// the gap (so it lands after the gap) and a time in a fold as the earlier of
+// its two instants, and says which case it was in `Resolved.resolution`.
+//
+// The wall clock can jump (it is set by the user and by NTP). Measure
+// durations with `Instant` in std/time/time.code, not by subtracting dates.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+import root.time.time.{now};
+
+extern "C" {
+    func codira_time_zone_fields(zone_addr: usize, zone_len: usize, secs: i64, dst_addr: usize) -> i32;
+    func codira_time_zone_abbreviation(zone_addr: usize, zone_len: usize, secs: i64,
+                                       buf_addr: usize, cap: usize) -> i64;
+    func codira_time_zone_timestamp(zone_addr: usize, zone_len: usize, year: i64, month: i64, day: i64,
+                                    hour: i64, minute: i64, second: i64, dst_addr: usize) -> i32;
+    func codira_time_zone_system(buf_addr: usize, cap: usize) -> i64;
+    func codira_time_zone_exists(zone_addr: usize, zone_len: usize) -> i32;
+    func codira_time_zone_format(zone_addr: usize, zone_len: usize, secs: i64, nanos: i64,
+                                 buf_addr: usize, cap: usize) -> i64;
+    func codira_time_zone_parse(text_addr: usize, text_len: usize, dst_addr: usize) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func load_u64(addr: usize) -> u64;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+
+// Why a calendar call failed.
+public enum TimeError {
+    // The zone name is not in the database.
+    UnknownZone
+    // A calendar field is out of range, or the date does not exist (30
+    // February, month 13, hour 24).
+    InvalidDate
+    // The text is not RFC 3339 (an offset or "Z" is required).
+    Parse
+    // The result is outside years -9999 to 9999.
+    OutOfRange
+    // Any other code.
+    Other(i64)
+}
+
+extend TimeError: Error {
+    func message(self) -> String {
+        match self {
+            TimeError.UnknownZone -> "unknown time zone".to_string(),
+            TimeError.InvalidDate -> "invalid date or time".to_string(),
+            TimeError.Parse -> "not an RFC 3339 timestamp".to_string(),
+            TimeError.OutOfRange -> "outside years -9999 to 9999".to_string(),
+            TimeError.Other(code) -> f"time error {code}",
+        }
+    }
+}
+
+// The `TimeError` for a negative ZONE_ERR_* code.
+public func time_error(code: i64) -> TimeError {
+    if code == -1 {
+        TimeError.InvalidDate
+    } else if code == -2 {
+        TimeError.UnknownZone
+    } else if code == -3 {
+        TimeError.Parse
+    } else if code == -4 {
+        TimeError.OutOfRange
+    } else {
+        TimeError.Other(code)
+    }
+}
+
+// An instant: seconds since the Unix epoch, and nanoseconds (0 to
+// 999,999,999) counted forward from them.
+public struct UnixTime {
+    public secs: i64,
+    public nanos: i64,
+}
+
+// The calendar fields of an instant in a zone.
+public struct ZonedTime {
+    public year: i64,
+    // 1 to 12.
+    public month: i64,
+    // 1 to 31.
+    public day: i64,
+    public hour: i64,
+    public minute: i64,
+    public second: i64,
+    // 1 (Monday) to 7 (Sunday).
+    public weekday: i64,
+    // 1 to 366.
+    public yearday: i64,
+    // The zone's offset from UTC at the instant, in seconds, east positive.
+    public offset_secs: i64,
+    // Whether daylight saving time is in effect.
+    public is_dst: bool,
+}
+
+// How a civil time met the zone's rules (`instant_in_zone`).
+public enum Resolution {
+    // Exactly one instant has this civil time.
+    Unique
+    // The civil time happened twice; the earlier instant was returned.
+    Fold
+    // The civil time never happened; read with the offset from before the gap.
+    Gap
+}
+
+// An instant found for a civil time.
+public struct Resolved {
+    public secs: i64,
+    public resolution: Resolution,
+    // The zone's offset at the resulting instant, in seconds.
+    public offset_secs: i64,
+}
+
+func i64_at(addr: usize) -> i64 {
+    load_u64(addr) as i64
+}
+
+func text_at(buf: usize, n: usize) -> String {
+    let bytes = array_filled(0 as u8, n)
+    var i: usize = 0
+    while i < n {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    string_from_utf8(bytes)!
+}
+
+// The calendar fields of the instant `secs` in `zone`.
+public func time_in_zone(zone: str, secs: i64) -> Result[ZonedTime, TimeError] {
+    let record = stack_alloc(80, 8)
+    let rc = codira_time_zone_fields(str_data(zone), str_len(zone), secs, record)
+    if rc < 0 {
+        return Result.Err(time_error(rc as i64))
+    }
+    Result.Ok(ZonedTime {
+        year: i64_at(record),
+        month: i64_at(record + 8),
+        day: i64_at(record + 16),
+        hour: i64_at(record + 24),
+        minute: i64_at(record + 32),
+        second: i64_at(record + 40),
+        weekday: i64_at(record + 48),
+        yearday: i64_at(record + 56),
+        offset_secs: i64_at(record + 64),
+        is_dst: i64_at(record + 72) != 0,
+    })
+}
+
+// The fields of `secs` in the system's zone.
+public func local_time(secs: i64) -> Result[ZonedTime, TimeError] {
+    time_in_zone("", secs)
+}
+
+// The fields of `secs` in UTC.
+public func utc_time(secs: i64) -> Result[ZonedTime, TimeError] {
+    time_in_zone("UTC", secs)
+}
+
+// The instant of a civil time in `zone`; see "Gaps and folds" above.
+public func instant_in_zone(zone: str, year: i64, month: i64, day: i64,
+                            hour: i64, minute: i64, second: i64) -> Result[Resolved, TimeError] {
+    let record = stack_alloc(24, 8)
+    let rc = codira_time_zone_timestamp(str_data(zone), str_len(zone), year, month, day,
+                                        hour, minute, second, record)
+    if rc < 0 {
+        return Result.Err(time_error(rc as i64))
+    }
+    let kind = i64_at(record + 8)
+    let resolution = if kind == 1 {
+        Resolution.Fold
+    } else if kind == 2 {
+        Resolution.Gap
+    } else {
+        Resolution.Unique
+    }
+    Result.Ok(Resolved { secs: i64_at(record), resolution: resolution, offset_secs: i64_at(record + 16) })
+}
+
+// The zone's abbreviation at `secs` ("CET", "PDT", "UTC"); some zones have
+// only a numeric form ("+03").
+public func zone_abbreviation(zone: str, secs: i64) -> Result[String, TimeError] {
+    let cap: usize = 64
+    let buf = stack_alloc(cap, 8)
+    let n = codira_time_zone_abbreviation(str_data(zone), str_len(zone), secs, buf, cap)
+    if n < 0 {
+        return Result.Err(time_error(n))
+    }
+    Result.Ok(text_at(buf, if n as usize > cap { cap } else { n as usize }))
+}
+
+// The IANA name of the system's zone ("Europe/Paris"), or UnknownZone when the
+// system has none configured by name.
+public func system_zone() -> Result[String, TimeError] {
+    let cap: usize = 256
+    let buf = stack_alloc(cap, 8)
+    let n = codira_time_zone_system(buf, cap)
+    if n < 0 {
+        return Result.Err(time_error(n))
+    }
+    Result.Ok(text_at(buf, if n as usize > cap { cap } else { n as usize }))
+}
+
+// Whether `zone` is a name in the database.
+public func zone_exists(zone: str) -> bool {
+    codira_time_zone_exists(str_data(zone), str_len(zone)) == 1
+}
+
+// RFC 3339 text for an instant in `zone`: "2026-12-14T09:30:00+01:00", with a
+// fraction ("...:00.5+01:00", no trailing zeros) only when `nanos` is not
+// zero, and "Z" for an offset of zero.
+public func format_rfc3339(zone: str, secs: i64, nanos: i64) -> Result[String, TimeError] {
+    let cap: usize = 96
+    let buf = stack_alloc(cap, 8)
+    let n = codira_time_zone_format(str_data(zone), str_len(zone), secs, nanos, buf, cap)
+    if n < 0 {
+        return Result.Err(time_error(n))
+    }
+    Result.Ok(text_at(buf, if n as usize > cap { cap } else { n as usize }))
+}
+
+// The instant of RFC 3339 text; an offset or "Z" is required.
+public func parse_rfc3339(text: str) -> Result[UnixTime, TimeError] {
+    let record = stack_alloc(16, 8)
+    let rc = codira_time_zone_parse(str_data(text), str_len(text), record)
+    if rc < 0 {
+        return Result.Err(time_error(rc as i64))
+    }
+    Result.Ok(UnixTime { secs: i64_at(record), nanos: i64_at(record + 8) })
+}
+
+// The wall clock now, as an instant. It has the precision of the `f64` clock
+// of std/time/time.code (a few hundred nanoseconds this decade), and can jump.
+public func now_unix() -> UnixTime {
+    let t = now()
+    // Truncation rounds toward zero; a clock set before 1970 needs the floor.
+    var secs = t as i64
+    if (secs as f64) > t {
+        secs -= 1
+    }
+    UnixTime { secs: secs, nanos: ((t - (secs as f64)) * 1000000000.0) as i64 }
+}
+
+// The English name of a weekday number 1 (Monday) to 7 (Sunday); "" outside.
+public func weekday_name(weekday: i64) -> String {
+    if weekday == 1 { "Monday".to_string() }
+    else if weekday == 2 { "Tuesday".to_string() }
+    else if weekday == 3 { "Wednesday".to_string() }
+    else if weekday == 4 { "Thursday".to_string() }
+    else if weekday == 5 { "Friday".to_string() }
+    else if weekday == 6 { "Saturday".to_string() }
+    else if weekday == 7 { "Sunday".to_string() }
+    else { "".to_string() }
+}
