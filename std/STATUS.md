@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (107 files, the prelude included)
+its way. One row per module that exists (108 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 53 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 54 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 48 | The module's own file has diagnostics. |
-| planned | 50 | No file yet; part of the target layout. |
+| planned | 49 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 53 importable modules, 47 are run end to end by a program against
+Of the 54 importable modules, 48 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -123,6 +123,7 @@ path is given.
 | `std.sys.terminate` | importable | `panic` writes `panic: <message>` and aborts; `assert`, `write_stderr` (`std_sys_terminate_panics_with_its_message`) | — | `debug_assert` follows the runtime's build, not the program's. | L+CI |
 | `std.task.send` | importable | the marker traits `Send` (values cross between tasks) and `Share` (they cross without a copy), implemented by the compiler from a type's structure, as bounds on generic task functions and channel elements (`crates/codira/tests/task_values.rs`: `generic_task_functions_bounded_by_send`; `codira_hir`'s `validator::tasks` tests) | — | Not implementable by hand. | L+CI |
 | `std.text.ascii` | importable | `is_space`, `is_digit`, `next_word`, `parse_i64` with a `ParseError` naming the offending byte's index, which implements `std.error.error`'s `Error`; all four `@inline`, compiled into their callers (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `error_context.rs`; `error_propagation.rs`) | — | ASCII only. `parse_i64` reports overflow as an error, not a wrap. | L+CI |
+| `std.time.date` | importable | Instant to calendar fields in a zone (`time_in_zone`, `local_time`, `utc_time`: year to second, weekday, day of year, UTC offset, DST), civil time to instant with gaps and folds reported (`instant_in_zone`, `Resolution`), zone abbreviation, system zone name, RFC 3339 format and parse, `now_unix`, `TimeError` implements `Error`; `jiff` in the runtime (runtime: `fields_follow_the_zone_rules`, `calendar_times_resolve_gaps_and_folds`, `rfc_3339_text_formats_and_parses`; `std_time_date_converts_between_instants_and_calendar_time`, `crates/codira/tests/date_services.rs`; the expected instants were checked against GNU `date`) | — | Needs the system's tz database on Unix (`/usr/share/zoneinfo`); without it only `UTC` is known and other names are `UnknownZone`. Bundled on Windows (not run here). Years -9999 to 9999. `now_unix` has the `f64` clock's precision. Adds about 484 KiB (0.39%) to the release `codira` binary (127,311,264 vs 126,815,808 bytes, measured). | L+CI |
 | `std.time.time` | importable | `Duration` arithmetic, monotonic `Instant`, sleep, wall clock (`std_time_measures_and_sleeps`) | — | Duration arithmetic wraps on overflow (except `duration_sub`, which saturates). Wall clock is an `f64` of seconds. | L+CI |
 | `std.ai.algorithm.functional` | importable | map/zip/reduce helpers over raw `f32` tensor buffers (imported by the import ratchet; not run) | — | Raw addresses, caller-owned memory. | — |
 | `std.ai.tensor.buffer` | importable | `f32` tensor views over caller memory, sized with `std.ai.tensor.raw`'s module-level constants (imported by the import ratchet; not run) | — | Views over caller memory; no ownership. | — |
@@ -236,7 +237,6 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.compress` | planned | application: deflate/gzip/zlib, zstd, over runtime crates | runtime services | Output size limits (zip bombs) | — |
 | `std.net` | planned | application: TCP, UDP, DNS resolution | runtime socket services that park for the GC | — | — |
 | `std.http` | planned | application: HTTP/1.1 client and server, TLS through the runtime | `std.net`, `std.io` | TLS verified by default | — |
-| `std.time.date` | planned | application: civil dates and times, UTC offsets, formatting; time zones from the system database | `String`, `Result` | — | — |
 | `std.cli` | planned | application: command-line argument parsing | `std.env`, derive (optional) | — | — |
 | `std.task` | planned | advanced: helpers on `scope`/`spawn` (join handles, results, cancellation) | task payloads (strings, arrays, frozen classes across `spawn`: done, with `std.task.send`) | — | — |
 | `std.channel` | planned | advanced: helpers on the language's channels (fan-in/out, timeouts) | richer channel element types | — | — |
@@ -326,6 +326,7 @@ declared `extern "C"` (`crates/codira_runtime/src/native_*.rs`):
 | child processes | `codira_process_spawn`, `_id`, `_wait`, `_try_wait`, `_kill`, `_free` | `std.process.process` |
 | environment | `codira_env_get`, `_set`, `_remove`, `_var_count`, `_var_at`, `_cwd`, `_set_cwd`, `_exe`, `_temp_dir`, `_pid` | `std.env.env` |
 | clocks | `codira_time_now`, `_monotonic_ns`, `_sleep_ns` | `std.time.time` |
+| calendar and zones | `codira_time_zone_fields`, `_abbreviation`, `_timestamp`, `_system`, `_exists`, `_format`, `_parse` | `std.time.date` |
 | termination | `codira_write_stderr`, `codira_abort`, `codira_exit`, `codira_is_debug` | `std.sys.terminate` |
 | memory | `codira_region_*`, `codira_page_*`, `codira_icache_flush`, `codira_aligned_alloc`/`_free` | `std.memory.region`, `std.memory.page` |
 | database | `codira_db_*` (open, begin, get, value_len, put, delete, commit, abort, checkpoint, close, last_os_error) | `std.db.db` |

@@ -4007,6 +4007,21 @@ public func equal(a: u64, b: u64) -> bool {
   non-secret result, parameter, `let`, field/array store or `print` without
   `declassify(..)`; values assigned under a secret `if`/`while`/`match` are
   secret too, and so are the names a pattern binds from a secret.
+- **Implicit flows.** Code that runs only under a condition on a secret (a
+  secret `if`/`while`/`match`, or the right side of `&&`/`||` after a secret
+  left side) may change the function's own locals -- they become secret,
+  including a field of a value struct held in a local -- but nothing anyone
+  else can see: a store through a class field or an array element, an
+  in-place array change (`push`, `sort`, ...), `print`, a channel send, an
+  effect, a call through a function value or a trait object, or a call of
+  a function that (anywhere below it) does any of these, is rejected ("...
+  under a condition on a secret: whether it happens reveals the secret").
+  Choose with `ct_select` and store unconditionally instead. A `return`,
+  `break`, `continue`, `?` or call of a `never` function under such a
+  condition makes everything after it depend on the secret too, so the
+  whole function is then treated as under it (a non-`secret` result is
+  rejected). The check is termination-insensitive: whether a function
+  panics or halts is not modelled.
 - In `@constant_time` / `oblivious` functions the compiler rejects branching on
   a secret (`if`, `while`, `match`/`if let`/`while let`, the left side of
   `&&`/`||`), indexing by a secret,
