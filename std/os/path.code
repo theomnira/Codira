@@ -2,19 +2,49 @@
 // Path inspection and manipulation for Codira.
 // Provides functions for querying and transforming filesystem paths.
 // These are string-level operations; see std/pathlib for the Path object.
+// The queries (`isdir`, `isfile`, `islink`, `exists`) ask the runtime's file
+// services (`std.fs.dir`'s `fs_stat`), and `abspath` the process's current
+// directory (`std.env.env`).
+
+import root.fs.dir.{stat_kind, FS_KIND_FILE, FS_KIND_DIR, FS_KIND_SYMLINK};
+import root.env.env.{current_dir};
+
+extern "C" {
+    func codira_fs_stat(path_addr: usize, path_len: usize, follow: u32, dst_addr: usize) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func string_data(s: String) -> usize;
+}
+
+// The kind of what `path` names (`FS_KIND_*`), or 0 when nothing is there.
+// `follow` chooses stat (through a symbolic link) or lstat (the link itself).
+func kind_of(path: String, follow: bool) -> u64 {
+    // An empty `String` may have no buffer, and names nothing.
+    if path.len() == 0 {
+        return 0;
+    }
+    let flag: u32 = if follow { 1 } else { 0 };
+    let record = stack_alloc(32, 8);
+    if codira_fs_stat(string_data(path), path.len(), flag, record) != 0 {
+        return 0;
+    }
+    return stat_kind(record);
+}
 
 // ---------------------------------------------------------------------------
 // Path separator constants.
 // ---------------------------------------------------------------------------
-let PATH_SEP: String = "/";
-let EXT_SEP: String  = ".";
+public let PATH_SEP: String = "/";
+public let EXT_SEP: String = ".";
 
 // ---------------------------------------------------------------------------
 // isdir
 // Returns true if `path` refers to an existing directory.
 // ---------------------------------------------------------------------------
 public func isdir(path: String) -> bool {
-    return _platform_is_dir(path);
+    return kind_of(path, true) == FS_KIND_DIR();
 }
 
 // ---------------------------------------------------------------------------
@@ -22,7 +52,7 @@ public func isdir(path: String) -> bool {
 // Returns true if `path` refers to an existing regular file.
 // ---------------------------------------------------------------------------
 public func isfile(path: String) -> bool {
-    return _platform_is_file(path);
+    return kind_of(path, true) == FS_KIND_FILE();
 }
 
 // ---------------------------------------------------------------------------
@@ -30,7 +60,7 @@ public func isfile(path: String) -> bool {
 // Returns true if `path` refers to a symbolic link.
 // ---------------------------------------------------------------------------
 public func islink(path: String) -> bool {
-    return _platform_is_link(path);
+    return kind_of(path, false) == FS_KIND_SYMLINK();
 }
 
 // ---------------------------------------------------------------------------
@@ -38,7 +68,7 @@ public func islink(path: String) -> bool {
 // Returns true if `path` exists on the filesystem (file, directory, etc.).
 // ---------------------------------------------------------------------------
 public func exists(path: String) -> bool {
-    return _platform_path_exists(path);
+    return kind_of(path, true) != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -74,47 +104,50 @@ public func join3(a: String, b: String, c: String) -> String {
 // Splits `path` into (directory, filename).
 // ---------------------------------------------------------------------------
 public struct PathPair {
-    dir: String,
-    base: String,
+    public dir: String,
+    public base: String,
 }
 
 public func split(path: String) -> PathPair {
-    let idx: i64 = path.rfind("/");
-    if idx < 0 {
-        return PathPair { dir: "", base: path };
+    if let idx = path.rfind("/") {
+        let dir: String = path.slice(0, idx);
+        let base: String = path.slice(idx + 1, path.len());
+        if dir.len() == 0 {
+            return PathPair { dir: "/", base: base };
+        }
+        return PathPair { dir: dir, base: base };
     }
-    let dir: String = path.slice(0, idx as usize);
-    let base: String = path.slice((idx + 1) as usize, path.len());
-    if dir.len() == 0 {
-        return PathPair { dir: "/", base: base };
-    }
-    return PathPair { dir: dir, base: base };
+    return PathPair { dir: "", base: path };
 }
 
 // ---------------------------------------------------------------------------
 // splitext
-// Splits `path` into (root, extension).
+// Splits `path` into (stem, extension): the stem is the path without the
+// extension. (The field is not called `root`: that word is reserved for
+// module paths and cannot be a field name in an expression.)
 // The extension includes the leading ".".
 // ---------------------------------------------------------------------------
 public struct ExtPair {
-    root: String,
-    ext: String,
+    public stem: String,
+    public ext: String,
 }
 
 public func splitext(path: String) -> ExtPair {
     let pair: PathPair = split(path);
     let name: String = pair.base;
-    let idx: i64 = name.rfind(".");
-    // No dot, or dot is the first character (hidden file on Unix).
-    if idx <= 0 {
-        return ExtPair { root: path, ext: "" };
+    if let idx = name.rfind(".") {
+        // A dot that is the first character is a hidden file on Unix, not an
+        // extension.
+        if idx > 0 {
+            let root_base: String = name.slice(0, idx);
+            let ext: String = name.slice(idx, name.len());
+            if pair.dir.len() > 0 {
+                return ExtPair { stem: join(pair.dir, root_base), ext: ext };
+            }
+            return ExtPair { stem: root_base, ext: ext };
+        }
     }
-    let root_base: String = name.slice(0, idx as usize);
-    let ext: String = name.slice(idx as usize, name.len());
-    if pair.dir.len() > 0 {
-        return ExtPair { root: join(pair.dir, root_base), ext: ext };
-    }
-    return ExtPair { root: root_base, ext: ext };
+    return ExtPair { stem: path, ext: "" };
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +178,11 @@ public func abspath(path: String) -> String {
     if path.starts_with("/") {
         return normpath(path);
     }
-    let cwd: String = _platform_getcwd();
+    // Without a current directory the path stays relative to ".".
+    var cwd: String = ".";
+    if let dir = current_dir().ok() {
+        cwd = dir;
+    }
     return normpath(join(cwd, path));
 }
 
@@ -159,9 +196,9 @@ public func normpath(path: String) -> String {
         return ".";
     }
     let is_absolute: bool = path.starts_with("/");
-    let parts: Array[String] = path.split("/");
-    let mut stack: Array[String] = Array.new();
-    let mut i: usize = 0;
+    let parts: [String] = path.split("/");
+    var stack: [String] = [];
+    var i: usize = 0;
     while i < parts.len() {
         let part: String = parts[i];
         if part == "." || part == "" {
@@ -177,11 +214,11 @@ public func normpath(path: String) -> String {
         }
         i = i + 1;
     }
-    let mut result: String = "";
+    var result: String = "";
     if is_absolute {
         result = "/";
     }
-    let mut j: usize = 0;
+    var j: usize = 0;
     while j < stack.len() {
         if j > 0 {
             result = result + "/";
@@ -194,12 +231,3 @@ public func normpath(path: String) -> String {
     }
     return result;
 }
-
-// ---------------------------------------------------------------------------
-// Platform stubs.
-// ---------------------------------------------------------------------------
-extern func _platform_is_dir(path: String) -> bool;
-extern func _platform_is_file(path: String) -> bool;
-extern func _platform_is_link(path: String) -> bool;
-extern func _platform_path_exists(path: String) -> bool;
-extern func _platform_getcwd() -> String;
