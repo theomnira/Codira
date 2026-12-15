@@ -3782,6 +3782,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 Pat::Wild if !matches!(self.infer[pat].interned(), TyKind::Optional(_)) => {
                     Some(self.optional_present(value))
                 }
+                // A name nested in a tuple or a payload binds the optional
+                // itself, `nil` included (`infer_nested_pat`).
+                Pat::Bind { .. } if matches!(self.infer[pat].interned(), TyKind::Optional(_)) => {
+                    None
+                }
                 Pat::Wild | Pat::Missing => None,
                 Pat::Literal(Literal::Nil) => {
                     let present = self.optional_present(value);
@@ -3973,7 +3978,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn gen_pat_bind(&mut self, pat: PatId, value: BasicValueEnum<'ink>, ty: &Ty) {
         let body = self.body.clone();
         if let TyKind::Optional(payload) = ty.interned() {
-            if !matches!(
+            let binds_optional = matches!(&body[pat], Pat::Bind { .. })
+                && matches!(self.infer[pat].interned(), TyKind::Optional(_));
+            if binds_optional {
+                self.bind_pattern_to_value(pat, value);
+            } else if !matches!(
                 &body[pat],
                 Pat::Wild | Pat::Missing | Pat::Literal(Literal::Nil)
             ) {

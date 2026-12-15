@@ -3687,6 +3687,23 @@ impl InferenceResultBuilder<'_> {
     /// every other pattern matches the *payload* of a present value -- so
     /// `if let x = maybe` binds the unwrapped value, and `match maybe { nil
     /// -> .., x -> .. }` covers both cases.
+    /// Checks `pat`, a pattern inside a tuple or a variant's payload,
+    /// against a value of type `ty`. There a name binds the value whatever
+    /// it is: against an optional (`Result.Ok(found)` over a
+    /// `Result[String?, E]`) it binds the optional and so covers `nil` too.
+    /// Only at the top of an arm or an `if let` does a name match a present
+    /// optional's payload (`infer_match_pat`).
+    fn infer_nested_pat(&mut self, pat: PatId, ty: &Ty) {
+        let normalized = self.normalize(ty);
+        if matches!(normalized.interned(), TyKind::Optional(_))
+            && matches!(self.body[pat], Pat::Bind { .. })
+        {
+            self.set_pat_type(pat, normalized);
+            return;
+        }
+        self.infer_match_pat(pat, ty);
+    }
+
     fn infer_match_pat(&mut self, pat: PatId, ty: &Ty) {
         let ty = self.normalize(ty);
         let pattern = self.body[pat].clone();
@@ -3774,7 +3791,7 @@ impl InferenceResultBuilder<'_> {
                     TyKind::Tuple(arity, substs) if *arity == args.len() => {
                         let substs = substs.clone();
                         for (&arg, elem_ty) in args.iter().zip(substs.iter()) {
-                            self.infer_match_pat(arg, elem_ty);
+                            self.infer_nested_pat(arg, elem_ty);
                         }
                     }
                     TyKind::Unknown => {
@@ -4023,7 +4040,7 @@ impl InferenceResultBuilder<'_> {
         }
         for (idx, &arg) in args.iter().enumerate() {
             let field_ty = field_tys.get(idx).cloned().unwrap_or_else(error_type);
-            self.infer_match_pat(arg, &field_ty);
+            self.infer_nested_pat(arg, &field_ty);
         }
         self.pat_variants.insert(pat, variant);
     }
