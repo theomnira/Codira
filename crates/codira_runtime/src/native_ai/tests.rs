@@ -374,6 +374,8 @@ fn every_service_is_in_the_dispatch_table() {
             "codira_ai_reshape",
             "codira_ai_sub",
             "codira_ai_mul",
+            "codira_ai_sum",
+            "codira_ai_mean",
             "codira_ai_transpose",
             "codira_ai_relu",
             "codira_ai_softmax",
@@ -505,6 +507,32 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
             assert_eq!(r, i64::from(AI_ERR_SHAPE), "{from:?} -> {to:?}");
         }
     }
+
+    // sum/mean: the axis is dropped (keep = 0) or kept with extent 1
+    // (keep = 1); it must be within the rank.
+    for (from, axis, drop, keep, ok) in [
+        (&[2usize, 3][..], 0usize, &[3usize][..], &[1usize, 3][..], true),
+        (&[2, 3], 1, &[2], &[2, 1], true),
+        (&[5, 2, 3], 1, &[5, 3], &[5, 1, 3], true),
+        (&[4], 0, &[], &[1], true),
+        (&[2, 3], 2, &[], &[], false),
+        (&[2, 3], 9, &[], &[], false),
+    ] {
+        for op in [codira_ai_sum, codira_ai_mean] {
+            let (d, k) = (op(t(from), axis, 0), op(t(from), axis, 1));
+            if ok {
+                assert_eq!(&shape(d)[..], drop, "{from:?} axis {axis} drop");
+                assert_eq!(&shape(k)[..], keep, "{from:?} axis {axis} keep");
+            } else {
+                assert_eq!(d, i64::from(AI_ERR_OUT_OF_RANGE), "{from:?} axis {axis}");
+                assert_eq!(k, i64::from(AI_ERR_OUT_OF_RANGE), "{from:?} axis {axis}");
+            }
+        }
+    }
+    assert_eq!(codira_ai_sum(t(&[2, 3]), 0, 2), i64::from(AI_ERR_INVALID_ARGUMENT));
+    let m = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    assert_eq!(read(codira_ai_sum(m, 0, 0)), [4.0, 6.0]);
+    assert_eq!(read(codira_ai_mean(m, 1, 0)), [1.5, 3.5]);
 
     // transpose: swaps the dimensions at two axes that must be in range.
     for (from, a, b, want) in [

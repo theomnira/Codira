@@ -353,6 +353,36 @@ pub extern "C" fn codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize)
     })
 }
 
+/// Sum along `axis` (`keep` is 0 to drop the axis, 1 to keep it with extent
+/// 1). Returns a new tensor handle or a negative `AI_ERR_*` code
+/// (`AI_ERR_OUT_OF_RANGE` for an axis outside the rank,
+/// `AI_ERR_INVALID_ARGUMENT` for another `keep`).
+pub extern "C" fn codira_ai_sum(tensor: i64, axis: usize, keep: usize) -> i64 {
+    reduction(tensor, axis, keep, Tensor::sum_axis)
+}
+
+/// Mean along `axis`; as [`codira_ai_sum`].
+pub extern "C" fn codira_ai_mean(tensor: i64, axis: usize, keep: usize) -> i64 {
+    reduction(tensor, axis, keep, Tensor::mean_axis)
+}
+
+fn reduction(
+    tensor: i64,
+    axis: usize,
+    keep: usize,
+    op: impl FnOnce(&Tensor<f32>, usize, bool) -> Result<Tensor<f32>, TensorError>,
+) -> i64 {
+    guarded(|| {
+        if keep > 1 {
+            return i64::from(AI_ERR_INVALID_ARGUMENT);
+        }
+        publish(
+            tensor_for(tensor)
+                .and_then(|tensor| op(&tensor, axis, keep == 1).map_err(|error| error_code(&error))),
+        )
+    })
+}
+
 /// The tensor with axes `a` and `b` swapped, a new handle (the elements are
 /// the same; a later `reshape` copies them into the new order as needed).
 /// Returns a new tensor handle or a negative `AI_ERR_*` code
@@ -571,6 +601,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_mul as extern "C" fn(i64, i64) -> i64,
             "codira_ai_mul",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_sum as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_sum",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_mean as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_mean",
         ),
         IntoFunctionDefinition::into(
             codira_ai_transpose as extern "C" fn(i64, usize, usize) -> i64,
