@@ -1383,7 +1383,7 @@ pub struct ExtendItem {
 
 impl AstNode for ExtendItem {
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, FUNCTION_DEF)
+        matches!(kind, FUNCTION_DEF | TYPE_ALIAS_DEF)
     }
     fn cast(syntax: SyntaxNode) -> Option<Self> {
         if Self::can_cast(syntax.kind()) {
@@ -1399,9 +1399,15 @@ impl AstNode for ExtendItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtendItemKind {
     FunctionDef(FunctionDef),
+    TypeAliasDef(TypeAliasDef),
 }
 impl From<FunctionDef> for ExtendItem {
     fn from(n: FunctionDef) -> ExtendItem {
+        ExtendItem { syntax: n.syntax }
+    }
+}
+impl From<TypeAliasDef> for ExtendItem {
+    fn from(n: TypeAliasDef) -> ExtendItem {
         ExtendItem { syntax: n.syntax }
     }
 }
@@ -1411,6 +1417,9 @@ impl ExtendItem {
         match self.syntax.kind() {
             FUNCTION_DEF => {
                 ExtendItemKind::FunctionDef(FunctionDef::cast(self.syntax.clone()).unwrap())
+            }
+            TYPE_ALIAS_DEF => {
+                ExtendItemKind::TypeAliasDef(TypeAliasDef::cast(self.syntax.clone()).unwrap())
             }
             _ => unreachable!(),
         }

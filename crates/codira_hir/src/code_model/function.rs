@@ -58,6 +58,13 @@ pub struct FunctionData {
     /// builds its own independent `TypeRefMap` from source instead of
     /// reusing the item tree's.
     generic_params: Box<[Name]>,
+    /// How many of `generic_params` are written in the source; the rest
+    /// are `assoc_params`, one per associated type of a bound.
+    declared_generic_params: usize,
+    /// The hidden parameters standing for the associated types of the
+    /// bounds on the declared ones (`I.Item` for `[I: Iterator]`), in the
+    /// order they follow the declared parameters.
+    assoc_params: Vec<AssocParam>,
     /// This function's declared `uses Effect, ...` clause -- see
     /// `item_tree::Function::effects`'s doc comment for the same
     /// single-segment-name restriction. This is the copy
@@ -118,8 +125,81 @@ pub struct FunctionData {
     self_param: Option<LocalTypeRefId>,
 }
 
+/// A hidden generic parameter of a function: the associated type `assoc` of
+/// the trait a declared parameter is bounded by (`I.Item` for `[I:
+/// Iterator]`). A call infers it from the implementation the parameter's
+/// argument has, like any other parameter fixed by a bound
+/// (`ty::infer::improve_call_from_impls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssocParam {
+    /// The declared parameter, by position.
+    pub param: u32,
+    /// The associated type's name (`Item`).
+    pub assoc: Name,
+    /// The parameter's name, `I.Item`, for messages.
+    pub name: Name,
+}
+
+/// The hidden parameters of `func`: one per declared parameter and name of
+/// an associated type of a trait it is bounded by (in brackets or a `where`
+/// clause). Two bounds with an associated type of the same name share one:
+/// `I.Item` is one type.
+fn assoc_params_of(
+    db: &dyn DefDatabase,
+    func: FunctionId,
+    src: &ast::FunctionDef,
+    declared: &[Name],
+) -> Vec<AssocParam> {
+    let mut bounds: Vec<(usize, ast::TypeRef)> = Vec::new();
+    if let Some(list) = src.generic_param_list() {
+        for (index, param) in list.generic_params().enumerate() {
+            bounds.extend(param.bounds().map(|b| (index, b)));
+        }
+    }
+    if let Some(clause) = src.where_clause() {
+        for pred in clause.predicates() {
+            let subject = pred
+                .subject()
+                .as_ref()
+                .and_then(crate::traits::trait_path)
+                .and_then(|path| path.as_ident().cloned());
+            if let Some(index) = subject.and_then(|n| declared.iter().position(|d| *d == n)) {
+                bounds.extend(pred.bounds().map(|b| (index, b)));
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return Vec::new();
+    }
+    let resolver = func.resolver(db);
+    let mut params: Vec<AssocParam> = Vec::new();
+    for (index, bound) in bounds {
+        let Some(path) = crate::traits::trait_path(&bound) else {
+            continue;
+        };
+        let Some((trait_id, _)) = resolver.resolve_path_as_trait(db, &path) else {
+            continue;
+        };
+        for assoc in &db.trait_data(trait_id).assoc_types {
+            if params
+                .iter()
+                .any(|p| p.param as usize == index && &p.assoc == assoc)
+            {
+                continue;
+            }
+            params.push(AssocParam {
+                param: index as u32,
+                assoc: assoc.clone(),
+                name: Name::new(&format!("{}.{assoc}", declared[index])),
+            });
+        }
+    }
+    params
+}
+
 impl FunctionData {
     pub(crate) fn fn_data_query(db: &dyn DefDatabase, func: FunctionId) -> Arc<FunctionData> {
+        let id = func;
         let loc = func.lookup(db);
         let item_tree = db.item_tree(loc.id.file_id);
         let func = &item_tree[loc.id.value];
@@ -210,7 +290,7 @@ impl FunctionData {
 
         let (type_ref_map, type_ref_source_map) = type_ref_builder.finish();
 
-        let generic_params = src
+        let mut generic_params: Vec<Name> = src
             .generic_param_list()
             .map(|list| {
                 list.generic_params()
@@ -218,6 +298,9 @@ impl FunctionData {
                     .collect()
             })
             .unwrap_or_default();
+        let declared_generic_params = generic_params.len();
+        let assoc_params = assoc_params_of(db, id, &src, &generic_params);
+        generic_params.extend(assoc_params.iter().map(|p| p.name.clone()));
 
         Arc::new(FunctionData {
             name: func.name.clone(),
@@ -227,7 +310,9 @@ impl FunctionData {
             type_ref_source_map,
             flags: func.flags,
             visibility: item_tree[func.visibility].clone(),
-            generic_params,
+            generic_params: generic_params.into(),
+            declared_generic_params,
+            assoc_params,
             effects: func.effects.clone(),
             consuming_params,
             inout_params,
@@ -305,9 +390,24 @@ impl FunctionData {
     }
 
     /// Names of this function's own generic parameters, in declaration
-    /// order (e.g. `[N]` for `func add[N](x: i64) -> i64 { x + N }`).
+    /// order (e.g. `[N]` for `func add[N](x: i64) -> i64 { x + N }`),
+    /// followed by the hidden ones for its bounds' associated types
+    /// (`I.Item`; see [`FunctionData::assoc_params`]).
     pub fn generic_params(&self) -> &[Name] {
         &self.generic_params
+    }
+
+    /// How many generic parameters are written in the source: what explicit
+    /// type arguments (`f[i64](..)`) give.
+    pub fn declared_generic_params(&self) -> usize {
+        self.declared_generic_params
+    }
+
+    /// The hidden generic parameters standing for the associated types of
+    /// the bounds on the declared ones: `I.Item` for `[I: Iterator]`, at
+    /// index `declared_generic_params() + k`.
+    pub fn assoc_params(&self) -> &[AssocParam] {
+        &self.assoc_params
     }
 
     /// This function's declared `uses Effect, ...` clause (see

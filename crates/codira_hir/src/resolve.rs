@@ -359,8 +359,10 @@ impl Resolver {
                         return Some((TypeNs::SelfType(*i), Visibility::Public, remaining_idx()));
                     }
                 }
+                // `Self`, or `Self.Item`: an associated type of the trait,
+                // left as one unresolved segment for type lowering.
                 Scope::Trait(t) => {
-                    if first_name == &name![Self] && path.segments.len() == 1 {
+                    if first_name == &name![Self] && path.segments.len() <= 2 {
                         return Some((
                             TypeNs::GenericParam(
                                 TypeParamId {
@@ -370,20 +372,21 @@ impl Resolver {
                                 name![Self],
                             ),
                             Visibility::Public,
-                            None,
+                            remaining_idx(),
                         ));
                     }
                 }
-                // A generic parameter is only ever named by a single bare
-                // segment: `T` is a parameter, `a.T` is a path into a
-                // module and cannot be one.
+                // A generic parameter is named by a single bare segment, or
+                // followed by an associated type of a bound (`I.Item`), left
+                // as one unresolved segment for type lowering. A longer
+                // path is a path into a module.
                 Scope::GenericParams(owner) => {
-                    if path.segments.len() == 1 {
+                    if path.segments.len() <= 2 {
                         if let Some(param) = generic_param(db, *owner, first_name) {
                             return Some((
                                 TypeNs::GenericParam(param, first_name.clone()),
                                 Visibility::Public,
-                                None,
+                                remaining_idx(),
                             ));
                         }
                     }
