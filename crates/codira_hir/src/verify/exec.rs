@@ -431,6 +431,9 @@ struct Exec<'a, 'ctx> {
     /// For a `@region(verified)` function, the escape analysis whose frame
     /// and region placements are the region's permission (`exec/region.rs`).
     region_escapes: Option<Arc<crate::escape::FunctionEscapes>>,
+    /// The heap slots the region's invariant ranges over (computed once,
+    /// see `region_slots`).
+    region_slots: RefCell<Option<std::rc::Rc<Vec<Loc>>>>,
     /// Set while inferring invariants: every loop without one becomes an
     /// unknown predicate (see `infer`).
     infer: Option<InferState<'ctx>>,
@@ -902,6 +905,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             infer: None,
             regions: Vec::new(),
             region_escapes,
+            region_slots: RefCell::default(),
         }
     }
 }
@@ -2153,31 +2157,28 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// The heap at the head of an arbitrary iteration of the loop `root`:
     /// what the loop may write is unknown -- per object for an object held
     /// in a local the loop does not reassign, per component otherwise.
+    /// In a `@region(verified)` function, returns the region's invariant
+    /// before the loop, which every way back to the head must keep (see
+    /// `region_back_edge`).
     fn havoc_loop_heap(
         &mut self,
         state: &mut State<'ctx>,
         root: ExprId,
         assigned: &FxHashSet<PatId>,
-    ) {
+    ) -> Option<BoolExpr<'ctx>> {
         if !self.heap_relevant {
-            return;
+            return None;
         }
         let (objects, whole) = self.loop_writes(root, assigned);
-        let region_before = self.region_escapes.is_some().then(|| {
-            (
-                self.read_loc(&state.heap, &Loc::Region),
-                self.alloc(&state.heap),
-            )
-        });
+        let region_before = self.region_escapes.is_some().then(|| state.heap.clone());
         for (pat, loc) in objects {
             if let Some(Sym::Ref(r, _)) = state.vars.get(&pat).copied() {
                 self.havoc_object(state, &loc, r);
             }
         }
         self.havoc_heap(state, whole);
-        if let Some((region, alloc)) = region_before {
-            self.region_loop(state, Some(region), Some(alloc));
-        }
+        let before = region_before?;
+        self.region_loop(state, &before)
     }
 
     /// Every local assigned anywhere inside `root`.
@@ -2265,7 +2266,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         } else {
             None
         };
-        self.havoc_loop_heap(state, loop_expr, &assigned_set);
+        let region_closed = self.havoc_loop_heap(state, loop_expr, &assigned_set);
         for pat in assigned {
             if let Some(old) = state.vars.get(&pat).copied() {
                 let name = pat_name(&self.frame.body, pat, 0);
@@ -2344,6 +2345,9 @@ impl<'ctx> Exec<'_, 'ctx> {
         for body_state in back_edges {
             if let Some(k) = inferred {
                 self.inferred_step(k, &body_state);
+            }
+            if let Some(before) = region_closed {
+                self.region_back_edge(&body_state, loop_expr, before);
             }
             if self.check_own {
                 for &inv in &contract.invariants {
@@ -2707,7 +2711,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         };
 
         let assigned_set = self.assigned_locals(for_expr);
-        self.havoc_loop_heap(state, for_expr, &assigned_set);
+        let region_closed = self.havoc_loop_heap(state, for_expr, &assigned_set);
         let mut assigned: Vec<PatId> = assigned_set.into_iter().collect();
         assigned.sort_by_key(|pat| u32::from(pat.into_raw()));
         for local in assigned {
@@ -2740,10 +2744,20 @@ impl<'ctx> Exec<'_, 'ctx> {
 
         // The end of the body and every `continue` lead to the next
         // iteration, whose head the havocked state already stands for:
-        // nothing is checked there.
+        // nothing is checked there -- except the region's invariant, which
+        // the head assumes and which a `break` leaves with too.
         self.loops.push(LoopFrame::default());
-        self.eval(&mut body_state, loop_body);
-        self.loops.pop();
+        let end = self.eval(&mut body_state, loop_body);
+        let LoopFrame { breaks, continues } = self.loops.pop().unwrap_or_default();
+        if let Some(before) = region_closed {
+            let ends = end.map(|_| body_state).into_iter();
+            let exits = continues
+                .into_iter()
+                .chain(breaks.into_iter().map(|(s, _)| s));
+            for at in ends.chain(exits) {
+                self.region_back_edge(&at, for_expr, before);
+            }
+        }
         Some(Sym::Unit)
     }
 
@@ -2906,6 +2920,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         // What the call does to the heap: exactly its `modifies` clauses
         // when it has them, else everything its write set covers. Either
         // way it may allocate.
+        let region_pre = self.region_escapes.is_some().then(|| state.heap.clone());
         if self.heap_relevant {
             let modifies = &callee_body.contracts().modifies;
             let env = Env {
@@ -2934,10 +2949,15 @@ impl<'ctx> Exec<'_, 'ctx> {
             }
         }
 
+        if let Some(pre) = &region_pre {
+            self.region_callee_allocates(state, pre);
+        }
         let ret_ty = callee.ret_type(self.db);
         let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
-        self.region_call_result(state, receiver, args, result);
+        if let Some(pre) = region_pre {
+            self.region_call(state, &pre, receiver, args, result);
+        }
         if memory_intrinsic(self.db, callee) == Some(MemoryIntrinsic::StackAlloc) {
             // The frame's own memory: `result` is a fresh address (this
             // call's own, whatever the path), so a region over it is
