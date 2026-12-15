@@ -350,6 +350,7 @@ enum Op {
     Transpose,
     Reduce,
     ReduceKeep,
+    Concat,
 }
 
 impl Op {
@@ -361,6 +362,7 @@ impl Op {
             "softmax" => Op::Softmax,
             "reshape" => Op::Reshape,
             "transpose" => Op::Transpose,
+            "concat" => Op::Concat,
             "reduce" => Op::Reduce,
             "reduce_keep" => Op::ReduceKeep,
             _ => return None,
@@ -370,7 +372,7 @@ impl Op {
     fn arity_ok(self, args: usize) -> bool {
         match self {
             Op::Matmul | Op::Broadcast | Op::Softmax | Op::Reduce | Op::ReduceKeep => args == 2,
-            Op::Transpose => args == 3,
+            Op::Transpose | Op::Concat => args == 3,
             Op::Same => args == 1,
             Op::Reshape => args >= 2,
         }
@@ -429,7 +431,7 @@ fn signature(db: &dyn HirDatabase, func: Function) -> Signature {
                         Some(op) => sig.op = Some(op),
                         None => sig.problems.push(format!(
                             "unknown `@shape_op({arg})`; the operations are `matmul`, `broadcast`, \
-                             `same`, `softmax`, `reshape`, `transpose`, `reduce` and `reduce_keep`"
+                             `same`, `softmax`, `reshape`, `transpose`, `reduce`, `reduce_keep` and `concat`"
                         )),
                     }
                 }
@@ -1076,7 +1078,7 @@ impl Checker<'_> {
         }
         // Every tensor argument must have a known shape.
         let tensor_count = match op {
-            Op::Matmul | Op::Broadcast => 2,
+            Op::Matmul | Op::Broadcast | Op::Concat => 2,
             _ => 1,
         };
         let mut shapes: Vec<Shape> = Vec::new();
@@ -1198,6 +1200,63 @@ impl Checker<'_> {
                         S::Unknown
                     }
                 }
+            }
+            Op::Concat => {
+                let Some(axis) = self.int_literal(args[2]) else {
+                    self.unknown(
+                        args[2],
+                        format!(
+                            "unknown shape: the axis of `{name}` must be an integer literal to \
+                             be checked"
+                        ),
+                    );
+                    return S::Unknown;
+                };
+                let (a, b) = (&shapes[0], &shapes[1]);
+                if !a.rank_known() || !b.rank_known() {
+                    self.unknown(
+                        expr,
+                        format!(
+                            "unknown shape: the rank of `{a}` or `{b}` is not known, so `{name}` \
+                             cannot place axis {axis}"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                let rank = a.dims.len() as i128;
+                if axis < 0 || axis >= rank {
+                    self.error(
+                        expr,
+                        format!(
+                            "shape mismatch: `{name}` axis {axis} is out of range for shape \
+                             `{a}` of rank {rank}"
+                        ),
+                    );
+                    return S::Unknown;
+                }
+                let axis = axis as usize;
+                if a.dims.len() != b.dims.len() {
+                    self.error(
+                        expr,
+                        format!("shape mismatch: `{name}` of shapes `{a}` and `{b}`: the ranks differ"),
+                    );
+                    return S::Unknown;
+                }
+                for (i, (x, y)) in a.dims.iter().zip(&b.dims).enumerate() {
+                    if i != axis && x != y {
+                        self.error(
+                            expr,
+                            format!(
+                                "shape mismatch: `{name}` of shapes `{a}` and `{b}` along axis \
+                                 {axis}: dimension {i} is `{x}` and `{y}`, which must be equal"
+                            ),
+                        );
+                        return S::Unknown;
+                    }
+                }
+                let mut out = a.clone();
+                out.dims[axis] = a.dims[axis].add(&b.dims[axis]);
+                S::Known(out)
             }
             Op::Reduce | Op::ReduceKeep => {
                 let mut shape = shapes.remove(0);
@@ -1354,6 +1413,8 @@ mod tests {
     extern func reshape(a: i64, d0: usize, d1: usize) -> i64;
     @shape_op(transpose)
     extern func transpose(a: i64, x: usize, y: usize) -> i64;
+    @shape_op(concat)
+    extern func concat(a: i64, b: i64, axis: usize) -> i64;
     @shape_op(reduce)
     extern func rsum(a: i64, axis: usize) -> i64;
     @shape_op(reduce_keep)
@@ -1439,6 +1500,32 @@ mod tests {
             "{}",
             strict(&src)
         );
+    }
+
+    #[test]
+    fn concat_adds_the_extents_along_the_axis() {
+        let src = format!(
+            "{PRELUDE}
+        func rows(a: i64 shape(2, 3), b: i64 shape(4, 3)) -> i64 shape(6, 3) {{ concat(a, b, 0) }}
+        func cols(a: i64 shape(2, 3), b: i64 shape(2, 5)) -> i64 shape(2, 8) {{ concat(a, b, 1) }}
+        func symbolic(a: i64 shape(N, K), b: i64 shape(M, K)) -> i64 shape(N + M, K) {{ concat(a, b, 0) }}
+        func twice(a: i64 shape(N, K)) -> i64 shape(2 * N, K) {{ concat(a, a, 0) }}
+        func other(a: i64 shape(2, 3), b: i64 shape(2, 4)) -> i64 {{ concat(a, b, 0) }}
+        func rank(a: i64 shape(2, 3), b: i64 shape(3)) -> i64 {{ concat(a, b, 0) }}
+        func range(a: i64 shape(2, 3), b: i64 shape(2, 3)) -> i64 {{ concat(a, b, 2) }}
+        func hidden(a: i64 shape(..S, 3), b: i64 shape(2, 3)) -> i64 {{ concat(a, b, 0) }}
+        func wrong(a: i64 shape(2, 3), b: i64 shape(4, 3)) -> i64 shape(5, 3) {{ concat(a, b, 0) }}
+        "
+        );
+        let d = check(&src);
+        assert!(d.contains("dimension 1 is `3` and `4`, which must be equal"), "{d}");
+        assert!(d.contains("the ranks differ"), "{d}");
+        assert!(d.contains("`concat` axis 2 is out of range for shape `(2, 3)` of rank 2"), "{d}");
+        assert!(d.contains("the result: shape `(6, 3)` does not fit `(5, 3)`"), "{d}");
+        for ok in ["`rows`", "`cols`", "`symbolic`", "`twice`", "`hidden`"] {
+            assert!(!d.contains(ok), "{ok} in {d}");
+        }
+        assert!(strict(&src).contains("is not known, so `concat`"), "{}", strict(&src));
     }
 
     #[test]

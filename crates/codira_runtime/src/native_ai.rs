@@ -383,6 +383,46 @@ fn reduction(
     })
 }
 
+/// The tensors `a` and `b` joined along `axis`: every other dimension must
+/// be equal, and the result's extent along `axis` is the sum of theirs.
+/// Returns a new tensor handle or a negative `AI_ERR_*` code
+/// (`AI_ERR_OUT_OF_RANGE` for an axis outside the rank of `a`,
+/// `AI_ERR_SHAPE` for a different rank or a different dimension elsewhere).
+pub extern "C" fn codira_ai_concat(a: i64, b: i64, axis: usize) -> i64 {
+    guarded(|| {
+        let (a, b) = match (tensor_for(a), tensor_for(b)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(code), _) | (_, Err(code)) => return i64::from(code),
+        };
+        if axis >= a.rank() {
+            return i64::from(AI_ERR_OUT_OF_RANGE);
+        }
+        let (sa, sb) = (a.shape(), b.shape());
+        if sa.len() != sb.len() || (0..sa.len()).any(|i| i != axis && sa[i] != sb[i]) {
+            return i64::from(AI_ERR_SHAPE);
+        }
+        let Some(extent) = sa[axis].checked_add(sb[axis]) else {
+            return i64::from(AI_ERR_SHAPE);
+        };
+        let mut out = sa.to_vec();
+        out[axis] = extent;
+        if let Err(code) = checked_numel(&out) {
+            return i64::from(code);
+        }
+        // Row-major: `outer` blocks, each `a`'s then `b`'s slab along `axis`.
+        let outer: usize = sa[..axis].iter().product();
+        let inner: usize = sa[axis + 1..].iter().product();
+        let (da, db) = (a.to_vec(), b.to_vec());
+        let (ca, cb) = (sa[axis] * inner, sb[axis] * inner);
+        let mut data = Vec::with_capacity(da.len() + db.len());
+        for o in 0..outer {
+            data.extend_from_slice(&da[o * ca..(o + 1) * ca]);
+            data.extend_from_slice(&db[o * cb..(o + 1) * cb]);
+        }
+        publish(Tensor::from_vec(data, &out).map_err(|error| error_code(&error)))
+    })
+}
+
 /// The tensor with axes `a` and `b` swapped, a new handle (the elements are
 /// the same; a later `reshape` copies them into the new order as needed).
 /// Returns a new tensor handle or a negative `AI_ERR_*` code
@@ -609,6 +649,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_mean as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_mean",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_concat as extern "C" fn(i64, i64, usize) -> i64,
+            "codira_ai_concat",
         ),
         IntoFunctionDefinition::into(
             codira_ai_transpose as extern "C" fn(i64, usize, usize) -> i64,
