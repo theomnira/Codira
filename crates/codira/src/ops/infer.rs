@@ -118,6 +118,7 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
     };
 
     let originals = snapshot(&driver);
+    let started = std::time::Instant::now();
     let outcomes = infer_package(
         &mut driver,
         &Options {
@@ -127,6 +128,23 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         },
     );
     print_outcomes(&outcomes);
+    let loops: usize = outcomes
+        .iter()
+        .map(|o| match o {
+            Outcome::Accepted(p) => p.loops.len(),
+            _ => 0,
+        })
+        .sum();
+    let attempted = outcomes
+        .iter()
+        .filter(|o| !matches!(o, Outcome::Skipped { before: 0 }))
+        .count();
+    println!(
+        "{loops} loop(s) got invariants; {} ms for {attempted} function(s) with something unproved \
+         ({} functions in all)",
+        started.elapsed().as_millis(),
+        outcomes.len()
+    );
 
     let changed = changed_files(&driver, &originals);
     if args.apply && !changed.is_empty() {

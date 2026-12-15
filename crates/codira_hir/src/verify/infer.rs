@@ -224,6 +224,8 @@ pub(crate) struct Answer {
     pub oracle_used: usize,
 }
 
+/// The budget (Z3 `rlimit`) of one candidate check.
+const HOUDINI_RLIMIT: u32 = 2_000_000;
 /// Spacer's iteration bound: the deterministic limit on one query.
 const MAX_LEVEL: u32 = 40;
 /// The wall-clock safety net for one query, in milliseconds.
@@ -1134,6 +1136,10 @@ impl<'ctx> Problem<'ctx> {
             .collect();
 
         let solver = ctx.solver();
+        // A candidate the solver cannot settle within this budget is dropped:
+        // the budget counts its own work, so the answer is the same on every
+        // machine.
+        solver.set_rlimit(HOUDINI_RLIMIT);
         for fact in &self.defs {
             solver.assert(*fact);
         }
