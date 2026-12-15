@@ -153,6 +153,12 @@ impl Ring {
         }
     }
 
+    /// Whether the collector scans the slots: a slot that is free must
+    /// then hold no stale reference.
+    fn rooted(&self) -> bool {
+        self._span.is_some()
+    }
+
     fn stamp(&self, index: usize) -> &AtomicUsize {
         // SAFETY: the word is aligned, lives as long as `self`, and is only
         // ever accessed atomically.
@@ -195,8 +201,11 @@ impl Ring {
                         // SAFETY: this thread claimed the slot; it has
                         // `stride` words, at least `size` bytes.
                         unsafe {
-                            std::ptr::write_bytes(slot, 0, self.stride);
                             std::ptr::copy_nonoverlapping(value, slot.cast::<u8>(), size);
+                            let rest = self.stride * std::mem::size_of::<usize>() - size;
+                            if rest > 0 {
+                                std::ptr::write_bytes(slot.cast::<u8>().add(size), 0, rest);
+                            }
                         }
                         self.stamp(index).store(tail + 1, Ordering::Release);
                         return true;
@@ -221,7 +230,7 @@ impl Ring {
     }
 
     /// Moves the first `size` bytes of the oldest element to `out` (and
-    /// zeroes its slot), if there is one.
+    /// zeroes its slot when the collector scans it), if there is one.
     ///
     /// # Safety
     /// `out` points to `size` writable bytes, and `size <= stride * 8`.
@@ -243,7 +252,9 @@ impl Ring {
                         // published element of `stride` words.
                         unsafe {
                             std::ptr::copy_nonoverlapping(slot.cast::<u8>(), out, size);
-                            std::ptr::write_bytes(slot, 0, self.stride);
+                            if self.rooted() {
+                                std::ptr::write_bytes(slot, 0, self.stride);
+                            }
                         }
                         self.stamp(index)
                             .store(head.wrapping_add(self.one_lap), Ordering::Release);
