@@ -617,7 +617,8 @@ fn a_fault_after_the_window_ends_the_process_without_a_rollback() {
         assert!(!process.runtime.has_pending_rollback(), "committed");
         eprintln!("committed; calling scale(0)");
         let _ = process.runtime.invoke::<i64, _>("scale", (0i64,));
-        unreachable!("the panic ends the process");
+        // Taken (wrongly): the call returned. A distinct status.
+        std::process::exit(3);
     }
     let (code, stderr) = in_child(
         "a_fault_after_the_window_ends_the_process_without_a_rollback",
@@ -638,7 +639,8 @@ fn a_fault_in_code_the_update_did_not_replace_is_not_rolled_back() {
         // panic is the old program's too, and it ends the process.
         eprintln!("on probation; calling ratio(0)");
         let _ = process.runtime.invoke::<i64, _>("ratio", (0i64,));
-        unreachable!("the panic ends the process");
+        // Taken (wrongly): the call returned. A distinct status.
+        std::process::exit(3);
     }
     let (code, stderr) = in_child(
         "a_fault_in_code_the_update_did_not_replace_is_not_rolled_back",
