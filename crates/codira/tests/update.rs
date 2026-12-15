@@ -254,6 +254,12 @@ fn a_layout_change_is_certified_with_its_migration_and_heap_checks() {
     assert!(report.passed(), "{report}");
     assert_eq!(report.heap_checks.len(), 1);
     assert_eq!(report.heap_checks[0].condition, "old.balance >= 0");
+    // `open` is not named in the intent: it is proven equal under the
+    // declared relation, and that proof rests on the migration obligation.
+    let open = certificate
+        .obligation("equivalence:open")
+        .expect("open is proven");
+    assert!(open.assumes.contains(&"migration:Account".to_string()));
     // Functions touching `Account` must not be active at the swap.
     for f in ["open", "deposit"] {
         assert!(report.affected.contains(f), "{f}");

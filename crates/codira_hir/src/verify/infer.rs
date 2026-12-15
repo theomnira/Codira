@@ -91,7 +91,9 @@ pub(crate) struct Column<'ctx> {
 /// The type of a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColumnTy {
-    Int { signed: bool, width: u32 },
+    /// `tag`: a pointer-sized type (`usize`, `isize`), which is not the
+    /// fixed-width type of the same width as far as source is concerned.
+    Int { signed: bool, width: u32, tag: bool },
     Bool,
     /// The identity of an array.
     Ref,
@@ -106,6 +108,7 @@ impl ColumnTy {
             Sym::Int(bv, ty) => Some(ColumnTy::Int {
                 signed: ty.signedness.is_signed(),
                 width: bv.width(),
+                tag: false,
             }),
             Sym::Bool(_) => Some(ColumnTy::Bool),
             _ => None,
@@ -229,7 +232,7 @@ const HOUDINI_RLIMIT: u32 = 2_000_000;
 /// Spacer's iteration bound: the deterministic limit on one query.
 const MAX_LEVEL: u32 = 40;
 /// The wall-clock safety net for one query, in milliseconds.
-const SAFETY_TIMEOUT_MS: u32 = 2_000;
+const SAFETY_TIMEOUT_MS: u32 = 500;
 
 impl<'ctx> Problem<'ctx> {
     fn horn(&self) -> Horn<'ctx> {
@@ -290,6 +293,10 @@ impl<'ctx> Problem<'ctx> {
                 notes.push(
                     "an obligation fails however the loops are summarised".to_string(),
                 );
+            }
+            Err(first) if self.goals.len() == 1 => {
+                // One goal: the retry would be the same query.
+                notes.push(format!("obligation 1: {first}"));
             }
             Err(first) => {
                 notes.push(format!("all obligations together: {first}"));
@@ -474,6 +481,9 @@ fn conjuncts<'ctx>(formula: BoolExpr<'ctx>) -> Vec<BoolExpr<'ctx>> {
     }
 }
 
+/// Set in the width of a translated integer that is pointer-sized.
+const TAG: u32 = 1 << 16;
+
 /// A translated expression, before its literals are given a type.
 enum Tx {
     /// A literal: it takes the type of whatever it is combined with.
@@ -539,7 +549,7 @@ fn column_of<'a, 'ctx>(name: &str, columns: &'a [Column<'ctx>]) -> Option<&'a Co
 /// Gives a literal the type of its partner.
 fn typed(x: Tx, signed: bool, width: u32) -> Option<String> {
     match x {
-        Tx::Lit(v, w) if w == width => Some(lit_text(v, w, signed)),
+        Tx::Lit(v, w) if w == (width & !TAG) => Some(lit_text(v, w, signed)),
         Tx::Int(text, s, w) if s == signed && w == width => Some(text),
         _ => None,
     }
@@ -575,7 +585,9 @@ fn translate<'ctx>(term: Term<'ctx>, columns: &[Column<'ctx>]) -> Option<Tx> {
                     let column = column_of(&name, columns)?;
                     let text = column.name.clone()?;
                     Some(match column.ty {
-                        ColumnTy::Int { signed, width } => Tx::Int(text, signed, width),
+                        ColumnTy::Int { signed, width, tag } => {
+                            Tx::Int(text, signed, width | if tag { TAG } else { 0 })
+                        }
                         ColumnTy::Bool => Tx::Bool(text),
                         ColumnTy::Ref | ColumnTy::Elems { .. } => return None,
                     })
@@ -932,7 +944,7 @@ impl<'ctx> Problem<'ctx> {
                     push(b, &mut out);
                     push(b.not(), &mut out);
                 }
-                (ColumnTy::Int { signed, width }, Term::Bv(x)) => {
+                (ColumnTy::Int { signed, width, tag }, Term::Bv(x)) => {
                     let zero = ctx.bv_lit(0, width);
                     if signed {
                         push(x.sge(zero), &mut out);
@@ -958,10 +970,16 @@ impl<'ctx> Problem<'ctx> {
                         }
                     }
                     for b in named.iter().skip(i + 1) {
-                        if let (ColumnTy::Int { signed: s2, width: w2 }, Term::Bv(y)) =
-                            (b.ty, b.arg)
+                        if let (
+                            ColumnTy::Int {
+                                signed: s2,
+                                width: w2,
+                                tag: t2,
+                            },
+                            Term::Bv(y),
+                        ) = (b.ty, b.arg)
                         {
-                            if s2 == signed && w2 == width {
+                            if s2 == signed && w2 == width && t2 == tag {
                                 if signed {
                                     push(x.sle(y), &mut out);
                                     push(x.sge(y), &mut out);
@@ -982,23 +1000,26 @@ impl<'ctx> Problem<'ctx> {
         let ints: Vec<(BvExpr<'ctx>, bool, u32)> = named
             .iter()
             .filter_map(|c| match (c.ty, c.arg) {
-                (ColumnTy::Int { signed, width }, Term::Bv(x)) => Some((x, signed, width)),
+                (ColumnTy::Int { signed, width, tag }, Term::Bv(x)) => {
+                    Some((x, signed, width | if tag { TAG } else { 0 }))
+                }
                 _ => None,
             })
             .collect();
         if ints.len() <= 8 {
             for (xi, (x, signed, width)) in ints.iter().enumerate() {
+                let bits = *width & !TAG;
                 for (yi, (y, s2, w2)) in ints.iter().enumerate() {
                     if yi == xi || s2 != signed || w2 != width {
                         continue;
                     }
                     let mut seen = Vec::new();
                     for (value, w) in &numbers {
-                        if *w != *width || *value <= 1 || seen.contains(value) || seen.len() >= 6 {
+                        if *w != bits || *value <= 1 || seen.contains(value) || seen.len() >= 6 {
                             continue;
                         }
                         seen.push(*value);
-                        let scaled = y.mul(ctx.bv_lit(*value, *width));
+                        let scaled = y.mul(ctx.bv_lit(*value, bits));
                         push(x.eq(scaled), &mut out);
                         if *signed {
                             push(x.sle(scaled), &mut out);

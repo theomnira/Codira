@@ -77,6 +77,36 @@ pub struct Entry {
     pub conjuncts: usize,
     /// Indices of the conjuncts the proof used, ascending.
     pub core: Vec<usize>,
+    /// Which of the verifier's solvers found the proof, so that a query
+    /// whose replay is brittle goes straight to it. `None` in entries
+    /// written before this was recorded.
+    pub route: Option<Route>,
+}
+
+/// The verifier's two ways of deciding a query (see its `solve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The solver a function's queries share, under push/pop.
+    Shared,
+    /// A solver of the query's own.
+    Fresh,
+}
+
+impl Route {
+    fn as_str(self) -> &'static str {
+        match self {
+            Route::Shared => "shared",
+            Route::Fresh => "fresh",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Route> {
+        match text {
+            "shared" => Some(Route::Shared),
+            "fresh" => Some(Route::Fresh),
+            _ => None,
+        }
+    }
 }
 
 /// Counters over this process's use of the cache.
@@ -107,7 +137,7 @@ pub struct ProofCache {
 /// Background workers that take unsat cores and write entries, so that
 /// recording a proof does not hold up the verifier that just found it.
 struct Recorder {
-    queue: std::sync::mpsc::Sender<(QueryKey, String)>,
+    queue: std::sync::mpsc::Sender<(QueryKey, String, Option<Route>)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -175,10 +205,16 @@ impl ProofCache {
         if core.windows(2).any(|w| w[0] >= w[1]) || core.iter().any(|&i| i >= conjuncts) {
             return None;
         }
+        // Optional, and absent from older entries.
+        let route = lines
+            .next()
+            .and_then(|line| line.strip_prefix("route "))
+            .and_then(Route::parse);
         Some(Entry {
             solver,
             conjuncts,
             core,
+            route,
         })
     }
 
@@ -189,12 +225,15 @@ impl ProofCache {
         let parent = path.parent().expect("an entry path has a parent");
         std::fs::create_dir_all(parent)?;
         let core: Vec<String> = entry.core.iter().map(|i| i.to_string()).collect();
-        let body = format!(
+        let mut body = format!(
             "{MAGIC}\nkey {key}\nsolver {}\nconjuncts {}\ncore {}\n",
             entry.solver.replace('\n', " "),
             entry.conjuncts,
             core.join(" "),
         );
+        if let Some(route) = entry.route {
+            body.push_str(&format!("route {}\n", route.as_str()));
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let tmp = parent.join(format!(
             ".{}.{}.{}.tmp",
@@ -259,6 +298,7 @@ impl ProofCache {
         premise: BoolExpr<'c>,
         neg_goal: BoolExpr<'c>,
         cost: Option<u64>,
+        route: Option<Route>,
     ) {
         if cost.is_some_and(|c| c < self.min_cost.load(Ordering::Relaxed)) {
             return;
@@ -274,6 +314,7 @@ impl ProofCache {
                 solver: crate::z3_version(),
                 conjuncts: conjuncts.len(),
                 core,
+                route,
             },
         );
     }
@@ -283,13 +324,19 @@ impl ProofCache {
     /// core and writes the entry. Call [`ProofCache::flush`] (the command
     /// line does) before the process ends, or queued entries are lost. A
     /// proof cheaper than the cache's minimum is not queued.
-    pub fn record_text(self: &Arc<Self>, key: QueryKey, text: String, cost: Option<u64>) {
+    pub fn record_text(
+        self: &Arc<Self>,
+        key: QueryKey,
+        text: String,
+        cost: Option<u64>,
+        route: Option<Route>,
+    ) {
         if cost.is_some_and(|c| c < self.min_cost.load(Ordering::Relaxed)) {
             return;
         }
         let mut guard = self.recorder.lock().unwrap();
         let recorder = guard.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<(QueryKey, String)>();
+            let (tx, rx) = std::sync::mpsc::channel::<(QueryKey, String, Option<Route>)>();
             let rx = Arc::new(Mutex::new(rx));
             let count = std::thread::available_parallelism()
                 .map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
@@ -299,17 +346,17 @@ impl ProofCache {
                     let cache = Arc::clone(self);
                     std::thread::spawn(move || loop {
                         let job = rx.lock().unwrap().recv();
-                        let Ok((key, text)) = job else { return };
-                        cache.record_from_text(&key, &text);
+                        let Ok((key, text, route)) = job else { return };
+                        cache.record_from_text(&key, &text, route);
                     })
                 })
                 .collect();
             Recorder { queue: tx, workers }
         });
-        let _ = recorder.queue.send((key, text));
+        let _ = recorder.queue.send((key, text, route));
     }
 
-    fn record_from_text(&self, key: &QueryKey, text: &str) {
+    fn record_from_text(&self, key: &QueryKey, text: &str, route: Option<Route>) {
         let ctx = Context::new();
         let Ok(assertions) = ctx.parse_smtlib2(text) else {
             return;
@@ -317,7 +364,7 @@ impl ProofCache {
         let [premise, neg_goal] = assertions[..] else {
             return;
         };
-        self.record(&ctx, key, premise, neg_goal, None);
+        self.record(&ctx, key, premise, neg_goal, None, route);
     }
 
     /// Waits for every queued entry to be written.
@@ -451,14 +498,38 @@ mod tests {
             cache.replay(&ctx, &key, premise, neg_goal, "t"),
             Replay::Miss
         );
-        cache.record(&ctx, &key, premise, neg_goal, None);
+        cache.record(&ctx, &key, premise, neg_goal, None, Some(Route::Fresh));
         assert_eq!(cache.lookup(&key).unwrap().core, vec![0]);
+        assert_eq!(cache.lookup(&key).unwrap().route, Some(Route::Fresh));
         assert_eq!(
             cache.replay(&ctx, &key, premise, neg_goal, "t"),
             Replay::Proved
         );
         let stats = cache.stats();
         assert_eq!((stats.hits, stats.misses, stats.stores), (1, 1, 1));
+    }
+
+    /// An entry written before routes were recorded still reads, with no
+    /// route.
+    #[test]
+    fn an_entry_without_a_route_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ProofCache::open(dir.path());
+        let key = QueryKey::of("(assert false)");
+        let entry = Entry {
+            solver: "z3".into(),
+            conjuncts: 2,
+            core: vec![1],
+            route: None,
+        };
+        cache.store(&key, &entry).unwrap();
+        assert_eq!(cache.lookup(&key), Some(entry.clone()));
+        let shared = Entry {
+            route: Some(Route::Shared),
+            ..entry
+        };
+        cache.store(&key, &shared).unwrap();
+        assert_eq!(cache.lookup(&key), Some(shared));
     }
 
     #[test]
@@ -489,6 +560,7 @@ mod tests {
                     solver: "forged".into(),
                     conjuncts: 3,
                     core: vec![2],
+                    route: None,
                 },
             )
             .unwrap();
@@ -508,6 +580,7 @@ mod tests {
                     solver: "forged".into(),
                     conjuncts: 3,
                     core: vec![0, 1, 2],
+                    route: None,
                 },
             )
             .unwrap();

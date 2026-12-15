@@ -1011,7 +1011,7 @@ Grammar(
             collections: [ ("extend_items", "ExtendItem") ]
         ),
         "ExtendItem": (
-            enum: ["FunctionDef"]
+            enum: ["FunctionDef", "TypeAliasDef"]
         ),
 
         "ExternBlock": (

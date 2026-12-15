@@ -56,8 +56,19 @@
 //! bound them by nothing the declaration does not (`signature_mismatch`).
 //! A trait object cannot call such a method.
 //!
+//! An associated type (`type Item;`) is a parameter of the trait that each
+//! implementation fixes: it follows the trait's own parameters in its
+//! environment, so a `TraitRef`'s arguments are its own then its associated
+//! types, and `find_impl` matches them like any argument. An `extend` block
+//! gives them with `type Item = T` (`impl_assoc_types`); a bound on a
+//! function's own parameter takes the function's hidden parameter for each
+//! (`I.Item`, `code_model::function::AssocParam`; `fill_assoc_args`), which a
+//! call infers from the one implementation of the argument's type
+//! (`ty::infer::improve_call_from_impls`). Such a trait cannot yet be a trait
+//! object, a supertrait, or a bound on an `extend` block's parameters.
+//!
 //! Each reported where it is written: contracts on trait methods, bounds on a struct's or a trait's own parameters, and a
-//! `where` clause on a trait. There are no associated types. Trait objects
+//! `where` clause on a trait. Trait objects
 //! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
 //! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
 //! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
@@ -151,12 +162,22 @@ impl TraitRef {
     /// `From[i64]`, for messages.
     pub fn display(&self, db: &dyn HirDatabase) -> String {
         let mut text = self.trait_.name(db).to_string();
-        if !self.args.is_empty() {
-            let args: Vec<String> = self
-                .args
-                .iter()
-                .map(|ty| ty.display(db).to_string())
-                .collect();
+        // Its own arguments, then each associated type that is known, as
+        // `Item = i64` (one still to be inferred is left out).
+        let data = self.trait_.data(db);
+        let own = data.generic_params.len();
+        let mut args: Vec<String> = self
+            .args
+            .iter()
+            .take(own)
+            .map(|ty| ty.display(db).to_string())
+            .collect();
+        for (name, ty) in data.assoc_types.iter().zip(self.args.iter().skip(own)) {
+            if !ty.is_unknown() && !matches!(ty.interned(), TyKind::InferenceVar(_)) {
+                args.push(format!("{name} = {}", ty.display(db)));
+            }
+        }
+        if !args.is_empty() {
             text.push('[');
             text.push_str(&args.join(", "));
             text.push(']');
@@ -235,6 +256,15 @@ pub(crate) fn resolve_trait_ref(
             )
         }));
     }
+    // The associated types follow, as `Unknown` until the context fills
+    // them: an `extend` block's `type Item = ..`, or a generic function's
+    // parameter for `I.Item` (`fill_assoc_args`).
+    let assoc = trait_.data(db).assoc_types.len();
+    let args = args
+        .iter()
+        .cloned()
+        .chain(std::iter::repeat_n(TyKind::Unknown.intern(), assoc))
+        .collect();
     Some(Ok(TraitRef { trait_, args }))
 }
 
@@ -347,6 +377,24 @@ impl GenericBounds {
     ) {
         for type_ref in bounds {
             match resolve_bound(db, resolver, &type_ref) {
+                // Only a function's own parameters get a hidden parameter per
+                // associated type (`code_model::function::AssocParam`).
+                BoundRef::Trait(TraitRef { trait_, .. })
+                    if !trait_.data(db).assoc_types.is_empty()
+                        && !matches!(param.owner, GenericDefId::FunctionId(_)) =>
+                {
+                    self.diagnostics.push((
+                        file,
+                        AstPtr::new(&type_ref).syntax_node_ptr(),
+                        format!(
+                            "`{}` has associated types, so it can bound only a function's own \
+                             parameters for now (`func f[I: {}](..)`), not an `extend` \
+                             block's",
+                            trait_.name(db),
+                            trait_.name(db)
+                        ),
+                    ));
+                }
                 BoundRef::Trait(TraitRef { trait_, args }) => self.bounds.push(Bound {
                     param,
                     trait_,
@@ -382,7 +430,7 @@ pub(crate) fn function_bounds_query(db: &dyn HirDatabase, id: FunctionId) -> Arc
             result.bounds.push(Bound {
                 param: trait_.self_param(),
                 trait_,
-                args: trait_.own_param_tys(db).into_iter().collect(),
+                args: trait_.param_tys(db).into_iter().collect(),
             });
         }
         ItemContainerId::ModuleId(_) => {}
@@ -407,15 +455,25 @@ pub(crate) fn function_bounds_query(db: &dyn HirDatabase, id: FunctionId) -> Arc
     if let Some(clause) = source.value.where_clause() {
         for pred in clause.predicates() {
             let subject = pred.subject();
-            let own = subject
-                .as_ref()
-                .and_then(trait_path)
-                .and_then(|path| path.as_ident().cloned())
-                .and_then(|name| {
-                    params
+            let subject_path = subject.as_ref().and_then(trait_path);
+            let declared = |name: &Name| {
+                params
+                    .iter()
+                    .position(|p| p.name().map(|n| n.as_name()).as_ref() == Some(name))
+            };
+            let own = match subject_path.as_ref().map(|p| p.segments.as_slice()) {
+                Some([name]) => declared(name),
+                // `where I.Item: Show`: the hidden parameter for an
+                // associated type of `I`'s bound.
+                Some([name, assoc]) => declared(name).and_then(|index| {
+                    let data = db.fn_data(id);
+                    data.assoc_params()
                         .iter()
-                        .position(|p| p.name().map(|n| n.as_name()).as_ref() == Some(&name))
-                });
+                        .position(|p| p.param as usize == index && &p.assoc == assoc)
+                        .map(|j| data.declared_generic_params() + j)
+                }),
+                _ => None,
+            };
             match own {
                 Some(index) => {
                     let param_id = TypeParamId {
@@ -428,8 +486,8 @@ pub(crate) fn function_bounds_query(db: &dyn HirDatabase, id: FunctionId) -> Arc
                     file,
                     SyntaxNodePtr::new(pred.syntax()),
                     format!(
-                        "a `where` clause can only bound a generic parameter of `{}` itself; \
-                         `{}` is not one",
+                        "a `where` clause can only bound a generic parameter of `{}` itself, \
+                         or an associated type of one (`I.Item`); `{}` is neither",
                         function.name(db),
                         subject.map_or_else(String::new, |s| s.syntax().text().to_string())
                     ),
@@ -437,7 +495,47 @@ pub(crate) fn function_bounds_query(db: &dyn HirDatabase, id: FunctionId) -> Arc
             }
         }
     }
+    fill_assoc_args(db, id, &mut result);
     Arc::new(result)
+}
+
+/// Gives each bound on one of `function`'s own parameters the hidden
+/// parameter standing for each of its trait's associated types (`I.Item`
+/// for `I: Iterator`; see `code_model::function::AssocParam`).
+fn fill_assoc_args(db: &dyn HirDatabase, function: FunctionId, bounds: &mut GenericBounds) {
+    let data = db.fn_data(function);
+    if data.assoc_params().is_empty() {
+        return;
+    }
+    let declared = data.declared_generic_params();
+    for bound in &mut bounds.bounds {
+        if bound.param.owner != GenericDefId::FunctionId(function) {
+            continue;
+        }
+        let trait_data = bound.trait_.data(db);
+        if trait_data.assoc_types.is_empty() {
+            continue;
+        }
+        let own = trait_data.generic_params.len();
+        let mut args: Vec<Ty> = bound.args.iter().cloned().collect();
+        for (k, assoc) in trait_data.assoc_types.iter().enumerate() {
+            let hidden = data
+                .assoc_params()
+                .iter()
+                .position(|p| p.param == bound.param.index && &p.assoc == assoc);
+            if let (Some(j), Some(slot)) = (hidden, args.get_mut(own + k)) {
+                *slot = TyKind::TypeParam(
+                    TypeParamId {
+                        owner: GenericDefId::FunctionId(function),
+                        index: (declared + j) as u32,
+                    },
+                    data.assoc_params()[j].name.clone(),
+                )
+                .intern();
+            }
+        }
+        bound.args = args.into_iter().collect();
+    }
 }
 
 /// The bounds written in an `extend` block's type: `T: Show` in `extend
@@ -540,10 +638,11 @@ pub(crate) fn impl_traits(
         return Vec::new();
     };
     let resolver = id.resolver(db);
+    let assoc = impl_assoc_types(db, id);
     list.bounds()
         .map(|type_ref| {
             let resolved = match resolve_bound(db, &resolver, &type_ref) {
-                BoundRef::Trait(t) => Ok(t),
+                BoundRef::Trait(t) => Ok(with_impl_assoc_types(db, t, &assoc)),
                 BoundRef::Type => Err(format!(
                     "`{}` is a type, not a trait: an `extend` block can only implement traits",
                     type_ref.syntax().text()
@@ -553,6 +652,60 @@ pub(crate) fn impl_traits(
             (type_ref, resolved)
         })
         .collect()
+}
+
+/// The associated types an `extend` block gives (`type Item = i64`), each
+/// lowered in the block's scope; `None` for one written without `= T`.
+pub(crate) fn impl_assoc_types(db: &dyn HirDatabase, id: ImplId) -> Vec<(Name, Option<Ty>)> {
+    let source = id.lookup(db).source(db).value;
+    let resolver = id.resolver(db);
+    let mut builder = TypeRefMap::builder();
+    let written: Vec<(Name, Option<_>)> = source
+        .extend_item_list()
+        .into_iter()
+        .flat_map(|list| list.extend_items())
+        .filter_map(|item| match item.kind() {
+            ast::ExtendItemKind::TypeAliasDef(alias) => Some((
+                alias.name()?.as_name(),
+                alias.type_ref().map(|t| builder.alloc_from_node(&t)),
+            )),
+            ast::ExtendItemKind::FunctionDef(_) => None,
+        })
+        .collect();
+    let (map, _) = builder.finish();
+    written
+        .into_iter()
+        .map(|(name, id)| (name, id.map(|id| Ty::from_hir(db, &resolver, &map, id).0)))
+        .collect()
+}
+
+/// `trait_ref` with its associated types taken from an `extend` block's
+/// `type Item = ..` (left `Unknown` where the block gives none, which
+/// `impl_diagnostics` reports).
+fn with_impl_assoc_types(
+    db: &dyn HirDatabase,
+    trait_ref: TraitRef,
+    assoc: &[(Name, Option<Ty>)],
+) -> TraitRef {
+    let data = trait_ref.trait_.data(db);
+    if data.assoc_types.is_empty() {
+        return trait_ref;
+    }
+    let own = data.generic_params.len();
+    let mut args: Vec<Ty> = trait_ref.args.iter().cloned().collect();
+    for (k, name) in data.assoc_types.iter().enumerate() {
+        let given = assoc
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, ty)| ty.clone());
+        if let (Some(ty), Some(slot)) = (given, args.get_mut(own + k)) {
+            *slot = ty;
+        }
+    }
+    TraitRef {
+        trait_: trait_ref.trait_,
+        args: args.into_iter().collect(),
+    }
 }
 
 /// Whether the `extend` block names any trait (resolved or not).
@@ -977,6 +1130,7 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
     db.impl_bounds(id).add_diagnostics(sink);
 
     let traits = impl_traits(db, id);
+    assoc_type_diagnostics(db, id, &traits, sink);
     if traits.is_empty() {
         return;
     }
@@ -1138,6 +1292,11 @@ pub(crate) fn impl_diagnostics(db: &dyn HirDatabase, id: ImplId, sink: &mut Diag
             }
             continue;
         };
+        // A missing associated type is reported once, by
+        // `assoc_type_diagnostics`, not again in every method using it.
+        if trait_ref.args.iter().any(Ty::is_unknown) {
+            continue;
+        }
         if let Some(message) =
             signature_mismatch(db, &trait_ref, declaration, *f, &self_ty, &self_name)
         {
@@ -1246,6 +1405,99 @@ fn signature_mismatch(
         show(&expected_params, &expected_ret),
         show(found.params(), found.ret()),
     ))
+}
+
+/// Checks an `extend` block's `type Item = T` items against the traits it
+/// implements: each associated type of each trait is given exactly once,
+/// with a type, and nothing else is.
+fn assoc_type_diagnostics(
+    db: &dyn HirDatabase,
+    id: ImplId,
+    traits: &[(ast::TypeRef, Result<TraitRef, String>)],
+    sink: &mut DiagnosticSink<'_>,
+) {
+    let source = id.lookup(db).source(db);
+    let file = source.file_id;
+    let error = |sink: &mut DiagnosticSink<'_>, node: SyntaxNodePtr, message: String| {
+        sink.push(TraitError {
+            file,
+            node,
+            message,
+        });
+    };
+    let items: Vec<ast::TypeAliasDef> = source
+        .value
+        .extend_item_list()
+        .into_iter()
+        .flat_map(|list| list.extend_items())
+        .filter_map(|item| match item.kind() {
+            ast::ExtendItemKind::TypeAliasDef(alias) => Some(alias),
+            ast::ExtendItemKind::FunctionDef(_) => None,
+        })
+        .collect();
+    let resolved: Vec<Trait> = traits
+        .iter()
+        .filter_map(|(_, t)| t.as_ref().ok().map(|t| t.trait_))
+        .collect();
+    let mut seen: Vec<Name> = Vec::new();
+    for item in &items {
+        let node = SyntaxNodePtr::new(item.syntax());
+        let Some(name) = item.name().map(|n| n.as_name()) else {
+            continue;
+        };
+        if traits.is_empty() {
+            error(
+                sink,
+                node,
+                format!(
+                    "`type {name}` gives an associated type, and this `extend` block implements \
+                     no trait"
+                ),
+            );
+            continue;
+        }
+        if seen.contains(&name) {
+            error(sink, node, format!("the associated type `{name}` is given twice"));
+            continue;
+        }
+        seen.push(name.clone());
+        if !resolved
+            .iter()
+            .any(|t| t.data(db).assoc_types.contains(&name))
+        {
+            let list: Vec<String> = resolved.iter().map(|t| format!("`{}`", t.name(db))).collect();
+            error(
+                sink,
+                node,
+                format!(
+                    "`{name}` is not an associated type of {}",
+                    if list.is_empty() { "the trait".to_owned() } else { list.join(" or ") }
+                ),
+            );
+            continue;
+        }
+        if item.type_ref().is_none() {
+            error(sink, node, format!("the associated type `{name}` needs a type: `type {name} = T`"));
+        }
+    }
+    for (type_ref, trait_ref) in traits {
+        let Ok(trait_ref) = trait_ref else {
+            continue;
+        };
+        for assoc in &trait_ref.trait_.data(db).assoc_types {
+            if !seen.contains(assoc) {
+                error(
+                    sink,
+                    AstPtr::new(type_ref).syntax_node_ptr(),
+                    format!(
+                        "the implementation of `{}` is missing its associated type `{assoc}` \
+                         (`type {assoc} = T`)",
+                        trait_ref.trait_.name(db)
+                    ),
+                );
+            }
+        }
+    }
 }
 
 fn is_primitive(ty: &Ty) -> bool {

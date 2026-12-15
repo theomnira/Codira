@@ -67,6 +67,19 @@ pub struct Args {
     /// How many rounds of the oracle to run per function
     #[clap(long, default_value_t = 3)]
     attempts: usize,
+
+    /// Suggest `requires` clauses (a `readable`/`writable` region and its
+    /// alignment, or an index bound) that would make a function's raw loads,
+    /// stores and checked indices provable, re-prove each with the checker
+    /// and count the obligations the callers would then owe. Prints only:
+    /// nothing is written and nothing is applied
+    #[clap(long)]
+    suggest_requires: bool,
+
+    /// Only list every unproved obligation (function, kind, verdict, clause)
+    /// and do not infer anything
+    #[clap(long)]
+    list: bool,
 }
 
 /// What happened to one function.
@@ -117,6 +130,14 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         (Driver::with_package_path(&manifest, config)?.1, dir)
     };
 
+    if args.suggest_requires {
+        super::suggest::suggest_requires(&mut driver, args.function.as_deref());
+        return Ok(ExitStatus::Success);
+    }
+    if args.list {
+        list_unproved(&driver, args.function.as_deref());
+        return Ok(ExitStatus::Success);
+    }
     let originals = snapshot(&driver);
     let started = std::time::Instant::now();
     let outcomes = infer_package(
@@ -165,6 +186,42 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         println!("nothing written; run again with --apply to write these invariants");
     }
     Ok(ExitStatus::Success)
+}
+
+/// One line per unproved obligation: where, what and why.
+fn list_unproved(driver: &Driver, only: Option<&str>) {
+    use codira_hir::verify::{UnknownCause, Verdict};
+    let db = driver.db();
+    let mut seen: Vec<Function> = Vec::new();
+    for package in Package::all(db) {
+        for module in package.modules(db) {
+            for f in module.all_functions(db) {
+                let name = f.name(db).to_string();
+                let file = db.file_relative_path(f.file_id(db));
+                if only.is_some_and(|o| o != name) || f.is_extern(db) || seen.contains(&f) {
+                    continue;
+                }
+                seen.push(f);
+                let report = db.verify_function(f);
+                for o in report.failures() {
+                    let why = match &o.verdict {
+                        Verdict::Refuted(_) => "refuted".to_string(),
+                        Verdict::Unknown(UnknownCause::ResourceLimit) => "budget".to_string(),
+                        Verdict::Unknown(UnknownCause::Solver(s)) => format!("solver: {s}"),
+                        Verdict::Unknown(UnknownCause::Unsupported(s)) => format!("unsupported: {s}"),
+                        Verdict::Proven => continue,
+                    };
+                    let kind = format!("{:?}", o.kind);
+                    let kind = kind.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+                    println!(
+                        "{file} | {name} | {kind} | {why} | runtime_checked={} | {}",
+                        o.runtime_checked,
+                        o.clause.replace('\n', " ")
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn confirm(accepted: usize, files: usize) -> anyhow::Result<bool> {
@@ -262,12 +319,25 @@ fn changed_files(
         .collect()
 }
 
-fn find(db: &dyn HirDatabase, name: &str, file: &RelativePathBuf) -> Option<Function> {
+/// The `nth` function called `name` in `file`: methods of different types
+/// share names, and the order they are listed in does not change when a
+/// clause is spliced into one of them.
+pub(crate) fn find(
+    db: &dyn HirDatabase,
+    name: &str,
+    file: &RelativePathBuf,
+    nth: usize,
+) -> Option<Function> {
     Package::all(db)
         .into_iter()
         .flat_map(|package| package.modules(db))
         .flat_map(|module| module.all_functions(db))
-        .find(|f| f.name(db).to_string() == name && &db.file_relative_path(f.file_id(db)) == file)
+        .filter(|f| {
+            !f.is_extern(db)
+                && f.name(db).to_string() == name
+                && &db.file_relative_path(f.file_id(db)) == file
+        })
+        .nth(nth)
 }
 
 fn failures(db: &dyn HirDatabase, f: Function) -> (usize, bool) {
@@ -282,10 +352,27 @@ fn failures(db: &dyn HirDatabase, f: Function) -> (usize, bool) {
     (n, bad_invariant)
 }
 
+/// The messages of `f`'s diagnostics that are not about a contract: what is
+/// wrong with the code itself (a type error, say), not an obligation the
+/// checker could not prove.
+fn error_messages(db: &dyn HirDatabase, f: Function) -> Vec<String> {
+    let mut out = Vec::new();
+    f.diagnostics(
+        db,
+        &mut codira_hir::DiagnosticSink::new(|d| {
+            if !d
+                .as_any()
+                .is::<codira_hir::diagnostics::ContractViolation>()
+            {
+                out.push(d.message());
+            }
+        }),
+    );
+    out
+}
+
 fn error_count(db: &dyn HirDatabase, f: Function) -> usize {
-    let mut errors = 0;
-    f.diagnostics(db, &mut codira_hir::DiagnosticSink::new(|_| errors += 1));
-    errors
+    error_messages(db, f).len()
 }
 
 /// Runs inference over every function with unproved obligations. Accepted
@@ -294,30 +381,42 @@ pub(crate) fn infer_package(driver: &mut Driver, options: &Options<'_>) -> Vec<O
     let mut targets = Vec::new();
     {
         let db = driver.db();
+        let mut seen: Vec<(String, RelativePathBuf, usize)> = Vec::new();
         for package in Package::all(db) {
             for module in package.modules(db) {
                 for f in module.all_functions(db) {
                     let name = f.name(db).to_string();
-                    if options.only.is_some_and(|o| o != name) || f.is_extern(db) {
+                    if f.is_extern(db) {
                         continue;
                     }
                     let file = db.file_relative_path(f.file_id(db));
-                    if !targets.iter().any(|(n, p, _)| n == &name && p == &file) {
-                        let (n, _) = failures(db, f);
-                        targets.push((name, file, n));
+                    let nth = match seen.iter_mut().find(|(n, p, _)| n == &name && p == &file) {
+                        Some(entry) => {
+                            entry.2 += 1;
+                            entry.2
+                        }
+                        None => {
+                            seen.push((name.clone(), file.clone(), 0));
+                            0
+                        }
+                    };
+                    if options.only.is_some_and(|o| o != name) {
+                        continue;
                     }
+                    let (n, _) = failures(db, f);
+                    targets.push((name, file, nth, n));
                 }
             }
         }
     }
 
     let mut outcomes = Vec::new();
-    for (name, file, before) in targets {
+    for (name, file, nth, before) in targets {
         if before == 0 {
             outcomes.push(Outcome::Skipped { before });
             continue;
         }
-        match infer_function(driver, &name, &file, before, options) {
+        match infer_function(driver, &name, &file, nth, before, options) {
             Some(outcome) => outcomes.push(outcome),
             None => outcomes.push(Outcome::Skipped { before }),
         }
@@ -329,12 +428,13 @@ fn infer_function(
     driver: &mut Driver,
     name: &str,
     file: &RelativePathBuf,
+    nth: usize,
     before: usize,
     options: &Options<'_>,
 ) -> Option<Outcome> {
     let (found, original, file_id, errors_before) = {
         let db = driver.db();
-        let f = find(db, name, file)?;
+        let f = find(db, name, file, nth)?;
         let errors_before = error_count(db, f);
         let found = match options.oracle {
             None => infer::infer_function(db, f),
@@ -379,7 +479,7 @@ fn infer_function(
     driver.set_file_text(file.as_str(), &spliced).ok()?;
     let verdict = {
         let db = driver.db();
-        match find(db, name, file) {
+        match find(db, name, file, nth) {
             None => Err("the spliced source no longer has the function".to_string()),
             Some(f) => {
                 let parse = codira_hir::AstDatabase::parse(db, f.file_id(db));
@@ -391,8 +491,9 @@ fn infer_function(
                     if bad {
                         Err("the checker could not prove an inferred invariant".to_string())
                     } else if errors > errors_before {
+                        let first = error_messages(db, f).into_iter().next().unwrap_or_default();
                         Err(format!(
-                            "the invariants do not type-check ({})",
+                            "the invariants do not type-check: {first} ({})",
                             loops
                                 .iter()
                                 .flat_map(|(_, c)| c.iter().cloned())

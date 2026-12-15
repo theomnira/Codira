@@ -868,6 +868,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         for item in items {
             let covers = match (item, loc) {
                 (FrameItem::Array(a, elem), Loc::Elems(t) | Loc::Len(t)) if elem == t => Some(*a),
+                (FrameItem::Elems(a, elem), Loc::Elems(t)) if elem == t => Some(*a),
                 (FrameItem::Field(o, class, top), Loc::Field { class: c, path })
                     if class == c && path.first() == Some(top) =>
                 {
@@ -914,8 +915,10 @@ impl<'ctx> Exec<'_, 'ctx> {
         });
     }
 
-    /// The `modifies` obligation of a call that may write `set` (type-level),
-    /// in a function with a frame: only an empty set is within any frame.
+    /// The `modifies` obligation of a call that may write `set` (type-level:
+    /// what the callee's inferred frame cannot name, or everything its write
+    /// set covers), in a function with a frame: only an empty set is within
+    /// any frame.
     pub(super) fn oblige_call_frame(
         &mut self,
         state: &State<'ctx>,
@@ -935,12 +938,103 @@ impl<'ctx> Exec<'_, 'ctx> {
             clause: format!("the writes of `{callee}`"),
             premise: state.pc,
             goal: Err(format!(
-                "`{callee}` has no `modifies` clause, so the heap it may write cannot be \
+                "`{callee}` has no `modifies` clause and may write heap its parameters do not \
+                 name (a field, element array or length of a whole type), which cannot be \
                  checked against this function's `modifies` clauses"
             )),
             at_site: Vec::new(),
             runtime_checked: false,
         });
+    }
+
+    /// The frame inferred for `func`, if inference does not refuse it.
+    pub(super) fn inferred_frame_of(
+        &self,
+        func: Function,
+    ) -> Option<std::rc::Rc<super::super::frame_infer::InferredFrame>> {
+        super::super::frame_infer::inferred_frame(
+            self.db,
+            func,
+            &mut self.inferred_frames.borrow_mut(),
+            &mut self.write_sets.borrow_mut(),
+        )
+    }
+
+    /// An inferred frame at a call with `args` (the callee's parameters, in
+    /// order) and `receiver`: the objects its items name, read in `state`
+    /// (each one read is allocated, as any field of an allocated object is),
+    /// and the components of the items that name none here (a root through
+    /// a value the verifier does not model) together with its own.
+    pub(super) fn instantiate_frame(
+        &self,
+        frame: &super::super::frame_infer::InferredFrame,
+        args: &[Sym<'ctx>],
+        receiver: Option<Sym<'ctx>>,
+        state: &mut State<'ctx>,
+    ) -> (Vec<FrameItem<'ctx>>, WriteSet) {
+        use super::super::frame_infer::Item;
+        let mut items = Vec::new();
+        let mut rest = frame.rest.clone();
+        for item in &frame.items {
+            let (root, component) = match item {
+                Item::Field(root, strukt, top) => {
+                    let mut set = WriteSet::default();
+                    set.fields.insert((*strukt, *top));
+                    (root, set)
+                }
+                Item::Array(root, key, len) => {
+                    let mut set = WriteSet::default();
+                    set.elems.insert(key.clone());
+                    if *len {
+                        set.lens.insert(key.clone());
+                    }
+                    (root, set)
+                }
+            };
+            let start = match root.param {
+                Some(i) => args.get(i as usize).copied(),
+                None => receiver,
+            };
+            let mut object = start;
+            for &idx in &root.path {
+                object = match object {
+                    Some(Sym::Ref(obj, ty)) => self.class_of(ty).map(|class| {
+                        let next = self.read_field(&state.heap, obj, &class, vec![idx]);
+                        self.assume_allocated(state, next);
+                        // The entry heap was closed: a field of an object
+                        // allocated on entry held one allocated on entry
+                        // (so none this function allocated since).
+                        let entry = self.entry_heap.clone();
+                        if let Sym::Ref(held, _) = self.read_field(&entry, obj, &class, vec![idx]) {
+                            let closed = self
+                                .is_allocated(&entry, obj)
+                                .implies(self.is_allocated(&entry, held));
+                            state.pc = state.pc.and(closed);
+                        }
+                        next
+                    }),
+                    _ => None,
+                };
+            }
+            let named = match (object, item) {
+                (Some(Sym::Ref(obj, ty)), Item::Field(_, strukt, top)) => self
+                    .class_of(ty)
+                    .filter(|class| class.strukt == *strukt)
+                    .map(|class| FrameItem::Field(obj, class, *top)),
+                (Some(Sym::Ref(obj, ty)), Item::Array(_, _, len)) => {
+                    self.array_elem(ty).map(|elem| match len {
+                        true => FrameItem::Array(obj, elem),
+                        false => FrameItem::Elems(obj, elem),
+                    })
+                }
+                _ => None,
+            };
+            match named {
+                Some(named) => items.push(named),
+                None => rest.union(&component),
+            }
+        }
+        (items, rest)
     }
 
     // ---- havoc ------------------------------------------------------------
@@ -987,6 +1081,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                 self.havoc_object(state, &Loc::Elems(elem.clone()), *a);
                 self.havoc_object(state, &Loc::Len(elem.clone()), *a);
             }
+            FrameItem::Elems(a, elem) => {
+                self.havoc_object(state, &Loc::Elems(elem.clone()), *a);
+            }
             FrameItem::Field(o, class, top) => {
                 self.havoc_object(
                     state,
@@ -1022,7 +1119,7 @@ impl<'ctx> Exec<'_, 'ctx> {
     ) {
         for item in items {
             match item {
-                FrameItem::Array(a, elem) => {
+                FrameItem::Array(a, elem) | FrameItem::Elems(a, elem) => {
                     self.oblige_frame(state, expr, &Loc::Elems(elem.clone()), *a);
                 }
                 FrameItem::Field(o, class, top) => self.oblige_frame(
