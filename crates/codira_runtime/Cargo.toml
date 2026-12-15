@@ -41,6 +41,8 @@ aes-gcm = { workspace = true }
 # Signatures and key exchange (`native_sign`): the dalek-cryptography crates.
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
+# Calendar and time zones (`native_zone`): jiff, with the system's tz database.
+jiff = { workspace = true }
 # The entropy service (`native_random`): the operating system's generator.
 getrandom = { workspace = true }
 # Shortest round-trip float formatting for `std.json` (`native_json`).

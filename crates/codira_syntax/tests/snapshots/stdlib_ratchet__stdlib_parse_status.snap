@@ -111,4 +111,5 @@ ok    std/task/send.code
 ok    std/testing/suite.code
 ok    std/testing/testing.code
 ok    std/text/ascii.code
+ok    std/time/date.code
 ok    std/time/time.code

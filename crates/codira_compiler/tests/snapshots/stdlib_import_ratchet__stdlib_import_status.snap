@@ -58,6 +58,7 @@ importable:
   std.sys.terminate
   std.task.send
   std.text.ascii
+  std.time.date
   std.time.time
 
 blocked:
