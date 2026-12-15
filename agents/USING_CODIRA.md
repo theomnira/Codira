@@ -6298,10 +6298,12 @@ anyway: its rejections record why, and no checker admits it.
     those are proven at the call: the caller must show `k != 0` there, from
     its path or its `requires`.
   - A `requires` that reads the heap (`c.n > 0`, `a.len() > 0`) bounds the
-    inputs too: each side evaluates it over the shared entry heap. It is
+    inputs too: each side evaluates it over the shared entry heap. It, and
+    a scalar `requires` that divides by anything but a non-zero literal, is
     assumed where its own index and division side conditions hold, so
-    `requires a[0] > 0` says nothing of an empty array; write `a.len() > 0
-    && a[0] > 0`.
+    `requires a[0] > 0` says nothing of an empty array and `requires 10 / k
+    == 5` nothing of `k == 0`; write `a.len() > 0 && a[0] > 0`, `k != 0 &&
+    10 / k == 5`.
   - Declared relations are assumed only at objects that certainly existed
     on entry: parameters, and objects reached before any call or loop
     summary that may allocate.
