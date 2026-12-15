@@ -92,7 +92,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "collections.dict",
         "`Pointer[T]` (std.memory.pointer); superseded by `Map` (std.collections.map)",
     ),
-    ("math.polynomial", "`List` (std.collections.list)"),
     (
         "atomic.atomic",
         "module-level `let` (its orderings), `String`, and in-place parameters (`mut`), \
