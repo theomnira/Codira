@@ -500,10 +500,26 @@ impl<'ctx> Exec<'_, 'ctx> {
         arr: BvExpr<'ctx>,
         elem: &Ty,
     ) -> BvExpr<'ctx> {
-        match Self::select(self.read_loc(heap, &Loc::Len(elem.clone())), arr) {
+        let len = match Self::select(self.read_loc(heap, &Loc::Len(elem.clone())), arr) {
             Term::Bv(bv) => bv,
             _ => unreachable!("lengths are bit-vectors"),
+        };
+        // An array's elements live in one allocation, which the collector
+        // never makes larger than `isize::MAX` bytes: `array_payload_layout`
+        // (codira_memory's gc/heap.rs) multiplies the stride by the capacity
+        // with `checked_mul` and builds a `Layout`, which refuses more, and
+        // both allocating and growing an array go through it. With elements
+        // of a byte or more the length, at most the capacity, is at most
+        // `i64::MAX` -- in every state, so the fact holds everywhere.
+        let sized = matches!(
+            super::kind_of(self.db, elem),
+            Kind::Int(_) | Kind::Bool | Kind::Class | Kind::Array
+        );
+        if sized && len.width() == 64 {
+            let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+            self.defs.borrow_mut().push(len.ule(max));
         }
+        len
     }
 
     pub(super) fn write_len(

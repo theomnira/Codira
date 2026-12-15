@@ -104,7 +104,7 @@ fn corpus_proof_time() {
                     unproven += report.failures().count();
                     if std::env::var("CODIRA_PROOF_VERBOSE").is_ok() {
                         for o in report.failures() {
-                            println!("{dir}: {}: {}", f.name(&db), o.message());
+                            println!("{dir}: {}: {} [{:?}]", f.name(&db), o.message(), o.verdict);
                         }
                     }
                 }

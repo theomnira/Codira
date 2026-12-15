@@ -4026,6 +4026,15 @@ func sum_to(n: i64) -> i64
   callee that `requires readable(data, len)`, and `str_len(s) + 1` or the
   length of another text does not. A text that is assigned again is a
   different text.
+
+  Besides its `requires`, a function has the regions it makes:
+  `stack_alloc(size, align)` returns `size` writable bytes of its own frame,
+  aligned to `align` and not wrapping the address space. An array's length
+  is at most `i64::MAX` when its elements take a byte or more (its storage
+  is one allocation, never larger than `isize::MAX` bytes), so
+  `stack_alloc(bytes.len() + 1, 8)` is not a zero-byte buffer. A count an
+  `extern` function returns is not known to fit any buffer: bound it before
+  reading that many bytes (`let got = if n > cap { cap } else { n }`).
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.

@@ -974,7 +974,9 @@ fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
     );
     assert_eq!(
         diags
-            .matches("a store through a class field or an array element under a condition on a secret")
+            .matches(
+                "a store through a class field or an array element under a condition on a secret"
+            )
             .count(),
         3,
         "{diags}"
@@ -983,8 +985,14 @@ fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
         diags.contains("a call of `deeper` (`record` stores through a field or an element) under a condition on a secret"),
         "{diags}"
     );
-    assert!(diags.contains("changing an array in place (`push`) under a condition on a secret"), "{diags}");
-    assert!(diags.contains("printing under a condition on a secret"), "{diags}");
+    assert!(
+        diags.contains("changing an array in place (`push`) under a condition on a secret"),
+        "{diags}"
+    );
+    assert!(
+        diags.contains("printing under a condition on a secret"),
+        "{diags}"
+    );
     assert!(
         diags.contains("leaving early under a condition on a secret makes the result depend on it"),
         "{diags}"
@@ -1013,7 +1021,9 @@ fn implicit_flows_into_locals_are_tracked_not_refused() {
     "#,
     );
     assert_eq!(
-        diags.matches("secret value returned from a function whose result is not `secret`").count(),
+        diags
+            .matches("secret value returned from a function whose result is not `secret`")
+            .count(),
         1,
         "{diags}"
     );
@@ -1936,7 +1946,10 @@ fn a_store_needs_a_writable_region() {
     "#,
         "put",
     );
-    assert!(refuted(&ro, &ObligationKind::MemoryAccess).is_some(), "{ro:#?}");
+    assert!(
+        refuted(&ro, &ObligationKind::MemoryAccess).is_some(),
+        "{ro:#?}"
+    );
     let rw = memory_report(
         r#"
     func put(buf: usize, n: usize)
@@ -2001,7 +2014,10 @@ fn a_for_loop_invariant_is_lowered_and_type_checked() {
         s
     }",
     );
-    assert!(diags.contains("mismatched") || diags.contains("expected"), "{diags}");
+    assert!(
+        diags.contains("mismatched") || diags.contains("expected"),
+        "{diags}"
+    );
 }
 
 // ---- `for` loops with invariants --------------------------------------------
@@ -2087,7 +2103,10 @@ fn a_wrong_for_loop_invariant_is_refuted() {
     }",
         "f",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantOnEntry).is_some(),
+        "{r:#?}"
+    );
     // Not preserved.
     let r = report(
         "
@@ -2102,7 +2121,10 @@ fn a_wrong_for_loop_invariant_is_refuted() {
     }",
         "g",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2124,7 +2146,10 @@ fn a_for_loop_with_a_break_does_not_get_its_invariant_after_the_loop() {
         "early",
     );
     assert!(!all_proven(&r), "{r:#?}");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2194,7 +2219,11 @@ fn the_ghost_index_is_bounded_by_the_array_length() {
     }",
         "g",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some() || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some()
+            || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2258,7 +2287,10 @@ fn a_for_loop_with_continue_proves_its_invariant_at_every_back_edge() {
     }",
         "skips",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2278,7 +2310,10 @@ fn a_break_leaves_no_fact_about_the_index_after_an_array_loop() {
         "early",
     );
     assert!(!all_proven(&r), "{r:#?}");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2314,7 +2349,10 @@ fn an_iterator_for_loop_has_an_index_but_no_known_length() {
     assert!(!d.contains("rename the local"), "{d}");
     // The claim `c == index` cannot hold: `c` stops growing at 100 while the
     // index does not, so it is not preserved.
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2489,5 +2527,52 @@ func overrun(a: str, b: str) -> bool {
     assert!(
         refuted(&r, &ObligationKind::MemoryAccess).is_some() || !all_proven(&r),
         "{r:#?}"
+    );
+}
+
+const BYTES_PRELUDE: &str = r#"
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+}
+"#;
+
+fn memory_verdicts(body: &str, name: &str) -> Vec<Verdict> {
+    let r = report(&format!("{BYTES_PRELUDE}\n{body}"), name);
+    r.obligations
+        .iter()
+        .filter(|o| o.kind == ObligationKind::MemoryAccess)
+        .map(|o| o.verdict.clone())
+        .collect()
+}
+
+/// An array's length is at most `i64::MAX` (its elements are one
+/// allocation of at most `isize::MAX` bytes), so a frame buffer one byte
+/// longer than an array does not wrap to nothing. A length that is only a
+/// parameter could.
+#[test]
+fn a_buffer_sized_from_an_array_length_holds_it() {
+    let copy = |size: &str, param: &str| {
+        format!(
+            r#"
+    func copy({param}) -> u8 {{
+        let size = {size}
+        let buf = stack_alloc(size + 1, 8)
+        var i: usize = 0
+        while i < size {{ store_u8(buf + i, 0); i += 1 }}
+        0
+    }}"#
+        )
+    };
+    let from_array = memory_verdicts(&copy("bytes.len()", "bytes: [u8]"), "copy");
+    assert!(
+        !from_array.is_empty() && from_array.iter().all(|v| *v == Verdict::Proven),
+        "{from_array:?}"
+    );
+    let from_param = memory_verdicts(&copy("n", "n: usize"), "copy");
+    assert!(
+        from_param.iter().any(|v| matches!(v, Verdict::Refuted(_))),
+        "{from_param:?}"
     );
 }
