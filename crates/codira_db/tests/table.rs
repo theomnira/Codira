@@ -823,3 +823,159 @@ fn composite_keys_and_nulls_survive_reopen_and_migration() {
         Err(Error::Schema(m)) if m.contains("default")
     ));
 }
+
+// ---- composite indexes ----------------------------------------------------
+
+fn pairs_schema() -> Schema {
+    Schema::new(
+        "pairs",
+        vec![
+            Column::new("id", ColumnType::I64),
+            Column::new("city", ColumnType::Text),
+            Column::new("age", ColumnType::I64),
+            Column::nullable("tag", ColumnType::Text),
+        ],
+        "id",
+    )
+    .unwrap()
+    .with_composite_indexes(&[
+        ("by_city_age", vec!["city", "age"]),
+        ("by_tag_city", vec!["tag", "city"]),
+    ])
+    .unwrap()
+}
+
+fn pair(id: i64, city: &str, age: i64, tag: Option<&str>) -> Vec<Value> {
+    vec![
+        Value::I64(id),
+        Value::Text(city.into()),
+        Value::I64(age),
+        tag.map_or(Value::Null, |t| Value::Text(t.into())),
+    ]
+}
+
+fn with_pairs(db: &Db) -> Table {
+    let mut t = db.begin();
+    let pairs = Table::create(&mut t, pairs_schema()).unwrap();
+    for row in [
+        pair(1, "oslo", 30, None),
+        pair(2, "oslo", 25, Some("a")),
+        pair(3, "os", 99, Some("a")),
+        pair(4, "rome", -4, None),
+        pair(5, "oslo", 30, Some("b")),
+    ] {
+        pairs.insert(&mut t, &row).unwrap();
+    }
+    t.commit().unwrap();
+    pairs
+}
+
+#[test]
+fn composite_indexes_order_by_each_column_in_turn() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let pairs = with_pairs(&db);
+    let t = db.begin();
+    let city = |s: &str| Value::Text(s.into());
+    let age = |n: i64| Value::I64(n);
+    let range = |lo: &[Value], hi: &[Value]| {
+        ids(&pairs
+            .index_scan_prefix(&t, "by_city_age", Bound::Included(lo), Bound::Included(hi))
+            .unwrap())
+    };
+    // The exact pair, in primary-key order for equal pairs.
+    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("oslo"), age(30)]).unwrap()), vec![1, 5]);
+    // A prefix: everything in `oslo`, by age ("os" is not a prefix match).
+    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("oslo")]).unwrap()), vec![2, 1, 5]);
+    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("os")]).unwrap()), vec![3]);
+    // The whole index in order.
+    assert_eq!(
+        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded).unwrap()),
+        vec![3, 2, 1, 5, 4]
+    );
+    // A tuple range, and a prefix bound that covers the whole city.
+    assert_eq!(range(&[city("oslo"), age(26)], &[city("oslo"), age(30)]), vec![1, 5]);
+    assert_eq!(range(&[city("oslo")], &[city("rome")]), vec![2, 1, 5, 4]);
+    // The one-value `index_scan` is a prefix of the first column.
+    assert_eq!(
+        ids(&pairs
+            .index_scan(&t, "by_city_age", Bound::Included(&city("oslo")), Bound::Included(&city("oslo")))
+            .unwrap()),
+        vec![2, 1, 5]
+    );
+    // NULLs sort first in a nullable column of a composite index.
+    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_tag_city", &[Value::Null]).unwrap()), vec![1, 4]);
+    assert_eq!(
+        ids(&pairs.index_lookup_prefix(&t, "by_tag_city", &[Value::Text("a".into()), city("os")]).unwrap()),
+        vec![3]
+    );
+}
+
+#[test]
+fn composite_index_entries_follow_writes_and_misuse_is_an_error() {
+    let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
+    let pairs = with_pairs(&db);
+    let mut t = db.begin();
+    pairs.upsert(&mut t, &pair(1, "rome", 1, Some("z"))).unwrap();
+    assert!(pairs.delete(&mut t, &Value::I64(5)).unwrap());
+    let oslo = pairs
+        .index_lookup_prefix(&t, "by_city_age", &[Value::Text("oslo".into()), Value::I64(30)])
+        .unwrap();
+    assert!(oslo.is_empty());
+    let rome = pairs
+        .index_lookup_prefix(&t, "by_city_age", &[Value::Text("rome".into())])
+        .unwrap();
+    assert_eq!(ids(&rome), vec![4, 1]);
+    for (values, needle) in [
+        (vec![], "got 0 value(s)"),
+        (vec![Value::Text("a".into()), Value::I64(1), Value::I64(2)], "got 3 value(s)"),
+        (vec![Value::I64(1)], "is on a Text"),
+    ] {
+        match pairs.index_lookup_prefix(&t, "by_city_age", &values) {
+            Err(Error::Schema(m)) => assert!(m.contains(needle), "{m}"),
+            other => panic!("{values:?}: {other:?}"),
+        }
+    }
+    let base = || {
+        Schema::new(
+            "t",
+            vec![
+                Column::new("id", ColumnType::I64),
+                Column::new("a", ColumnType::I64),
+            ],
+            "id",
+        )
+        .unwrap()
+    };
+    for (indexes, needle) in [
+        (vec![("i", vec![])], "1 to 16"),
+        (vec![("i", vec!["a", "a"])], "twice"),
+        (vec![("i", vec!["a", "id"])], "primary key"),
+        (vec![("i", vec!["a", "zz"])], "unknown column"),
+    ] {
+        match base().with_composite_indexes(&indexes) {
+            Err(Error::Schema(m)) => assert!(m.contains(needle), "{m}"),
+            other => panic!("{indexes:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn composite_indexes_survive_reopen() {
+    let storage = Arc::new(FaultStorage::new());
+    {
+        let db = Db::open(storage.clone(), opts()).unwrap();
+        with_pairs(&db);
+        db.checkpoint().unwrap();
+        db.close().unwrap();
+    }
+    let db = Db::open(storage, opts()).unwrap();
+    let t = db.begin();
+    let pairs = Table::open(&t, "pairs").unwrap();
+    assert_eq!(pairs.schema().indexes()[0].columns, vec![1, 2]);
+    assert_eq!(
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_city_age", &[Value::Text("oslo".into())])
+            .unwrap()),
+        vec![2, 1, 5]
+    );
+}

@@ -271,13 +271,14 @@ pub struct Schema {
     indexes: Vec<Index>,
 }
 
-/// A secondary index: a name and the column it orders rows by.
+/// A secondary index: a name and the columns it orders rows by: by the first,
+/// then the second, and so on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
     /// The index name, unique within its table.
     pub name: String,
-    /// The index of the indexed column.
-    pub column: usize,
+    /// The indexes of the indexed columns, in index order (at least one).
+    pub columns: Vec<usize>,
 }
 
 fn check_name(what: &str, name: &str) -> Result<()> {
@@ -369,7 +370,11 @@ impl Schema {
             check_key_column(&self.columns[column])?;
             columns.push(column);
         }
-        if let Some(index) = self.indexes.iter().find(|i| columns.contains(&i.column)) {
+        if let Some(index) = self
+            .indexes
+            .iter()
+            .find(|i| i.columns.iter().any(|c| columns.contains(c)))
+        {
             return Err(Error::Schema(format!(
                 "index `{}` is on a key column",
                 index.name
@@ -381,26 +386,49 @@ impl Schema {
 
     /// The same schema with secondary indexes: each `(index name, column
     /// name)` pair orders the rows by that column. Indexes are part of the
-    /// schema a table is created with; they cannot be added later. The
+    /// schema a table is created with; they cannot be added later. A
     /// primary-key column is already ordered and cannot be indexed, and two
     /// indexes cannot share a name.
-    pub fn with_indexes(mut self, indexes: &[(&str, &str)]) -> Result<Schema> {
-        for (name, column) in indexes {
+    pub fn with_indexes(self, indexes: &[(&str, &str)]) -> Result<Schema> {
+        let composite: Vec<(&str, Vec<&str>)> =
+            indexes.iter().map(|(n, c)| (*n, vec![*c])).collect();
+        self.with_composite_indexes(&composite)
+    }
+
+    /// [`Schema::with_indexes`] for indexes on several columns: `(name,
+    /// columns)` orders rows by the first column, then the second, and so on.
+    /// A column appears once in an index.
+    pub fn with_composite_indexes(mut self, indexes: &[(&str, Vec<&str>)]) -> Result<Schema> {
+        for (name, columns) in indexes {
             check_name("index", name)?;
             if self.indexes.iter().any(|i| i.name == *name) {
                 return Err(Error::Schema(format!("duplicate index `{name}`")));
             }
-            let column = self.column_index(column).ok_or_else(|| {
-                Error::Schema(format!("index `{name}` is on the unknown column `{column}`"))
-            })?;
-            if self.primary_key.contains(&column) {
+            if columns.is_empty() || columns.len() > 16 {
                 return Err(Error::Schema(format!(
-                    "index `{name}` is on the primary key, which is already ordered"
+                    "index `{name}` has 1 to 16 columns"
                 )));
+            }
+            let mut resolved = Vec::new();
+            for column in columns {
+                let c = self.column_index(column).ok_or_else(|| {
+                    Error::Schema(format!("index `{name}` is on the unknown column `{column}`"))
+                })?;
+                if self.primary_key.contains(&c) {
+                    return Err(Error::Schema(format!(
+                        "index `{name}` is on the primary key, which is already ordered"
+                    )));
+                }
+                if resolved.contains(&c) {
+                    return Err(Error::Schema(format!(
+                        "index `{name}` names the column `{column}` twice"
+                    )));
+                }
+                resolved.push(c);
             }
             self.indexes.push(Index {
                 name: (*name).to_string(),
-                column,
+                columns: resolved,
             });
         }
         Ok(self)
@@ -468,7 +496,17 @@ impl Schema {
             w.u16(self.indexes.len() as u16);
             for i in &self.indexes {
                 w.bytes(i.name.as_bytes());
-                w.u16(i.column as u16);
+                // One column is a plain `u16`, as before composite indexes;
+                // several set the high bit and list the rest.
+                if i.columns.len() == 1 {
+                    w.u16(i.columns[0] as u16);
+                } else {
+                    w.u16(i.columns[0] as u16 | 0x8000);
+                    w.u8((i.columns.len() - 1) as u8);
+                    for &c in &i.columns[1..] {
+                        w.u16(c as u16);
+                    }
+                }
             }
         }
         // The key columns after the first, for a composite key.
@@ -513,11 +551,20 @@ impl Schema {
         if !r.is_empty() {
             for _ in 0..r.u16().ok_or_else(bad)? {
                 let name = text(r.bytes().ok_or_else(bad)?).ok_or_else(bad)?;
-                let column = r.u16().ok_or_else(bad)? as usize;
-                if column >= columns.len() {
+                let first = r.u16().ok_or_else(bad)?;
+                let mut index_columns = vec![(first & 0x7FFF) as usize];
+                if first & 0x8000 != 0 {
+                    for _ in 0..r.u8().ok_or_else(bad)? {
+                        index_columns.push(r.u16().ok_or_else(bad)? as usize);
+                    }
+                }
+                if index_columns.iter().any(|&c| c >= columns.len()) {
                     return Err(bad());
                 }
-                indexes.push(Index { name, column });
+                indexes.push(Index {
+                    name,
+                    columns: index_columns,
+                });
             }
         }
         let mut keys = vec![primary_key];
@@ -798,7 +845,9 @@ impl Table {
             .iter()
             .map(|index| {
                 let mut k = index_prefix(&self.schema.name, &index.name);
-                k.extend(self.indexed(index.column, &row[index.column]));
+                for &column in &index.columns {
+                    k.extend(self.indexed(column, &row[column]));
+                }
                 k.extend_from_slice(row_key);
                 k
             })
@@ -896,7 +945,8 @@ impl Table {
 
     /// The rows whose value in the column of index `index` is within the
     /// bounds, ordered by that value and then by primary key. Reads the
-    /// index, not the whole table.
+    /// index, not the whole table. On an index of several columns a bound is
+    /// a value of the first column (see [`Table::index_scan_prefix`]).
     pub fn index_scan(
         &self,
         txn: &Txn<'_>,
@@ -904,24 +954,56 @@ impl Table {
         start: Bound<&Value>,
         end: Bound<&Value>,
     ) -> Result<Vec<Vec<Value>>> {
+        fn one(b: Bound<&Value>) -> Bound<&[Value]> {
+            match b {
+                Bound::Included(v) => Bound::Included(std::slice::from_ref(v)),
+                Bound::Excluded(v) => Bound::Excluded(std::slice::from_ref(v)),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+        self.index_scan_prefix(txn, index, one(start), one(end))
+    }
+
+    /// The rows whose indexed columns, in order, lie between two bounds, each
+    /// a value for the first `k` columns of the index (`1 <= k <= n`): the
+    /// rows are ordered by the first column, then the second, and a bound that
+    /// stops early covers every row that starts with its values. So
+    /// `Included(&[a])..=Included(&[a])` is every row whose first column is
+    /// `a`, and a full tuple on both sides is an exact range.
+    pub fn index_scan_prefix(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        start: Bound<&[Value]>,
+        end: Bound<&[Value]>,
+    ) -> Result<Vec<Vec<Value>>> {
         self.check_current(txn)?;
         let def = self
             .schema
             .index(index)
             .ok_or_else(|| Error::Schema(format!("no index `{index}` on `{}`", self.schema.name)))?;
-        let column = &self.schema.columns[def.column];
         let base = index_prefix(&self.schema.name, index);
-        let at = |v: &Value| -> Result<Vec<u8>> {
-            if !column.fits(v) {
+        let at = |values: &[Value]| -> Result<Vec<u8>> {
+            if values.is_empty() || values.len() > def.columns.len() {
                 return Err(Error::Schema(format!(
-                    "index `{index}` is on a {:?}{} column, got {}",
-                    column.ty,
-                    if column.nullable { " (nullable)" } else { "" },
-                    v.describe()
+                    "index `{index}` has {} column(s), got {} value(s)",
+                    def.columns.len(),
+                    values.len()
                 )));
             }
             let mut k = base.clone();
-            k.extend(self.indexed(def.column, v));
+            for (&c, v) in def.columns.iter().zip(values) {
+                let column = &self.schema.columns[c];
+                if !column.fits(v) {
+                    return Err(Error::Schema(format!(
+                        "index `{index}` is on a {:?}{} column, got {}",
+                        column.ty,
+                        if column.nullable { " (nullable)" } else { "" },
+                        v.describe()
+                    )));
+                }
+                k.extend(self.indexed(c, v));
+            }
             Ok(k)
         };
         let table_end = prefix_end(&base);
@@ -961,6 +1043,17 @@ impl Table {
     /// primary-key order.
     pub fn index_lookup(&self, txn: &Txn<'_>, index: &str, value: &Value) -> Result<Vec<Vec<Value>>> {
         self.index_scan(txn, index, Bound::Included(value), Bound::Included(value))
+    }
+
+    /// The rows whose first indexed columns are `prefix` (all of the index's
+    /// columns for an exact match), in index order.
+    pub fn index_lookup_prefix(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        prefix: &[Value],
+    ) -> Result<Vec<Vec<Value>>> {
+        self.index_scan_prefix(txn, index, Bound::Included(prefix), Bound::Included(prefix))
     }
 
     /// The rows of a composite key whose first `prefix.len()` key columns are

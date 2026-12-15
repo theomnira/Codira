@@ -377,7 +377,8 @@ fn the_fingerprint_sees_types_and_callees_not_just_text() {
     let _ = BTreeMap::<u8, u8>::new();
 }
 
-// ---- the heap level ------------------------------------------------------
+// ---- the heap level
+// -----------------------------------------------------------
 
 const CLASSES: &str = "
     class Pair { a: i64, b: i64 }

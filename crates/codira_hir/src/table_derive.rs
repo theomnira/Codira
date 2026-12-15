@@ -169,7 +169,18 @@ struct Column {
 #[derive(Debug)]
 struct Index {
     name: String,
+    /// The indexed columns, in index order.
+    columns: Vec<usize>,
+}
+
+/// `column: T references Table.key`: a foreign key, which gives the table a
+/// join with `Table`.
+#[derive(Debug)]
+struct Reference {
     column: usize,
+    table: String,
+    key: String,
+    site: SyntaxNodePtr,
 }
 
 /// A table declaration that passed every check.
@@ -181,6 +192,7 @@ struct Table {
     /// The key columns, in the order they are declared.
     keys: Vec<usize>,
     indexes: Vec<Index>,
+    references: Vec<Reference>,
 }
 
 /// What reading one `table` declaration found: the table when it is valid,
@@ -213,7 +225,8 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
 
     let mut columns: Vec<Column> = Vec::new();
     let mut keys: Vec<usize> = Vec::new();
-    let mut raw_indexes: Vec<(String, String, SyntaxNodePtr)> = Vec::new();
+    let mut raw_indexes: Vec<(String, Vec<String>, SyntaxNodePtr)> = Vec::new();
+    let mut references: Vec<Reference> = Vec::new();
     if let Some(list) = def.table_item_list() {
         for item in list.items() {
             match item.kind() {
@@ -262,6 +275,25 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                     if column.is_key() {
                         keys.push(columns.len());
                     }
+                    if let Some(reference) = column.table_reference() {
+                        let parts: Vec<String> = reference
+                            .parts()
+                            .map(|p| p.syntax().text().to_string())
+                            .collect();
+                        if let [table, key] = parts.as_slice() {
+                            references.push(Reference {
+                                column: columns.len(),
+                                table: table.clone(),
+                                key: key.clone(),
+                                site: SyntaxNodePtr::new(reference.syntax()),
+                            });
+                        } else {
+                            problem(
+                                &site,
+                                format!("column `{cname}` of `{name}`: `references` takes `Table.column`"),
+                            );
+                        }
+                    }
                     columns.push(Column {
                         name: cname,
                         ty,
@@ -269,13 +301,14 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                     });
                 }
                 ast::TableItemKind::TableIndex(index) => {
-                    let (Some(iname), Some(column)) = (
-                        index.name().map(|n| n.text().to_string()),
-                        index.column().map(|c| c.syntax().text().to_string()),
-                    ) else {
+                    let Some(iname) = index.name().map(|n| n.text().to_string()) else {
                         continue;
                     };
-                    raw_indexes.push((iname, column, SyntaxNodePtr::new(index.syntax())));
+                    let indexed: Vec<String> = index
+                        .columns()
+                        .map(|c| c.syntax().text().to_string())
+                        .collect();
+                    raw_indexes.push((iname, indexed, SyntaxNodePtr::new(index.syntax())));
                 }
             }
         }
@@ -326,7 +359,7 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
     }
 
     let mut indexes: Vec<Index> = Vec::new();
-    for (iname, column, site) in raw_indexes {
+    for (iname, indexed, site) in raw_indexes {
         let here = || site.clone();
         if RESERVED.contains(&iname.as_str()) {
             problem(
@@ -346,26 +379,48 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                 format!("the index `{iname}` of table `{name}` has the name of a column"),
             );
         }
-        let Some(position) = columns.iter().position(|c| c.name == column) else {
-            problem(
-                &here,
-                format!("index `{iname}` is on `{column}`, which is not a column of table `{name}`"),
-            );
+        let mut positions: Vec<usize> = Vec::new();
+        let mut broken = false;
+        for column in &indexed {
+            let Some(position) = columns.iter().position(|c| &c.name == column) else {
+                problem(
+                    &here,
+                    format!("index `{iname}` is on `{column}`, which is not a column of table `{name}`"),
+                );
+                broken = true;
+                continue;
+            };
+            if keys.contains(&position) {
+                problem(
+                    &here,
+                    format!(
+                        "index `{iname}` is on the key column `{column}`, which is already \
+                         ordered: `between` (or `with_..` for a composite key) finds rows by key"
+                    ),
+                );
+                broken = true;
+                continue;
+            }
+            if positions.contains(&position) {
+                problem(
+                    &here,
+                    format!("index `{iname}` names the column `{column}` twice"),
+                );
+                broken = true;
+                continue;
+            }
+            positions.push(position);
+        }
+        if broken {
             continue;
-        };
-        if keys.contains(&position) {
-            problem(
-                &here,
-                format!(
-                    "index `{iname}` is on the key column `{column}`, which is already ordered: \
-                     `between` (or `with_..` for a composite key) finds rows by key"
-                ),
-            );
+        }
+        if positions.len() > 16 {
+            problem(&here, format!("index `{iname}` has more than 16 columns"));
             continue;
         }
         indexes.push(Index {
             name: iname,
-            column: position,
+            columns: positions,
         });
     }
 
@@ -375,17 +430,87 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
         columns,
         keys,
         indexes,
+        references,
     });
     Parsed { table, problems }
 }
 
 fn tables_of(file: &SourceFile) -> Vec<Parsed> {
-    file.items()
+    let mut parsed: Vec<Parsed> = file
+        .items()
         .filter_map(|item| match item.kind() {
             ast::ModuleItemKind::TableDef(def) => Some(parse_table(&def)),
             _ => None,
         })
-        .collect()
+        .collect();
+    resolve_references(&mut parsed);
+    parsed
+}
+
+/// Checks every `references Table.key` against the tables of the file: the
+/// table is declared in the same file, the named column is its single-column
+/// key, and the types agree. A table with a bad reference expands to nothing.
+fn resolve_references(parsed: &mut [Parsed]) {
+    // (name, key column name and type) of each valid table, to look up.
+    let targets: Vec<(String, Option<(String, ColumnTy)>)> = parsed
+        .iter()
+        .filter_map(|p| p.table.as_ref())
+        .map(|t| {
+            let key = (t.keys.len() == 1).then(|| {
+                let c = &t.columns[t.keys[0]];
+                (c.name.clone(), c.ty)
+            });
+            (t.name.clone(), key)
+        })
+        .collect();
+    for p in parsed.iter_mut() {
+        let Some(table) = p.table.as_ref() else {
+            continue;
+        };
+        let mut problems: Vec<(SyntaxNodePtr, String)> = Vec::new();
+        for r in &table.references {
+            let column = &table.columns[r.column];
+            let Some((_, key)) = targets.iter().find(|(n, _)| *n == r.table) else {
+                problems.push((
+                    r.site.clone(),
+                    format!(
+                        "column `{}` of `{}` references the table `{}`, which is not declared \
+                         (validly) in this file",
+                        column.name, table.name, r.table
+                    ),
+                ));
+                continue;
+            };
+            match key {
+                Some((key_name, key_ty)) if *key_name == r.key && *key_ty == column.ty => {}
+                Some((key_name, key_ty)) if *key_name == r.key => problems.push((
+                    r.site.clone(),
+                    format!(
+                        "column `{}` of `{}` is `{}` but `{}.{}` is `{}`: a reference needs the \
+                         same type",
+                        column.name,
+                        table.name,
+                        column.ty.codira(),
+                        r.table,
+                        r.key,
+                        key_ty.codira()
+                    ),
+                )),
+                _ => problems.push((
+                    r.site.clone(),
+                    format!(
+                        "`{}.{}` is not the key of `{}`: a reference points at a table's \
+                         single-column key",
+                        r.table, r.key, r.table
+                    ),
+                )),
+            }
+        }
+        if !problems.is_empty() {
+            p.table = None;
+            p.problems.extend(problems);
+        }
+    }
 }
 
 /// Pushes a diagnostic for everything wrong with a `table` declaration of
@@ -521,7 +646,11 @@ fn expand(t: &Table, out: &mut String) {
         let indexes: Vec<String> = t
             .indexes
             .iter()
-            .map(|i| format!("{}:{}", i.name, t.columns[i.column].name))
+            .map(|i| {
+                let columns: Vec<&str> =
+                    i.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+                format!("{}:{}", i.name, columns.join("+"))
+            })
             .collect();
         format!("{name};{};{};{}", columns.join(","), keys.join(","), indexes.join(","))
     };
@@ -630,26 +759,35 @@ fn expand(t: &Table, out: &mut String) {
         }
         let _ = writeln!(out, "    hnd\n}}");
     }
-    // A one-column row holding an index bound (`nil` is NULL).
+    // A row of the first `k` columns of an index, a bound (`nil` is NULL).
     for index in &t.indexes {
-        let c = &t.columns[index.column];
-        let _ = writeln!(
-            out,
-            "func __dbt_{name}_bound_{}(v: {}) -> i64 {{",
-            c.name,
-            written(c)
-        );
-        let _ = writeln!(out, "    let hnd = codira_dbt_row_new(1);");
-        if c.nullable {
+        let cols: Vec<&Column> = index.columns.iter().map(|&c| &t.columns[c]).collect();
+        for k in 1..=cols.len() {
+            let params: Vec<String> = cols[..k]
+                .iter()
+                .map(|c| format!("{}: {}", c.name, written(c)))
+                .collect();
             let _ = writeln!(
                 out,
-                "    if v == nil {{ codira_dbt_row_set_null(hnd, 0); }} else {{ {} }}",
-                c.ty.set("hnd", 0, "v!")
+                "func __dbt_{name}_{}_bound{k}({}) -> i64 {{",
+                index.name,
+                params.join(", ")
             );
-        } else {
-            let _ = writeln!(out, "    {}", c.ty.set("hnd", 0, "v"));
+            let _ = writeln!(out, "    let hnd = codira_dbt_row_new({k});");
+            for (i, c) in cols[..k].iter().enumerate() {
+                if c.nullable {
+                    let _ = writeln!(
+                        out,
+                        "    if {0} == nil {{ codira_dbt_row_set_null(hnd, {i}); }} else {{ {1} }}",
+                        c.name,
+                        c.ty.set("hnd", i, &format!("{}!", c.name))
+                    );
+                } else {
+                    let _ = writeln!(out, "    {}", c.ty.set("hnd", i, &c.name));
+                }
+            }
+            let _ = writeln!(out, "    hnd\n}}");
         }
-        let _ = writeln!(out, "    hnd\n}}");
     }
 
     // The operations.
@@ -726,25 +864,81 @@ fn expand(t: &Table, out: &mut String) {
         }
     }
     for index in &t.indexes {
-        let column = &t.columns[index.column];
-        let ty = written(column);
+        let cols: Vec<&Column> = index.columns.iter().map(|&c| &t.columns[c]).collect();
         let iname = &index.name;
-        let bound = format!("__dbt_{name}_bound_{}", column.name);
-        let _ = writeln!(out, "    {vis}func {iname}(txn: i64, value: {ty}) -> [{name}] {{");
+        let n = cols.len();
+        let params = |k: usize, prefix: &str| -> String {
+            cols[..k]
+                .iter()
+                .map(|c| format!("{prefix}{}: {}", c.name, written(c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let args = |k: usize, prefix: &str| -> String {
+            cols[..k]
+                .iter()
+                .map(|c| format!("{prefix}{}", c.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let bound = |k: usize, prefix: &str| format!("__dbt_{name}_{iname}_bound{k}({})", args(k, prefix));
+        // Every row whose indexed columns are these.
+        let _ = writeln!(out, "    {vis}func {iname}(txn: i64, {}) -> [{name}] {{", params(n, ""));
         let _ = writeln!(
             out,
-            "        __dbt_{name}_query(txn, {}, {bound}(value), {bound}(value), 5)\n    }}",
-            literal(iname)
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            literal(iname),
+            bound(n, ""),
+            bound(n, "")
         );
+        // Every row whose first `k` indexed columns are these.
+        for k in 1..n {
+            let _ = writeln!(
+                out,
+                "    {vis}func {iname}_prefix{k}(txn: i64, {}) -> [{name}] {{",
+                params(k, "")
+            );
+            let _ = writeln!(
+                out,
+                "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+                literal(iname),
+                bound(k, ""),
+                bound(k, "")
+            );
+        }
+        // Every row from one tuple to another, both included, in index order.
+        let both = format!("{}, {}", params(n, "lo_"), params(n, "hi_"));
+        let _ = writeln!(out, "    {vis}func {iname}_between(txn: i64, {both}) -> [{name}] {{");
         let _ = writeln!(
             out,
-            "    {vis}func {iname}_between(txn: i64, lo: {ty}, hi: {ty}) -> [{name}] {{"
+            "        __dbt_{name}_query(txn, {}, {}, {}, 5)\n    }}",
+            literal(iname),
+            bound(n, "lo_"),
+            bound(n, "hi_")
         );
-        let _ = writeln!(
-            out,
-            "        __dbt_{name}_query(txn, {}, {bound}(lo), {bound}(hi), 5)\n    }}",
-            literal(iname)
-        );
+    }
+    // Joins: for `c: T references U.k`, the row `c` points at, and every row
+    // of this table paired with it.
+    for r in &t.references {
+        let c = &t.columns[r.column];
+        let target = &r.table;
+        let key = if c.nullable { format!("self.{}!", c.name) } else { format!("self.{}", c.name) };
+        let null_check = if c.nullable {
+            format!("if self.{} == nil {{ return nil; }}", c.name)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "    {vis}func {}_target(self, txn: i64) -> {target}? {{", c.name);
+        let _ = writeln!(out, "        {null_check}");
+        let _ = writeln!(out, "        {target}.get(txn, {key})\n    }}");
+        let _ = writeln!(out, "    {vis}func join_{}(txn: i64) -> [({name}, {target})] {{", c.name);
+        let _ = writeln!(out, "        var pairs: [({name}, {target})] = [];");
+        let _ = writeln!(out, "        let rows = {name}.all(txn);");
+        let _ = writeln!(out, "        for row in rows {{");
+        let _ = writeln!(out, "            let other = row.{}_target(txn);", c.name);
+        let _ = writeln!(out, "            if other != nil {{ pairs.push((row, other!)); }}");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        pairs\n    }}");
     }
     let _ = writeln!(out, "}}");
 }
@@ -780,7 +974,7 @@ mod tests {
         assert!(parse.errors().is_empty(), "{shown:#?}");
         assert!(expansion.contains("public struct Users { id: i64, name: String, ok: bool }"));
         assert!(expansion.contains("\"Users;id:i,name:t,ok:b;id;by_name:name\""));
-        assert!(expansion.contains("func by_name_between(txn: i64, lo: String, hi: String)"));
+        assert!(expansion.contains("func by_name_between(txn: i64, lo_name: String, hi_name: String)"));
     }
 
     fn problems(text: &str) -> Vec<String> {
@@ -905,6 +1099,79 @@ mod tests {
         assert_ne!(wrong("let r = Events { day: 1, who: \"a\", note: 3, weight: nil }; let s: String = r.note;"), "");
         // A missing nullable field is still a missing field.
         assert_ne!(wrong("let r = Events { day: 1, who: \"a\", note: nil };"), "");
+    }
+
+    const SHOP: &str = "
+    table Users { key id: i64, name: String, city: String }
+    table Orders {
+        key id: i64,
+        user_id: i64 references Users.id,
+        coupon_user: i64? references Users.id,
+        city: String,
+        total: i64,
+        index by_city_total(city, total),
+    }
+    ";
+
+    #[test]
+    fn composite_indexes_and_joins_type_check() {
+        assert_eq!(diagnostics(SHOP), "");
+        let uses = format!(
+            "{SHOP}
+    func demo(txn: i64) -> i64 {{
+        let exact: [Orders] = Orders.by_city_total(txn, \"oslo\", 30);
+        let city: [Orders] = Orders.by_city_total_prefix1(txn, \"oslo\");
+        let range: [Orders] = Orders.by_city_total_between(txn, \"oslo\", 10, \"oslo\", 99);
+        let pairs: [(Orders, Users)] = Orders.join_user_id(txn);
+        let coupons: [(Orders, Users)] = Orders.join_coupon_user(txn);
+        let first = Orders.get(txn, 1);
+        let owner: Users? = first!.user_id_target(txn);
+        let none: Users? = first!.coupon_user_target(txn);
+        exact.len() as i64 + city.len() as i64 + range.len() as i64 + pairs.len() as i64 + coupons.len() as i64
+    }}"
+        );
+        assert_eq!(diagnostics(&uses), "");
+        let wrong = |body: &str| diagnostics(&format!("{SHOP}\nfunc demo(txn: i64) {{ {body} }}"));
+        // A composite index takes every column, in order, with its types.
+        assert_ne!(wrong("let r = Orders.by_city_total(txn, \"oslo\");"), "");
+        assert_ne!(wrong("let r = Orders.by_city_total(txn, 30, \"oslo\");"), "");
+        assert_ne!(wrong("let r = Orders.by_city_total_prefix2(txn, \"oslo\", 1);"), "");
+        // A join is typed: the pair is (Orders, Users), not (Users, Orders).
+        assert_ne!(wrong("let r: [(Users, Orders)] = Orders.join_user_id(txn);"), "");
+        assert_ne!(wrong("let r = Orders.join_city(txn);"), "");
+    }
+
+    #[test]
+    fn indexes_and_references_are_checked() {
+        for (text, needle) in [
+            ("table T { key a: i64, b: i64, index i(b, b) }", "names the column `b` twice"),
+            ("table T { key a: i64, b: i64, index i(b, a) }", "is on the key column `a`"),
+            ("table T { key a: i64, b: i64, index i(b, z) }", "`z`, which is not a column"),
+            ("table T { key a: i64, b: i64 references U.k }", "references the table `U`"),
+            (
+                "table U { key k: i64, x: i64 } table T { key a: i64, b: String references U.k }",
+                "a reference needs the same type",
+            ),
+            (
+                "table U { key k: i64, x: i64 } table T { key a: i64, b: i64 references U.x }",
+                "is not the key of `U`",
+            ),
+            (
+                "table U { key k: i64, key j: i64 } table T { key a: i64, b: i64 references U.k }",
+                "is not the key of `U`",
+            ),
+        ] {
+            let found = problems(text);
+            assert!(
+                found.iter().any(|m| m.contains(needle)),
+                "{text}: wanted `{needle}`, got {found:?}"
+            );
+        }
+        assert_eq!(
+            problems("table U { key k: i64 } table T { key a: i64, b: i64? references U.k, index i(a2) }")
+                .len(),
+            1
+        );
     }
 
     #[test]

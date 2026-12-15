@@ -1735,3 +1735,45 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     }
     hash
 }
+
+/// The program prelude: `Result`, `Error`, `AnyError`, `Eq` (and `Ord`,
+/// `From`, `Into`, `Iterator`) are in scope without an import; a program's
+/// own declaration of one of the names wins over the prelude's; and a
+/// program that names none of them loads no standard-library module.
+#[test]
+fn the_program_prelude_needs_no_import_and_yields_to_the_program() {
+    let (_, stdout) = run_ok(&[("mod.code", PRELUDE_PROGRAM)]);
+    assert_eq!(stdout, "20 > 10\ntrue\n");
+
+    let own = "enum Result[T, E] { Ok(T), Err(E) }\nfunc f() -> Result[i64, bool] { Result.Ok(3) }\npublic func main() { match f() { Result.Ok(v) -> println(v), Result.Err(_) -> println(0) } }\n";
+    let (_, stdout) = run_ok(&[("mod.code", own)]);
+    assert_eq!(stdout, "3\n");
+
+    // Without the standard library at all, a program that names nothing
+    // from the prelude still builds.
+    let plain = package_with(&[("mod.code", "public func main() { println(1) }\n")]);
+    let output = codira(plain.path(), "run", Path::new("/nonexistent/std"));
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "1\n");
+}
+
+const PRELUDE_PROGRAM: &str = r#"
+struct Limit { max: i64, got: i64 }
+extend Limit: Error {
+    func message(self) -> String { f"{self.got} > {self.max}" }
+}
+struct P { x: i64 }
+extend P: Eq { func eq(self, other: P) -> bool { self.x == other.x } }
+func check(n: i64) -> Result[i64, Limit] {
+    if n > 10 { Result.Err(Limit { max: 10, got: n }) } else { Result.Ok(n) }
+}
+func run(n: i64) -> Result[i64, AnyError] { Result.Ok(check(n)?) }
+func same[T: Eq](a: T, b: T) -> bool { a == b }
+public func main() {
+    match run(20) {
+        Result.Ok(v) -> println(v),
+        Result.Err(e) -> println(e.to_string()),
+    }
+    println(same(P { x: 1 }, P { x: 1 }))
+}
+"#;

@@ -70,6 +70,8 @@ pub struct FunctionData {
     /// `expr::validator::move_check`'s `@strict` checker (see
     /// `spec/LANGUAGE_SPEC.md` section 17).
     consuming_params: Vec<bool>,
+    /// Which parameters are passed in place (`inout x: T` or `mut x: T`).
+    inout_params: Vec<bool>,
     /// Whether this function carries the `@strict` attribute, opting it
     /// into `expr::validator::move_check`'s use-after-consume checking.
     is_strict: bool,
@@ -127,6 +129,7 @@ impl FunctionData {
 
         let mut params = Vec::new();
         let mut consuming_params = Vec::new();
+        let mut inout_params = Vec::new();
         let mut self_param = None;
         if let Some(param_list) = src.param_list() {
             // The receiver is recorded on its own rather than pushed into
@@ -143,6 +146,7 @@ impl FunctionData {
                 let type_ref = type_ref_builder.alloc_from_node_opt(param.ascribed_type().as_ref());
                 params.push(type_ref);
                 consuming_params.push(param.is_consuming());
+                inout_params.push(param.is_inout());
             }
         }
 
@@ -226,6 +230,7 @@ impl FunctionData {
             generic_params,
             effects: func.effects.clone(),
             consuming_params,
+            inout_params,
             is_strict,
             is_test,
             is_error_conversion,
@@ -330,6 +335,17 @@ impl FunctionData {
     /// `consuming` ownership-convention keyword.
     pub fn consuming_params(&self) -> &[bool] {
         &self.consuming_params
+    }
+
+    /// Which value parameters are passed in place (`inout`/`mut`), one flag
+    /// per parameter (the receiver excluded).
+    pub fn inout_params(&self) -> &[bool] {
+        &self.inout_params
+    }
+
+    /// Whether any parameter is passed in place.
+    pub fn has_inout_params(&self) -> bool {
+        self.inout_params.iter().any(|&b| b)
     }
 
     /// Whether this function opts into `expr::validator::move_check`'s

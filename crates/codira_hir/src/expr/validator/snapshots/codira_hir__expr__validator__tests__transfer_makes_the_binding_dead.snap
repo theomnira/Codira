@@ -1,0 +1,9 @@
+---
+source: crates/codira_hir/src/expr/validator/tests.rs
+expression: "diagnostics(r#\"\n    func take(xs: [i64]) -> i64 { xs.len() as i64 }\n    func ok(n: i64) -> i64 {\n        let a: [i64] = [1, 2];\n        var total = take(a^);\n        var i: i64 = 0;\n        while i < n {\n            let b: [i64] = [3];\n            total += take(b^);\n            i += 1;\n        }\n        var c: [i64] = [4];\n        total += take(c^);\n        c = [5];\n        total\n    }\n    func used_after(xs: [i64]) -> i64 {\n        let t = take(xs^);\n        t + take(xs)\n    }\n    func twice(xs: [i64]) -> i64 { take(xs^) + take(xs^) }\n    func in_loop(xs: [i64], n: i64) -> i64 {\n        var t: i64 = 0;\n        while t < n { t += take(xs^); }\n        t\n    }\n    func not_local() -> i64 { take([1, 2]^) }\n    \"#)"
+snapshot_kind: text
+---
+385..387: `xs` is used after `xs^` transferred it; a transferred binding is dead (make the transfer its last use)
+439..441: `xs` is used after `xs^` transferred it; a transferred binding is dead (make the transfer its last use)
+535..538: `xs^` is inside a loop, and `xs` is declared outside it: the next iteration would transfer it again; declare it inside the loop
+582..589: postfix `^` transfers a local binding (`x^`): a field, an element or the result of a call is not one

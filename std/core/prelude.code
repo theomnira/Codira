@@ -1,0 +1,25 @@
+// std/core/prelude.code
+// The prelude of programs: the standard-library names every program can use
+// without importing them. It is kept small -- the vocabulary types and
+// traits of error handling, comparison, conversion and iteration:
+//
+//     Result            std.result.result
+//     Error, AnyError   std.error.error
+//     Eq, Ord           std.cmp.cmp
+//     From, Into        std.convert.convert
+//     Iterator          std.iter.iter
+//
+// A program's own names always win: a module that declares or imports a
+// `Result` of its own uses that one, and the prelude's only where a name is
+// not otherwise defined. These modules are loaded only when a program
+// mentions one of the names. Everything else in `std` is imported
+// explicitly (`import std.collections.map.{Map}`).
+//
+// This is not the standard library's own prelude (`std/prelude.code`),
+// which is in scope inside `std` only.
+
+public import root.result.result.{Result};
+public import root.error.error.{Error, AnyError};
+public import root.cmp.cmp.{Eq, Ord};
+public import root.convert.convert.{From, Into};
+public import root.iter.iter.{Iterator};

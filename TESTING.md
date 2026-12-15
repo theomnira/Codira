@@ -68,8 +68,9 @@ export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 CARGO_INCREMENTAL=0 \
   (as `CODIRA_GC_COMPACT=1` sets it), the graphs run as the tasks of a
   `group`, and `@region` scratch functions (heap and region objects mixed)
   called from the garbage bursts; the graphs must match the shadow model,
-  collections must have moved objects (measured: hundreds per run of a few
-  seconds) and regions must have closed. In debug builds every region close
+  collections must have moved objects (measured in December 2026: the
+  first move after 30 to 180 runs, 70 to 230 objects moved by the end; the
+  test runs until something moved, up to 1000 runs) and regions must have closed. In debug builds every region close
   also stops the world and checks that nothing refers into the region.
 - `host_threads_allocate_while_codira_code_collects`: three host threads
   allocate through the host API, holding objects unrooted inside a mutator
@@ -83,8 +84,9 @@ export LLVM_SYS_221_PREFIX=/usr/lib/llvm-22 CARGO_INCREMENTAL=0 \
   (8 producer/consumer pairs, each consumer keeping one packet in eight to
   the end so that collections find sparse blocks) and as the arguments of
   400 `group` tasks, each also given a freshly built object of a class
-  with `var` fields, moved to it, which the task writes, and a channel
-  along which such objects are moved and written -- while a host
+  with `var` fields, moved to it, which the task writes, and a pipeline
+  along which such objects are moved, written by a relay stage and moved
+  on -- while a host
   thread collects back to back, with
   relocation off and on. The sender changes its arrays and appends to its
   strings after sending; every value is checked where it arrives, and kept
