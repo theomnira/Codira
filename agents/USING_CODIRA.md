@@ -3736,6 +3736,14 @@ func sum_to(n: i64) -> i64
   `break` leaves from anywhere, so it recovers nothing after it. Without
   invariants every local the loop assigns is unknown after it.
 
+  Over an array or an iterator there is no loop-variable index, so inside
+  an `invariant` the name `index` is the number of iterations done (a
+  `usize`): `for x in a invariant c == index as i64 { c += 1 }`. It is zero on
+  entry, below `a.len()` at the head, one higher after the body, and
+  `a.len()` after the loop (some unknown count for an iterator). A local
+  called `index` that an invariant would silently lose to it is an error:
+  rename the local.
+
   ```codira
   func twice(n: i64) -> i64
       requires n >= 0 && n <= 1000
@@ -3771,8 +3779,9 @@ func sum_to(n: i64) -> i64
   for the `while`, `loop` and range `for` loops that have none, where that
   turns an unproved obligation into a proven one. It encodes each loop as a
   constrained Horn clause problem over the symbolic executor's own
-  obligations (array lengths, scalar fields and `old(field)` are columns
-  too), and solves it by filtering mined candidate clauses and with Z3's
+  obligations (array lengths, scalar fields, `old(field)` and the element
+  stores of arrays are columns too; a `forall` in the contract becomes a
+  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
