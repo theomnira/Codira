@@ -1858,6 +1858,23 @@ impl InferenceResultBuilder<'_> {
                 )
                 .map_or_else(identity, Some);
 
+                // `Users.age(..)` or `Users.age_ordered(..)` where `age` is a
+                // column of a `table` but not an index: say that, and what to
+                // write.
+                if let (TyKind::Struct(s, _), Some(name)) =
+                    (receiver_ty.interned(), method_name.as_str())
+                {
+                    if let Some(message) =
+                        crate::table_derive::unindexed_column_message(self.db, *s, name)
+                    {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: ExprOrPatId::ExprId(tgt_expr),
+                            message,
+                        });
+                        return error_type();
+                    }
+                }
+
                 // Method could not be resolved, emit an error.
                 self.diagnostics.push(InferenceDiagnostic::MethodNotFound {
                     id: tgt_expr,

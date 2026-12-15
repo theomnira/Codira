@@ -365,6 +365,7 @@ Grammar(
         "TABLE_COLUMN",
         "TABLE_INDEX",
         "TABLE_REFERENCE",
+        "TABLE_DEFAULT",
         "SESSION_DEF",
         "SESSION_PROTOCOL",
         "SESSION_STEP",
@@ -889,9 +890,11 @@ Grammar(
         ),
         "TableItemList": (collections: [("items", "TableItem")]),
         "TableItem": (enum: ["TableColumn", "TableIndex"]),
-        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"], options: ["TableReference"]),
+        "TableColumn": (traits: ["NameOwner", "TypeAscriptionOwner"], options: ["TableReference", "TableDefault"]),
         // `references Users.id`: the table and its key column.
         "TableReference": (collections: [("parts", "NameRef")]),
+        // `default 0`, `default -1.5`, `default "x"`, `default true`.
+        "TableDefault": (options: ["Literal"]),
         // `index by_city_age(city, age)`: one or more columns.
         "TableIndex": (traits: ["NameOwner"], collections: [("columns", "NameRef")]),
         "SupervisorDef": (

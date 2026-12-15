@@ -249,6 +249,16 @@ fn table_item_list(p: &mut Parser<'_>) {
                 }
                 reference.complete(p, crate::SyntaxKind::TABLE_REFERENCE);
             }
+            // `default 0`: what rows stored before this column read as.
+            if p.at_contextual_kw("default")
+                && (p.nth(1) == T![-] || expressions::LITERAL_FIRST.contains(p.nth(1)))
+            {
+                let default = p.start();
+                p.bump_remap(T![default]);
+                p.eat(T![-]);
+                expressions::literal(p);
+                default.complete(p, crate::SyntaxKind::TABLE_DEFAULT);
+            }
             item.complete(p, crate::SyntaxKind::TABLE_COLUMN);
         } else {
             item.abandon(p);
