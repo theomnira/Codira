@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 69 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 72 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 47 | The module's own file has diagnostics. |
+| fails | 44 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 69 importable modules, 63 are run end to end by a program against
+Of the 72 importable modules, 66 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -124,8 +124,11 @@ path is given.
 | `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`); module-level `let` constants now exist, and moving to them is an API change left to the module's owner. | L+CI |
 | `std.math.fast` | importable | f32 approximations within their stated error (`std_math_fast_is_within_its_stated_error`) | — | Bounds hold for positive normal inputs only; `fast_pow`, `fast_tan` have none; `fast_ipow_*` is not exact. | L+CI |
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
+| `std.memory.arc_pointer` | importable | shared plain data with an atomic strong count: `new`, `read`, `clone`, `destroy`, `strong_count`, `is_unique`, `ptr_eq`; crosses between tasks when its pointee may be shared (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `an_arc_pointer_crosses_when_its_pointee_can_be_shared`) | — | Plain data only (the compiler refuses any other `T`). Counts change only on explicit `clone`/`destroy`; copies are uncounted, and a copy used after the last `destroy` dangles. The pointee is read-only after `new`. | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
+| `std.memory.pointer` | importable | checked typed addresses of plain data in raw memory: `alloc`, `free`, `read`, `write` (null-checked), arithmetic, comparison, `to_string`; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`, `a_pointer_to_a_string_is_refused_through_a_generic_wrapper`; `crates/codira/tests/raw_memory.rs`) | — | Plain data only (the compiler refuses any other `T`). Not memory safe: no lifetime, liveness or alignment checking. | L+CI |
 | `std.memory.region` | importable | arenas with quotas, alloc, used, free (`a_program_uses_std_memory_region_and_its_value_struct`) | — | Untraced memory: GC references stored there are invisible to the collector; stale addresses are not caught. Passing `Region` across modules allocates (value structs are boxed across modules). | L+CI |
+| `std.memory.unsafe_pointer` | importable | unchecked typed addresses of plain data: `alloc` (zeroed), `free`, `load`, `store`, element access, bulk copy and zeroing, arithmetic; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`) | — | Unsafe by design; plain data only (the compiler refuses any other `T`). | L+CI |
 | `std.net.net` | importable | Raw TCP and UDP over integer handles (a host is a `String`, so `std.http` can pass one parsed from a URL): connect (with timeout), listen, accept, read, write, `net_write_all`, shutdown, timeouts, `TCP_NODELAY`, local port and addresses, datagram send and receive, close, `NET_ERR_*` codes (runtime: `tcp_echoes_and_reports_end_of_file` (1 MB both ways), `errors_are_distinguished`, `closing_a_listener_wakes_a_blocked_accept`, `udp_sends_and_receives_datagrams`; `tcp_and_udp_through_std_net`, `crates/codira/tests/net_services.rs`) | — | Every wait goes through the blocking-I/O pool. No encryption (TLS is `std.net.tls`). IPv4 and IPv6 by the system resolver, which blocks. Linux tested; macOS and Windows use the same `std::net` calls (the runtime type-checks for Windows, nothing ran there). | L+CI |
 | `std.net.socket` | importable | `TcpStream`, `TcpListener`, `UdpSocket` with `Result` errors (`NetError` implements `Error`): `tcp_connect`, `tcp_listen`, `accept`, `read_bytes`, `read_to_end`, `write_all_bytes`, `write_all_string`, `shutdown_write`, `udp_bind`, `send_to`, `recv_from`, timeouts, close (`tcp_and_udp_through_std_net`; `a_codira_client_talks_to_a_rust_server`, which checks the wire bytes against a Rust server) | — | Sockets are not closed for you. An empty read is end-of-file. TLS is `std.net.tls`. | L+CI |
 | `std.net.tls` | importable | TLS 1.2 and 1.3 over a `TcpStream`, through the `rustls` crate with the `ring` provider (no protocol or cryptography of ours): `tls_client_config` (platform roots, or the bundled Mozilla roots when the platform has none, plus PEM authorities you pass), `tls_client_config_pinned` (only yours), `tls_server_config` (PEM chain and key), `tls_connect`, `tls_accept`, `tls_read_bytes`, `tls_write_all_bytes`, `tls_shutdown`, `tls_close`, `tls_alpn`, `tls_version`, `last_error` (runtime: `trusted_chain_carries_data_both_ways`, the refusals of an untrusted authority, a wrong name, an expired and a not-yet-valid certificate, IP-address names, truncation, extra trust anchors, bad configurations; `curl_and_openssl_talk_to_a_codira_https_server` (curl and openssl as peers: TLS 1.2 and 1.3, ALPN, IP and DNS names, 400 KB bodies, refusal without our authority), `a_codira_client_verifies_the_certificates_of_https_servers` (a rustls server: trusted, untrusted, wrong name, expired, other authority, cut connection), `crates/codira/tests/https_services.rs`) | `std.net.socket` | Verification is always on: there is no way to skip it. A connection cut without `close_notify` is `Truncated`. No client certificates, no session resumption control, no post-quantum hybrid key exchange (that needs the aws-lc-rs provider, a C library). Linux tested; macOS and Windows use the same crates (the runtime type-checks for Windows, nothing ran there). | L+CI |
@@ -176,11 +179,11 @@ path is given.
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |
-| `std.collections.bitset` | fails | — | undefined type `Pointer[u64]`; *needs: `Pointer[u64]` (std.memory.pointer)* | — | — |
-| `std.collections.dict` | fails | — | undefined type `Pointer[Entry[K, V]]`; *needs: `Pointer[T]` (std.memory.pointer)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
-| `std.collections.linked_list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
-| `std.collections.list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
-| `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
+| `std.collections.bitset` | fails | — | undefined type `Pointer[u64]`; *needs: an import of `Pointer` (std.memory.pointer), and its own fixes* | — | — |
+| `std.collections.dict` | fails | — | undefined type `Pointer[Entry[K, V]]`; *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
+| `std.collections.linked_list` | fails | — | *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | — | — |
+| `std.collections.list` | fails | — | *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | — | — |
+| `std.collections.span` | fails | — | *needs: a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | Unchecked lifetime. | — |
 | `std.ffi.cstring` | fails | — | undefined type `Array[u8]` | — | — |
 | `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
 | `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
@@ -192,11 +195,8 @@ path is given.
 | `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
 | `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
-| `std.memory.arc_pointer` | fails | — | undefined `__intrinsic_sizeof` | Counts change only on explicit `clone`/`destroy`; copies are uncounted. | — |
 | `std.memory.memory` | fails | — | undefined `__intrinsic_memcpy` | `constant_time_eq` is not checked to be constant time. | — |
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
-| `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
-| `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
@@ -318,7 +318,7 @@ Line numbers are as of this page's commit.
 | `std/hashlib/hasher.code:225` | `hash_with(hasher: mut Hasher, value: Hashable)` uses traits as types (trait objects), which the language does not have. |
 | `std/os/*.code`, `std/pathlib/path.code`, `std/sys/arg.code`, `std/format/*.code` | Declare `extern func _platform_*` (and `char_from_byte`) returning `String` or `Array`: no runtime provides these symbols, and a C-ABI extern cannot return a GC object. |
 | `std/os/path.code:9` | `PATH_SEP` is `/` on every platform. |
-| `std/memory/owned_pointer.code`, `std/memory/arc_pointer.code` | Designs that need destructors and move-only types, which the language does not have (now documented). |
+| `std/memory/owned_pointer.code` | A design that needs destructors and move-only types, which the language does not have (now documented). |
 | `std/ffi/unsafe_union.code:14` | `UnsafeUnion` stores a GC byte array, so its layout is not a C union's and it cannot be passed to C. |
 
 ## Runtime services today

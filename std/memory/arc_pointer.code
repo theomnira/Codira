@@ -2,129 +2,115 @@
 // std/memory/arc_pointer.code — Atomic reference-counted pointer
 // =============================================================================
 //
-// ArcPointer[T] is meant to provide shared ownership of a heap-allocated
-// value of type T, with the count kept by atomic operations. The language
-// has no destructors, so no count is ever decremented automatically: the
-// counts change only through explicit `clone` and `destroy` calls, and a
-// copy of the struct (every pass copies it) is not counted. Within those
-// limits the atomic counts make concurrent `clone`/`destroy` safe; they do
-// not make the pointee itself safe to share. Shared ownership of
-// GC-managed data needs none of this: use a `class`.
+// ArcPointer[T] is shared ownership of a value of type T in raw memory, with
+// the count kept by atomic operations. The language has no destructors, so
+// no count is ever decremented automatically: the count changes only
+// through explicit `clone` and `destroy` calls, and a copy of the struct
+// (every pass copies it) is not counted. Within those limits the atomic
+// count makes concurrent `clone`/`destroy` safe.
+//
+// The pointee is written once, by `new`, and only read afterwards. That is
+// what lets an ArcPointer cross between tasks whenever T itself may be
+// shared (`codira_hir::send`): every task holding it only reads T.
+//
+// T is plain data: integers, floats, `bool`, and records, tuples, optionals
+// and enums of those. A value the collector must see -- a `String`, an
+// array, a class -- would be invisible to it in raw memory, so the compiler
+// refuses any other T (`codira_hir::expr::validator::raw_memory`). Shared
+// ownership of GC-managed data needs none of this: use a `class`.
+//
+// Not provided:
+//   - `borrow`, `as_ptr` and `make_unique`: each hands out a way to write
+//     the pointee, which would break the read-only promise above that lets
+//     an ArcPointer cross between tasks.
+//   - `try_unwrap`: a unique ArcPointer's value is `read()` followed by
+//     `destroy()`.
+//   - `move`, the weak count (there are no weak pointers), and `hash`
+//     (`Hasher`).
 //
 // Layout:
-//   The heap block stores a control block header (strong count + weak count)
-//   followed by the payload of type T.
+//   One raw allocation holds the strong count, then the payload at the next
+//   offset aligned for T.
 //
-//   +------+------+---------+
-//   |strong| weak | payload |
-//   |count |count |  (T)    |
-//   +------+------+---------+
-//
-// Cloning an ArcPointer increments the strong count atomically.
-// `destroy` decrements it; when it reaches zero the payload is destroyed.
-// If weak count is also zero, the control block is freed.
+//   +--------+---------+---------+
+//   | strong | padding | payload |
+//   |  u64   |         |   (T)   |
+//   +--------+---------+---------+
 //
 // Example:
-//   let a = ArcPointer[i32].new(42);
+//   let a: ArcPointer[i32] = ArcPointer.new(42);
 //   let b = a.clone();           // strong count = 2
 //   let val = b.read();          // 42
 //   b.destroy();                 // count = 1
 //   a.destroy();                 // count = 0 -> freed
 // =============================================================================
 
-import root.builtin.traits.*;
-import root.builtin.types.*;
-import root.memory.unsafe_pointer.*;
+import root.sys.terminate.{panic};
 
-// Internal control block stored before the payload.
-struct _ArcControlBlock {
-    strong_count: u64,
-    weak_count: u64,
-}
-
-// An atomically reference-counted, shared-ownership heap pointer.
+// An atomically reference-counted, shared-ownership pointer.
 // Crosses between tasks when T is shareable (`codira_hir::send`): it only
 // reads the pointee and counts atomically, so sharing it shares T.
 @shared_pointee
 public struct ArcPointer[T] {
-    // Points to the start of the control block (not the payload).
-    _block: UnsafePointer[_ArcControlBlock],
+    // Address of the allocation: the strong count, then the payload.
+    _block: usize,
+}
+
+// =============================================================================
+// Primitives this type is built from
+// =============================================================================
+extern "codira-intrinsic" {
+    func __intrinsic_load[T](addr: usize) -> T;
+    func __intrinsic_store[T](addr: usize, value: T);
+    func __intrinsic_zeroed[T]() -> T;
+    func __intrinsic_sizeof_of[T](marker: T) -> usize;
+    func __intrinsic_alignof_of[T](marker: T) -> usize;
+    func atomic_load_u64(addr: usize) -> u64;
+    func atomic_store_u64(addr: usize, value: u64);
+    func atomic_add_u64(addr: usize, value: u64) -> u64;
+    func atomic_sub_u64(addr: usize, value: u64) -> u64;
+}
+
+extern "C" {
+    // Zeroed, aligned raw memory from the runtime (`native_memory`).
+    func codira_aligned_alloc(size: usize, align: usize) -> usize;
+    func codira_aligned_free(addr: usize, size: usize, align: usize);
+}
+
+// The strong count's size and alignment.
+func count_size() -> usize { return 8; }
+
+// The allocation's alignment: the count's, or T's if larger.
+func block_align(payload_align: usize) -> usize {
+    if payload_align > count_size() {
+        return payload_align;
+    }
+    return count_size();
+}
+
+// The payload's offset: just past the count, rounded up to T's alignment.
+func payload_offset(payload_align: usize) -> usize {
+    return (count_size() + payload_align - 1) / payload_align * payload_align;
 }
 
 // =============================================================================
 // Construction
 // =============================================================================
 
-// Allocate a new ArcPointer with the given value.  Initial strong = 1.
+// Allocate a new ArcPointer holding `value`, with a strong count of 1.
+// Panics if the allocation fails.
 extend ArcPointer[T] {
     public func new(value: T) -> ArcPointer[T] {
-        // Allocate combined block: control header + payload.
-        let header_size = __intrinsic_sizeof();
-        let payload_size = __intrinsic_sizeof();
-        let payload_align = __intrinsic_alignof();
-        let header_align = __intrinsic_alignof();
-        var align = header_align;
-        if payload_align > align {
-            align = payload_align;
+        let align = __intrinsic_alignof_of(value);
+        let total = payload_offset(align) + __intrinsic_sizeof_of(value);
+        let block = codira_aligned_alloc(total, block_align(align));
+        if block == 0 {
+            panic("ArcPointer.new: out of memory");
         }
-
-        // Pad header to payload alignment.
-        let padding = (align - (header_size % align)) % align;
-        let total_size = header_size + padding + payload_size;
-
-        let addr = __intrinsic_alloc(total_size, align);
-        let block_ptr = UnsafePointer[_ArcControlBlock] { _addr: addr };
-
-        // Initialize control block.
-        block_ptr.store(_ArcControlBlock { strong_count: 1, weak_count: 0 });
-
-        // Initialize payload.
-        let payload_addr = addr + header_size + padding;
-        let payload_ptr = UnsafePointer[T] { _addr: payload_addr };
-        payload_ptr.init_pointee_move(value);
-
-        return ArcPointer[T] { _block: block_ptr };
-    }
-}
-
-// =============================================================================
-// Internal helpers
-// =============================================================================
-
-// Return a pointer to the payload.
-extend ArcPointer[T] {
-    func _payload_ptr(self) -> UnsafePointer[T] {
-        let header_size = __intrinsic_sizeof();
-        let payload_align = __intrinsic_alignof();
-        let header_align = __intrinsic_alignof();
-        var align = header_align;
-        if payload_align > align {
-            align = payload_align;
-        }
-        let padding = (align - (header_size % align)) % align;
-        let payload_addr = self._block.address() + header_size + padding;
-        return UnsafePointer[T] { _addr: payload_addr };
-    }
-}
-
-// Return the strong count (atomic load).
-extend ArcPointer[T] {
-    func _load_strong(self) -> u64 {
-        return __intrinsic_atomic_load_u64(self._block.address());
-    }
-}
-
-// Atomically increment the strong count and return the old value.
-extend ArcPointer[T] {
-    func _inc_strong(self) -> u64 {
-        return __intrinsic_atomic_add_u64(self._block.address(), 1);
-    }
-}
-
-// Atomically decrement the strong count and return the old value.
-extend ArcPointer[T] {
-    func _dec_strong(self) -> u64 {
-        return __intrinsic_atomic_sub_u64(self._block.address(), 1);
+        __intrinsic_store(block + payload_offset(align), value);
+        // Published last: a clone on another task sees the payload written.
+        atomic_store_u64(block, 1);
+        return ArcPointer { _block: block };
     }
 }
 
@@ -135,21 +121,8 @@ extend ArcPointer[T] {
 // Read the shared value.
 extend ArcPointer[T] {
     public func read(self) -> T {
-        return self._payload_ptr().load();
-    }
-}
-
-// Borrow the value as an immutable reference.
-extend ArcPointer[T] {
-    public func borrow(self) -> &T {
-        return __intrinsic_addr_to_ref(self._payload_ptr().address());
-    }
-}
-
-// Get a raw pointer to the payload (no ownership transfer).
-extend ArcPointer[T] {
-    public func as_ptr(self) -> Pointer[T] {
-        return self._payload_ptr().to_safe();
+        let z: T = __intrinsic_zeroed();
+        return __intrinsic_load(self._block + payload_offset(__intrinsic_alignof_of(z)));
     }
 }
 
@@ -160,14 +133,14 @@ extend ArcPointer[T] {
 // Return the current strong reference count.
 extend ArcPointer[T] {
     public func strong_count(self) -> u64 {
-        return self._load_strong();
+        return atomic_load_u64(self._block);
     }
 }
 
 // Return true if this is the only strong reference.
 extend ArcPointer[T] {
     public func is_unique(self) -> bool {
-        return self._load_strong() == 1;
+        return self.strong_count() == 1;
     }
 }
 
@@ -179,53 +152,8 @@ extend ArcPointer[T] {
 // Atomically increments the strong count.
 extend ArcPointer[T] {
     public func clone(self) -> ArcPointer[T] {
-        self._inc_strong();
-        return ArcPointer[T] { _block: self._block };
-    }
-}
-
-// =============================================================================
-// Make-mutable (copy-on-write pattern)
-// =============================================================================
-
-// If this is the only reference, return a mutable reference to the payload.
-// Otherwise, clone the payload into a new allocation and return a mutable
-// reference to that.  This implements copy-on-write (COW) semantics.
-extend ArcPointer[T: Copyable] {
-    public func make_unique(self) -> &T {
-        if self.is_unique() {
-            return __intrinsic_addr_to_ref(self._payload_ptr().address());
-        }
-        // Clone the payload into a new allocation.
-        let val = self._payload_ptr().load();
-        let new_arc = ArcPointer.new(val);
-        // Decrement old block.
-        self._dec_strong();
-        // Adopt new block.
-        self._block = new_arc._block;
-        return __intrinsic_addr_to_ref(self._payload_ptr().address());
-    }
-}
-
-// =============================================================================
-// Extraction
-// =============================================================================
-
-// If this is the only strong reference, destroy the arc and return the
-// value.  Otherwise returns an error.
-extend ArcPointer[T] {
-    public func try_unwrap(self) -> Result[T, ArcPointer[T]] {
-        if self.is_unique() {
-            let val = self._payload_ptr().take_pointee();
-            // Free the control block.
-            let total_size = __intrinsic_sizeof()
-                + __intrinsic_sizeof()
-                + 16; // generous padding
-            __intrinsic_dealloc(self._block.address(), total_size, 8);
-            self._block = UnsafePointer.null();
-            return Result.ok(val);
-        }
-        return Result.err(self);
+        atomic_add_u64(self._block, 1);
+        return ArcPointer { _block: self._block };
     }
 }
 
@@ -233,88 +161,37 @@ extend ArcPointer[T] {
 // Destructor
 // =============================================================================
 
-// Decrement the strong count.  If it reaches zero, destroy the payload
-// and free the allocation.
+// Decrement the strong count. The allocation is freed when the count
+// reaches zero; plain data needs no other clean-up. Neither this
+// ArcPointer nor any copy of it may be used afterwards.
 extend ArcPointer[T] {
     public func destroy(self) {
-        if self._block.is_null() {
+        if self._block == 0 {
             return;
         }
-        let old_count = self._dec_strong();
-        if old_count == 1 {
-            // We were the last strong reference.
-            // Destroy payload.
-            self._payload_ptr().destroy_pointee();
-
-            // Free entire allocation.
-            let header_size = __intrinsic_sizeof();
-            let payload_size = __intrinsic_sizeof();
-            let payload_align = __intrinsic_alignof();
-            let header_align = __intrinsic_alignof();
-            var align = header_align;
-            if payload_align > align {
-                align = payload_align;
-            }
-            let padding = (align - (header_size % align)) % align;
-            let total_size = header_size + padding + payload_size;
-            __intrinsic_dealloc(self._block.address(), total_size, align);
+        if atomic_sub_u64(self._block, 1) == 1 {
+            let z: T = __intrinsic_zeroed();
+            let align = __intrinsic_alignof_of(z);
+            let total = payload_offset(align) + __intrinsic_sizeof_of(z);
+            codira_aligned_free(self._block, total, block_align(align));
         }
-        self._block = UnsafePointer.null();
     }
 }
 
 // =============================================================================
-// Trait implementations
+// Comparison and conversions
 // =============================================================================
 
-// ArcPointer is NOT Copyable — import clone() explicitly.
-// ArcPointer IS Movable.
+// `ArcPointer(strong=N)`.
 extend ArcPointer[T] {
-    public func move(self) -> ArcPointer[T] {
-        let moved = ArcPointer[T] { _block: self._block };
-        self._block = UnsafePointer.null();
-        return moved;
-    }
-}
-
-// Stringable
-extend ArcPointer[T: Stringable] {
     public func to_string(self) -> String {
-        return "ArcPointer(strong="
-            + __intrinsic_to_string(self._load_strong())
-            + ", value="
-            + self._payload_ptr().load().to_string()
-            + ")";
+        return "ArcPointer(strong=" + self.strong_count().to_string() + ")";
     }
 }
 
-// EqualityComparable — compares payloads.
-extend ArcPointer[T: EqualityComparable] {
-    public func eq(self, other: ArcPointer[T]) -> bool {
-        // Same allocation → always equal.
-        if self._block.address() == other._block.address() {
-            return true;
-        }
-        return self._payload_ptr().load() == other._payload_ptr().load();
-    }
-}
-
-extend ArcPointer[T: EqualityComparable] {
-    public func ne(self, other: ArcPointer[T]) -> bool {
-        return !(self.eq(other));
-    }
-}
-
-// ptr_eq — true if both point to the same heap allocation (identity check).
+// ptr_eq — true if both point to the same allocation (identity check).
 extend ArcPointer[T] {
     public func ptr_eq(self, other: ArcPointer[T]) -> bool {
-        return self._block.address() == other._block.address();
-    }
-}
-
-// Hashable
-extend ArcPointer[T: Hashable] {
-    public func hash(self, hasher: &Hasher) {
-        self._payload_ptr().load().hash(hasher);
+        return self._block == other._block;
     }
 }

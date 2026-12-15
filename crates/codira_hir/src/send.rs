@@ -60,8 +60,8 @@
 //!   both write through the address (`write`, `store`), so two tasks holding
 //!   one would race on the pointee whatever `T` is.
 //! * `ArcPointer[T]` (`@shared_pointee`) crosses when `T` is *shareable*: it
-//!   only reads the pointee (`read`, `borrow`) and keeps its counts with atomic
-//!   operations, so sharing it is sharing `T`.
+//!   only reads the pointee (`read`; it is written once, by `new`) and keeps
+//!   its count with atomic operations, so sharing it is sharing `T`.
 //!
 //! A raw address held as a `usize` is an integer and crosses as one; turning
 //! it back into a pointer (`UnsafePointer.from_address`) in the receiving

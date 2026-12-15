@@ -439,74 +439,6 @@ public func main() {
     assert_eq!(stdout, "24 12\n3 2\n");
 }
 
-/// A copy of the standard library whose pointer modules are replaced by the
-/// smallest versions that compile (the real ones do not yet; see
-/// `std/STATUS.md`), declared with the same crossing attributes.
-fn std_with_pointer_stand_ins() -> tempfile::TempDir {
-    fn copy(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-    let dir = tempfile::Builder::new()
-        .prefix("codira_std_pointers")
-        .tempdir()
-        .unwrap();
-    copy(&std_dir(), dir.path());
-    let memory = dir.path().join("memory");
-    std::fs::write(
-        memory.join("pointer.code"),
-        "@task_local_pointer\npublic struct Pointer[T] { addr: usize }\n\
-         public func pointer_at(addr: usize) -> Pointer[i64] { Pointer { addr: addr } }\n\
-         public func pointer_addr(p: Pointer[i64]) -> usize { p.addr }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        memory.join("unsafe_pointer.code"),
-        "@task_local_pointer\npublic struct UnsafePointer[T] { addr: usize }\n\
-         public func unsafe_at(addr: usize) -> UnsafePointer[i64] { UnsafePointer { addr: addr } }\n\
-         public func unsafe_addr(p: UnsafePointer[i64]) -> usize { p.addr }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        memory.join("arc_pointer.code"),
-        "@shared_pointee\npublic struct ArcPointer[T] { block: usize }\n\
-         public func arc_of_int(block: usize) -> ArcPointer[i64] { ArcPointer { block: block } }\n\
-         public func arc_of_array(block: usize) -> ArcPointer[[i64]] { ArcPointer { block: block } }\n\
-         public func arc_block(p: ArcPointer[i64]) -> usize { p.block }\n\
-         public func array_arc_block(p: ArcPointer[[i64]]) -> usize { p.block }\n",
-    )
-    .unwrap();
-    dir
-}
-
-/// `run` against `std`.
-fn run_with_std(source: &str, std: &Path) -> (Option<i32>, String, String) {
-    let dir = package_with(&[("mod.code", source)]);
-    let output: Output = Command::new(env!("CARGO_BIN_EXE_codira"))
-        .arg("run")
-        .arg("--manifest-path")
-        .arg(dir.path().join("codira.toml"))
-        .arg("--color")
-        .arg("disable")
-        .env("CODIRA_STD_PATH", std)
-        .output()
-        .expect("failed to spawn codira");
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
-    (
-        output.status.code(),
-        text(&output.stdout),
-        text(&output.stderr),
-    )
-}
-
 /// The standard library's pointers carry the attributes the crossing rules
 /// read (`codira_hir::send`).
 #[test]
@@ -531,89 +463,138 @@ fn the_standard_librarys_pointers_declare_how_they_cross() {
     }
 }
 
+/// The standard library's pointers compile, import and work.
 #[test]
-fn pointers_that_write_never_cross_between_tasks() {
-    let std = std_with_pointer_stand_ins();
-    // Passed to a task: both tasks could write what it points to.
-    let (code, _, stderr) = run_with_std(
-        r#"
-import std.memory.unsafe_pointer.{UnsafePointer, unsafe_at, unsafe_addr}
+fn the_standard_librarys_pointers_import_and_work() {
+    let (code, stdout, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
+import std.memory.unsafe_pointer.{UnsafePointer}
+import std.memory.arc_pointer.{ArcPointer}
 
-func keep(p: UnsafePointer[i64]) -> i64 { unsafe_addr(p) as i64 }
+struct Pair { a: u8, b: f64 }
 
 public func main() {
-    let p = unsafe_at(64)
+    let p: Pointer[i64] = Pointer.alloc(42)
+    p.write(p.read() + 1)
+    println(p.read(), " ", p.to_string().starts_with("Pointer(0x"))
+    p.free()
+
+    let u: UnsafePointer[Pair] = UnsafePointer.alloc(4)
+    u.store_element(2, Pair { a: 7, b: 2.5 })
+    let q = u.load_element(2)
+    println(q.a, " ", q.b, " ", u.load_element(1).b, " ", u.add(2).distance(u))
+    u.free(4)
+
+    let a: ArcPointer[Pair] = ArcPointer.new(Pair { a: 3, b: 1.5 })
+    let b = a.clone()
+    println(a.strong_count(), " ", a.ptr_eq(b), " ", b.read().b)
+    b.destroy()
+    println(a.is_unique())
+    a.destroy()
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "43 true\n7 2.5 0.0 2\n2 true 1.5\ntrue\n");
+}
+
+#[test]
+fn pointers_that_write_never_cross_between_tasks() {
+    // Passed to a task: both tasks could write what it points to.
+    let (code, _, stderr) = run(r#"
+import std.memory.unsafe_pointer.{UnsafePointer}
+
+func keep(p: UnsafePointer[i64]) -> i64 { p.load() }
+
+public func main() {
+    let p: UnsafePointer[i64] = UnsafePointer.alloc(1)
     let r = group { spawn keep(p); }
     println(r[0])
 }
-"#,
-        std.path(),
-    );
+"#);
     assert_ne!(code, Some(0));
     assert!(stderr.contains("writes through its address"), "{stderr}");
 
     // As the element of a channel: the same.
-    let (code, _, stderr) = run_with_std(
-        r#"
-import std.memory.pointer.{Pointer, pointer_at, pointer_addr}
+    let (code, _, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
 
-func pass(c: Channel[Pointer[i64]]) { c <- pointer_at(8) }
+func pass(c: Channel[Pointer[i64]]) { c <- Pointer.alloc(8) }
 
 public func main() {
     let n = scope {
         let c = channel(1)
         spawn pass(c)
         let p = <-c
-        pointer_addr(p)
+        p.read()
     }
     println(n)
 }
-"#,
-        std.path(),
-    );
+"#);
     assert_ne!(code, Some(0));
     assert!(stderr.contains("writes through its address"), "{stderr}");
 }
 
 #[test]
 fn an_arc_pointer_crosses_when_its_pointee_can_be_shared() {
-    let std = std_with_pointer_stand_ins();
-    let (code, stdout, stderr) = run_with_std(
-        r#"
-import std.memory.arc_pointer.{ArcPointer, arc_of_int, arc_block}
+    let (code, stdout, stderr) = run(r#"
+import std.memory.arc_pointer.{ArcPointer}
 
-func block(p: ArcPointer[i64]) -> i64 { arc_block(p) as i64 }
+struct Pair { a: u8, b: f64 }
+
+func weigh(p: ArcPointer[Pair]) -> f64 { p.read().b * (p.read().a as f64) }
 
 public func main() {
-    let p = arc_of_int(42)
-    let r = group { spawn block(p); }
-    println(r[0])
+    let p: ArcPointer[Pair] = ArcPointer.new(Pair { a: 3, b: 1.5 })
+    let r = group { spawn weigh(p); spawn weigh(p); }
+    println(r[0] + r[1])
+    p.destroy()
 }
-"#,
-        std.path(),
-    );
+"#);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout, "42\n");
+    assert_eq!(stdout, "9.0\n");
 
-    // An array is not shareable: an `ArcPointer` to one does not cross.
-    let (code, _, stderr) = run_with_std(
-        r#"
-import std.memory.arc_pointer.{ArcPointer, arc_of_array, array_arc_block}
+    // A class is not shareable: an `ArcPointer` to one does not cross (nor
+    // could it be built: raw memory holds only plain data).
+    let (code, _, stderr) = run(r#"
+import std.memory.arc_pointer.{ArcPointer}
 
-func block(p: ArcPointer[[i64]]) -> i64 { array_arc_block(p) as i64 }
+class Counter { var n: i64 }
+
+func read(p: ArcPointer[Counter]) -> i64 { p.read().n }
 
 public func main() {
-    let p = arc_of_array(7)
-    let r = group { spawn block(p); }
+    let p: ArcPointer[Counter] = ArcPointer.new(Counter { n: 1 })
+    let r = group { spawn read(p); }
     println(r[0])
 }
-"#,
-        std.path(),
-    );
+"#);
     assert_ne!(code, Some(0));
     assert!(
         stderr.contains("shares what it points to between tasks")
             && stderr.contains("cannot be shared"),
+        "{stderr}"
+    );
+}
+
+/// A `Pointer` to a `String` is refused even when the program only reaches
+/// it through a generic wrapper: the collector could not see the string's
+/// bytes in raw memory.
+#[test]
+fn a_pointer_to_a_string_is_refused_through_a_generic_wrapper() {
+    let (code, _, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
+
+func boxed[T](value: T) -> Pointer[T] { Pointer.alloc(value) }
+
+public func main() {
+    let p = boxed("hello".to_string())
+    println(p.is_null())
+}
+"#);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("`__intrinsic_store` at `String`")
+            && stderr.contains("garbage-collected"),
         "{stderr}"
     );
 }
