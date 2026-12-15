@@ -29,7 +29,8 @@
 // the length asked, 0 at end-of-file (the peer shut down its writing side), and
 // a write may take fewer bytes than offered; `net_write_all` loops.
 //
-// Addresses. A host is a name ("example.org"), an IPv4 address ("127.0.0.1")
+// Addresses. A host is a `String` (a literal converts) naming a machine:
+// a name ("example.org"), an IPv4 address ("127.0.0.1")
 // or an IPv6 one ("::1"); a port is 0 to 65535 (0 when listening picks a free
 // one, read with `net_local_port`). "0.0.0.0" or "::" listens on every
 // interface; "127.0.0.1" only on this machine. There is no encryption: use TLS
@@ -61,8 +62,7 @@ extern "C" {
 }
 
 extern "codira-intrinsic" {
-    func str_data(s: str) -> usize;
-    func str_len(s: str) -> usize;
+    func string_data(s: String) -> usize;
 }
 
 // Errors (negative).
@@ -88,13 +88,13 @@ public func NET_SHUT_BOTH() -> u32 { return 2; }
 
 // Connects to host:port; `timeout_ms` <= 0 waits as long as the system does.
 // Returns a connection handle or a negative NET_ERR_*.
-public func net_tcp_connect(host: str, port: u32, timeout_ms: i64) -> i64 {
-    return codira_net_tcp_connect(str_data(host), str_len(host), port, timeout_ms);
+public func net_tcp_connect(host: String, port: u32, timeout_ms: i64) -> i64 {
+    return codira_net_tcp_connect(string_data(host), host.len(), port, timeout_ms);
 }
 
 // Listens on host:port. Returns a listener handle or a negative NET_ERR_*.
-public func net_tcp_listen(host: str, port: u32) -> i64 {
-    return codira_net_tcp_listen(str_data(host), str_len(host), port);
+public func net_tcp_listen(host: String, port: u32) -> i64 {
+    return codira_net_tcp_listen(string_data(host), host.len(), port);
 }
 
 // Waits for a connection on a listener. Returns its handle.
@@ -163,13 +163,13 @@ public func net_peer_addr(sock: i64, buf: usize, cap: usize) -> i64 {
 }
 
 // Binds a datagram socket to host:port.
-public func net_udp_bind(host: str, port: u32) -> i64 {
-    return codira_net_udp_bind(str_data(host), str_len(host), port);
+public func net_udp_bind(host: String, port: u32) -> i64 {
+    return codira_net_udp_bind(string_data(host), host.len(), port);
 }
 
 // Sends one datagram of `len` bytes to host:port: the bytes sent or an error.
-public func net_udp_send_to(sock: i64, host: str, port: u32, buf: usize, len: usize) -> i64 {
-    return codira_net_udp_send_to(sock, str_data(host), str_len(host), port, buf, len);
+public func net_udp_send_to(sock: i64, host: String, port: u32, buf: usize, len: usize) -> i64 {
+    return codira_net_udp_send_to(sock, string_data(host), host.len(), port, buf, len);
 }
 
 // Receives one datagram into [buf, buf + cap) (a longer one is cut): its

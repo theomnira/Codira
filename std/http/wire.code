@@ -1,0 +1,323 @@
+// =============================================================================
+// std/http/wire.code — Reading HTTP/1.1 messages from a TCP connection
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - `HttpConn`: a TCP connection with a read buffer, and the reading half of
+//   HTTP/1.1 over it: `read_head` (the text up to the blank line, with the
+//   size limit), `read_body` (a body of a known length, chunked, or until the
+//   connection closes, with a size limit), and `write_bytes`. std/http/client.code
+//   and std/http/server.code are built on it; the message rules are in
+//   std/http/message.code.
+//
+// A connection is read as a stream of bytes, and a read can return part of a
+// message or the end of one and the start of the next (pipelined requests), so
+// the buffer keeps what was read but not used. A message boundary is found
+// from the bytes, never from how they arrived.
+//
+// Limits. A head is at most MAX_HEAD_BYTES (std/http/message.code); a chunk
+// size line at most 4 KiB; a chunked body's trailer at most 8 KiB (read and
+// dropped); a body at most the `max_body` the caller passes; so a peer that
+// sends without end is refused after a known number of bytes, not buffered
+// without end. A read that waits is bounded by the socket's timeout
+// (`set_stream_timeout`), which the client and the server set.
+// =============================================================================
+
+import root.result.result.{Result};
+import root.net.socket.{TcpStream, NetError, read_bytes, write_all_bytes};
+import root.http.message.{HttpError, Framing, MAX_HEAD_BYTES, parse_chunk_size};
+
+// One read from the network asks for this many bytes.
+public func READ_CHUNK() -> usize { return 16384; }
+
+// A connection and what has been read from it and not used yet.
+public class HttpConn {
+    stream: TcpStream,
+    // Bytes read; `pos..` is what is not used yet.
+    buf: [u8],
+    pos: usize,
+    // Whether the peer has closed its writing side.
+    eof: bool,
+}
+
+public func http_conn(stream: TcpStream) -> HttpConn {
+    HttpConn { stream: stream, buf: [], pos: 0, eof: false }
+}
+
+// The `HttpError` for a network error.
+func network_error(e: NetError) -> HttpError {
+    match e {
+        NetError.TimedOut -> HttpError.Network(-4),
+        NetError.Reset -> HttpError.Network(-6),
+        NetError.BrokenPipe -> HttpError.Network(-7),
+        NetError.Refused -> HttpError.Network(-3),
+        NetError.Resolve -> HttpError.Network(-2),
+        NetError.AddressInUse -> HttpError.Network(-5),
+        NetError.BadSocket -> HttpError.Network(-8),
+        NetError.NotConnected -> HttpError.Network(-10),
+        NetError.PermissionDenied -> HttpError.Network(-11),
+        NetError.Unreachable -> HttpError.Network(-12),
+        NetError.InvalidArgument -> HttpError.Network(-1),
+        NetError.TooMany -> HttpError.Network(-13),
+        NetError.Other(code) -> HttpError.Network(code),
+    }
+}
+
+extend HttpConn {
+    // The stream underneath, for closing and for timeouts.
+    public func stream(self) -> TcpStream {
+        self.stream
+    }
+
+    // How many bytes are buffered and not used.
+    public func buffered(self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    // Throws away what has been used, so the buffer does not grow for ever on a
+    // connection that carries many messages.
+    func compact(self) {
+        if self.pos > 0 && self.pos >= self.buf.len() {
+            self.buf = []
+            self.pos = 0
+        } else if self.pos > 65536 {
+            self.buf = self.buf[self.pos..self.buf.len()]
+            self.pos = 0
+        }
+    }
+
+    // Reads more from the network into the buffer: true if bytes came, false at
+    // the end of the connection (the peer shut down its writing side).
+    public func fill(self) -> Result[bool, HttpError] {
+        if self.eof {
+            return Result.Ok(false)
+        }
+        match read_bytes(self.stream, READ_CHUNK()) {
+            Result.Ok(bytes) -> {
+                if bytes.len() == 0 {
+                    self.eof = true
+                    return Result.Ok(false)
+                }
+                self.buf.append(bytes)
+                Result.Ok(true)
+            },
+            Result.Err(e) -> Result.Err(network_error(e)),
+        }
+    }
+
+    // The index in the buffer of the first CRLF at or after `from`, or nil.
+    func find_crlf(self, from: usize) -> usize? {
+        var i = from
+        let n = self.buf.len()
+        while i + 1 < n {
+            if self.buf[i] == 13 && self.buf[i + 1] == 10 {
+                return i
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // The index of the first CRLF CRLF (the end of a head) at or after `from`.
+    func find_head_end(self, from: usize) -> usize? {
+        var i = from
+        let n = self.buf.len()
+        while i + 3 < n {
+            if self.buf[i] == 13 && self.buf[i + 1] == 10 && self.buf[i + 2] == 13 && self.buf[i + 3] == 10 {
+                return i
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // The text of the next message head, without the blank line that ends it:
+    // `HttpError.Closed` when the connection ended cleanly before any byte of one
+    // (the peer is done), `UnexpectedEof` when it ended inside one, and
+    // `HeadTooLarge` when the head is too long. Blank lines before the start line
+    // are skipped (RFC 9112 section 2.2).
+    public func read_head(self) -> Result[String, HttpError] {
+        // Skip empty lines left between messages.
+        var searched = self.pos
+        while true {
+            while self.buffered() >= 2 && self.buf[self.pos] == 13 && self.buf[self.pos + 1] == 10 {
+                self.pos += 2
+                searched = self.pos
+            }
+            if let end = self.find_head_end(searched) {
+                let head_len = end - self.pos
+                if head_len > MAX_HEAD_BYTES() {
+                    return Result.Err(HttpError.HeadTooLarge)
+                }
+                let bytes = self.buf[self.pos..end]
+                self.pos = end + 4
+                self.compact()
+                if let text = string_from_utf8(bytes) {
+                    return Result.Ok(text)
+                }
+                return Result.Err(HttpError.BadHead)
+            }
+            if self.buffered() > MAX_HEAD_BYTES() + 4 {
+                return Result.Err(HttpError.HeadTooLarge)
+            }
+            // The next search need not rescan what was searched.
+            searched = if self.buf.len() >= 3 { self.buf.len() - 3 } else { self.pos }
+            if searched < self.pos {
+                searched = self.pos
+            }
+            let more = self.fill()?
+            if !more {
+                if self.buffered() == 0 {
+                    return Result.Err(HttpError.Closed)
+                }
+                return Result.Err(HttpError.UnexpectedEof)
+            }
+        }
+        Result.Err(HttpError.Closed)
+    }
+
+    // Makes sure `n` bytes are buffered; false if the connection ends first.
+    func need(self, n: usize) -> Result[bool, HttpError] {
+        while self.buffered() < n {
+            let more = self.fill()?
+            if !more {
+                return Result.Ok(false)
+            }
+        }
+        Result.Ok(true)
+    }
+
+    // The next line (without its CRLF), at most `limit` bytes.
+    func read_line(self, limit: usize) -> Result[String, HttpError] {
+        var searched = self.pos
+        while true {
+            if let end = self.find_crlf(searched) {
+                if end - self.pos > limit {
+                    return Result.Err(HttpError.BadChunk)
+                }
+                let bytes = self.buf[self.pos..end]
+                self.pos = end + 2
+                if let text = string_from_utf8(bytes) {
+                    return Result.Ok(text)
+                }
+                return Result.Err(HttpError.BadChunk)
+            }
+            if self.buffered() > limit + 2 {
+                return Result.Err(HttpError.BadChunk)
+            }
+            searched = if self.buf.len() >= 1 { self.buf.len() - 1 } else { self.pos }
+            if searched < self.pos {
+                searched = self.pos
+            }
+            let more = self.fill()?
+            if !more {
+                return Result.Err(HttpError.UnexpectedEof)
+            }
+        }
+        Result.Ok("".to_string())
+    }
+
+    // Takes `n` buffered bytes (the caller has made sure they are there).
+    func take(self, n: usize) -> [u8] {
+        let bytes = self.buf[self.pos..self.pos + n]
+        self.pos += n
+        bytes
+    }
+
+    // A body of `n` bytes.
+    func read_exact(self, n: usize) -> Result[[u8], HttpError] {
+        let have = self.need(n)?
+        if !have {
+            return Result.Err(HttpError.UnexpectedEof)
+        }
+        let bytes = self.take(n)
+        self.compact()
+        Result.Ok(bytes)
+    }
+
+    // A chunked body: the chunks joined, then the trailer fields, dropped.
+    func read_chunked(self, max_body: usize) -> Result[[u8], HttpError] {
+        let body: [u8] = []
+        while true {
+            let line = self.read_line(4096)?
+            let size = parse_size(line)?
+            if size == 0 {
+                // Trailer fields up to the empty line, at most 8 KiB in all.
+                var trailer: usize = 0
+                while true {
+                    let field = self.read_line(8192)?
+                    if field.len() == 0 {
+                        self.compact()
+                        return Result.Ok(body)
+                    }
+                    trailer += field.len() + 2
+                    if trailer > 8192 {
+                        return Result.Err(HttpError.BadChunk)
+                    }
+                }
+            }
+            if size > max_body as i64 || body.len() + (size as usize) > max_body {
+                return Result.Err(HttpError.BodyTooLarge)
+            }
+            let have = self.need((size as usize) + 2)?
+            if !have {
+                return Result.Err(HttpError.UnexpectedEof)
+            }
+            let data = self.take(size as usize)
+            // The chunk data is followed by CRLF.
+            if self.buf[self.pos] != 13 || self.buf[self.pos + 1] != 10 {
+                return Result.Err(HttpError.BadChunk)
+            }
+            self.pos += 2
+            body.append(data)
+        }
+        Result.Ok(body)
+    }
+
+    // Everything until the connection closes, at most `max_body` bytes.
+    func read_until_close(self, max_body: usize) -> Result[[u8], HttpError] {
+        while true {
+            if self.buffered() > max_body {
+                return Result.Err(HttpError.BodyTooLarge)
+            }
+            let more = self.fill()?
+            if !more {
+                let n = self.buffered()
+                return Result.Ok(self.take(n))
+            }
+        }
+        Result.Ok([])
+    }
+
+    // The body the message's `framing` says, at most `max_body` bytes.
+    public func read_body(self, framing: Framing, max_body: usize) -> Result[[u8], HttpError] {
+        match framing {
+            Framing.NoBody -> Result.Ok([]),
+            Framing.Length(n) -> {
+                if n > max_body as i64 {
+                    return Result.Err(HttpError.BodyTooLarge)
+                }
+                self.read_exact(n as usize)
+            },
+            Framing.Chunked -> self.read_chunked(max_body),
+            Framing.UntilClose -> self.read_until_close(max_body),
+        }
+    }
+
+    // Writes all the bytes to the peer.
+    public func write_bytes(self, bytes: [u8]) -> Result[i64, HttpError] {
+        match write_all_bytes(self.stream, bytes) {
+            Result.Ok(n) -> Result.Ok(n),
+            Result.Err(e) -> Result.Err(network_error(e)),
+        }
+    }
+}
+
+// The size of a chunk (std/http/message.code `parse_chunk_size`).
+func parse_size(line: String) -> Result[i64, HttpError] {
+    parse_chunk_size(line)
+}

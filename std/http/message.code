@@ -1,0 +1,807 @@
+// =============================================================================
+// std/http/message.code — HTTP/1.1 messages: headers, heads, body framing, chunks
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - The parts of HTTP/1.1 (RFC 9110 and RFC 9112) that are pure text and
+//   bytes, with no socket: case-insensitive `Headers`; strict parsing of a
+//   request head ("GET /x HTTP/1.1" and its header lines) and of a response
+//   head; the rule for how long a message body is (`request_framing`,
+//   `response_framing`); the chunked transfer coding's size line and chunks;
+//   and serialization of a request and a response. std/http/client.code and
+//   std/http/server.code do the reading and writing.
+//
+// Strictness. A message that could be read two ways is refused, because that is
+// how request smuggling works (RFC 9112 section 11.2): a header line with
+// space between the name and the colon, a line folded onto the previous one, a
+// bare CR or LF or a NUL anywhere in the head, a name that is not a token, a
+// `Content-Length` that is not plain digits or that appears twice with
+// different values, a `Content-Length` together with a `Transfer-Encoding`, a
+// `Transfer-Encoding` that is not exactly "chunked", and an HTTP version other
+// than 1.0 and 1.1. A line ends in CRLF; a bare LF is not accepted. Limits keep
+// a hostile peer from making the reader allocate without end:
+// MAX_HEAD_BYTES (64 KiB), MAX_HEADERS (100), MAX_CHUNK_BYTES (see below).
+//
+// Text. A head is read as UTF-8 (the callers check); a header value may carry
+// non-ASCII text that way, which is more than the RFC's "opaque bytes" asks of
+// a reader and less than it allows: a head with bytes that are not UTF-8 is
+// refused (`HttpError.BadHead`), not repaired.
+//
+// What is not here: connection management, trailers (a chunked body's trailer
+// fields are read and dropped by the reader), content codings (gzip), `Expect:
+// 100-continue`, upgrades, HTTP/2, and cookies. See std/http/client.code and
+// std/http/server.code for what they do about the first of those.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+
+// The most bytes a message head (start line, headers and the blank line) may take.
+public func MAX_HEAD_BYTES() -> usize { return 65536; }
+// The most header fields a head may have.
+public func MAX_HEADERS() -> usize { return 100; }
+
+// Why a message could not be read.
+public enum HttpError {
+    // The start line is not "METHOD target HTTP/1.x" or "HTTP/1.x status reason".
+    BadStartLine
+    // A header line is malformed (see the header comment for what that covers).
+    BadHeader
+    // The head has bytes that are not UTF-8, or a bare CR, LF or NUL.
+    BadHead
+    // The head is longer than MAX_HEAD_BYTES.
+    HeadTooLarge
+    // More than MAX_HEADERS header fields.
+    TooManyHeaders
+    // A Content-Length that is not digits, is too large, or conflicts.
+    BadContentLength
+    // Content-Length together with Transfer-Encoding.
+    ConflictingLength
+    // A Transfer-Encoding other than "chunked".
+    UnsupportedEncoding
+    // An HTTP version other than 1.0 and 1.1.
+    UnsupportedVersion
+    // A chunk size line or chunk that is malformed.
+    BadChunk
+    // The body is longer than the limit the caller set.
+    BodyTooLarge
+    // The connection ended inside a message.
+    UnexpectedEof
+    // The connection ended cleanly between messages (not an error for a server).
+    Closed
+    // The network failed; the code is a NET_ERR_* of std/net/net.code.
+    Network(i64)
+}
+
+extend HttpError: Error {
+    func message(self) -> String {
+        match self {
+            HttpError.BadStartLine -> "malformed start line".to_string(),
+            HttpError.BadHeader -> "malformed header".to_string(),
+            HttpError.BadHead -> "malformed message head".to_string(),
+            HttpError.HeadTooLarge -> "message head too large".to_string(),
+            HttpError.TooManyHeaders -> "too many headers".to_string(),
+            HttpError.BadContentLength -> "bad Content-Length".to_string(),
+            HttpError.ConflictingLength -> "Content-Length with Transfer-Encoding".to_string(),
+            HttpError.UnsupportedEncoding -> "unsupported Transfer-Encoding".to_string(),
+            HttpError.UnsupportedVersion -> "unsupported HTTP version".to_string(),
+            HttpError.BadChunk -> "malformed chunk".to_string(),
+            HttpError.BodyTooLarge -> "message body too large".to_string(),
+            HttpError.UnexpectedEof -> "connection closed inside a message".to_string(),
+            HttpError.Closed -> "connection closed".to_string(),
+            HttpError.Network(code) -> f"network error {code}",
+        }
+    }
+}
+
+// One header field.
+public struct Header {
+    public name: String,
+    public value: String,
+}
+
+// The header fields of a message, in the order they were added; lookup by
+// name ignores case. A class, so a function that adds a header changes the
+// caller's.
+public class Headers {
+    items: [Header],
+}
+
+public func headers_new() -> Headers {
+    Headers { items: [] }
+}
+
+extend Headers {
+    // The number of fields.
+    public func count(self) -> usize {
+        self.items.len()
+    }
+
+    // The `i`-th field.
+    public func at(self, i: usize) -> Header {
+        self.items[i]
+    }
+
+    // Appends a field (a name already present is kept: a message may repeat one).
+    public func add(self, name: String, value: String) {
+        self.items.push(Header { name: name.to_string(), value: value.to_string() })
+    }
+
+    // The value of the first field called `name` (any case), or nil.
+    public func get(self, name: String) -> String? {
+        let wanted = name.to_lower()
+        var i: usize = 0
+        while i < self.items.len() {
+            if self.items[i].name.to_lower() == wanted {
+                return self.items[i].value
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // Whether a field called `name` is present.
+    public func has(self, name: String) -> bool {
+        // Not `if let _ = self.get(name)`: that takes its branch for nil too.
+        self.count_of(name) > 0
+    }
+
+    // How many fields are called `name`.
+    public func count_of(self, name: String) -> usize {
+        let wanted = name.to_lower()
+        var n: usize = 0
+        var i: usize = 0
+        while i < self.items.len() {
+            if self.items[i].name.to_lower() == wanted {
+                n += 1
+            }
+            i += 1
+        }
+        n
+    }
+
+    // Replaces every field called `name` with one (added at the end if none).
+    public func set(self, name: String, value: String) {
+        self.remove(name)
+        self.add(name, value)
+    }
+
+    // Removes every field called `name`.
+    public func remove(self, name: String) {
+        let wanted = name.to_lower()
+        let kept: [Header] = []
+        var i: usize = 0
+        while i < self.items.len() {
+            if self.items[i].name.to_lower() != wanted {
+                kept.push(self.items[i])
+            }
+            i += 1
+        }
+        self.items = kept
+    }
+}
+
+// The head of a request.
+public struct RequestHead {
+    public method: String,
+    public target: String,
+    // 0 for HTTP/1.0, 1 for HTTP/1.1.
+    public minor: i64,
+    public headers: Headers,
+}
+
+// The head of a response.
+public struct ResponseHead {
+    public minor: i64,
+    public status: i64,
+    public reason: String,
+    public headers: Headers,
+}
+
+// Whether `b` may be in a token (RFC 9110 section 5.6.2).
+func is_tchar(b: u8) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43
+        || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+func is_token(text: String) -> bool {
+    if text.len() == 0 { return false }
+    var i: usize = 0
+    while i < text.len() {
+        if !is_tchar(text.byte_at(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+// A header value's bytes may not hold a control character other than HT.
+func is_field_value(text: String) -> bool {
+    var i: usize = 0
+    while i < text.len() {
+        let b = text.byte_at(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
+// "HTTP/1.1" -> 1, "HTTP/1.0" -> 0, anything else nil.
+func version_minor(text: String) -> i64? {
+    if text == "HTTP/1.1" { return 1 }
+    if text == "HTTP/1.0" { return 0 }
+    nil
+}
+
+// Whether `text` has the shape of a version, "HTTP/" digit "." digit, which
+// this module does not speak ("HTTP/2.0"): that is "unsupported", where any
+// other text is a malformed start line.
+func is_version_shape(text: String) -> bool {
+    if text.len() != 8 || !text.starts_with("HTTP/") { return false }
+    let major = text.byte_at(5)
+    let dot = text.byte_at(6)
+    let minor = text.byte_at(7)
+    major >= 48 && major <= 57 && dot == 46 && minor >= 48 && minor <= 57
+}
+
+// Checks the head's text as a whole: no NUL and no CR or LF that is not part
+// of a CRLF. `text` is the head without its final blank line.
+func check_head_text(text: String) -> bool {
+    var i: usize = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte_at(i)
+        if b == 0 { return false }
+        if b == 13 {
+            if i + 1 >= n || text.byte_at(i + 1) != 10 { return false }
+            i += 2
+        } else if b == 10 {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+// Splits `text` into its lines (each ends in CRLF; the last has no ending).
+func split_lines(text: String) -> [String] {
+    text.split("\r\n")
+}
+
+// Reads the header lines `lines[from..]` into a `Headers`.
+func parse_header_lines(lines: [String], from: usize) -> Result[Headers, HttpError] {
+    let headers = headers_new()
+    var i = from
+    while i < lines.len() {
+        let line = lines[i]
+        if line.len() == 0 {
+            return Result.Err(HttpError.BadHeader)
+        }
+        // A line that starts with space or tab continues the previous one:
+        // obsolete line folding, refused.
+        let first = line.byte_at(0)
+        if first == 32 || first == 9 {
+            return Result.Err(HttpError.BadHeader)
+        }
+        if let colon = line.find(":") {
+            let name = line.slice(0, colon)
+            if !is_token(name) {
+                // Includes a name with space before the colon.
+                return Result.Err(HttpError.BadHeader)
+            }
+            let value = line.slice(colon + 1, line.len()).trim()
+            if !is_field_value(value) {
+                return Result.Err(HttpError.BadHeader)
+            }
+            if headers.count() >= MAX_HEADERS() {
+                return Result.Err(HttpError.TooManyHeaders)
+            }
+            headers.add(name, value)
+        } else {
+            return Result.Err(HttpError.BadHeader)
+        }
+        i += 1
+    }
+    Result.Ok(headers)
+}
+
+// A request head from `text`: everything before the blank line that ends it.
+public func parse_request_head(text: String) -> Result[RequestHead, HttpError] {
+    if text.len() > MAX_HEAD_BYTES() {
+        return Result.Err(HttpError.HeadTooLarge)
+    }
+    if !check_head_text(text) {
+        return Result.Err(HttpError.BadHead)
+    }
+    let lines = split_lines(text)
+    if lines.len() == 0 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    // method SP target SP version, single spaces.
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let method = parts[0]
+    let target = parts[1]
+    if !is_token(method) || target.len() == 0 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    var t: usize = 0
+    while t < target.len() {
+        let b = target.byte_at(t)
+        if b <= 32 || b == 127 {
+            return Result.Err(HttpError.BadStartLine)
+        }
+        t += 1
+    }
+    let minor = if let m = version_minor(parts[2]) {
+        m
+    } else {
+        if is_version_shape(parts[2]) {
+            return Result.Err(HttpError.UnsupportedVersion)
+        }
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let headers = parse_header_lines(lines, 1)?
+    Result.Ok(RequestHead { method: method, target: target, minor: minor, headers: headers })
+}
+
+// A response head from `text`: everything before the blank line that ends it.
+public func parse_response_head(text: String) -> Result[ResponseHead, HttpError] {
+    if text.len() > MAX_HEAD_BYTES() {
+        return Result.Err(HttpError.HeadTooLarge)
+    }
+    if !check_head_text(text) {
+        return Result.Err(HttpError.BadHead)
+    }
+    let lines = split_lines(text)
+    if lines.len() == 0 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    // version SP status-code SP reason (the reason may be empty and may hold spaces).
+    let line = lines[0]
+    let first_space = if let s = line.find(" ") {
+        s
+    } else {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let version = line.slice(0, first_space)
+    let minor = if let m = version_minor(version) {
+        m
+    } else {
+        if is_version_shape(version) {
+            return Result.Err(HttpError.UnsupportedVersion)
+        }
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let rest = line.slice(first_space + 1, line.len())
+    if rest.len() < 3 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    let code_text = rest.slice(0, 3)
+    let status = if let c = code_text.parse_i64() {
+        c
+    } else {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    var d: usize = 0
+    while d < 3 {
+        let b = code_text.byte_at(d)
+        if b < 48 || b > 57 {
+            return Result.Err(HttpError.BadStartLine)
+        }
+        d += 1
+    }
+    if status < 100 || status > 599 {
+        return Result.Err(HttpError.BadStartLine)
+    }
+    var reason = "".to_string()
+    if rest.len() > 3 {
+        if rest.byte_at(3) != 32 {
+            return Result.Err(HttpError.BadStartLine)
+        }
+        reason = rest.slice(4, rest.len())
+    }
+    let headers = parse_header_lines(lines, 1)?
+    Result.Ok(ResponseHead { minor: minor, status: status, reason: reason, headers: headers })
+}
+
+// How a message's body is delimited (RFC 9112 section 6.3).
+public enum Framing {
+    // No body.
+    NoBody
+    // Exactly this many bytes.
+    Length(i64)
+    // The chunked transfer coding.
+    Chunked
+    // Everything until the connection closes (a response only).
+    UntilClose
+}
+
+// The Content-Length of `headers`: nil when absent. All values must be plain
+// digits and equal (a list "5, 5" is one value repeated); anything else is an
+// error. A value too large for 63 bits is an error.
+func content_length(headers: Headers) -> Result[i64?, HttpError] {
+    var found: i64? = nil
+    var i: usize = 0
+    while i < headers.count() {
+        let field = headers.at(i)
+        if field.name.to_lower() == "content-length" {
+            for piece in field.value.split(",") {
+                let text = piece.trim()
+                if text.len() == 0 || text.len() > 18 {
+                    return Result.Err(HttpError.BadContentLength)
+                }
+                var k: usize = 0
+                while k < text.len() {
+                    let b = text.byte_at(k)
+                    if b < 48 || b > 57 {
+                        return Result.Err(HttpError.BadContentLength)
+                    }
+                    k += 1
+                }
+                let n = if let v = text.parse_i64() {
+                    v
+                } else {
+                    return Result.Err(HttpError.BadContentLength)
+                }
+                if let previous = found {
+                    if previous != n {
+                        return Result.Err(HttpError.BadContentLength)
+                    }
+                }
+                found = n
+            }
+        }
+        i += 1
+    }
+    Result.Ok(found)
+}
+
+// Whether the message says "Transfer-Encoding: chunked" and nothing else.
+// A different coding, or more than one, is an error.
+func is_chunked(headers: Headers) -> Result[bool, HttpError] {
+    let n = headers.count_of("transfer-encoding")
+    if n == 0 {
+        return Result.Ok(false)
+    }
+    if n > 1 {
+        return Result.Err(HttpError.UnsupportedEncoding)
+    }
+    if let value = headers.get("transfer-encoding") {
+        if value.to_lower() == "chunked" {
+            return Result.Ok(true)
+        }
+    }
+    Result.Err(HttpError.UnsupportedEncoding)
+}
+
+// How the body of a request is delimited: chunked, a length, or none. A
+// request with both is refused (it is the shape of a smuggling attack).
+public func request_framing(head: RequestHead) -> Result[Framing, HttpError] {
+    let chunked = is_chunked(head.headers)?
+    let length = content_length(head.headers)?
+    if chunked {
+        // `length != nil`, not `if let _ = length`, which is true for nil.
+        if length != nil {
+            return Result.Err(HttpError.ConflictingLength)
+        }
+        // HTTP/1.0 has no chunked coding.
+        if head.minor == 0 {
+            return Result.Err(HttpError.UnsupportedEncoding)
+        }
+        return Result.Ok(Framing.Chunked)
+    }
+    if let n = length {
+        if n == 0 {
+            return Result.Ok(Framing.NoBody)
+        }
+        return Result.Ok(Framing.Length(n))
+    }
+    Result.Ok(Framing.NoBody)
+}
+
+// How the body of a response to a request with method `request_method` is
+// delimited. A response to HEAD, a 1xx, 204 and 304 have none whatever the
+// headers say; with neither a length nor chunking it runs until the
+// connection closes.
+public func response_framing(head: ResponseHead, request_method: String) -> Result[Framing, HttpError] {
+    if request_method == "HEAD" || head.status < 200 || head.status == 204 || head.status == 304 {
+        return Result.Ok(Framing.NoBody)
+    }
+    let chunked = is_chunked(head.headers)?
+    let length = content_length(head.headers)?
+    if chunked {
+        // `length != nil`, not `if let _ = length`, which is true for nil.
+        if length != nil {
+            return Result.Err(HttpError.ConflictingLength)
+        }
+        if head.minor == 0 {
+            return Result.Err(HttpError.UnsupportedEncoding)
+        }
+        return Result.Ok(Framing.Chunked)
+    }
+    if let n = length {
+        if n == 0 {
+            return Result.Ok(Framing.NoBody)
+        }
+        return Result.Ok(Framing.Length(n))
+    }
+    Result.Ok(Framing.UntilClose)
+}
+
+// The size on a chunk-size line: hexadecimal digits (no sign, no "0x"), then
+// optionally ";" and extensions, which are ignored. At most 15 hex digits.
+public func parse_chunk_size(line: String) -> Result[i64, HttpError] {
+    var digits = line
+    if let semi = line.find(";") {
+        digits = line.slice(0, semi)
+    }
+    digits = digits.trim_end()
+    if digits.len() == 0 || digits.len() > 15 {
+        return Result.Err(HttpError.BadChunk)
+    }
+    var value: i64 = 0
+    var i: usize = 0
+    while i < digits.len() {
+        let b = digits.byte_at(i)
+        var d: i64 = 0
+        if b >= 48 && b <= 57 {
+            d = (b - 48) as i64
+        } else if b >= 97 && b <= 102 {
+            d = (b - 87) as i64
+        } else if b >= 65 && b <= 70 {
+            d = (b - 55) as i64
+        } else {
+            return Result.Err(HttpError.BadChunk)
+        }
+        value = value * 16 + d
+        i += 1
+    }
+    Result.Ok(value)
+}
+
+// The bytes of a string, appended to `buf`.
+func put_text(buf: [u8], text: String) {
+    let bytes = text.bytes()
+    buf.append(bytes)
+}
+
+func put_headers(buf: [u8], headers: Headers) {
+    var i: usize = 0
+    while i < headers.count() {
+        let field = headers.at(i)
+        put_text(buf, field.name)
+        put_text(buf, ": ")
+        put_text(buf, field.value)
+        put_text(buf, "\r\n")
+        i += 1
+    }
+    put_text(buf, "\r\n")
+}
+
+// A field value or a request target must not carry a CR, LF or NUL: a program
+// that put one there would write a second header or message.
+func is_clean(text: String) -> bool {
+    var i: usize = 0
+    while i < text.len() {
+        let b = text.byte_at(i)
+        if b == 13 || b == 10 || b == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// A request as bytes: the start line, the headers as given, the blank line and
+// the body. Adds "Content-Length" when the body is not empty and the headers
+// have neither a Content-Length nor a Transfer-Encoding. Refuses a method, a
+// target or a header with a CR, LF or NUL in it (nil), so a value built from
+// untrusted text cannot start another message.
+public func serialize_request(method: String, target: String, headers: Headers, body: [u8]) -> [u8]? {
+    if !is_token(method) || !is_clean(target) || target.len() == 0 || target.contains(" ") {
+        return nil
+    }
+    var i: usize = 0
+    while i < headers.count() {
+        let field = headers.at(i)
+        if !is_token(field.name) || !is_clean(field.value) {
+            return nil
+        }
+        i += 1
+    }
+    if body.len() > 0 && !headers.has("content-length") && !headers.has("transfer-encoding") {
+        headers.add("Content-Length", body.len().to_string())
+    }
+    let buf: [u8] = []
+    put_text(buf, method)
+    put_text(buf, " ")
+    put_text(buf, target)
+    put_text(buf, " HTTP/1.1\r\n")
+    put_headers(buf, headers)
+    buf.append(body)
+    buf
+}
+
+// The reason phrase RFC 9110 gives for a status code ("" for one it does not know).
+public func reason_phrase(status: i64) -> String {
+    if status == 100 { "Continue".to_string() }
+    else if status == 101 { "Switching Protocols".to_string() }
+    else if status == 200 { "OK".to_string() }
+    else if status == 201 { "Created".to_string() }
+    else if status == 202 { "Accepted".to_string() }
+    else if status == 204 { "No Content".to_string() }
+    else if status == 206 { "Partial Content".to_string() }
+    else if status == 301 { "Moved Permanently".to_string() }
+    else if status == 302 { "Found".to_string() }
+    else if status == 303 { "See Other".to_string() }
+    else if status == 304 { "Not Modified".to_string() }
+    else if status == 307 { "Temporary Redirect".to_string() }
+    else if status == 308 { "Permanent Redirect".to_string() }
+    else if status == 400 { "Bad Request".to_string() }
+    else if status == 401 { "Unauthorized".to_string() }
+    else if status == 403 { "Forbidden".to_string() }
+    else if status == 404 { "Not Found".to_string() }
+    else if status == 405 { "Method Not Allowed".to_string() }
+    else if status == 408 { "Request Timeout".to_string() }
+    else if status == 409 { "Conflict".to_string() }
+    else if status == 411 { "Length Required".to_string() }
+    else if status == 413 { "Content Too Large".to_string() }
+    else if status == 414 { "URI Too Long".to_string() }
+    else if status == 415 { "Unsupported Media Type".to_string() }
+    else if status == 426 { "Upgrade Required".to_string() }
+    else if status == 429 { "Too Many Requests".to_string() }
+    else if status == 431 { "Request Header Fields Too Large".to_string() }
+    else if status == 500 { "Internal Server Error".to_string() }
+    else if status == 501 { "Not Implemented".to_string() }
+    else if status == 502 { "Bad Gateway".to_string() }
+    else if status == 503 { "Service Unavailable".to_string() }
+    else if status == 504 { "Gateway Timeout".to_string() }
+    else if status == 505 { "HTTP Version Not Supported".to_string() }
+    else { "".to_string() }
+}
+
+// A response as bytes: the status line (with `reason_phrase` when `reason` is
+// empty), the headers as given, the blank line and the body. Adds
+// "Content-Length" unless the headers have a Content-Length or a
+// Transfer-Encoding and the status allows a body (a 1xx, 204 and 304 get none and
+// no body is written for them). nil for a status outside 100-599 or a field
+// with a CR, LF or NUL in it.
+public func serialize_response(status: i64, reason: String, headers: Headers, body: [u8]) -> [u8]? {
+    if status < 100 || status > 599 || !is_clean(reason) {
+        return nil
+    }
+    var i: usize = 0
+    while i < headers.count() {
+        let field = headers.at(i)
+        if !is_token(field.name) || !is_clean(field.value) {
+            return nil
+        }
+        i += 1
+    }
+    let bodyless = status < 200 || status == 204 || status == 304
+    if !bodyless && !headers.has("content-length") && !headers.has("transfer-encoding") {
+        headers.add("Content-Length", body.len().to_string())
+    }
+    var phrase = reason
+    if phrase.len() == 0 {
+        phrase = reason_phrase(status)
+    }
+    let buf: [u8] = []
+    put_text(buf, f"HTTP/1.1 {status} {phrase}\r\n")
+    put_headers(buf, headers)
+    if !bodyless {
+        buf.append(body)
+    }
+    buf
+}
+
+// One chunk of the chunked coding: the size in hex, CRLF, the data, CRLF. An
+// empty `data` is the final chunk's "0\r\n" without the closing CRLF, which
+// `last_chunk` writes; do not pass an empty array for any other reason.
+public func encode_chunk(data: [u8]) -> [u8] {
+    let buf: [u8] = []
+    let size_text = hex_of(data.len())
+    put_text(buf, f"{size_text}\r\n")
+    buf.append(data)
+    put_text(buf, "\r\n")
+    buf
+}
+
+// The end of a chunked body, with no trailer: "0\r\n\r\n".
+public func last_chunk() -> [u8] {
+    "0\r\n\r\n".bytes()
+}
+
+// `n` in lower-case hexadecimal.
+func hex_of(n: usize) -> String {
+    if n == 0 { return "0".to_string() }
+    let digits = "0123456789abcdef"
+    let buf: [u8] = []
+    var v = n
+    while v > 0 {
+        buf.push(digits.byte_at(v % 16))
+        v = v / 16
+    }
+    buf.reverse()
+    string_from_utf8(buf)!
+}
+
+// A whole request: what a server's handler receives and a client sends.
+public struct Request {
+    public method: String,
+    // The request target as written: "/path?query" (origin form).
+    public target: String,
+    // 0 for HTTP/1.0, 1 for HTTP/1.1.
+    public minor: i64,
+    public headers: Headers,
+    public body: [u8],
+}
+
+// A whole response: what a server's handler returns and a client receives.
+public struct Response {
+    public status: i64,
+    // The reason phrase; empty means the standard one for the status.
+    public reason: String,
+    public headers: Headers,
+    public body: [u8],
+}
+
+// A request with no headers and no body.
+public func request(method: String, target: String) -> Request {
+    Request { method: method, target: target, minor: 1, headers: headers_new(), body: [] }
+}
+
+// A response with a status and a body (and no headers: `Content-Length` is
+// added when it is written).
+public func response(status: i64, body: [u8]) -> Response {
+    Response { status: status, reason: "".to_string(), headers: headers_new(), body: body }
+}
+
+// A "text/plain; charset=utf-8" response whose body is `text`.
+public func text_response(status: i64, text: String) -> Response {
+    let r = response(status, text.bytes())
+    r.headers.add("Content-Type", "text/plain; charset=utf-8")
+    r
+}
+
+// A response's body as text, or nil if it is not UTF-8.
+public func body_text(body: [u8]) -> String? {
+    string_from_utf8(body)
+}
+
+// The path of a request target: the part before "?" (and before "#").
+public func target_path(target: String) -> String {
+    var end = target.len()
+    if let q = target.find("?") {
+        end = q
+    }
+    if let h = target.find("#") {
+        if h < end {
+            end = h
+        }
+    }
+    target.slice(0, end)
+}
+
+// The query string of a request target: the part after the first "?", or "".
+public func target_query(target: String) -> String {
+    if let q = target.find("?") {
+        var rest = target.slice(q + 1, target.len())
+        if let h = rest.find("#") {
+            rest = rest.slice(0, h)
+        }
+        return rest
+    }
+    "".to_string()
+}
