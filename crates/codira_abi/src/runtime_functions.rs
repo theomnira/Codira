@@ -628,7 +628,7 @@ pub const FUEL_EXHAUSTED: RuntimeFunction = RuntimeFunction {
 
 /// `codira.lazy_enter`.
 pub const LAZY_ENTER: RuntimeFunction = RuntimeFunction {
-    panics: Panics::Always,
+    panics: Panics::OnBadArgument,
     shared: &[Shared::Stderr, Shared::Process],
     realtime_safe: false,
     ..RuntimeFunction::pure(
