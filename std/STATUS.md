@@ -182,7 +182,7 @@ path is given.
 | `std.collections.list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
 | `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
 | `std.ffi.cstring` | importable | `CString`: `cstring_from_string`, `_from_bytes`, `_from_address`, `_to_string` (`String?`), `_len`, `_byte_at` (`u8?`), `_equals`, `_concat`, `null_cstring` (`std_ffi.rs`: `cstring_is_built_from_strings_bytes_and_addresses`) | — | Holds a `[u8]`, so there is no stable C address to hand out: that is the planned `std.ffi`'s job. | CI |
-| `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
+| `std.ffi.unsafe_union` | importable | `UnsafeUnion`: a zero-filled byte region with little-endian store/load of integers, floats and bool, `store_bytes`/`load_bytes`, `zero`, `size` (`std_ffi.rs`: `an_unsafe_union_reinterprets_the_bytes_it_was_given`) | — | Not a C union: a byte array, not layout-compatible, with no C address. | CI |
 | `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
 | `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
