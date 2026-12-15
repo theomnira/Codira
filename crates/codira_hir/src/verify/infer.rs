@@ -171,6 +171,12 @@ pub(crate) struct Problem<'ctx> {
     pub loop_text: Vec<String>,
     /// The function's source.
     pub function_text: String,
+    /// Facts true in every state (what the executor conjoins to every
+    /// premise): heap well-formedness and the names of element arrays.
+    pub defs: Vec<BoolExpr<'ctx>>,
+    /// The integer literals written anywhere in the function, contract
+    /// included: the constants worth comparing a column with.
+    pub constants: Vec<u128>,
     /// Fresh-name counter for instantiations.
     pub fresh: std::cell::Cell<u32>,
     /// Definitions of the constants a templated candidate was instantiated
@@ -901,6 +907,14 @@ impl<'ctx> Problem<'ctx> {
         if let Some(c) = l.cond {
             collect_atoms(Term::Bool(c), &mut atoms, &mut numbers);
         }
+        for column in &l.columns {
+            if let ColumnTy::Int { width, .. } = column.ty {
+                for &value in &self.constants {
+                    let masked = if width >= 128 { value } else { value & ((1u128 << width) - 1) };
+                    numbers.push((masked, width));
+                }
+            }
+        }
         for (premise, goal) in &self.goals {
             collect_atoms(Term::Bool(*goal), &mut atoms, &mut numbers);
             collect_atoms(Term::Bool(*premise), &mut atoms, &mut numbers);
@@ -1120,6 +1134,9 @@ impl<'ctx> Problem<'ctx> {
             .collect();
 
         let solver = ctx.solver();
+        for fact in &self.defs {
+            solver.assert(*fact);
+        }
         let heads: Vec<Option<usize>> = self
             .rules
             .iter()
