@@ -774,6 +774,74 @@ fn a_heap_call_to_a_changed_callee_rests_on_each_sides_ensures() {
     assert!(!prove_changed_step(old_step, new_step).is_proven());
 }
 
+/// `name` is called by `caller` (proven as `entry`), which is unchanged;
+/// the callee changes and is declared changed.
+fn prove_changed(
+    old_callee: &str,
+    new_callee: &str,
+    name: &str,
+    caller: &str,
+    entry: &str,
+) -> Equivalence {
+    let old = heap(&format!("{old_callee}\n{caller}"));
+    let new = heap(&format!("{new_callee}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, entry);
+    env.callees.insert(
+        function(&old_db, name).full_name(&old_db),
+        CalleeModel::Contract,
+    );
+    prove_with(&old, &new, entry, Some(env), None)
+}
+
+#[test]
+fn an_ensures_with_a_division_or_an_index_is_assumed_where_it_is_defined() {
+    // The clause divides: it is assumed, and `k` is proven not to make it
+    // trap at the call.
+    let old_split = "func split(c: Counter, k: i64) requires k > 0 ensures c.n == old(c.n) / k { c.n = c.n / k }";
+    let new_split =
+        "func split(c: Counter, k: i64) requires k > 0 ensures c.n == old(c.n) / k { let q = c.n / k; c.n = q }";
+    let caller = "pub func f(c: Counter, k: i64) -> i64 requires k > 0 { split(c, k); c.n }";
+    let outcome = prove_changed(old_split, new_split, "split", caller, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Where `k` may be 0 (or -1 with `i64::MIN`), the clause is not known
+    // to be defined at the call: not proven.
+    let caller = "pub func f(c: Counter, k: i64) -> i64 { split(c, k); c.n }";
+    let outcome = prove_changed(old_split, new_split, "split", caller, "f");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+
+    // The clause indexes: the index is proven in bounds at the call, here
+    // from the branch the call is on (a `requires` that reads the heap is
+    // not assumed by the product).
+    let old_take =
+        "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { c.n = a[0] }";
+    let new_take = "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { let x = a[0]; c.n = x }";
+    let caller =
+        "pub func g(c: Counter, a: [i64]) -> i64 { if a.len() > 0 { take(c, a); c.n } else { 0 } }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let caller = "pub func g(c: Counter, a: [i64]) -> i64 { take(c, a); c.n }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+}
+
+#[test]
+fn an_ill_defined_ensures_does_not_hide_its_own_side_condition() {
+    // At `k == 0`, `k / k == 1` is false in the encoding. Assumed there, it
+    // would rule those inputs out and the goal that `k` is not 0 with them.
+    let old_mark = "func mark(c: Counter, k: i64) requires k != 0 ensures c.n == 1 ensures k / k == 1 { c.n = 1 }";
+    let new_mark =
+        "func mark(c: Counter, k: i64) requires k != 0 ensures c.n == 1 ensures k / k == 1 { let one = 1; c.n = one }";
+    let caller = "pub func h(c: Counter, k: i64) -> i64 { mark(c, k); c.n }";
+    let outcome = prove_changed(old_mark, new_mark, "mark", caller, "h");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+    let caller = "pub func h(c: Counter, k: i64) -> i64 requires k > 0 { mark(c, k); c.n }";
+    let outcome = prove_changed(old_mark, new_mark, "mark", caller, "h");
+    assert!(outcome.is_proven(), "{outcome:?}");
+}
+
 #[test]
 fn a_changed_callees_inferred_frame_spares_other_objects() {
     // `step` writes only its argument's `n` (its inferred frame): a write
