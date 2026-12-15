@@ -7,17 +7,31 @@
 // tracking.  All operations on UnsafePointer are inherently unsafe — the
 // caller is responsible for ensuring validity.
 //
+// What is checked:
+//   - T is plain data: integers, floats, `bool`, and records, tuples,
+//     optionals and enums of those. A value the collector must see -- a
+//     `String`, an array, a class -- would be invisible to it in raw memory,
+//     so the compiler refuses any other T at the first load or store it
+//     reaches (`codira_hir::expr::validator::raw_memory`).
+//   - It never crosses between tasks (`codira_hir::send`).
+//
+// Because T is plain data, there is nothing to destroy: `destroy_pointee`
+// does nothing, `take_pointee` is a load, and moving is copying.
+//
+// Not provided, for want of what they need:
+//   - `volatile_load` / `volatile_store`: there is no generic volatile
+//     intrinsic.
+//   - `hash` (`Hasher`) and `repr` (the type name of T).
+//
 // Use cases:
 //   - FFI / C interop
 //   - Custom allocators
 //   - Performance-critical inner loops where checks are hoisted
-//   - Implementing safe abstractions (Array, HashMap, etc.)
 //
 // For everyday code, prefer Pointer[T] which provides safety checks.
 // =============================================================================
 
-import root.builtin.types.*;
-import root.builtin.traits.*;
+import root.memory.pointer.{Pointer};
 
 // A raw, unchecked pointer to a value of type T.
 // No safety guarantees.  All operations are the caller's responsibility.
@@ -32,48 +46,31 @@ public struct UnsafePointer[T] {
 // Primitives this type is built from
 // =============================================================================
 //
-// `load`/`store` need no help resolving `T`: a store's argument already has
-// type `T`, and a load's `T` comes from the *caller's* expected type. This
-// file declares its own copies rather than importing `pointer.code`'s,
-// which would create a two-way dependency (`pointer.code` converts to
-// `UnsafePointer` and this file converts back); an `extern "codira-intrinsic"`
-// declaration has no linked symbol to collide over, so declaring the same
-// primitive in both files costs nothing.
-//
-// `sizeof_of`/`alignof_of` need a value of type `T` to infer `T` from --
-// `alloc(value: T)` in `pointer.code` has one. This file's element-stride
-// methods (`offset`, `load_element`, `move_from`, the two static
-// allocators, ...) do not: they have `self: UnsafePointer[T]` or nothing at
-// all, never a bare `T`. `UnsafePointer[T]` cannot substitute for one --
-// `extern` parameters are restricted to primitives, and a struct is
-// rejected regardless of what it is generic over -- and there is no syntax
-// in Codira today to *name* `T` explicitly at a call site (no turbofish, no
-// bracketed generic arguments outside type position) to ask for its size
-// with no value at hand. Those methods' `sizeof`/`alignof` calls are left
-// genuinely unresolved below rather than given a name that would silently
-// answer with the address's own size instead of the pointee's -- a
-// generic-instantiation gap belongs on the list of things codegen cannot
-// do yet, not disguised as a working computation that happens to be wrong.
+// A load's `T` comes from the caller's expected type, a store's from its
+// argument. The size and alignment of T come from a zero value of T
+// (`__intrinsic_zeroed`, no memory access), whose type the `let` names.
 extern "codira-intrinsic" {
     func __intrinsic_load[T](addr: usize) -> T;
     func __intrinsic_store[T](addr: usize, value: T);
-    func __intrinsic_volatile_load[T](addr: usize) -> T;
-    func __intrinsic_volatile_store[T](addr: usize, value: T);
+    func __intrinsic_zeroed[T]() -> T;
+    func __intrinsic_sizeof_of[T](marker: T) -> usize;
+    func __intrinsic_alignof_of[T](marker: T) -> usize;
+    func memcpy(dst: usize, src: usize, len: usize);
+    func memmove(dst: usize, src: usize, len: usize);
+    func memset(dst: usize, byte: u8, len: usize);
 }
 
 extern "C" {
-    // Rust's global allocator, exposed directly -- see
-    // `codira_runtime_capi::alloc` for why this is raw and GC-independent.
-    func codira_alloc(size: usize, align: usize) -> usize;
-    func codira_alloc_zeroed(size: usize, align: usize) -> usize;
-    func codira_dealloc(addr: usize, size: usize, align: usize);
+    // Zeroed, aligned raw memory from the runtime (`native_memory`).
+    func codira_aligned_alloc(size: usize, align: usize) -> usize;
+    func codira_aligned_free(addr: usize, size: usize, align: usize);
 }
 
 // =============================================================================
 // Construction
 // =============================================================================
 
-// Create a null UnsafePointer.
+// Create a null unsafe pointer.
 extend UnsafePointer[T] {
     public func null() -> UnsafePointer[T] {
         return UnsafePointer { _addr: 0 };
@@ -87,37 +84,31 @@ extend UnsafePointer[T] {
     }
 }
 
-// Create from a safe Pointer[T].
+// Create from a checked Pointer.
 extend UnsafePointer[T] {
     public func from_pointer(ptr: Pointer[T]) -> UnsafePointer[T] {
         return UnsafePointer { _addr: ptr.address() };
     }
 }
 
-// Allocate raw memory for `count` elements of type T.
-// Memory is uninitialized — reading before writing is undefined behavior.
-//
-// `sizeof_of_pointee`/`alignof_of_pointee` are not declared anywhere (see
-// the note above): there is no value of type `T` in scope here to pin `T`
-// with, and no syntax to name `T` explicitly instead. This is an honest
-// "not found in this scope", tracking a real generic-instantiation gap,
-// rather than a plausible-looking answer that would be wrong.
+// =============================================================================
+// Allocation
+// =============================================================================
+
+// Allocate room for `count` values of T in raw memory. The memory is
+// zeroed. Returns null if the allocation fails.
 extend UnsafePointer[T] {
     public func alloc(count: usize) -> UnsafePointer[T] {
-        let size = count * sizeof_of_pointee();
-        let align = alignof_of_pointee();
-        let addr = codira_alloc(size, align);
-        return UnsafePointer { _addr: addr };
+        let z: T = __intrinsic_zeroed();
+        let size = __intrinsic_sizeof_of(z) * count;
+        return UnsafePointer { _addr: codira_aligned_alloc(size, __intrinsic_alignof_of(z)) };
     }
 }
 
-// Allocate and zero-initialize memory for `count` elements.
+// The same as `alloc`, which already zeroes.
 extend UnsafePointer[T] {
     public func alloc_zeroed(count: usize) -> UnsafePointer[T] {
-        let size = count * sizeof_of_pointee();
-        let align = alignof_of_pointee();
-        let addr = codira_alloc_zeroed(size, align);
-        return UnsafePointer { _addr: addr };
+        return UnsafePointer.alloc(count);
     }
 }
 
@@ -125,67 +116,55 @@ extend UnsafePointer[T] {
 // Queries
 // =============================================================================
 
-// Return true if the pointer is null.
 extend UnsafePointer[T] {
     public func is_null(self) -> bool {
         return self._addr == 0;
     }
 }
 
-// Return the raw address.
 extend UnsafePointer[T] {
     public func address(self) -> usize {
         return self._addr;
     }
 }
 
+// The size of one T in bytes: the stride of `offset`.
+extend UnsafePointer[T] {
+    public func pointee_size(self) -> usize {
+        let z: T = __intrinsic_zeroed();
+        return __intrinsic_sizeof_of(z);
+    }
+}
+
 // =============================================================================
-// Load / Store (no checks)
+// Load / store
 // =============================================================================
 
-// Load the value at this pointer.
-// UB if the pointer is null, dangling, or misaligned.
+// Load the value at this pointer.  No null check.
 extend UnsafePointer[T] {
     public func load(self) -> T {
         return __intrinsic_load(self._addr);
     }
 }
 
-// Store a value through this pointer.
-// UB if the pointer is null, dangling, or misaligned.
+// Store a value at this pointer.  No null check.
 extend UnsafePointer[T] {
     public func store(self, value: T) {
         __intrinsic_store(self._addr, value);
     }
 }
 
-// Load from an element offset (self + index * sizeof(T)).
+// Load the element at `index` (in units of T).
 extend UnsafePointer[T] {
     public func load_element(self, index: usize) -> T {
-        let addr = self._addr + index * sizeof_of_pointee();
-        return __intrinsic_load(addr);
+        return __intrinsic_load(self._addr + index * self.pointee_size());
     }
 }
 
-// Store at an element offset.
+// Store a value at element `index`.
 extend UnsafePointer[T] {
     public func store_element(self, index: usize, value: T) {
-        let addr = self._addr + index * sizeof_of_pointee();
-        __intrinsic_store(addr, value);
-    }
-}
-
-// Volatile load — prevents compiler reordering / elision.
-extend UnsafePointer[T] {
-    public func volatile_load(self) -> T {
-        return __intrinsic_volatile_load(self._addr);
-    }
-}
-
-// Volatile store.
-extend UnsafePointer[T] {
-    public func volatile_store(self, value: T) {
-        __intrinsic_volatile_store(self._addr, value);
+        __intrinsic_store(self._addr + index * self.pointee_size(), value);
     }
 }
 
@@ -193,80 +172,71 @@ extend UnsafePointer[T] {
 // Pointer arithmetic
 // =============================================================================
 
-// Offset by `n` elements (positive or negative).
+// Offset by `n` elements (can be negative).
 extend UnsafePointer[T] {
     public func offset(self, n: isize) -> UnsafePointer[T] {
-        let byte_off = n * (sizeof_of_pointee() as isize);
-        return UnsafePointer { _addr: (self._addr as isize + byte_off) as usize };
+        let bytes = n * (self.pointee_size() as isize);
+        return UnsafePointer { _addr: (self._addr as isize + bytes) as usize };
     }
 }
 
 // Advance by `n` elements.
 extend UnsafePointer[T] {
     public func add(self, n: usize) -> UnsafePointer[T] {
-        return self.offset(n as isize);
+        return UnsafePointer { _addr: self._addr + n * self.pointee_size() };
     }
 }
 
 // Move back by `n` elements.
 extend UnsafePointer[T] {
     public func sub(self, n: usize) -> UnsafePointer[T] {
-        return self.offset(0 - (n as isize));
+        return UnsafePointer { _addr: self._addr - n * self.pointee_size() };
     }
 }
 
-// Offset by raw bytes (not elements).
+// Offset by a raw number of bytes, ignoring element size.
 extend UnsafePointer[T] {
     public func byte_offset(self, bytes: isize) -> UnsafePointer[T] {
         return UnsafePointer { _addr: (self._addr as isize + bytes) as usize };
     }
 }
 
-// Distance in elements between two pointers.
+// Element distance between two pointers: (self - other) / sizeof(T).
 extend UnsafePointer[T] {
     public func distance(self, other: UnsafePointer[T]) -> isize {
-        return ((self._addr as isize) - (other._addr as isize)) / (sizeof_of_pointee() as isize);
+        let diff = (self._addr as isize) - (other._addr as isize);
+        return diff / (self.pointee_size() as isize);
     }
 }
 
 // =============================================================================
-// Initialization / Destruction
+// Initialization and destruction
 // =============================================================================
 
-// Initialize the memory at this pointer by moving `value` in.
-// Call this exactly once on uninitialized memory.
+// Write `value` into memory that holds no value yet.
 extend UnsafePointer[T] {
     public func init_pointee_move(self, value: T) {
         __intrinsic_store(self._addr, value);
     }
 }
 
-// Initialize by copying from `value`.
+// The same as `init_pointee_move`: a plain-data value is copied by moving.
 extend UnsafePointer[T] {
     public func init_pointee_copy(self, value: T) {
         __intrinsic_store(self._addr, value);
     }
 }
 
-// Explicitly destroy the pointee (call its destructor if it has one).
-// After this call, the memory is considered uninitialized.
-//
-// `__intrinsic_destroy` is not declared: there is no destructor/drop-glue
-// framework in the code generator yet for it to call into. Left unresolved
-// rather than turned into a no-op, which would silently skip cleanup a
-// caller is relying on this to perform.
+// Nothing to do: plain data owns nothing.
 extend UnsafePointer[T] {
     public func destroy_pointee(self) {
-        __intrinsic_destroy(self._addr);
     }
 }
 
-// Move the pointee out, leaving memory uninitialized.
+// The value at this pointer; the memory may be reused afterwards.
 extend UnsafePointer[T] {
     public func take_pointee(self) -> T {
-        let val = __intrinsic_load(self._addr);
-        __intrinsic_destroy(self._addr);
-        return val;
+        return __intrinsic_load(self._addr);
     }
 }
 
@@ -274,27 +244,24 @@ extend UnsafePointer[T] {
 // Bulk operations
 // =============================================================================
 
-// Copy `count` elements from `src` to `self`.  Regions may overlap.
+// Copy `count` elements from `src`; the regions may overlap.
 extend UnsafePointer[T] {
     public func move_from(self, src: UnsafePointer[T], count: usize) {
-        let bytes = count * sizeof_of_pointee();
-        __intrinsic_memmove(self._addr, src._addr, bytes);
+        memmove(self._addr, src._addr, count * self.pointee_size());
     }
 }
 
-// Copy `count` elements from `src` to `self`.  Regions must NOT overlap.
+// Copy `count` elements from `src`; the regions must not overlap.
 extend UnsafePointer[T] {
     public func copy_from(self, src: UnsafePointer[T], count: usize) {
-        let bytes = count * sizeof_of_pointee();
-        __intrinsic_memcpy(self._addr, src._addr, bytes);
+        memcpy(self._addr, src._addr, count * self.pointee_size());
     }
 }
 
-// Set `count` elements to zero bytes.
+// Zero `count` elements.
 extend UnsafePointer[T] {
     public func zero_memory(self, count: usize) {
-        let bytes = count * sizeof_of_pointee();
-        __intrinsic_memset(self._addr, 0, bytes);
+        memset(self._addr, 0, count * self.pointee_size());
     }
 }
 
@@ -302,17 +269,17 @@ extend UnsafePointer[T] {
 // Deallocation
 // =============================================================================
 
-// Free the memory.  `count` must match the original allocation size.
-// After this call, the pointer is dangling.
+// Release memory from `alloc(count)`; `count` must match.
 extend UnsafePointer[T] {
     public func free(self, count: usize) {
-        let size = count * sizeof_of_pointee();
-        let align = alignof_of_pointee();
-        codira_dealloc(self._addr, size, align);
+        if self._addr != 0 {
+            let z: T = __intrinsic_zeroed();
+            codira_aligned_free(self._addr, __intrinsic_sizeof_of(z) * count, __intrinsic_alignof_of(z));
+        }
     }
 }
 
-// Free a single element allocation.
+// Release memory from `alloc(1)`.
 extend UnsafePointer[T] {
     public func free_one(self) {
         self.free(1);
@@ -323,14 +290,14 @@ extend UnsafePointer[T] {
 // Casting
 // =============================================================================
 
-// Bitcast to a different UnsafePointer type.
+// Reinterpret as a pointer to a different type.
 extend UnsafePointer[T] {
     public func bitcast[U](self) -> UnsafePointer[U] {
         return UnsafePointer { _addr: self._addr };
     }
 }
 
-// Convert to a safe Pointer[T].
+// Convert to a checked Pointer.
 extend UnsafePointer[T] {
     public func to_safe(self) -> Pointer[T] {
         return Pointer.from_address(self._addr);
@@ -338,7 +305,7 @@ extend UnsafePointer[T] {
 }
 
 // =============================================================================
-// Comparison / Traits
+// Comparison and conversions
 // =============================================================================
 
 extend UnsafePointer[T] {
@@ -359,12 +326,12 @@ extend UnsafePointer[T] {
     }
 }
 
+// `UnsafePointer(0x...)`, the address in hexadecimal.
 extend UnsafePointer[T] {
     public func to_string(self) -> String {
-        if self._addr == 0 {
-            return "UnsafePointer(null)";
-        }
-        return "UnsafePointer(0x" + __intrinsic_to_hex(self._addr) + ")";
+        let p: Pointer[T] = Pointer.from_address(self._addr);
+        let checked = p.to_string();
+        return "Unsafe".to_string() + checked;
     }
 }
 

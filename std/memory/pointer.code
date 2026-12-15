@@ -1,30 +1,39 @@
 // =============================================================================
-// std/memory/pointer.code — Safe pointer type
+// std/memory/pointer.code — Checked pointer type
 // =============================================================================
 //
-// Pointer[T] is a typed address of a value of type T. It is NOT memory
-// safe: Codira has no borrow checker and no lifetimes, so nothing stops a
-// Pointer from outliving its referent, pointing at memory the garbage
-// collector has freed, or being misaligned. What this file intends:
-//   - Dereferencing a null Pointer panics at runtime (the read and write
-//     below check for null; `read_unchecked`/`write_unchecked` do not).
-//   - A Pointer is null only when constructed via `Pointer.null()`.
-// Everything else (alignment, liveness, bounds) is the caller's
-// responsibility, as for UnsafePointer.
+// Pointer[T] is a typed address of a value of type T in raw memory -- memory
+// the garbage collector does not scan (from `alloc` here, a region, a page).
+// It is NOT memory safe: Codira has no borrow checker and no lifetimes, so
+// nothing stops a Pointer from outliving its referent or being misaligned.
+// What this file does check:
+//   - `read` and `write` panic on a null Pointer (`read_unchecked` and
+//     `write_unchecked` do not check).
+//   - T is plain data: integers, floats, `bool`, and records, tuples,
+//     optionals and enums of those. A value the collector must see -- a
+//     `String`, an array, a class -- would be invisible to it in raw memory,
+//     so the compiler refuses any other T at the first load or store it
+//     reaches (`codira_hir::expr::validator::raw_memory`).
+//   - It never crosses between tasks: it writes through its address, so two
+//     tasks holding it would race on the pointee (`codira_hir::send`).
 //
-// Pointer is a value type (it is itself stored inline, not heap-allocated).
-// The data it points TO lives wherever the referent was allocated.
+// Not provided, for want of what they need:
+//   - `address_of(&T)`: taking the address of a local would let a stack
+//     address escape, and the compiler has no intrinsic for it.
+//   - `repr` (the type name of T), `hash` (`Hasher`), `as_slice` (`Slice`).
 //
-// Examples:
-//   let x: i32 = 42;
-//   let p = Pointer[i32].address_of(&x);
-//   let val = p.read();   // 42
+// Pointer is a value type (stored inline, not on the heap).
+//
+// Example:
+//   let p: Pointer[i64] = Pointer.alloc(42)
+//   p.write(p.read() + 1)   // 43
+//   p.free()
 // =============================================================================
 
-import root.builtin.traits.*;
-import root.builtin.types.*;
+import root.sys.terminate.{panic};
+import root.memory.unsafe_pointer.{UnsafePointer};
 
-// A safe, typed pointer to a single value of type T.
+// A checked, typed pointer to a single value of type T.
 // Never crosses between tasks (`codira_hir::send`): it writes through its
 // address, so two tasks holding it would race on the pointee.
 @task_local_pointer
@@ -37,39 +46,21 @@ public struct Pointer[T] {
 // Primitives this type is built from
 // =============================================================================
 //
-// `load`/`store` need no help resolving `T`: a store's argument already has
-// type `T`, and a load's `T` comes from the *caller's* expected type, the
-// same way `let x: Tag[i32] = Tag.null();` resolves `Tag`'s `T` from the
-// binding rather than from any argument. Neither needs a marker.
-//
-// `sizeof_of`/`alignof_of` are not so lucky: `sizeof` returns `usize`,
-// which mentions nothing about `T`, so a call with no argument of type `T`
-// gives inference nothing to unify against. `marker` exists purely to be
-// that argument -- it is never read, only its type is asked for its size.
-//
-// The methods below that have a `Pointer[T]` (in `self`) but no bare value
-// of type `T` at all -- `offset`, `distance_to` -- cannot use `sizeof_of`
-// either. Passing `self` will not do: `extern` parameters are restricted to
-// primitives, and `Pointer[T]` is rejected regardless of what it is generic
-// over. There is also no syntax in Codira today to name `T` explicitly at a
-// call site with no value at hand (no turbofish, no bracketed generic
-// arguments outside type position). Those two methods' size computations
-// are left genuinely unresolved rather than given a name that would
-// silently answer with the address's own size instead of the pointee's.
+// A load's `T` comes from the caller's expected type, a store's from its
+// argument. The size and alignment of T come from a zero value of T
+// (`__intrinsic_zeroed`, no memory access), whose type the `let` names.
 extern "codira-intrinsic" {
     func __intrinsic_load[T](addr: usize) -> T;
     func __intrinsic_store[T](addr: usize, value: T);
+    func __intrinsic_zeroed[T]() -> T;
     func __intrinsic_sizeof_of[T](marker: T) -> usize;
     func __intrinsic_alignof_of[T](marker: T) -> usize;
-    func __intrinsic_ref_to_addr[T](value: &T) -> usize;
 }
 
 extern "C" {
-    // Rust's global allocator, exposed directly -- see
-    // `codira_runtime_capi::alloc` for why this is raw and GC-independent.
-    func codira_alloc(size: usize, align: usize) -> usize;
-    func codira_alloc_zeroed(size: usize, align: usize) -> usize;
-    func codira_dealloc(addr: usize, size: usize, align: usize);
+    // Zeroed, aligned raw memory from the runtime (`native_memory`).
+    func codira_aligned_alloc(size: usize, align: usize) -> usize;
+    func codira_aligned_free(addr: usize, size: usize, align: usize);
 }
 
 // =============================================================================
@@ -85,27 +76,34 @@ extend Pointer[T] {
 
 // Create a pointer from a raw address.
 // The caller asserts that `addr` is properly aligned for T and points to
-// a valid, live object (or is null / zero).
+// a valid, live value (or is zero).
 extend Pointer[T] {
     public func from_address(addr: usize) -> Pointer[T] {
         return Pointer { _addr: addr };
     }
 }
 
-// Take the address of a reference.
-extend Pointer[T] {
-    public func address_of(ref: &T) -> Pointer[T] {
-        return Pointer { _addr: __intrinsic_ref_to_addr(ref) };
-    }
-}
-
-// Allocate a new value on the heap and return a pointer to it.
+// Allocate room for one T in raw memory, store `value` there, and return
+// a pointer to it. Release it with `free`. Panics if the allocation fails.
 extend Pointer[T] {
     public func alloc(value: T) -> Pointer[T] {
-        let addr = codira_alloc(__intrinsic_sizeof_of(value), __intrinsic_alignof_of(value));
+        let addr = codira_aligned_alloc(__intrinsic_sizeof_of(value), __intrinsic_alignof_of(value));
+        if addr == 0 {
+            panic("Pointer.alloc: out of memory");
+        }
         let p = Pointer { _addr: addr };
         p.write(value);
         return p;
+    }
+}
+
+// Release memory from `alloc`. The pointer dangles afterwards.
+extend Pointer[T] {
+    public func free(self) {
+        if self._addr != 0 {
+            let z: T = __intrinsic_zeroed();
+            codira_aligned_free(self._addr, __intrinsic_sizeof_of(z), __intrinsic_alignof_of(z));
+        }
     }
 }
 
@@ -134,6 +132,14 @@ extend Pointer[T] {
     }
 }
 
+// The size of one T in bytes: the stride of `offset`.
+extend Pointer[T] {
+    public func pointee_size(self) -> usize {
+        let z: T = __intrinsic_zeroed();
+        return __intrinsic_sizeof_of(z);
+    }
+}
+
 // =============================================================================
 // Dereference
 // =============================================================================
@@ -143,7 +149,7 @@ extend Pointer[T] {
 extend Pointer[T] {
     public func read(self) -> T {
         if self._addr == 0 {
-            __panic("Pointer.read: null pointer dereference");
+            panic("Pointer.read: null pointer dereference");
         }
         return __intrinsic_load(self._addr);
     }
@@ -154,7 +160,7 @@ extend Pointer[T] {
 extend Pointer[T] {
     public func write(self, value: T) {
         if self._addr == 0 {
-            __panic("Pointer.write: null pointer dereference");
+            panic("Pointer.write: null pointer dereference");
         }
         __intrinsic_store(self._addr, value);
     }
@@ -182,7 +188,7 @@ extend Pointer[T] {
 // Positive n moves forward, negative n moves backward.
 extend Pointer[T] {
     public func offset(self, n: isize) -> Pointer[T] {
-        let byte_offset = n * (sizeof_of_pointee() as isize);
+        let byte_offset = n * (self.pointee_size() as isize);
         return Pointer { _addr: (self._addr as isize + byte_offset) as usize };
     }
 }
@@ -205,7 +211,7 @@ extend Pointer[T] {
 extend Pointer[T] {
     public func distance_to(self, other: Pointer[T]) -> isize {
         let byte_diff = (self._addr as isize) - (other._addr as isize);
-        return byte_diff / (sizeof_of_pointee() as isize);
+        return byte_diff / (self.pointee_size() as isize);
     }
 }
 
@@ -221,7 +227,7 @@ extend Pointer[T] {
     }
 }
 
-// Convert to an UnsafePointer (drops safety guarantees).
+// Convert to an UnsafePointer (drops the null checks).
 extend Pointer[T] {
     public func to_unsafe(self) -> UnsafePointer[T] {
         return UnsafePointer.from_address(self._addr);
@@ -270,28 +276,16 @@ extend Pointer[T] {
 }
 
 // =============================================================================
-// Trait implementations
+// Conversions
 // =============================================================================
 
+// `Pointer(null)` or `Pointer(0x...)`, the address in hexadecimal.
 extend Pointer[T] {
     public func to_string(self) -> String {
         if self._addr == 0 {
-            return "Pointer(null)";
+            return "Pointer(null)".to_string();
         }
-        return "Pointer(0x" + __intrinsic_to_hex(self._addr) + ")";
-    }
-}
-
-extend Pointer[T] {
-    public func repr(self) -> String {
-        return "Pointer[" + __intrinsic_type_name() + "](0x"
-            + __intrinsic_to_hex(self._addr) + ")";
-    }
-}
-
-extend Pointer[T] {
-    public func hash(self, hasher: &Hasher) {
-        hasher.write_usize(self._addr);
+        return "Pointer(0x".to_string() + hex(self._addr) + ")";
     }
 }
 
@@ -307,13 +301,17 @@ extend Pointer[T] {
     }
 }
 
-// =============================================================================
-// Convenience: pointer-to-slice
-// =============================================================================
-
-// Construct a Slice[T] from this pointer and a length.
-extend Pointer[T] {
-    public func as_slice(self, len: usize) -> Slice[T] {
-        return Slice.new(self, len);
+// The lowercase hexadecimal digits of `n`, without a prefix.
+func hex(n: usize) -> String {
+    if n == 0 { return "0".to_string() }
+    let digits = "0123456789abcdef"
+    let buf: [u8] = []
+    var v = n
+    while v > 0 {
+        buf.push(digits.byte_at(v % 16))
+        v = v / 16
     }
+    buf.reverse()
+    // The digits are ASCII: always valid UTF-8.
+    string_from_utf8(buf)!
 }

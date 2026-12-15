@@ -68,24 +68,29 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) and `String`",
     ),
     (
-        "memory.pointer",
-        "std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler \
-         does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)",
+        "collections.list",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, \
+         `sort`, `map`, .. are builtin methods",
     ),
     (
-        "collections.list",
-        "`Pointer[T]` (std.memory.pointer); superseded by the growable `[T]`, whose \
-         `push`, `pop`, `insert`, `sort`, `map`, .. are builtin methods",
+        "collections.span",
+        "a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only)",
     ),
-    ("collections.span", "`Pointer[T]` (std.memory.pointer)"),
     (
         "collections.linked_list",
-        "`Pointer[T]` (std.memory.pointer)",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only)",
     ),
-    ("collections.bitset", "`Pointer[u64]` (std.memory.pointer)"),
+    (
+        "collections.bitset",
+        "an import of `Pointer` (std.memory.pointer), and its own fixes",
+    ),
     (
         "collections.dict",
-        "`Pointer[T]` (std.memory.pointer); superseded by `Map` (std.collections.map)",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only); superseded by `Map` (std.collections.map)",
     ),
     ("math.polynomial", "`List` (std.collections.list)"),
 ];
