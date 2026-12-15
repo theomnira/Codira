@@ -1,0 +1,10 @@
+[update]
+name = "wider deposits"
+
+# The new `deposit` accepts every call the old one did and promises the
+# same balance; its frame (the balance of `a`) is the old one's. Its callers
+# rely on nothing else, so it refines the old version. `deposit_twice` is
+# not named: it is proven equal through each version's contract.
+[[function]]
+name = "deposit"
+relation = "refines"

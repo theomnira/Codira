@@ -219,6 +219,36 @@ fn a_heap_refactor_is_certified_and_a_changed_write_refused() {
 }
 
 #[test]
+fn a_heap_writer_refines_within_its_frame_and_is_refused_beyond_it() {
+    // v6 -> v7: `deposit` accepts more and writes what it wrote before.
+    let (dir, status, certificate) = prove("ledger/v6_audited", "ledger/v7_audited_wider");
+    assert_eq!(status, ExitStatus::Success, "{:?}", certificate.rejections);
+    for id in [
+        "contract:deposit:pre",
+        "contract:deposit:post",
+        "contract:deposit:body",
+    ] {
+        assert!(certificate.obligation(id).is_some(), "missing {id}");
+    }
+    let (old, new) = libraries(dir.path(), &certificate);
+    let report = check(&certificate, &old, &new, &CheckOptions::default());
+    assert!(report.passed(), "{report}");
+
+    // v6 -> v8: it also writes the account's id.
+    let (_dir, status, certificate) = prove("ledger/v6_audited", "ledger/v8_audited_leak");
+    assert_eq!(status, ExitStatus::Error);
+    let rejection = certificate
+        .rejections
+        .iter()
+        .find(|r| r.subject == "deposit")
+        .expect("deposit is refused");
+    assert!(
+        rejection.to_string().contains("`Account.id` of `a`"),
+        "{rejection}"
+    );
+}
+
+#[test]
 fn an_undeclared_behaviour_change_is_refused() {
     // v1 -> v2 without its intent file: `refill` changed but is not named.
     let out = tempfile::tempdir().unwrap();

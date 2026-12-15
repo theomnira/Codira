@@ -708,18 +708,62 @@ pub(crate) fn interface_value<'ctx>(
 }
 
 /// Encodes `func`'s contract over its interface; see [`ContractTerms`].
+/// The heap is not modelled: a clause that reads it cannot be encoded.
 pub(crate) fn contract_terms<'ctx>(
     db: &dyn HirDatabase,
     func: Function,
     ctx: &'ctx Context,
 ) -> ContractTerms<'ctx> {
+    contract_terms_in(db, func, ctx, false)
+}
+
+/// Encodes `func`'s contract over its interface and the heap: a class or
+/// array parameter `p<i>` (or `result`) is an object identity, `requires`
+/// reads the heap the call is made in and `ensures` the heap it returns
+/// to, with `old(e)` reading the first. Both heaps are shared by every
+/// contract encoded this way in `ctx` (see [`HeapModel::named`]), a
+/// component being named by its class and field (or element type), so
+/// two versions' clauses over the same fields read the same arrays.
+/// Nothing relates the two heaps: no frame is assumed.
+pub(crate) fn contract_terms_over_heap<'ctx>(
+    db: &dyn HirDatabase,
+    func: Function,
+    ctx: &'ctx Context,
+) -> ContractTerms<'ctx> {
+    contract_terms_in(db, func, ctx, true)
+}
+
+fn contract_terms_in<'ctx>(
+    db: &dyn HirDatabase,
+    func: Function,
+    ctx: &'ctx Context,
+    over_heap: bool,
+) -> ContractTerms<'ctx> {
     let frame = Frame::new(db, func);
     let body = Arc::clone(&frame.body);
     let exec = Exec::new(db, ctx, frame, None, false, false, None);
-    let interface = |ty: &Ty, name: &str| interface_value(db, ctx, ty, name);
-    let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId| match exec.pure(
+    let heaps = over_heap.then(|| (exec.heap.named("pre"), exec.heap.named("post")));
+    let interface = |ty: &Ty, name: &str| match kind_of(db, ty) {
+        Kind::Class | Kind::Array if over_heap => {
+            Sym::Ref(ctx.bv_var(name, REF_WIDTH), exec.intern_ty(ty))
+        }
+        _ => interface_value(db, ctx, ty, name),
+    };
+    let encode = |vars: &FxHashMap<PatId, Sym<'ctx>>, clause: ExprId, post: bool| match exec.pure(
         &exec.frame,
-        Env::plain(vars),
+        match &heaps {
+            None => Env::plain(vars),
+            Some((pre, _)) if !post => Env {
+                vars,
+                heap: Some(pre),
+                old: None,
+            },
+            Some((pre, post)) => Env {
+                vars,
+                heap: Some(post),
+                old: Some((vars, pre)),
+            },
+        },
         clause,
     ) {
         Ok(Sym::Bool(b)) => Ok(b),
@@ -738,7 +782,7 @@ pub(crate) fn contract_terms<'ctx>(
         .contracts()
         .requires
         .iter()
-        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause)))
+        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause, false)))
         .collect();
     for (refinement, value) in refinement::param_refinements(db, func)
         .into_iter()
@@ -758,7 +802,7 @@ pub(crate) fn contract_terms<'ctx>(
         .contracts()
         .ensures
         .iter()
-        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause)))
+        .map(|&clause| (exec.frame.text(db, clause), encode(&vars, clause, true)))
         .collect();
     if let Some(refinement) = refinement::return_refinement(db, func) {
         let encoded = refinement::encode(ctx, &refinement, result);

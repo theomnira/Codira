@@ -1,0 +1,8 @@
+[update]
+name = "deposit stamps the id"
+
+# Wrong: the new `deposit` also writes the account's id, which is outside
+# the old version's frame. Refused, naming the extra write.
+[[function]]
+name = "deposit"
+relation = "refines"
