@@ -73,6 +73,9 @@ pub(crate) enum Sym<'ctx> {
     /// A value struct: an index into the executor's struct values, which
     /// hold one value per field.
     Struct(u32),
+    /// A `str` or `String`: an index into the executor's text values, each
+    /// the address of its bytes and their count (see `new_text`).
+    Text(u32),
     /// A value the verifier does not model.
     Opaque,
 }
@@ -457,6 +460,9 @@ struct Exec<'a, 'ctx> {
     /// `writable`, over its parameters on entry. They hold for the whole
     /// body: parameters are not re-read, only their entry values are named.
     regions: Vec<Region<'ctx>>,
+    /// The `str` and `String` values (`Sym::Text`): the address of the bytes
+    /// and their count. Each is a readable region (see `new_text`).
+    texts: RefCell<Vec<(BvExpr<'ctx>, BvExpr<'ctx>)>>,
 }
 
 /// The index of a `for` loop as its invariants see it: the number of the
@@ -861,6 +867,7 @@ pub(crate) fn merge_sym<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -
         (Sym::Bool(x), Sym::Bool(y)) if x.is_identical(y) => Sym::Bool(x),
         (Sym::Bool(x), Sym::Bool(y)) => Sym::Bool(sel.ite_bool(x, y)),
         (Sym::Unit, Sym::Unit) => Sym::Unit,
+        (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
         _ => Sym::Opaque,
     }
 }
@@ -943,6 +950,7 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             infer: None,
             quant_bounds: Cell::new((None, None)),
             regions: Vec::new(),
+            texts: RefCell::default(),
             region_escapes,
             region_slots: RefCell::default(),
             inferred_frames: RefCell::default(),
@@ -963,6 +971,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty && x.is_identical(y) => Sym::Ref(x, tx),
             (Sym::Ref(x, tx), Sym::Ref(y, ty)) if tx == ty => Sym::Ref(sel.ite_bv(x, y), tx),
             (Sym::Struct(x), Sym::Struct(y)) if x == y => Sym::Struct(x),
+            (Sym::Text(x), Sym::Text(y)) if x == y => Sym::Text(x),
             (Sym::Struct(x), Sym::Struct(y)) => {
                 let (sx, fx) = self.struct_value(x);
                 let (sy, fy) = self.struct_value(y);
@@ -1061,6 +1070,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let (s, _) = self.struct_value(idx);
                 self.fresh_value(&s.ty(self.db), hint)
             }
+            // A text value that may have been written is a different text.
+            Sym::Text(_) => self.new_text(hint),
             other => other,
         }
     }
@@ -1277,7 +1288,7 @@ impl<'ctx> Exec<'_, 'ctx> {
                 .ok_or_else(|| unsupported("a literal of an unmodelled type")),
             Expr::Path(path) => match frame.resolve_local(self.db, expr, path) {
                 Some(pat) => match env.vars.get(&pat) {
-                    Some(Sym::Opaque) | None => Err(format!(
+                    Some(Sym::Opaque | Sym::Text(_)) | None => Err(format!(
                         "`{}` has a type the verifier does not model",
                         frame.text(self.db, expr)
                     )),
@@ -3413,7 +3424,20 @@ impl<'ctx> Exec<'_, 'ctx> {
         write: bool,
     ) -> BoolExpr<'ctx> {
         let mut inside = self.ctx.bool_false();
-        for region in &self.regions {
+        let texts: Vec<Region<'ctx>> = if write {
+            Vec::new()
+        } else {
+            self.texts
+                .borrow()
+                .iter()
+                .map(|&(base, len)| Region {
+                    base,
+                    len,
+                    writable: false,
+                })
+                .collect()
+        };
+        for region in self.regions.iter().chain(texts.iter()) {
             if region.base.width() != addr.width() || (write && !region.writable) {
                 continue;
             }
@@ -3455,6 +3479,21 @@ impl<'ctx> Exec<'_, 'ctx> {
         }
 
         let site = self.frame.site(call);
+        // `str_data(s)`, `string_data(s)` and `str_len(s)`: the parts of a
+        // text value (see `new_text`).
+        if callee.is_intrinsic(self.db) {
+            let want_len = match callee_name.as_str() {
+                "str_data" | "string_data" => Some(false),
+                "str_len" => Some(true),
+                _ => None,
+            };
+            if let (Some(want_len), [Sym::Text(idx)]) = (want_len, args) {
+                let ret = callee.ret_type(self.db);
+                if let Some(part) = self.text_part(state, *idx, want_len, &ret) {
+                    return part;
+                }
+            }
+        }
         if let Some(access @ (MemoryIntrinsic::Load { .. } | MemoryIntrinsic::Store { .. })) =
             memory_intrinsic(self.db, callee)
         {

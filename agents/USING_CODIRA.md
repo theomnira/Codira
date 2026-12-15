@@ -3944,6 +3944,14 @@ func sum_to(n: i64) -> i64
   verification error in a function that has a contract, and in any function
   makes `panic` unproven. Nothing else about the access changes: no
   allocation, no foreign call, no blocking.
+  A `str` or `String` value is a region too: its bytes are readable from
+  `str_data(s)` / `string_data(s)` for `str_len(s)` / `s.len()` bytes, and
+  that count is at most `isize::MAX`. The verifier trusts this (it is how the
+  runtime lays the values out, the same trust as the load and store
+  intrinsics), so `first_byte(str_data(s), str_len(s))` proves against a
+  callee that `requires readable(data, len)`, and `str_len(s) + 1` or the
+  length of another text does not. A text that is assigned again is a
+  different text.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
