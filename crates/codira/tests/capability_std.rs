@@ -240,3 +240,44 @@ func direct() -> i64 { codira_fs_size(3) }
         "{out}"
     );
 }
+
+#[test]
+fn a_standard_library_function_cannot_be_laundered_or_claimed_by_a_lookalike_type() {
+    let source = r#"
+import std.cap.cap.{Net}
+import std.net.socket.*
+import std.result.result.{Result}
+
+// A type of the program's own that is named like a capability.
+@capability
+public struct Fs { token: i64 }
+import std.fs.file.*
+
+func apply(f: func(str, u32) -> Result[TcpStream, NetError]) -> i64 {
+    match f("127.0.0.1", 1) { Result.Ok(_) -> 1, Result.Err(_) -> 0 }
+}
+// Naming the function as a value is as good as calling it.
+func via_value() -> i64 { apply(tcp_connect) }
+func via_let() -> i64 {
+    let f = tcp_connect
+    match f("127.0.0.1", 1) { Result.Ok(_) -> 1, Result.Err(_) -> 0 }
+}
+func via_value_ok(net: Net) -> i64 { apply(tcp_connect) }
+// A `Fs` of the program's own is not the standard library's.
+func lookalike(fs: Fs) -> i64 {
+    match read_to_string("/etc/hostname") { Result.Ok(_) -> 1, Result.Err(_) -> 0 }
+}
+"#;
+    let dir = package(source, true);
+    let (ok, out) = codira(dir.path(), "check");
+    assert!(!ok, "{out}");
+    for needle in [
+        "`via_value` uses as a value the standard-library function `tcp_connect`",
+        "`via_let` uses as a value the standard-library function `tcp_connect`",
+        "`lookalike` calls the standard-library function `read_to_string`",
+        "`Fs` capability from `std.cap.cap`",
+    ] {
+        assert!(out.contains(needle), "wanted `{needle}` in:\n{out}");
+    }
+    assert!(!out.contains("`via_value_ok`"), "{out}");
+}

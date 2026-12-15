@@ -4617,20 +4617,22 @@ capability and is not checked; in enforce mode the capability is not an extra
 argument of the library function but a parameter of the *calling* function,
 which holds it because its own caller passed it, down from the entry point the
 host started. A function that calls two services (`fetch_to_file`) holds two.
-The check follows direct calls and method calls; a call through a function
-value or a trait object is not followed, because the callee is not known there.
+
+For a call of a standard-library function the capability must be `std.cap.cap`'s
+own type: a `Net` or `Fs` that the program declares itself does not count
+there, so a lookalike cannot stand in for the real one. (For a runtime service
+the program calls itself, through its own `extern`, the match stays by name:
+the program may declare the types.) Nothing can launder a call: **naming** a
+standard-library function as a value (`let f = tcp_connect`, or passing it on)
+needs what it reaches, at the function that names it, as a call would; and
+making a value into a `dyn Trait` whose vtable runs a standard-library method
+that reaches a service needs it at the function that makes the object. The
+check follows these and direct and method calls. It does not follow a call
+through a generic parameter's trait method (the implementation is not known at
+the call), and it enforces nothing at run time.
 `@gated(C)` on a standard-library function is honoured the same way, in enforce
 mode only; outside it the standard library's gates are not checked, where a
 program's own `@gated` functions are always checked.
-
-**Limits.** The check is by *type*: two capabilities of one type are
-interchangeable, so a program that must tell `/tmp` from `/` gives them
-different types, or one type and attenuating `@mints` functions. A `@gated`
-declaration on an `extern` is a trusted statement, like `@noalloc` on one; an
-`extern` with no gate is an effect this system does not see (the envelope's
-`foreign: none` does). A capability captured by a closure is passed by
-capturing it. Nothing is enforced at run time, and a host calling in through the
-runtime is trusted to pass only the capabilities the program should have.
 The package mode above gates the runtime's services, and the standard library's
 reach to them, in the packages that ask for it.
 
