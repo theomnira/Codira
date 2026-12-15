@@ -656,32 +656,51 @@ fn heap_calls_to_changed_callees_are_unsupported() {
 
 #[test]
 fn a_loop_over_an_array_is_coupled_with_its_heap() {
-    // A coupling query starts from an arbitrary state, with no invariant:
-    // the index's bounds must follow from the loop condition.
+    // The coupling query starts from an arbitrary state; an invariant
+    // inferred for the pair (`i >= 0`, proven where the bodies reach the
+    // loop and re-established by each iteration) keeps `a[i]` in bounds.
     let old = "pub func sum(a: [i64]) -> i64 {
         var i: i64 = 0; var s: i64 = 0;
-        while i >= 0 && i < a.len() as i64 { s = s + a[i]; i = i + 1 }
+        while i < a.len() as i64 { s = s + a[i]; i = i + 1 }
         s
     }";
     let new = "pub func sum(a: [i64]) -> i64 {
         var i: i64 = 0; var s: i64 = 0;
-        while i >= 0 && i < a.len() as i64 { s += a[i]; i += 1 }
+        while i < a.len() as i64 { s += a[i]; i += 1 }
         s
     }";
     let outcome = prove(old, new, "sum");
     assert_eq!(redecided(&outcome), 3, "{outcome:?}");
+    // The invariant is part of the coupling query the certificate keeps.
+    let Equivalence::Proven { queries, .. } = &outcome else {
+        unreachable!()
+    };
+    let coupling = queries
+        .iter()
+        .find(|q| q.loop_id.as_deref() == Some("0"))
+        .expect("the loop's coupling query");
+    assert!(
+        coupling.smtlib2.contains("bvsge loopin!0!i"),
+        "{}",
+        coupling.smtlib2
+    );
+
+    // Starting below zero, no invariant keeps the index in bounds: an
+    // inferred clause must be proven at the entry, and none is.
+    let below = |src: &str| src.replace("var i: i64 = 0;", "var i: i64 = -1;");
+    assert!(!prove(&below(old), &below(new), "sum").is_proven());
 
     let old = "pub func clear(a: [i64]) {
         var i: i64 = 0;
-        while i >= 0 && i < a.len() as i64 { a[i] = 0; i = i + 1 }
+        while i < a.len() as i64 { a[i] = 0; i = i + 1 }
     }";
     let same = "pub func clear(a: [i64]) {
         var i: i64 = 0;
-        while i >= 0 && i < a.len() as i64 { a[i] = 0; i += 1 }
+        while i < a.len() as i64 { a[i] = 0; i += 1 }
     }";
     let other = "pub func clear(a: [i64]) {
         var i: i64 = 0;
-        while i >= 0 && i < a.len() as i64 { a[i] = 1; i += 1 }
+        while i < a.len() as i64 { a[i] = 1; i += 1 }
     }";
     assert_eq!(redecided(&prove(old, same, "clear")), 3);
     assert!(!prove(old, other, "clear").is_proven());
@@ -725,4 +744,73 @@ fn loops_over_different_components_are_not_paired() {
         matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different heap components")),
         "{outcome:?}"
     );
+}
+
+// ---- declared relations of migrated classes
+// ---------------------------------------
+
+fn var(name: &str) -> Box<Pred> {
+    Box::new(Pred::Var(name.to_string()))
+}
+
+/// `new.cents == old.balance && new.id == old.id`, the ledger's relation.
+fn ledger_relation() -> super::TypeRelation {
+    super::TypeRelation {
+        relation: Pred::Binary(
+            PredOp::And,
+            Box::new(Pred::Binary(
+                PredOp::Eq,
+                var("new.cents"),
+                var("old.balance"),
+            )),
+            Box::new(Pred::Binary(PredOp::Eq, var("new.id"), var("old.id"))),
+        ),
+        old_invariant: None,
+        new_invariant: Some(Pred::Not(var("new.frozen"))),
+    }
+}
+
+fn prove_related(old: &str, new: &str, name: &str, related: bool) -> Equivalence {
+    let old = format!("class A {{ balance: i32, id: i64 }}\n{old}");
+    let new = format!("class A {{ cents: i64, id: i64, frozen: bool }}\n{new}");
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, name);
+    if related {
+        env.relations.insert("A".to_string(), ledger_relation());
+    }
+    prove_with(&old, &new, name, Some(env), None)
+}
+
+#[test]
+fn a_renamed_field_is_related_through_the_declared_relation() {
+    // A constructor: the new object is related to the old one.
+    let old = "pub func open(id: i64) -> A { A { balance: 0, id: id } }";
+    let new = "pub func open(id: i64) -> A { A { cents: 0, id: id, frozen: false } }";
+    let outcome = prove_related(old, new, "open", true);
+    let Equivalence::Proven { queries, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(queries[0].assumes.contains("migration:A"));
+    redecided(&outcome);
+    let wrong = "pub func open(id: i64) -> A { A { cents: 1, id: id, frozen: false } }";
+    assert!(!prove_related(old, wrong, "open", true).is_proven());
+
+    // Reading the field under its new name and type.
+    let old = "pub func get(a: A) -> i64 { a.balance as i64 }";
+    let new = "pub func get(a: A) -> i64 { a.cents }";
+    assert!(prove_related(old, new, "get", true).is_proven());
+    // Without the relation the two fields are unrelated.
+    assert!(!prove_related(old, new, "get", false).is_proven());
+
+    // Writing it: the relation must hold of what each version leaves.
+    let old = "pub func zero(a: A) { a.balance = 0 }";
+    let new = "pub func zero(a: A) { a.cents = 0 }";
+    assert!(prove_related(old, new, "zero", true).is_proven());
+    let wrong = "pub func zero(a: A) { a.cents = 1 }";
+    assert!(!prove_related(old, wrong, "zero", true).is_proven());
+    // A wider sum is not the old wrapping one: the relation is over
+    // integers, so the overflow of the `i32` balance shows.
+    let old = "pub func add(a: A, x: i32) { a.balance = a.balance + x }";
+    let new = "pub func add(a: A, x: i32) { a.cents = a.cents + x as i64 }";
+    assert!(!prove_related(old, new, "add", true).is_proven());
 }
