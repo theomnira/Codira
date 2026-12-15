@@ -303,8 +303,8 @@ impl TaskSet {
 /// [`run`], after the task's body returned and, for a group's task, after
 /// its result was copied into the group's root region. What a region must
 /// never contain: anything reachable from a task's *result* (a group hands
-/// it to the joining task) or from a channel (only scalars cross them
-/// today). Until the compiler can prove that, no task allocates in a
+/// it to the joining task) or from a channel (values that hold references
+/// cross them). Until the compiler can prove that, no task allocates in a
 /// region, so this stays empty and costs nothing.
 struct TaskRegion;
 
