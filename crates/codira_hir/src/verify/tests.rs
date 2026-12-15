@@ -22,6 +22,18 @@ fn report(source: &str, name: &str) -> VerificationReport {
             ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
             _ => None,
         })
+        .or_else(|| {
+            // A method of an `extend` block.
+            Package::all(&db)
+                .iter()
+                .flat_map(|pkg| pkg.modules(&db))
+                .flat_map(|module| module.impls(&db))
+                .flat_map(|imp| imp.items(&db))
+                .map(|item| match item {
+                    crate::code_model::AssocItem::Function(f) => f,
+                })
+                .find(|f| f.name(&db).to_string() == name)
+        })
         .unwrap_or_else(|| panic!("no function `{name}` in fixture"));
     (*db.verify_function(func)).clone()
 }
@@ -2438,9 +2450,13 @@ fn a_text_region_is_not_longer_than_the_text_or_another_texts() {
         "head",
     );
     assert!(
-        refuted(&past, &ObligationKind::Precondition {
-            callee: "first_byte".to_string(),
-        }).is_some(),
+        refuted(
+            &past,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
         "{past:#?}"
     );
     // The bytes of one text with the length of another.
@@ -2449,9 +2465,13 @@ fn a_text_region_is_not_longer_than_the_text_or_another_texts() {
         "head",
     );
     assert!(
-        refuted(&mixed, &ObligationKind::Precondition {
-            callee: "first_byte".to_string(),
-        }).is_some(),
+        refuted(
+            &mixed,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
         "{mixed:#?}"
     );
 }
@@ -2468,9 +2488,13 @@ fn a_text_that_is_reassigned_is_a_different_text() {
         "head",
     );
     assert!(
-        refuted(&r, &ObligationKind::Precondition {
-            callee: "first_byte".to_string(),
-        }).is_some(),
+        refuted(
+            &r,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
         "{r:#?}"
     );
 }
@@ -2575,4 +2599,179 @@ fn a_buffer_sized_from_an_array_length_holds_it() {
         from_param.iter().any(|v| matches!(v, Verdict::Refuted(_))),
         "{from_param:?}"
     );
+}
+
+/// A byte view whose fields only its module sees, with the invariant that
+/// it owns its bytes.
+const VIEW: &str = r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
+}
+
+public struct View {
+    data: usize,
+    n: usize,
+}
+
+extend View {
+    @invariant
+    func holds(self)
+        requires writable(self.data, self.n)
+    {}
+
+    public func len(self) -> usize { self.n }
+
+    public func get(self, i: usize) -> u8
+        requires i < self.len()
+    {
+        load_u8(self.data + i)
+    }
+}
+"#;
+
+fn view_report(body: &str, name: &str) -> VerificationReport {
+    report(&format!("{VIEW}\n{body}"), name)
+}
+
+fn kind_verdicts(r: &VerificationReport, kind: &ObligationKind) -> Vec<Verdict> {
+    r.obligations
+        .iter()
+        .filter(|o| &o.kind == kind)
+        .map(|o| o.verdict.clone())
+        .collect()
+}
+
+/// A method of a struct with an invariant may use it: `get` reads inside
+/// the region the invariant promises, its index bounded by a clause that
+/// calls `len` (unfolded to `self.n`).
+#[test]
+fn an_invariant_is_assumed_of_self() {
+    let r = view_report("", "get");
+    let access = kind_verdicts(&r, &ObligationKind::MemoryAccess);
+    assert_eq!(access, vec![Verdict::Proven], "{:#?}", r.obligations);
+}
+
+/// Every literal of the struct proves the invariant: from a region the
+/// builder owns, and not from nothing.
+#[test]
+fn a_literal_proves_the_invariant() {
+    let owned = view_report(
+        r#"
+    public func view(data: usize, n: usize) -> View
+        requires writable(data, n)
+    {
+        View { data: data, n: n }
+    }"#,
+        "view",
+    );
+    let inv = ObligationKind::StructInvariant {
+        strukt: "View".to_string(),
+    };
+    assert_eq!(kind_verdicts(&owned, &inv), vec![Verdict::Proven]);
+
+    let forged = view_report(
+        r#"
+    public func view(data: usize, n: usize) -> View {
+        View { data: data, n: n + 1 }
+    }"#,
+        "view",
+    );
+    let verdicts = kind_verdicts(&forged, &inv);
+    assert_eq!(verdicts.len(), 1);
+    assert!(
+        matches!(verdicts[0], Verdict::Refuted(_)),
+        "{:#?}",
+        forged.obligations
+    );
+}
+
+/// A field write changes the value, so it proves the invariant again:
+/// shrinking a view keeps it, growing it does not.
+#[test]
+fn a_field_write_proves_the_invariant() {
+    let inv = ObligationKind::StructInvariant {
+        strukt: "View".to_string(),
+    };
+    let write = |rhs: &str| {
+        view_report(
+            &format!(
+                r#"
+    public func resize(v: View, k: usize) -> View {{
+        var w = v
+        w.n = {rhs}
+        w
+    }}"#
+            ),
+            "resize",
+        )
+    };
+    let shrink = write("if k < v.n { k } else { v.n }");
+    assert_eq!(kind_verdicts(&shrink, &inv), vec![Verdict::Proven]);
+    let grow = write("v.n + k");
+    assert!(matches!(
+        kind_verdicts(&grow, &inv).as_slice(),
+        [Verdict::Refuted(_)]
+    ));
+}
+
+/// A value from a call carries the invariant, and a call of a function
+/// whose body is one expression has that expression's value: the bound a
+/// caller tests with `len()` is the one `get` requires.
+#[test]
+fn a_call_result_carries_the_invariant_and_unfolds() {
+    let r = view_report(
+        r#"
+    func make() -> View;
+
+    public func first() -> u8 {
+        let v = make()
+        if 0 < v.len() { v.get(0) } else { 0 }
+    }"#,
+        "first",
+    );
+    let pre = kind_verdicts(
+        &r,
+        &ObligationKind::Precondition {
+            callee: "get".to_string(),
+        },
+    );
+    assert_eq!(pre, vec![Verdict::Proven], "{:#?}", r.obligations);
+}
+
+/// A struct with a public field has no invariant: anyone could have
+/// written it, so `@invariant` promises nothing.
+#[test]
+fn a_struct_with_a_public_field_has_no_invariant() {
+    let open = VIEW.replace("    n: usize,", "    public n: usize,");
+    let r = report(&open, "get");
+    let access = kind_verdicts(&r, &ObligationKind::MemoryAccess);
+    assert_eq!(access.len(), 1);
+    assert_ne!(access[0], Verdict::Proven);
+}
+
+/// A field write into a value with an invariant that lives in an array is
+/// not read back, so its invariant cannot be proven there: the write is
+/// reported, never passed.
+#[test]
+fn a_field_write_into_an_invariant_struct_in_an_array_is_unproven() {
+    let r = view_report(
+        r#"
+    public func shrink(vs: [View], k: usize) {
+        if k < vs.len() {
+            vs[k].n = 0
+        }
+    }"#,
+        "shrink",
+    );
+    let verdicts = kind_verdicts(
+        &r,
+        &ObligationKind::StructInvariant {
+            strukt: "View".to_string(),
+        },
+    );
+    assert_eq!(verdicts.len(), 1, "{:#?}", r.obligations);
+    assert_ne!(verdicts[0], Verdict::Proven);
 }

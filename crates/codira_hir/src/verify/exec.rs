@@ -33,6 +33,7 @@ use super::{
 };
 mod heap_eval;
 mod heap_ops;
+mod invariant;
 pub(crate) mod region;
 mod termination;
 
@@ -472,6 +473,10 @@ struct Exec<'a, 'ctx> {
     reach_memo: RefCell<FxHashMap<(Function, Function), bool>>,
     /// Whether a quantifier was encoded (see `solve`).
     quantified: Cell<bool>,
+    /// Each struct's `@invariant` method, once looked up (see `invariant`).
+    invariants: RefCell<FxHashMap<Struct, Option<Function>>>,
+    /// How many calls a contract clause is unfolding (see `pure_unfold`).
+    unfold_depth: Cell<u32>,
     /// A method's receiver on entry, for counterexamples.
     receiver: Option<Sym<'ctx>>,
     /// For a `@region(verified)` function, the escape analysis whose frame
@@ -601,7 +606,11 @@ pub(crate) fn verify_recording(
     }
     let check_own = is_participating(db, func)
         || (crate::escape::is_region_function(db, func) && region::is_verified_region(db, func));
-    if !check_own && !calls_contracted_function(db, &frame) && !uses_memory_intrinsics(db, &frame) {
+    if !check_own
+        && !calls_contracted_function(db, &frame)
+        && !uses_memory_intrinsics(db, &frame)
+        && !invariant::touches_invariant_struct(db, &frame)
+    {
         return empty();
     }
 
@@ -1037,6 +1046,8 @@ impl<'a, 'ctx> Exec<'a, 'ctx> {
             frame_items: None,
             reach_memo: RefCell::default(),
             quantified: Cell::new(false),
+            invariants: RefCell::default(),
+            unfold_depth: Cell::new(0),
             receiver: None,
             infer: None,
             quant_bounds: RefCell::default(),
@@ -1259,7 +1270,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                     self.pure(&self.frame, env, base),
                     self.pure(&self.frame, env, len),
                 ) {
-                    (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _))) if base.width() == len.width() => {
+                    (Ok(Sym::Int(base, _)), Ok(Sym::Int(len, _)))
+                        if base.width() == len.width() =>
+                    {
                         // A real allocation does not wrap around the
                         // address space.
                         pc = pc.and(base.ule(base.add(len)));
@@ -1309,6 +1322,12 @@ impl<'ctx> Exec<'_, 'ctx> {
             vars,
             heap: HeapState::entry(),
         };
+        // A value of a struct with an invariant was built where the
+        // invariant was proven (see `invariant`).
+        let values: Vec<Sym<'ctx>> = state.vars.values().copied().collect();
+        for value in values {
+            self.assume_invariant(&mut state, value);
+        }
         self.region_entry(&mut state);
         state
     }
@@ -1517,7 +1536,48 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             Expr::Quantifier { .. } => self.pure_quantifier(frame, env, expr).map(Sym::Bool),
-            Expr::Call { .. } | Expr::MethodCall { .. } => Err(unsupported("a call")),
+            Expr::RecordLit {
+                fields,
+                spread: None,
+                ..
+            } => {
+                let Kind::Value(s) = kind_of(self.db, &frame.infer[expr]) else {
+                    return Err(unsupported("a literal of a struct that is not a value"));
+                };
+                let mut values = vec![None; s.fields(self.db).len()];
+                for field in fields {
+                    let slot = s
+                        .field(self.db, &field.name)
+                        .and_then(|f| values.get_mut(f.index(self.db) as usize))
+                        .ok_or_else(|| unsupported("a literal naming an unknown field"))?;
+                    *slot = Some(self.pure(frame, env, field.expr)?);
+                }
+                let values = values
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| unsupported("a literal missing a field"))?;
+                Ok(self.new_struct(s, values))
+            }
+            Expr::Call { callee, args } => {
+                let f = frame
+                    .callee(*callee)
+                    .ok_or_else(|| unsupported("a call of a function value"))?;
+                let args = args
+                    .iter()
+                    .map(|a| self.pure(frame, env, *a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.pure_unfold(env, f, None, &args)
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                let f = method_target(self.db, frame, expr)
+                    .ok_or_else(|| unsupported("a call of a method chosen at run time"))?;
+                let receiver = self.pure(frame, env, *receiver)?;
+                let args = args
+                    .iter()
+                    .map(|a| self.pure(frame, env, *a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.pure_unfold(env, f, Some(receiver), &args)
+            }
             _ => Err(unsupported("an expression")),
         }
     }
@@ -3929,8 +3989,29 @@ impl<'ctx> Exec<'_, 'ctx> {
             self.region_callee_allocates(state, pre);
         }
         let ret_ty = callee.ret_type(self.db);
-        let result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
+        let mut result = self.fresh_value(&ret_ty, &format!("{callee_name}_result"));
         self.assume_allocated(state, result);
+        // A function whose body is one expression returns its value: on
+        // every path the call returns on, the expression did not trap, so
+        // it has its plain meaning.
+        if invariant::unfolding(self.db, callee).is_some() {
+            let env = Env {
+                vars: &vars,
+                heap: Some(&state.heap),
+                old: None,
+            };
+            if let Ok(value) = self.pure_unfold(env, callee, receiver, args) {
+                match (result, value) {
+                    (Sym::Int(r, _), Sym::Int(v, _)) if r.width() == v.width() => {
+                        state.pc = state.pc.and(r.eq(v));
+                    }
+                    (Sym::Bool(r), Sym::Bool(v)) => state.pc = state.pc.and(r.xor(v).not()),
+                    (Sym::Struct(_), Sym::Struct(_)) => result = value,
+                    _ => {}
+                }
+            }
+        }
+        self.assume_invariant(state, result);
         if let Some(pre) = region_pre {
             self.region_call(state, &pre, receiver, args, result);
         }
