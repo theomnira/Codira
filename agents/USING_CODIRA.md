@@ -3895,6 +3895,18 @@ func sum_to(n: i64) -> i64
   program for candidate clauses (one boolean expression per line, over the
   variables the prompt lists); the engine keeps only the inductive ones, and
   without an oracle everything still works.
+  Speed: an inference run is dominated by the few candidate checks that
+  involve a 64-bit multiplication (`s <= i * c`), 100-400 ms each. Checking
+  candidates over unbounded integers first (with a no-overflow side
+  condition) and re-checking the survivors in bit-vectors was tried and is
+  slower (about 2.5x on `examples/inference`: 37-40 s against 14.7 s): the
+  candidates that need the expensive check are the true ones, which survive
+  the integer pass and must be re-proved in bit-vectors anyway, while the
+  integer pass adds its own cost and keeps some candidates that only hold if
+  nothing wraps. Dropping the bit-vector re-check is faster than that but
+  still slower than the baseline, and loses invariants the checker then
+  rejects. Caching solver queries and batching candidates into one query per
+  clause were also slower. Do not retry these without a new idea.
 - **Memory regions and raw loads.** `load_u8` .. `load_f64` and `store_u8`
   .. `store_f64` (declared in an `extern "codira-intrinsic"` block) read and
   write an address the compiler knows nothing about; an access outside the
