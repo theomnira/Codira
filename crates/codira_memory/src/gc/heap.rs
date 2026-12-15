@@ -41,7 +41,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    gc::{array::ArrayHeader, GcPtr, RawGcPtr},
+    gc::{array::ArrayHeader, mark_sweep::may_hold_references, GcPtr, RawGcPtr},
     r#type::{Type, TypeData, TypeView},
 };
 
@@ -360,6 +360,15 @@ pub(crate) struct HeapInner {
     retired_released: (u64, u64),
     /// Live payload bytes the last sweep found.
     live_after_sweep: usize,
+    /// The small objects the last sweep kept (all old from then on) whose
+    /// types may hold references: what a minor collection scans for
+    /// references to young objects. Blocks are released only by a sweep or
+    /// an evacuation, so every entry stays a cell; one freed since is no
+    /// longer allocated, or was allocated again and so is not old.
+    old_referrers: Vec<usize>,
+    /// The same for large objects, whose memory a free returns: an entry is
+    /// read only while `large` still holds its address.
+    old_large_referrers: Vec<usize>,
     /// Pacing (see [`crate::gc::GcPolicy`]): grow by this percentage over
     /// `live_after_sweep` before collecting; `None` collects only at the
     /// limit.
@@ -457,6 +466,8 @@ impl HeapInner {
             retired_objects_total: 0,
             retired_released: (0, 0),
             live_after_sweep: 0,
+            old_referrers: Vec::new(),
+            old_large_referrers: Vec::new(),
             growth_percent: None,
             min_heap: 0,
             trigger: usize::MAX,
@@ -1148,6 +1159,8 @@ impl HeapInner {
     /// and free only unmarked young ones. Every survivor is old afterwards.
     pub(crate) fn sweep(&mut self, minor: bool, mut on_free: impl FnMut(GcPtr)) -> SweepOutcome {
         let before = self.allocated_bytes();
+        self.old_referrers.clear();
+        self.old_large_referrers.clear();
         let mut freed = 0usize;
         let mut live_bytes = 0usize;
 
@@ -1193,6 +1206,9 @@ impl HeapInner {
                         if kept {
                             (*header).color = COLOR_WHITE;
                             (*header).flags |= FLAG_OLD;
+                            if may_hold_references(&*header) {
+                                self.old_referrers.push(header as usize);
+                            }
                             live_cells += 1;
                             live_bytes += (*header).payload_size();
                             is_free = false;
@@ -1235,6 +1251,9 @@ impl HeapInner {
                 if (*header).color == COLOR_BLACK || (minor && (*header).flags & FLAG_OLD != 0) {
                     (*header).color = COLOR_WHITE;
                     (*header).flags |= FLAG_OLD;
+                    if may_hold_references(&*header) {
+                        self.old_large_referrers.push(header as usize);
+                    }
                     live_bytes += (*header).payload_size();
                 } else {
                     self.free_object(NonNull::new_unchecked(header));
@@ -1434,6 +1453,11 @@ impl HeapInner {
             let block = self.blocks.swap_remove(index);
             self.release_block(block);
         }
+        for address in &mut self.old_referrers {
+            if let Some(&to) = forwarded.get(address) {
+                *address = to;
+            }
+        }
         forwarded
     }
 
@@ -1551,6 +1575,28 @@ impl HeapInner {
     /// Payload bytes the last sweep left live.
     pub(crate) fn live_after_sweep(&self) -> usize {
         self.live_after_sweep
+    }
+
+    /// Calls `f` with every old object that may hold references: those the
+    /// last sweep kept and recorded, less any freed since (a cell freed and
+    /// allocated again is young: allocation clears [`FLAG_OLD`]).
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped (no thread allocates or frees).
+    pub(crate) unsafe fn for_each_old_referrer(&self, mut f: impl FnMut(NonNull<ObjectHeader>)) {
+        let large = self
+            .old_large_referrers
+            .iter()
+            .filter(|address| self.large.contains_key(address));
+        for &address in self.old_referrers.iter().chain(large) {
+            let header = address as *mut ObjectHeader;
+            if (*header).state.load(Ordering::Acquire) == STATE_ALLOCATED
+                && (*header).flags & FLAG_OLD != 0
+            {
+                f(NonNull::new_unchecked(header));
+            }
+        }
     }
 
     /// Returns the exact number of payload bytes of live objects: those the

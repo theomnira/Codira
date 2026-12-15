@@ -884,15 +884,17 @@ where
 
     /// Collects right away, without waiting for the mutator window: what
     /// stress mode (`frames::set_stress`) does at a safepoint. Counted as an
-    /// explicit collection. Three in four are minor where they may be (see
-    /// [`MarkSweep::collect_minor_blocking`]), so stress mode exercises
-    /// both kinds; with relocation on all are full, since minor collections
-    /// never relocate and old garbage kept between full ones leaves few
-    /// sparse blocks to evacuate.
+    /// explicit collection. With `CODIRA_GC_MINOR=1`, three in four are
+    /// minor where they may be (see [`MarkSweep::collect_minor_blocking`]),
+    /// so stress mode exercises both kinds; with relocation on all are full,
+    /// since minor collections never relocate.
     #[doc(hidden)]
     pub fn stress_collect(&self) {
         static STRESS_COLLECTIONS: AtomicU64 = AtomicU64::new(0);
-        if !self.compaction() && STRESS_COLLECTIONS.fetch_add(1, Ordering::Relaxed) % 4 != 3 {
+        if minor_mode() == MinorMode::Paced
+            && !self.compaction()
+            && STRESS_COLLECTIONS.fetch_add(1, Ordering::Relaxed) % 4 != 3
+        {
             self.core.minor_requested.store(true, Ordering::Release);
         }
         let _refused = self
@@ -1188,16 +1190,18 @@ where
     }
 
     /// Whether a collection for `trigger` may be minor (see
-    /// [`MarkSweep::minor_collections`]): only a paced one, after a full one
-    /// established which objects are old, while the live bytes have not
-    /// doubled since that full collection, and unless `CODIRA_GC_MINOR=0`.
+    /// [`MarkSweep::minor_collections`]): a paced one with
+    /// `CODIRA_GC_MINOR=1`, or an explicit one asked for as minor unless
+    /// `CODIRA_GC_MINOR=0`; and then only after a full one established which
+    /// objects are old, while the live bytes have not doubled since that
+    /// full collection.
     fn minor_due(&self, trigger: Trigger) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled =
-            *ENABLED.get_or_init(|| std::env::var("CODIRA_GC_MINOR").as_deref() != Ok("0"));
-        let wanted = trigger == Trigger::Pacing
-            || (trigger == Trigger::Explicit && self.minor_requested.swap(false, Ordering::AcqRel));
-        if !enabled || !wanted || self.force_full.load(Ordering::Acquire) {
+        let mode = minor_mode();
+        let requested = trigger == Trigger::Explicit
+            && self.minor_requested.swap(false, Ordering::AcqRel);
+        let wanted = (trigger == Trigger::Pacing && mode == MinorMode::Paced)
+            || (requested && mode != MinorMode::Never);
+        if !wanted || self.force_full.load(Ordering::Acquire) {
             return false;
         }
         let live = self.heap.inner.read().live_after_sweep() as u64;
@@ -1293,17 +1297,21 @@ where
         // may hold a reference, scanned for references to young objects. An
         // old object whose type holds no reference cannot refer to a young
         // one (a type does not change outside a migration, after which the
-        // next collection is full).
+        // next collection is full). The last sweep recorded them.
         if minor {
-            inner.for_each_object(|object| unsafe {
-                let header = object.as_ref();
-                if header.flags & FLAG_OLD != 0 && may_hold_references(header) {
+            // Safety: the world is stopped and the lock held.
+            unsafe {
+                inner.for_each_old_referrer(|object| {
                     if verify {
                         all_roots.push(object);
                     }
-                    for_each_reference(header, |child| push_root(&mut stack, child));
-                }
-            });
+                    // Traced like a root, on the markers' threads when the
+                    // heap is large (big arrays split into ranges), without
+                    // marking it: old children are skipped, young ones
+                    // marked.
+                    stack.push(object);
+                });
+            }
         }
 
         // Trace everything reachable from the roots: on several threads when
@@ -1431,6 +1439,29 @@ where
     fn cascade_collect(&self) -> bool {
         self.collect_blocking().is_ok()
     }
+}
+
+/// When collections may be minor, from `CODIRA_GC_MINOR`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinorMode {
+    /// `1`: paced collections (and three in four stress collections) are
+    /// minor where they may be.
+    Paced,
+    /// Unset (the default): only [`MarkSweep::collect_minor_blocking`]. On
+    /// the benchmarks measured, minor collections without a write barrier
+    /// cost more than they save (`README.md`, "Minor collections").
+    Requested,
+    /// `0`: never.
+    Never,
+}
+
+fn minor_mode() -> MinorMode {
+    static MODE: std::sync::OnceLock<MinorMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("CODIRA_GC_MINOR").as_deref() {
+        Ok("1") => MinorMode::Paced,
+        Ok("0") => MinorMode::Never,
+        _ => MinorMode::Requested,
+    })
 }
 
 /// Whether minor collections check their marks against a full marking

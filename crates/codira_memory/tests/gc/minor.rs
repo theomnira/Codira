@@ -217,3 +217,71 @@ fn a_parallel_minor_collection_keeps_young_objects_old_ones_refer_to() {
     }
     gc.unroot(first);
 }
+
+unsafe fn next_of(node: GcPtr, offset: usize) -> Option<GcPtr> {
+    let address = *node.deref::<u8>().add(offset).cast::<usize>();
+    (address != 0).then(|| GcPtr::from(address as codira_memory::gc::RawGcPtr))
+}
+
+/// Relocation moves old objects after the sweep recorded which old objects
+/// a minor collection scans; the record must follow them. Here the old
+/// node that gets a young reference is one that moved.
+#[test]
+fn a_minor_collection_scans_old_objects_at_the_address_relocation_moved_them_to() {
+    let (node, next) = node_type();
+    let gc = Gc::default();
+    gc.set_compaction(true);
+    let head = new_node(&gc, &node, -1);
+    let cell = gc.stats().allocated_memory;
+    gc.root(head);
+    // Sparse blocks: 40,000 nodes, every 400th linked into a chain from the
+    // rooted head, so the chain is reachable only through the heap and may
+    // move.
+    let address = |n: GcPtr| <*const *mut std::ffi::c_void>::from(n) as usize;
+    let mut tail = head;
+    let mut before = Vec::new();
+    for i in 0..40_000 {
+        let n = new_node(&gc, &node, i);
+        if i % 400 == 0 {
+            unsafe { set_next(tail, next, Some(n)) };
+            before.push(address(n));
+            tail = n;
+        }
+    }
+    gc.collect_blocking().unwrap();
+    assert!(gc.last_relocation().moved > 0, "{:?}", gc.last_relocation());
+    // Walk the chain to a node that moved.
+    let mut moved = None;
+    let mut n = head;
+    for (index, &old_address) in before.iter().enumerate() {
+        n = unsafe { next_of(n, next) }.expect("chain");
+        assert_eq!(unsafe { id(n) }, index as i64 * 400);
+        if address(n) != old_address && moved.is_none() {
+            moved = Some((index, n));
+        }
+    }
+    let (index, moved) = moved.expect("a chain node moved");
+    // Splice a young node in after it: the rest of the chain stays old and
+    // kept, but the young node is reachable only from the moved one.
+    let young = new_node(&gc, &node, 7);
+    unsafe {
+        set_next(young, next, next_of(moved, next));
+        set_next(moved, next, Some(young));
+    }
+    for i in 0..1000 {
+        new_node(&gc, &node, 100_000 + i);
+    }
+    gc.collect_minor_blocking().unwrap();
+    assert_minor(&gc, 1);
+    let reachable = 1 + 100 + 1;
+    let kept = objects(&gc, cell);
+    assert!(
+        (reachable..=reachable + 64).contains(&kept),
+        "kept {kept} objects, {reachable} reachable (young node after chain node {index})"
+    );
+    for i in 0..1000 {
+        new_node(&gc, &node, -i);
+    }
+    assert_eq!(unsafe { id(young) }, 7);
+    gc.unroot(head);
+}
