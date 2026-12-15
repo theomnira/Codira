@@ -55,11 +55,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)",
     ),
     (
-        "hashlib.hasher",
-        "in-place parameters: its writers take the hasher as `mut`, and the compiler has \
-         only by-copy parameters (it rejects `mut`); and `String`",
-    ),
-    (
         "random.random",
         "module-level mutable state (its generator is a global, and the compiler rejects a \
          module-level `var`)",
@@ -94,11 +89,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     ),
     ("math.sequence", "`List` (std.collections.list)"),
     ("math.polynomial", "`List` (std.collections.list)"),
-    (
-        "atomic.atomic",
-        "module-level `let` (its orderings), `String`, and in-place parameters (`mut`), \
-         none of which the compiler has: it rejects the first and the last",
-    ),
 ];
 
 /// The repository root, derived from this crate's manifest directory.

@@ -118,6 +118,44 @@ pub const DB_ERR_NESTED: i32 = -18;
 thread_local! {
     /// The databases this thread is inside a `transact` of.
     static SCOPES: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The transactions this thread began and has not finished.
+    static OPEN_TXNS: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where this thread's `transact` marks and open transactions stand.
+#[cfg(unix)]
+pub(crate) fn mark() -> (usize, usize) {
+    (
+        SCOPES.with(|s| s.borrow().len()),
+        OPEN_TXNS.with(|t| t.borrow().len()),
+    )
+}
+
+/// Aborts, innermost first, the transactions this thread began after
+/// `mark`, and drops the `transact` marks made after it: the call that made
+/// them was abandoned by a probation fault (see `probation`), so it never
+/// commits or aborts them, and an open transaction would keep its database
+/// from closing.
+#[cfg(unix)]
+pub(crate) fn abandon_since(mark: (usize, usize)) {
+    let opened = OPEN_TXNS.with(|t| {
+        let mut open = t.borrow_mut();
+        let at = mark.1.min(open.len());
+        open.split_off(at)
+    });
+    for txn in opened.into_iter().rev() {
+        let _ = codira_db_abort(txn);
+    }
+    SCOPES.with(|s| s.borrow_mut().truncate(mark.0));
+}
+
+fn note_finished(txn: i64) {
+    OPEN_TXNS.with(|t| {
+        let mut open = t.borrow_mut();
+        if let Some(at) = open.iter().rposition(|&h| h == txn) {
+            open.remove(at);
+        }
+    });
 }
 
 /// Exchanges the thread's `transact` scopes with `state`: a switch to or
@@ -387,9 +425,14 @@ pub extern "C" fn codira_db_begin(db: i64) -> i64 {
             txn: Some(txn),
             _db: open,
         }));
-        TXNS.lock()
+        let handle = TXNS
+            .lock()
             .insert(shared)
-            .unwrap_or_else(|_| i64::from(refuse(DB_ERR_TOO_MANY_OPEN)))
+            .unwrap_or_else(|_| i64::from(refuse(DB_ERR_TOO_MANY_OPEN)));
+        if handle > 0 {
+            OPEN_TXNS.with(|t| t.borrow_mut().push(handle));
+        }
+        handle
     })
 }
 
@@ -501,6 +544,7 @@ pub extern "C" fn codira_db_delete(txn: i64, key_addr: usize, key_len: usize) ->
 /// afterwards in every case. With `DB_FSYNC_ALWAYS` or `DB_FSYNC_ON_COMMIT`
 /// a commit that returned a timestamp survives a crash.
 pub extern "C" fn codira_db_commit(txn: i64) -> i64 {
+    note_finished(txn);
     guarded(|| {
         let Some(shared) = TXNS.lock().remove(txn) else {
             return i64::from(refuse(DB_ERR_BAD_HANDLE));
@@ -520,6 +564,7 @@ pub extern "C" fn codira_db_commit(txn: i64) -> i64 {
 /// Discards the transaction's writes. Returns `0` or [`DB_ERR_BAD_HANDLE`];
 /// the handle is invalid afterwards.
 pub extern "C" fn codira_db_abort(txn: i64) -> i32 {
+    note_finished(txn);
     guarded(|| {
         let Some(shared) = TXNS.lock().remove(txn) else {
             return refuse(DB_ERR_BAD_HANDLE);
