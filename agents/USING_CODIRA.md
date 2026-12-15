@@ -118,13 +118,59 @@ public func distance_squared(a: Point, b: Point) -> f64 {
 Implicit return — the last expression is the return value; `return x` also works.
 
 Every argument is passed by copy (a class instance is a reference, so the
-callee and the caller share its fields). There are no in-place
-parameters yet: `inout`, `mut` and `out` before a parameter, and the
-mutable reference types `mut T` and `&mut T` anywhere, are rejected ("...
-are not supported yet"). Return the new value instead
-(`func bump(s: S) -> S`), or pass a class instance. `consuming`,
-`borrowing` and `read` are accepted and mean nothing beyond a copy (no
-move checking), and `&T` is accepted as `T`.
+callee and the caller share its fields), except one passed **in place**.
+`consuming`, `borrowing` and `read` are accepted and mean nothing beyond a
+copy (no move checking), and `&T` is accepted as `T`.
+
+#### In-place parameters: `inout x: T` (or `mut x: T`)
+
+An in-place parameter is the caller's variable: the callee reads and
+assigns it, and the caller sees the final value when the call returns.
+
+```codira
+struct Point { x: i64, y: i64 }
+struct Line { from: Point, to: Point }
+func bump(inout n: i64) { n += 1 }
+func shift(mut p: Point, by: i64) { p.x += by }
+func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+
+var n: i64 = 1
+bump(n)                 // n == 2: no `&` at the call
+var line = Line { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 } }
+shift(line.to, 5)       // a field of a value struct held in a `var`
+```
+
+The **aliasing rule** makes this sound: while the call runs, nothing but
+the callee can reach the variable. An argument passed in place must be
+
+1. a place of the caller's own storage: a local, or a field of a value
+   struct or tuple held in one -- not a value, a class field or an array
+   element (those are storage of a shared object another reference could
+   reach);
+2. mutable: a `var` (or a parameter), with no `let` field on the way;
+3. not a closure's captured copy;
+4. of exactly the parameter's type (no `str`-to-`String`, `T`-to-`T?` or
+   trait-object conversion: a converted copy is not the variable);
+5. exclusive within the call: no other argument and not the receiver
+   mentions its variable (`swap(a, a)` is rejected).
+
+There are no module-level variables and closures capture by value, so
+these make an in-place call exactly equivalent to copying the value in
+and the final value back out, and that is how every analysis treats it:
+the verifier assumes nothing about a variable passed in place after the
+call (and keeps everything it knew about the others); a `secret` in-place
+parameter carries its taint back to the caller's variable, and a
+non-`secret` one may not be left holding anything that depends on a
+secret, directly or through a branch; the escape analysis counts what is
+written into one as escaping. Code generation passes the address of the
+caller's storage.
+
+A function with an in-place parameter is, for now, called directly and
+only from its own module: it cannot be `public`, a trait method,
+`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
+--jit` falls back to LLVM for it ("an in-place parameter"). `out`
+parameters and the mutable reference types `mut T` and `&mut T` are
+rejected: return the new value or use `inout`.
 
 A function that never returns declares the result `never` (`Never` in
 `std.builtin.type_aliases`): its body must diverge (`loop {}` without a
@@ -184,6 +230,27 @@ read; then the right operand; then the store, with the index checked again
 against the array as it is then. For other types (`String`, arrays,
 classes, value structs, optionals) the right operand comes first and then
 the place.
+
+#### Transfer: `x^`
+
+```codira
+for i in 0..3 {
+    let row: [i64] = [i, i * 10]
+    send(row^)                    // `row` is handed off; it is dead from here
+}
+```
+
+`x^` is the value of the local binding `x` (a `let`, `var` or parameter),
+and `x` is dead afterwards: no reference to `x` may follow the transfer in
+the source (a plain assignment `x = ..` is allowed; it writes), and a
+transfer inside a loop must name a binding declared inside that loop, so no
+iteration transfers a value a previous one handed off. Each break of the
+rule is an error naming the binding. At run time `x^` costs nothing: it is
+`x`. The rule is flow-insensitive, so it rejects a few safe programs -- a
+read of `x` in the `else` of an `if` whose `then` transfers it, or after
+`x = ..` reassigned it: make the transfer the binding's last mention. The
+operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
+compile it.
 
 #### Module-level `let`: constants
 
@@ -3175,9 +3242,12 @@ may not hold an array (it would share a mutable array), so a class with
   is rejected, with a note saying a move would work where it would. A
   channel may carry such objects (`Channel[Job]`) when every value sent on
   it -- in any function, a `select` arm included -- is moved; each send is
-  checked. The receiver owns what it receives, but cannot pass it on
-  again: a received object is not a fresh binding. A moved *array* is not
-  copied at all, on a `spawn` or a channel.
+  checked. The receiver owns what it receives and may pass it on:
+  `let j = <-inbox` of an array or of such an object counts as a fresh
+  binding (its sender copied or moved it), so a stage of a worker pipeline
+  can write `j` and move it on with `outbox <- j` (a received frozen object
+  is shared, not owned, and needs no move). A moved *array* is not copied
+  at all, on a `spawn` or a channel.
   Under Cascade (`--cascade`) a moved object is never released by the
   sender: the uniqueness analysis behind Cascade's releases already
   disqualifies a binding mentioned in a `spawn` or a send, and
@@ -3215,46 +3285,62 @@ may not hold an array (it would share a mutable array), so a class with
 
 **Measured** (same machine and method as "Measured" below: Intel Xeon @
 2.10 GHz, 4 vCPUs, 1 NUMA node, otherwise idle; Codira `-O 3` with a
-release compiler and runtime; Rust 1.97 `opt-level = 3` with rayon 1.10,
-crossbeam-channel 0.5.17 and tokio 1.47.1; Go 1.24.7; median of 7
-alternating runs, milliseconds, each a warm call; `examples/fabric_bench`,
+release compiler and runtime, with main's collector as of December 15
+(reference-free objects not traced, large heaps marked in parallel); Rust
+1.97 `opt-level = 3` with rayon 1.10, crossbeam-channel 0.5.17 and tokio
+1.47.1; Go 1.24.7; median of 7 alternating runs, milliseconds, each a warm
+call, with a collection -- Codira's and Go's -- before the clock starts, so
+that no workload pays for an earlier one's garbage; `examples/fabric_bench`,
 all programs print the same check values):
 
 | workload | workers | Codira | Rust | Go |
 |---|---:|---:|---:|---:|
-| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 240.3 | 468.5 | 126.8 |
-| | 4 | 263.3 | 454.4 | 126.4 |
-| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 915.6 | |
-| | 4 | | 1020.1 | |
-| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.5 | 3.0 | 11.3 |
-| | 4 | 2.8 | 1.9 | 4.3 |
-| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 384.2 | 126.0 | 140.6 |
-| | 4 | 320.6 | 79.2 | 77.6 |
-| building the 1M objects alone | 1 | 56.8 | 55.7 | 42.6 |
-| | 4 | 110.2 | 59.4 | 31.5 |
+| producer/consumer: 1M `String`s `item-<i>` over a channel of capacity 64 (crossbeam `bounded` + a thread; buffered `chan string`) | 1 | 209.0 | 516.1 | 96.3 |
+| | 4 | 211.0 | 382.2 | 98.1 |
+| the same, Rust with tokio (`mpsc::channel(64)`, two tasks on the multi-threaded runtime) | 1 | | 668.1 | |
+| | 4 | | 773.6 | |
+| fan-out/fan-in: 64 tasks each return an array of 16,384 values, folded in order (`group`; rayon `map().collect::<Vec<Vec<_>>>()`; goroutines) | 1 | 3.0 | 2.7 | 3.5 |
+| | 4 | 2.0 | 1.7 | 3.9 |
+| arrays moved into tasks: 64 arrays of 16,384 values, each built by the spawner and moved to a task that sums it (rayon `scope` with `move`; goroutines given the slice) | 1 | 1.6 | 2.0 | 4.6 |
+| | 4 | 2.2 | 0.9 | 4.1 |
+| a pipeline of mutable objects: 200,000 `Job`s (`var` fields) from a source through two stages that each write one and move it on, over channels of capacity 64 (crossbeam + a thread per stage, `Box<Job>`; `chan *job`) | 1 | 210.9 | 100.0 | 26.1 |
+| | 4 | 195.7 | 93.2 | 42.2 |
+| parallel map over objects: 1M frozen objects built once, mapped 10 times in 64 tasks given slices (rayon over `Vec<Box<_>>`; goroutines over `[]*T`) | 1 | 238.9 | 104.9 | 165.0 |
+| | 4 | 175.4 | 68.4 | 64.2 |
+| building the 1M objects alone | 1 | 39.5 | 50.3 | 35.0 |
+| | 4 | 38.4 | 48.5 | 20.6 |
 
 What the numbers say, losses first:
 
-- **Parallel map over objects: 3-4x slower than Rust and Go**, and it
-  hardly scales (1.20x from 1 to 4 workers). The crossing is not the cost:
-  the objects are shared and the slices are made once. The collector is:
-  with a million objects live, each round's 16 MB of slices and results
-  triggers paced collections that mark all of them -- measured with one
-  worker, 3 collections per call, about 63 ms each, about 190 ms of the
-  340 ms. Pacing on allocated payload with a large live heap is the
-  collector's known weakness (see "String Fabric"); Go paces on the live
-  heap (`GOGC`). Building the objects costs what Rust's boxes cost with one
-  worker, and twice as much with four; the build runs on one thread, and
-  why four idle workers double it is not profiled (no `perf` on the
-  benchmark machine).
-- **Strings through a channel: 1.9-2.1x Go**, and faster than Rust here
-  (0.51-0.58x of crossbeam, 0.26x of tokio). Where Rust's time goes is
-  not profiled; it allocates a `String` per message (glibc's allocator)
+- **A pipeline of mutable objects: 2.1x Rust, 4.6-8.1x Go.** Every job is
+  moved, never copied; the cost is the channel. Three channels carry
+  600,000 hand-overs, each a mutex-guarded queue operation plus, because a
+  `Job` holds references, a root-region slot (a second lock and a copy of
+  the word); the scalar `pipeline` row in "Measured" shows the channel
+  alone is 2.4-6.2x Rust and 3.4x Go here. A lock-free channel is not done.
+- **Parallel map over objects: 2.3-2.6x Rust, 1.4-2.7x Go.** The crossing
+  is not the cost (the objects are shared, each slice is made once and,
+  fresh, not copied again). Measured earlier with one worker on the
+  collector before main's December 15 changes: 3 paced collections per
+  call, each marking the million live objects, were about 190 of 340 ms.
+  The first measurement of this table, before those changes and without
+  the collection before the clock, gave 384 / 321 ms; both changed at
+  once, so how much of the difference is the collector is not separated.
+  Go paces on the live heap (`GOGC`).
+- **Strings through a channel: 2.2x Go**, and faster than Rust here
+  (0.41-0.55x of crossbeam, 0.27-0.31x of tokio). Where Rust's time goes
+  is not profiled; it allocates a `String` per message (glibc's allocator)
   and frees it on the other thread, where Codira's strings come from its
   plan buffers and cross as a 24-byte element plus a root-region slot,
-  with no copy. Go's channel is cheaper than Codira's, a mutex-guarded
-  queue (the scalar `pipeline` row in "Measured" shows the same).
-- **Fan-out/fan-in returning arrays: 1.15-1.46x rayon, 0.31-0.66x Go.**
+  with no copy.
+- **Arrays moved into tasks: 0.8x Rust with one worker, 2.6x with four;
+  0.36-0.53x Go.** The move is what makes it cheap: the same program with
+  each array read again after its `spawn` (so it is copied, not moved)
+  took 3.0 / 3.0 ms against 1.5 / 2.1 ms moved (1 / 4 workers, median of
+  5, measured separately). With four workers Codira does not get faster:
+  the spawner builds every array on one thread, and the tasks are too
+  short to overlap with it.
+- **Fan-out/fan-in returning arrays: 1.1-1.2x rayon, 0.5-0.9x Go.**
   Results come back through the group's join, which moves them: nothing
   is copied.
 - **Tasks and channels of scalars cost what they did.** Against `main`
@@ -3293,8 +3379,8 @@ let r = group { spawn total([[1, 2], [3]]); spawn total([tag, tag]); }
   type: `total[[i64]]` copies the nested arrays, `total[Tag]` shares.
 
 Not done: moving a mutable object along a session (its payload types are
-judged where the session is declared); passing a received object on, or
-a move through any binding that was passed on (a parameter, a field);
+judged where the session is declared); a move through a binding that was
+passed on (a parameter, a field) or received by `select`;
 moving
 an object whose fields hold arrays or other mutable objects (it would take
 proof that those are unique too). Maps and other `std` collections are
@@ -3852,12 +3938,17 @@ func zero(a: [i64])
   that the region is whole when the function returns: the region is a
   linear ghost permission, empty on entry, split off at every allocation the
   escape analysis placed in the frame or the region, and at every return the
-  result holds none of those objects, and no object outside the region that
-  existed on entry or that the function itself allocated outside a loop
-  refers to one -- so no chain from a parameter or the result reaches the
-  region through such objects (obligation *region objects do not
-  escape*). It cross-checks the escape analysis. Not checked: objects that
-  callees allocate and objects allocated in a loop. It costs about 5 ms of proof per
+  result holds none of those objects, and no allocated object outside the
+  region refers to one -- so no chain from a parameter or the result reaches
+  the region (obligation *region objects do not escape*). It cross-checks
+  the escape analysis. Calls and loops are covered: a callee given no region
+  object (and no optional, enum or function value, which the verifier does
+  not see into) cannot store or return one, whatever it writes or
+  allocates; a callee given one may store it anywhere it reaches. A loop is
+  checked at every way back to its head (and, for a `for` loop, at every
+  `break`), with the objects earlier iterations allocated, region ones
+  among them, unknown at the head -- so an object stored an iteration after
+  it was allocated is caught too. It costs 5.5-8 ms of proof per
   function (measured on `benches/aurora/regions`' two functions and a small
   one, release build, against 0.07-0.14 ms without), so it is opt-in.
 
@@ -4668,10 +4759,18 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
 
 - **Only what is imported is loaded**: the modules a program's imports
   name, and the modules those import in turn (`import root.<..>` inside
-  `std` means the standard library's root). Nothing else of `std/` is read,
-  and there is **no implicit prelude**: `std/prelude.code` is not in scope
-  in programs (it would pull in all of `std/`, most of which does not check
-  yet). Import what you use, explicitly.
+  `std` means the standard library's root). Nothing else of `std/` is read.
+- **The program prelude** is small: `Result`, `Error`, `AnyError`, `Eq`,
+  `Ord`, `From`, `Into` and `Iterator` (`std/core/prelude.code`) are in
+  scope in every program without an import -- the vocabulary of error
+  handling, comparison, conversion and iteration. Everything else is
+  imported explicitly. A name the program declares or imports itself
+  always wins (a program with its own `enum Result` uses it); the prelude
+  is the last place a name is looked up. Its modules are loaded only when a
+  program mentions one of its names, so a program that names none of them
+  builds without the standard library at all. The standard library's own
+  `std/prelude.code` (which would pull in all of `std/`, most of which does
+  not check yet) is not in scope in programs.
 - **Standard-library modules do not use the prelude either.** Each one
   imports what it uses (`import root.sys.terminate.{panic};`), exactly as
   a program does, so that it means the same whether it is imported by a
@@ -4777,8 +4876,9 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   parameter); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
-  passed as a `mut` parameter, and in-place parameters are rejected; the
-  orderings of `std.atomic.atomic` are module-level `let`s).
+  passed as a `mut` parameter from public functions, and a function with
+  an in-place parameter cannot be `public` yet; the orderings of
+  `std.atomic.atomic` are module-level `let`s).
 - **Linking**: each imported standard-library module is compiled with the
   program into a library of its own in the program's `target/` directory
   (`target/hash$crypto$std.codiralib`), exactly like the program's own
@@ -6567,7 +6667,10 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
   runtime-owned code cells that a hot reload repoints, `downcast()`, and
   object-safety checks (see "Trait objects")
 - imports and visibility (`public`/`internal`/`private`)
-- importing standard-library modules, explicitly, with no prelude:
+- the program prelude (`Result`, `Error`, `AnyError`, `Eq`, `Ord`, `From`,
+  `Into`, `Iterator` without an import; see "Importing the standard
+  library")
+- importing standard-library modules, explicitly:
   `std.crypto.hash`, `std.fs.fs`, `std.memory.region`, `std.bit`,
   `std.math.constants`, `std.math.fast`, `std.hashlib.hash`,
   `std.base64.base64`, `std.random.rng`, `std.sys.terminate`,
@@ -6582,6 +6685,8 @@ Verified through the full pipeline (parser → HIR → LLVM → link → run):
 - `public` functions that take and return value structs, called from
   other modules and from the host
 - algebraic effects and structured concurrency (see below)
+- postfix `^` (transfer): the value of a binding that is dead afterwards
+  (see "Transfer")
 - function values: named functions as values, closures with by-value
   captures, calls through locals, fields and arrays (see "Function values
   and closures")
@@ -6859,14 +6964,12 @@ operations (fair, with an optional `default`), and session types (two
 tasks following dual protocols, checked at compile time; see "Session
 types").
 
-Parsed but **not yet lowered** -- the compiler stops with "... is not
-supported by the code generator yet" naming the construct: postfix `^`. Not available at
-all yet: lazily initialised module-level values (a
+Not available yet: lazily initialised module-level values (a
 module-level `let` must be a constant; a module-level `var` is refused by
-design, see "Bindings"), in-place parameters (`inout`/`mut`/`out` and
-`mut T`/`&mut T`, rejected with "... are not supported yet"), the
-standard library's
-prelude in programs, and the standard-library modules that are not
+design, see "Bindings"), in-place parameters across modules or on
+public functions and trait methods (`inout`/`mut` work within a module, see
+"In-place parameters"), `out` parameters and `mut T`/`&mut T`, and the
+standard-library modules that are not
 importable (most of `std/`: see "Importing the standard library").
 
 ---

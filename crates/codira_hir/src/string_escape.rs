@@ -121,6 +121,13 @@ pub(crate) fn string_flows_query(db: &dyn HirDatabase, func: Function) -> Arc<St
         body: &body,
         infer: &infer,
         out: StringFlows::default(),
+        inout: body
+            .params()
+            .iter()
+            .zip(func.data(db).inout_params())
+            .filter(|(_, &inout)| inout)
+            .map(|((pat, _), _)| *pat)
+            .collect(),
     };
     collector.out.params = body
         .self_param()
@@ -219,6 +226,9 @@ struct Collector<'a> {
     body: &'a Body,
     infer: &'a InferenceResult,
     out: StringFlows,
+    /// The in-place (`inout`/`mut`) parameters: what is assigned to one
+    /// reaches the caller's variable, so it is kept.
+    inout: FxHashSet<PatId>,
 }
 
 /// Where nothing is kept: a value read, compared or copied.
@@ -518,7 +528,9 @@ impl Collector<'_> {
                     Expr::Path(path) => {
                         let resolver = resolver_for_expr(self.db, self.owner, lhs);
                         match resolver.resolve_path_as_value_fully(self.db, path) {
-                            Some((ValueNs::LocalBinding(pat), _)) => vec![Sink::Local(pat)],
+                            Some((ValueNs::LocalBinding(pat), _)) if !self.inout.contains(&pat) => {
+                                vec![Sink::Local(pat)]
+                            }
                             _ => KEPT.to_vec(),
                         }
                     }
