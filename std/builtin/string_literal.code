@@ -93,8 +93,14 @@ public func string_literal_byte(lit: StringLiteral, index: usize) -> u8
 // Byte-wise, not collation-aware: two literals are equal when they are the
 // same bytes.
 
-// Whether two literals hold the same bytes.
-public func string_literal_eq(a: StringLiteral, b: StringLiteral) -> bool {
+// Whether two literals hold the same bytes. Like `string_literal_byte`, it
+// reads through the load intrinsic, so a caller must hold both literals'
+// bytes: a `StringLiteral` is any address and length (`string_literal_from_raw`
+// and the public fields build one from anything), not a promise.
+public func string_literal_eq(a: StringLiteral, b: StringLiteral) -> bool
+    requires readable(a.data, a.length)
+    requires readable(b.data, b.length)
+{
     if a.length != b.length {
         return false;
     }
@@ -109,7 +115,10 @@ public func string_literal_eq(a: StringLiteral, b: StringLiteral) -> bool {
 }
 
 // Whether two literals differ.
-public func string_literal_ne(a: StringLiteral, b: StringLiteral) -> bool {
+public func string_literal_ne(a: StringLiteral, b: StringLiteral) -> bool
+    requires readable(a.data, a.length)
+    requires readable(b.data, b.length)
+{
     return !string_literal_eq(a, b);
 }
 
@@ -118,7 +127,10 @@ public func string_literal_ne(a: StringLiteral, b: StringLiteral) -> bool {
 //
 // A shorter literal that is a prefix of a longer one sorts first, which is
 // why the length comparison happens after the byte loop rather than before.
-public func string_literal_cmp(a: StringLiteral, b: StringLiteral) -> isize {
+public func string_literal_cmp(a: StringLiteral, b: StringLiteral) -> isize
+    requires readable(a.data, a.length)
+    requires readable(b.data, b.length)
+{
     let mut i: usize = 0;
     while i < a.length && i < b.length {
         let left = load_u8(a.data + i);
@@ -141,6 +153,9 @@ public func string_literal_cmp(a: StringLiteral, b: StringLiteral) -> isize {
 }
 
 // Whether `a` sorts before `b`.
-public func string_literal_lt(a: StringLiteral, b: StringLiteral) -> bool {
+public func string_literal_lt(a: StringLiteral, b: StringLiteral) -> bool
+    requires readable(a.data, a.length)
+    requires readable(b.data, b.length)
+{
     return string_literal_cmp(a, b) < 0;
 }
