@@ -228,7 +228,7 @@ seconds to minutes. `test_gc_request_collection` covers the C API.
 | `live_bytes_after_last_collection` | payload bytes the last collection kept |
 | `next_paced_collection_at` | pacing's trigger; `None` when pacing is off |
 | `bytes_allocated`, `objects_allocated` | ever (a growing array counts each new buffer) |
-| `collections` | by cause: paced, at the heap limit, requested, explicit |
+| `collections` | by cause: paced, at the heap limit, requested, explicit; and how many were minor |
 | `bytes_reclaimed`, `objects_reclaimed` | what the collections freed |
 | `collection_time` | the sum of the pauses |
 | `time_to_safepoint` | the part of it spent waiting for threads to stop |
@@ -258,7 +258,7 @@ codira runtime stats (wall time 3.54 s):
   live         258 KiB after the last collection, 3.14 MiB now (next paced collection above 4.00 MiB)
   allocated    114 MiB in 3,820,001 objects
   reclaimed    110 MiB in 3,716,979 objects
-  collections  34: 0 paced, 34 at the heap limit, 0 requested, 0 explicit
+  collections  34: 0 paced, 34 at the heap limit, 0 requested, 0 explicit; 0 minor
   gc time      1.75 s with the world stopped (43.6 us of it waiting for threads to stop)
   pauses       p50 46.1 ms, p99 97.2 ms, max 97.2 ms
 ```
