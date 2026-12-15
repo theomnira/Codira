@@ -36,10 +36,15 @@
 //
 // Shapes. The wrappers carry static shapes the compiler checks in the
 // programs that call them (`T shape(..)` and `@shape_op(..)`, see the
-// language guide): `ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax` and
-// `ai_reshape2`/`ai_reshape3` follow the rule of the runtime service they
-// wrap, and `ai_tensor_1d`/`ai_tensor_2d` return the shape they build. A
-// shape describes a valid handle; a negative result is an error code.
+// language guide): `ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
+// `ai_transpose` and `ai_reshape2`/`ai_reshape3` follow the rule of the
+// runtime service they wrap, `ai_tensor_1d`/`ai_tensor_2d` return the shape
+// they build, and a Linear layer handle carries the shape of its weight
+// `(in_dim, out_dim)`, which `ai_linear_forward` and `ai_linear_mse_sgd_step`
+// check against the input's last dimension. A shape describes a valid
+// handle; a negative result is an error code. A value whose shape the
+// compiler cannot establish is never an error by default (only under
+// `[shapes] strict = true`); the runtime still checks every call.
 //
 // Handles are positive i64 values; a negative value is an AI_ERR_* code. The
 // runtime keeps generation-checked tables with a kind tag, so a freed,
@@ -73,6 +78,7 @@ extern "C" {
     func codira_ai_matmul(a: i64, b: i64) -> i64;
     func codira_ai_add(a: i64, b: i64) -> i64;
     func codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize) -> i64;
+    func codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64;
     func codira_ai_relu(tensor: i64) -> i64;
     func codira_ai_softmax(tensor: i64, axis: usize) -> i64;
     func codira_ai_linear_new(in_dim: usize, out_dim: usize, seed: u64) -> i64;
@@ -203,6 +209,14 @@ public func ai_add(a: i64, b: i64) -> i64 {
     return codira_ai_add(a, b);
 }
 
+// The tensor with axes `a` and `b` swapped (`ai_transpose(t, 0, 1)` is the
+// matrix transpose); the elements are the same. A new handle, or an
+// AI_ERR_* code (AI_ERR_OUT_OF_RANGE for an axis outside the rank).
+@shape_op(transpose)
+public func ai_transpose(tensor: i64, a: usize, b: usize) -> i64 {
+    return codira_ai_transpose(tensor, a, b);
+}
+
 // `max(x, 0)`. Returns a new handle or AI_ERR_BAD_HANDLE.
 @shape_op(same)
 public func ai_relu(tensor: i64) -> i64 {
@@ -219,23 +233,27 @@ public func ai_softmax(tensor: i64, axis: usize) -> i64 {
 // A Linear layer `y = x W + b`, W: [in_dim, out_dim] Xavier-uniform from a
 // seeded (not cryptographic) generator, b zero. The same seed gives the same
 // weights. Returns a layer handle or an AI_ERR_* code.
-public func ai_linear_new(in_dim: usize, out_dim: usize, seed: u64) -> i64 {
+@shape_trusted
+public func ai_linear_new(in_dim: usize, out_dim: usize, seed: u64) -> i64 shape(in_dim, out_dim) {
     return codira_ai_linear_new(in_dim, out_dim, seed);
 }
 
 // Apply a layer to `x: [..., in_dim]` (rank 2 or more). Returns a new
 // tensor handle of shape [..., out_dim] or an AI_ERR_* code.
-public func ai_linear_forward(linear: i64, x: i64) -> i64 {
+@shape_trusted
+public func ai_linear_forward(linear: i64 shape(I, O), x: i64 shape(..S, N, I)) -> i64 shape(..S, N, O) {
     return codira_ai_linear_forward(linear, x);
 }
 
 // A copy of the layer's weight [in_dim, out_dim] as a new tensor handle.
-public func ai_linear_weight(linear: i64) -> i64 {
+@shape_trusted
+public func ai_linear_weight(linear: i64 shape(I, O)) -> i64 shape(I, O) {
     return codira_ai_linear_weight(linear);
 }
 
 // A copy of the layer's bias [out_dim] as a new tensor handle.
-public func ai_linear_bias(linear: i64) -> i64 {
+@shape_trusted
+public func ai_linear_bias(linear: i64 shape(I, O)) -> i64 shape(O) {
     return codira_ai_linear_bias(linear);
 }
 
@@ -243,7 +261,8 @@ public func ai_linear_bias(linear: i64) -> i64 {
 // autodiff, then W -= lr * dW and b -= lr * db (plain SGD). Writes the loss
 // before the update as an f32 to `loss_out` unless it is 0. Returns 0 or an
 // AI_ERR_* code; on an error the layer is unchanged.
-public func ai_linear_mse_sgd_step(linear: i64, x: i64, y: i64, lr: f32, loss_out: usize) -> i32 {
+@shape_trusted
+public func ai_linear_mse_sgd_step(linear: i64 shape(I, O), x: i64 shape(..S, N, I), y: i64 shape(..S, N, O), lr: f32, loss_out: usize) -> i32 {
     return codira_ai_linear_mse_sgd_step(linear, x, y, lr, loss_out);
 }
 

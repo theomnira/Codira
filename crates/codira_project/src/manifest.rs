@@ -23,6 +23,7 @@ pub struct Manifest {
     envelope: Option<EnvelopeTable>,
     runtime: RuntimeSettings,
     capabilities: CapabilitySettings,
+    shapes: ShapeSettings,
 }
 
 /// The manifest's `[capabilities]` table:
@@ -41,6 +42,24 @@ pub struct Manifest {
 pub struct CapabilitySettings {
     /// `mode = "enforce"`.
     pub enforce: bool,
+}
+
+/// The manifest's `[shapes]` table:
+///
+/// ```toml
+/// [shapes]
+/// strict = true
+/// ```
+///
+/// A shape mismatch between two known shapes is always an error. In strict
+/// mode a place where a required shape cannot be established at all is an
+/// error too (see `codira_hir::verify::shape_strict_violations`). The
+/// default, `false`, leaves such places unreported, so existing packages keep
+/// compiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapeSettings {
+    /// `strict = true`.
+    pub strict: bool,
 }
 
 /// How the runtime runs the package, from the manifest's `[runtime]` table:
@@ -195,6 +214,12 @@ impl Manifest {
     /// has no such table).
     pub fn capabilities(&self) -> CapabilitySettings {
         self.capabilities
+    }
+
+    /// Returns the package's `[shapes]` settings (lenient if it has no such
+    /// table).
+    pub fn shapes(&self) -> ShapeSettings {
+        self.shapes
     }
 
     /// Returns the package's `[envelope]` table, if it has one

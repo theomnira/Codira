@@ -4639,19 +4639,31 @@ from the right: dimensions agree when equal or when one is `1`), `same` (the
 result has the first argument's shape: `relu`), `softmax` (as `same`, and a
 literal axis must be within the rank) and `reshape` (the literal arguments
 after the first are the new dimensions, and their product must equal the
-first argument's element count). `std/ai/runtime.code` declares the runtime's
-tensor services this way (`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`,
-`ai_reshape2`, `ai_reshape3`; the runtime gained `codira_ai_reshape`) and gives its constructors (`ai_tensor_1d`,
-`ai_tensor_2d`) the shape they build.
+first argument's element count) and `transpose` (`(tensor, a, b)` swaps the
+dimensions at the literal axes `a` and `b`, which must be within the rank).
+`std/ai/runtime.code` declares the runtime's tensor services this way
+(`ai_matmul`, `ai_add`, `ai_relu`, `ai_softmax`, `ai_transpose`,
+`ai_reshape2`, `ai_reshape3`) and gives its constructors (`ai_tensor_1d`,
+`ai_tensor_2d`) the shape they build. A Linear layer handle carries the
+shape of its weight: `ai_linear_new(i, o, seed)` is `shape(i, o)`, and
+`ai_linear_forward` takes `x: shape(..S, N, i)` and gives `shape(..S, N, o)`
+(`ai_linear_mse_sgd_step` takes `y` of exactly that result shape; the runtime
+also accepts a `y` that broadcasts, which the signature leaves out on
+purpose).
 
 **What is checked.** Every function that writes a shape itself: on a
 parameter, on its result, or on a `let` (`let x: i64 shape(2, 3) = ..`).
 Calling a shaped function or an `@shape_op` one does not opt a caller in, so a
 library can add shapes without breaking programs that never mention them. A shape
-is *required* where a shaped parameter, `let` or result takes a value, and a
-value whose shape the checker cannot establish (read from a field or an
-array, returned by an unshaped function, an unrecognised expression) is an
-error there, never a pass. An `if` whose arms have different shapes, an
+is *required* where a shaped parameter, `let` or result takes a value. A
+mismatch is reported only between two *known* dimensions (a constant, or a
+declared variable); a value whose shape the checker cannot establish (read
+from a field or an array, returned by an unshaped function, an unrecognised
+expression, a non-literal dimension or axis, a rank hidden behind `..S`) is
+*unknown*, and unknown never turns into a mismatch. By default unknown shapes
+are not reported (the runtime still checks every call); `[shapes] strict =
+true` in `codira.toml` makes each place a required shape is unknown an
+error. An `if` whose arms have different shapes, an
 assignment that changes a variable's shape, a dimension that is not provably
 equal, a rank that differs, a softmax axis out of range, a reshape that
 changes the element count, a broadcast of two dimensions that are neither

@@ -7,7 +7,7 @@
 use serde_derive::{Deserialize, Serialize};
 
 use super::{
-    CapabilitySettings, EidosSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
+    CapabilitySettings, EidosSettings, ShapeSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
     RuntimeSettings,
 };
 
@@ -29,6 +29,17 @@ pub struct TomlManifest {
     /// [`CapabilitySettings`].
     #[serde(default)]
     capabilities: Option<TomlCapabilities>,
+    /// How strictly tensor shapes are checked; see [`ShapeSettings`].
+    #[serde(default)]
+    shapes: Option<TomlShapes>,
+}
+
+/// The `[shapes]` table. Unknown keys are an error: a misspelt `strict`
+/// would otherwise leave the package unchecked.
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TomlShapes {
+    strict: Option<bool>,
 }
 
 /// The `[capabilities]` table. Unknown keys and values are an error: a
@@ -245,6 +256,9 @@ impl TomlManifest {
                 .unwrap_or_default(),
             envelope: self.envelope.map(envelope_table).transpose()?,
             capabilities: self.capabilities.unwrap_or_default().into_settings()?,
+            shapes: ShapeSettings {
+                strict: self.shapes.unwrap_or_default().strict.unwrap_or(false),
+            },
             runtime: self
                 .runtime
                 .map(TomlRuntime::into_settings)

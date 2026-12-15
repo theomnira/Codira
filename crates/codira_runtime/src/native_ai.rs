@@ -333,6 +333,19 @@ pub extern "C" fn codira_ai_reshape(tensor: i64, shape_addr: usize, rank: usize)
     })
 }
 
+/// The tensor with axes `a` and `b` swapped, a new handle (the elements are
+/// the same; a later `reshape` copies them into the new order as needed).
+/// Returns a new tensor handle or a negative `AI_ERR_*` code
+/// (`AI_ERR_OUT_OF_RANGE` for an axis outside the rank).
+pub extern "C" fn codira_ai_transpose(tensor: i64, a: usize, b: usize) -> i64 {
+    guarded(|| {
+        publish(
+            tensor_for(tensor)
+                .and_then(|tensor| tensor.transpose(a, b).map_err(|error| error_code(&error))),
+        )
+    })
+}
+
 /// `max(x, 0)` element-wise. Returns a new tensor handle or
 /// [`AI_ERR_BAD_HANDLE`].
 pub extern "C" fn codira_ai_relu(tensor: i64) -> i64 {
@@ -530,6 +543,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_ai_reshape as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_reshape",
+        ),
+        IntoFunctionDefinition::into(
+            codira_ai_transpose as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_ai_transpose",
         ),
         IntoFunctionDefinition::into(
             codira_ai_relu as extern "C" fn(i64) -> i64,
