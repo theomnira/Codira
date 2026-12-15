@@ -416,12 +416,21 @@ pub struct InstantiationOverflow {
 pub fn collect_instances(
     db: &dyn HirDatabase,
     roots: impl IntoIterator<Item = Function>,
+    follow: impl FnMut(Function) -> bool,
+) -> Result<Vec<(Instance, Arc<InferenceResult>)>, InstantiationOverflow> {
+    collect_instances_from(db, roots.into_iter().map(Instance::of), follow)
+}
+
+/// [`collect_instances`] from instances (a generic function at given
+/// arguments) rather than functions.
+pub fn collect_instances_from(
+    db: &dyn HirDatabase,
+    roots: impl IntoIterator<Item = Instance>,
     mut follow: impl FnMut(Function) -> bool,
 ) -> Result<Vec<(Instance, Arc<InferenceResult>)>, InstantiationOverflow> {
     let mut seen: FxHashSet<Instance> = FxHashSet::default();
     let mut queue: VecDeque<Instance> = VecDeque::new();
-    for root in roots {
-        let instance = Instance::of(root);
+    for instance in roots {
         if seen.insert(instance.clone()) {
             queue.push_back(instance);
         }

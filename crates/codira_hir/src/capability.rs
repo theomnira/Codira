@@ -332,7 +332,10 @@ pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> 
 /// standard-library functions it calls reach. So no standard-library function
 /// has to say so by hand, and one that begins to use a service later is gated
 /// without anyone remembering to. A call through a function value or a trait
-/// object is not followed (the callee is not known).
+/// object is not followed (the callee is not known); a trait method called
+/// through a generic parameter of a standard-library function is not followed
+/// either (the program that instantiates it is checked: see
+/// `ambient_authority_violations`).
 fn std_requirements(
     db: &dyn HirDatabase,
     func: Function,
@@ -424,8 +427,8 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                     .filter(|s| s.module(db).package().is_std(db))
                     .map(|s| s.name(db).to_string())
                     .collect();
-                let at = |id| {
-                    frame.site(id).map_or_else(String::new, |site| {
+                let at = |id: Option<_>| {
+                    id.and_then(|id| frame.site(id)).map_or_else(String::new, |site| {
                         format!(
                             " ({})",
                             crate::realtime::location(db, frame.file_id, &site)
@@ -433,7 +436,7 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                     })
                 };
                 // The standard-library function `target`, reached by `how`.
-                let mut report_std = |out: &mut Vec<String>, target: Function, how: &str, id| {
+                let mut report_std = |out: &mut Vec<String>, target: Function, how: &str, id: Option<_>| {
                     for (capability, what) in std_requirements(db, target, &mut memo) {
                         if held_std.iter().any(|h| *h == capability) {
                             continue;
@@ -470,10 +473,56 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                              codira.toml): take a `@capability` `{capability}` as a parameter and \
                              pass it down",
                             func.name(db),
-                            at(id),
+                            at(Some(id)),
                         ));
                     } else if target.module(db).package().is_std(db) {
-                        report_std(&mut out, target, "uses as a value", id);
+                        report_std(&mut out, target, "uses as a value", Some(id));
+                    }
+                }
+                // A trait method called through a generic parameter, or on a
+                // concrete type of a generic trait, runs whatever implementation
+                // the instance's types select: in `func run[T: Source](s: T)`
+                // the call `s.read()` is checked nowhere but where `run` is
+                // instantiated with a standard-library type whose `read` reaches
+                // a service. So the function that makes the instantiation (a
+                // non-generic one: a generic function is checked where it is
+                // instantiated) holds the capability, as it does for a call to
+                // that implementation made directly. The instances reached are
+                // followed through generic callees only: a non-generic program
+                // function is checked on its own.
+                if !func.is_generic(db) {
+                    if let Ok(instances) = crate::mono::collect_instances_from(
+                        db,
+                        [crate::mono::Instance::of(func)],
+                        |_| false,
+                    ) {
+                        for (instance, resolved) in instances {
+                            let declared = instance.function().infer(db);
+                            let instance_body = instance.function().body(db);
+                            for (call, expr) in instance_body.exprs() {
+                                if !matches!(expr, Expr::MethodCall { .. }) {
+                                    continue;
+                                }
+                                let (Some(now), Some(before)) =
+                                    (resolved.method_resolution(call), declared.method_resolution(call))
+                                else {
+                                    continue;
+                                };
+                                let (now, before) = (Function::from(now), Function::from(before));
+                                if now == before
+                                    || now.is_extern(db)
+                                    || !now.module(db).package().is_std(db)
+                                {
+                                    continue;
+                                }
+                                report_std(
+                                    &mut out,
+                                    now,
+                                    "reaches, through a generic or trait call of",
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
                 for (id, expr) in body.exprs() {
@@ -487,7 +536,7 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                         {
                             let target = instance.function();
                             if !target.is_extern(db) && target.module(db).package().is_std(db) {
-                                report_std(&mut out, target, "makes a trait object whose vtable runs", id);
+                                report_std(&mut out, target, "makes a trait object whose vtable runs", Some(id));
                             }
                         }
                     }
@@ -521,10 +570,10 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                              codira.toml): take a `@capability` `{capability}` as a parameter and \
                              pass it down",
                             func.name(db),
-                            at(id),
+                            at(Some(id)),
                         ));
                     } else if callee.module(db).package().is_std(db) {
-                        report_std(&mut out, callee, "calls", id);
+                        report_std(&mut out, callee, "calls", Some(id));
                     }
                 }
             }
@@ -822,6 +871,36 @@ mod tests {
             assert!(v.contains(needle), "wanted `{needle}` in:\n{v}");
         }
         for clean in ["`value_with`", "`object_with`", "`harmless_object`", "`calls_directly_only`"] {
+            assert!(!v.contains(clean), "{clean} in:\n{v}");
+        }
+    }
+
+    #[test]
+    fn a_trait_method_called_through_a_generic_parameter_needs_the_capability() {
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.io.{Reader, Sock, Plain}
+        import std.cap.Net
+        func run[T: Reader](r: T) -> i64 { r.read() }
+        func twice[T: Reader](r: T) -> i64 { run(r) + 1 }
+        func generic_without(s: Sock) -> i64 { run(s) }
+        func generic_with(net: Net, s: Sock) -> i64 { run(s) }
+        func nested_without(s: Sock) -> i64 { twice(s) }
+        func nested_with(net: Net, s: Sock) -> i64 { twice(s) }
+        func harmless(p: Plain) -> i64 { run(p) + twice(p) }
+        "#,
+            Some(STD_NET),
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        for needle in [
+            "`generic_without` reaches, through a generic or trait call of the standard-library function `read`",
+            "`nested_without` reaches, through a generic or trait call of the standard-library function `read`",
+        ] {
+            assert!(v.contains(needle), "wanted `{needle}` in:\n{v}");
+        }
+        // The generic functions themselves are checked where they are instantiated.
+        for clean in ["`run`", "`twice`", "`generic_with`", "`nested_with`", "`harmless`"] {
             assert!(!v.contains(clean), "{clean} in:\n{v}");
         }
     }

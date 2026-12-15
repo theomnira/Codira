@@ -4944,9 +4944,13 @@ standard-library function as a value (`let f = tcp_connect`, or passing it on)
 needs what it reaches, at the function that names it, as a call would; and
 making a value into a `dyn Trait` whose vtable runs a standard-library method
 that reaches a service needs it at the function that makes the object. The
-check follows these and direct and method calls. It does not follow a call
-through a generic parameter's trait method (the implementation is not known at
-the call), and it enforces nothing at run time.
+check follows these and direct and method calls, and a trait method called
+through a generic parameter: `func run[T: Reader](r: T) { r.read() }` is checked
+where it is instantiated, so a function that calls `run(sock)` with a
+standard-library `Sock` whose `read` reaches the network needs `Net` (through
+nested generic functions too). A call through a function value or a trait object
+that the program receives from elsewhere is not followed (the callee is not
+known there), and the check enforces nothing at run time.
 `@gated(C)` on a standard-library function is honoured the same way, in enforce
 mode only; outside it the standard library's gates are not checked, where a
 program's own `@gated` functions are always checked.
