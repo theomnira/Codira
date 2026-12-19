@@ -325,7 +325,13 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     // ALPN: the server accepts http/1.1.
     let (ok, _, err) = curl(&["-v", "-o", "/dev/null", "--cacert", ca_arg, &url("/hello")]);
     assert!(ok, "{err}");
-    assert!(err.contains("ALPN: server accepted http/1.1"), "{err}");
+    // curl 7.x words it "ALPN, server accepted to use http/1.1", curl 8 says
+    // "ALPN: server accepted http/1.1"; the runners have both.
+    assert!(
+        err.contains("ALPN: server accepted http/1.1")
+            || err.contains("ALPN, server accepted to use http/1.1"),
+        "{err}"
+    );
 
     // openssl: TLS 1.3 and TLS 1.2 both work, and the chain verifies against
     // our authority; the same name checks for the other name fail.
