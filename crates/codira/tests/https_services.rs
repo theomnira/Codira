@@ -240,9 +240,19 @@ func text_of(path: str) -> String {{
 /// Where curl writes a body nobody reads.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
+/// Options every curl call here takes: on Windows, curl's TLS (Schannel)
+/// asks for the revocation status of the test authority's certificate,
+/// which nothing can answer, and refuses the connection.
+const CURL_TLS: &[&str] = if cfg!(windows) {
+    &["--ssl-no-revoke"]
+} else {
+    &[]
+};
+
 fn curl(args: &[&str]) -> (bool, String, String) {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "30"])
+        .args(CURL_TLS)
         .args(args)
         .output()
         .expect("curl is needed for this test");
@@ -292,6 +302,7 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     let file = dir.path().join("payload");
     std::fs::write(&file, &payload).unwrap();
     let echoed = Command::new("curl")
+        .args(CURL_TLS)
         .args([
             "-sS",
             "--max-time",

@@ -52,7 +52,13 @@ fn ok(source: &str) -> String {
 #[test]
 fn os_path_splits_joins_normalises_and_asks_the_file_system() {
     let scratch = tempfile::tempdir().unwrap();
+    // On Windows, `canonicalize` puts a `\\?\` prefix on the path, and such
+    // a path takes no `/` separators, which `join` writes; it is dropped.
     let root = scratch.path().canonicalize().unwrap();
+    let root = match root.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) => std::path::PathBuf::from(rest),
+        None => root,
+    };
     std::fs::create_dir(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/data.txt"), "x").unwrap();
     #[cfg(unix)]
@@ -111,10 +117,13 @@ public func main() {{
     } else {
         "false false"
     };
+    // A relative path made absolute is under the current directory, which
+    // on Windows starts with a drive rather than `/`.
+    let rel_is_absolute = !cfg!(windows);
     assert_eq!(
         out,
         format!(
-            "a/b\na/b\n/b\na/b/c\n/usr/lib\nlibc.so\n/\ntrue\ndir/archive.tar\n.gz\n.bashrc\ntrue\nc.txt\n/a/b\n/a/b/d\n../x\n.\n/r\ntrue\ntrue true false false true\n{expected_link}\n"
+            "a/b\na/b\n/b\na/b/c\n/usr/lib\nlibc.so\n/\ntrue\ndir/archive.tar\n.gz\n.bashrc\ntrue\nc.txt\n/a/b\n/a/b/d\n../x\n.\n/r\n{rel_is_absolute}\ntrue true false false true\n{expected_link}\n"
         )
     );
 }
