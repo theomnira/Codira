@@ -98,7 +98,10 @@ public func main() {
     println(process_id() > 0)
 }
 "#
-    .replace("{target}", target_path.to_str().unwrap())
+    .replace(
+        "{target}",
+        &target_path.to_str().unwrap().replace('\\', "\\\\"),
+    )
     .replace("{long}", &"x".repeat(6000));
     std::fs::write(dir.path().join("src/mod.code"), program).unwrap();
     let tmp = tempfile::tempdir().unwrap();

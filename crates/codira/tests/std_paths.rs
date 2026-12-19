@@ -103,7 +103,7 @@ public func main() {{
     println(f"{{link}} {{plain}}")
 }}
 "#,
-        root = root.display()
+        root = root.display().to_string().replace('\\', "\\\\")
     );
     let out = ok(&source);
     let expected_link = if cfg!(unix) {

@@ -114,7 +114,7 @@ public func main() {
     }
 }
 "#
-    .replace("{missing}", &missing);
+    .replace("{missing}", &missing.replace('\\', "\\\\"));
     let out = run_ok(&program);
     assert_eq!(
         out,
@@ -192,8 +192,8 @@ public func main() {
     println(big.to_string(), " ", big.error_type() == nil)
 }
 "#
-    .replace("{good}", good.to_str().unwrap())
-    .replace("{bad}", bad.to_str().unwrap());
+    .replace("{good}", &good.to_str().unwrap().replace('\\', "\\\\"))
+    .replace("{bad}", &bad.to_str().unwrap().replace('\\', "\\\\"));
     let out = run_ok(&program);
     assert_eq!(
         out,
@@ -263,7 +263,7 @@ public func main() {
     }
 }
 "#
-    .replace("{missing}", &missing);
+    .replace("{missing}", &missing.replace('\\', "\\\\"));
     let out = run_ok(&program);
     assert_eq!(out, "5 0\nopening attempt 1: file not found 1\n");
 }
@@ -283,7 +283,7 @@ public func main() -> Result[(), AnyError] {
     Result.Ok(())
 }
 "#
-    .replace("{missing}", &missing);
+    .replace("{missing}", &missing.replace('\\', "\\\\"));
     let (code, stdout, stderr) = run(&program);
     assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     // What was printed before the error is flushed first.

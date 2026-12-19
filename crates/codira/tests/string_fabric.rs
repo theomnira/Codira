@@ -190,6 +190,13 @@ public func build(n: i64) -> String {
     let on_x86_64_linux = cfg!(all(target_arch = "x86_64", target_os = "linux"))
         || cfg!(all(target_arch = "aarch64", target_os = "linux"));
     for name in ["append_word", "append_text", "append_number", "build"] {
+        // Without a thread pointer the check is a compare-and-swap of the
+        // fill, which needs the length before the bytes are written; a
+        // number's is not known then, so its append is the runtime call
+        // there (`gen_fast_append`).
+        if !on_x86_64_linux && name == "append_number" {
+            continue;
+        }
         let function = function_ir(&ir, name);
         let blocks = blocks(function);
         // The check: the owner word against the thread pointer (or, on a

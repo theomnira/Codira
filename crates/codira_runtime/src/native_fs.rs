@@ -354,6 +354,15 @@ pub extern "C" fn codira_fs_open(path_addr: usize, path_len: usize, flags: u32) 
         }
         let file = match retry(|| options.open(path)) {
             Ok(file) => file,
+            // Windows refuses to open a directory as a file with access
+            // denied; it is the same mistake as on Unix, so the same error.
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) =>
+            {
+                return i64::from(refuse(FS_ERR_IS_A_DIRECTORY));
+            }
             Err(error) => return i64::from(error_code(&error)),
         };
         // Opening a directory read-only succeeds on Unix; nothing a file

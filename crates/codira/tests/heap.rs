@@ -370,11 +370,16 @@ public func small() -> bool { true }
     let output = codira("test", dir.path(), &[], &[]);
     let out = stdout(&output);
     assert!(!output.status.success(), "{out}");
+    // Rust words the exit status "exit status: 102" on Unix and "exit code:
+    // 102" on Windows.
+    let crashed = |status: &str| {
+        format!(
+            "grows_forever ... FAILED: crashed ({status}): fatal: out of memory: cannot allocate \
+             `Node` (24 bytes)"
+        )
+    };
     assert!(
-        out.contains(
-            "grows_forever ... FAILED: crashed (exit status: 102): fatal: out of memory: cannot \
-             allocate `Node` (24 bytes)"
-        ),
+        out.contains(&crashed("exit status: 102")) || out.contains(&crashed("exit code: 102")),
         "{out}\n{}",
         stderr(&output)
     );

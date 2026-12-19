@@ -232,10 +232,13 @@ func text_of(path: str) -> String {{
     }}
 }}
 "#,
-        cert = cert.display(),
-        key = key.display(),
+        cert = cert.display().to_string().replace('\\', "\\\\"),
+        key = key.display().to_string().replace('\\', "\\\\"),
     )
 }
+
+/// Where curl writes a body nobody reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 fn curl(args: &[&str]) -> (bool, String, String) {
     let output = Command::new("curl")
@@ -323,7 +326,7 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     assert!(err.to_lowercase().contains("certificate"), "{err}");
 
     // ALPN: the server accepts http/1.1.
-    let (ok, _, err) = curl(&["-v", "-o", "/dev/null", "--cacert", ca_arg, &url("/hello")]);
+    let (ok, _, err) = curl(&["-v", "-o", NULL_DEVICE, "--cacert", ca_arg, &url("/hello")]);
     assert!(ok, "{err}");
     // curl 7.x words it "ALPN, server accepted to use http/1.1", curl 8 says
     // "ALPN: server accepted http/1.1"; the runners have both.
@@ -530,7 +533,7 @@ public func main() {{
     println(f"url: {{up}} {{us}}")
 }}
 "#,
-        ca = ca_file.display(),
+        ca = ca_file.display().to_string().replace('\\', "\\\\"),
         good = p_good,
         other = p_other,
         old = p_old,

@@ -1111,8 +1111,8 @@ public func main() {
     show(total("{good}.missing"))
 }
 "#
-    .replace("{good}", good.to_str().unwrap())
-    .replace("{bad}", bad.to_str().unwrap());
+    .replace("{good}", &good.to_str().unwrap().replace('\\', "\\\\"))
+    .replace("{bad}", &bad.to_str().unwrap().replace('\\', "\\\\"));
     let (_dir, stdout) = run_ok(&[("mod.code", &program)]);
     assert_eq!(stdout, "42\n2\nnot found\n");
 }

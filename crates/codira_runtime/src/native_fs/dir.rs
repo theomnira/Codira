@@ -461,7 +461,12 @@ mod tests {
         let first = std::str::from_utf8(&path[..path_len as usize])
             .unwrap()
             .to_owned();
-        assert!(first.starts_with(&format!("{base}/.codira-")), "{first}");
+        // Under `base`, with the platform's separator.
+        assert!(
+            first.starts_with(&format!("{base}/.codira-"))
+                || first.starts_with(&format!("{base}\\.codira-")),
+            "{first}"
+        );
         // It is writable and readable through the handle.
         assert_eq!(codira_fs_write(handle, b"scratch".as_ptr() as usize, 7), 7);
         assert_eq!(codira_fs_seek(handle, 0, 0), 0);

@@ -528,6 +528,9 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
 }
 
 /// Runs `curl` with `args`; returns its standard output.
+/// Where curl writes a body nobody reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn curl(args: &[&str]) -> String {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "30"])
@@ -594,7 +597,7 @@ fn curl_talks_to_a_codira_server() {
     assert_eq!(curl(&["-X", "DELETE", &url("/method")]), "DELETE");
     curl_connections += 1;
     assert_eq!(
-        curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/nope")]),
+        curl(&["-o", NULL_DEVICE, "-w", "%{http_code}", &url("/nope")]),
         "404"
     );
     curl_connections += 1;
