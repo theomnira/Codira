@@ -291,11 +291,22 @@ fn array_filled_is_a_counted_fill_loop() {
 fn four_accumulators_stay_four_independent_fma_chains() {
     let ir = ir_with(&["-O", "2"]);
     let body = function_ir(&ir, "dot4");
-    let chains = body.matches("call double @llvm.fma.f64").count();
-    assert!(chains >= 4, "{chains} fma calls in:\n{body}");
+    // LLVM may pack the chains into vectors (on AArch64 it makes two
+    // `<2 x double>` chains of the four): each lane is a chain.
+    let lanes = |scalar: &str, vector: &dyn Fn(u32) -> String| {
+        body.matches(scalar).count()
+            + [2u32, 4, 8]
+                .iter()
+                .map(|&n| n as usize * body.matches(vector(n).as_str()).count())
+                .sum::<usize>()
+    };
+    let chains = lanes("call double @llvm.fma.f64", &|n| {
+        format!("call <{n} x double> @llvm.fma.v{n}f64")
+    });
+    assert!(chains >= 4, "{chains} fma lanes in:\n{body}");
     // One loop-carried `double` per accumulator in the main loop: four chains
     // for the scheduler to overlap rather than one long dependency.
-    let carried = body.matches("= phi double").count();
+    let carried = lanes("= phi double", &|n| format!("= phi <{n} x double>"));
     assert!(carried >= 4, "{carried} carried accumulators in:\n{body}");
 }
 
