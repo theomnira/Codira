@@ -178,6 +178,7 @@ pub fn find_cvc5() -> Option<Installed> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -190,6 +191,8 @@ mod tests {
         ctx.to_smtlib2(&[x.ult(ctx.bv_lit(bound, 8))], x.ugt(ctx.bv_lit(5, 8)))
     }
 
+    // The stand-in checkers are shell scripts.
+    #[cfg(unix)]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -211,6 +214,7 @@ mod tests {
     /// With cvc5 installed and a stand-in checker, the protocol is: cvc5's
     /// proof goes to the checker, and only the checker's `valid` counts.
     #[test]
+    #[cfg(unix)]
     fn only_the_checkers_word_counts() {
         let Some(cvc5) = find_cvc5() else { return };
         let dir = tempfile::tempdir().unwrap();

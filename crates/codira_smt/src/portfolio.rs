@@ -451,7 +451,9 @@ mod tests {
         }
     }
 
+    // The slow "solver" is a shell script.
     #[test]
+    #[cfg(unix)]
     fn a_deadline_kills_a_slow_solver() {
         use std::os::unix::fs::PermissionsExt;
         // A "solver" that reads its input and then never answers.
