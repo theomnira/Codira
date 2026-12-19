@@ -38,6 +38,7 @@ opaque_handle!(Z3_app);
 opaque_handle!(Z3_stats);
 opaque_handle!(Z3_fixedpoint);
 opaque_handle!(Z3_pattern);
+opaque_handle!(Z3_param_descrs);
 
 pub type Z3_string = *const c_char;
 
@@ -55,6 +56,10 @@ pub const Z3_OK: Z3_error_code = 0;
 /// `Z3_error_handler`: called on an API error. `None` (a null handler)
 /// makes Z3 record the error for `Z3_get_error_code` and return instead.
 pub type Z3_error_handler = Option<unsafe extern "C" fn(c: Z3_context, e: Z3_error_code)>;
+
+/// `Z3_PK_INVALID` of the C `Z3_param_kind` enum: a name the parameter
+/// descriptions do not have.
+pub const Z3_PK_INVALID: c_int = 6;
 
 /// `Z3_OP_AND` from `Z3_decl_kind` (`z3_api.h`).
 pub const Z3_OP_AND: std::ffi::c_uint = 0x105;
@@ -164,6 +169,10 @@ extern "C" {
     pub fn Z3_params_dec_ref(c: Z3_context, p: Z3_params);
     pub fn Z3_params_set_uint(c: Z3_context, p: Z3_params, k: Z3_symbol, v: std::ffi::c_uint);
     pub fn Z3_solver_set_params(c: Z3_context, s: Z3_solver, p: Z3_params);
+    pub fn Z3_solver_get_param_descrs(c: Z3_context, s: Z3_solver) -> Z3_param_descrs;
+    pub fn Z3_param_descrs_inc_ref(c: Z3_context, p: Z3_param_descrs);
+    pub fn Z3_param_descrs_dec_ref(c: Z3_context, p: Z3_param_descrs);
+    pub fn Z3_param_descrs_get_kind(c: Z3_context, p: Z3_param_descrs, n: Z3_symbol) -> c_int;
 
     // ---- model extraction ---------------------------------------------------
     // `bool` here is C99 `_Bool`, which Rust's `bool` is ABI-compatible
@@ -399,21 +408,15 @@ pub const Z3_ARRAY_SORT: c_int = 5;
 
 /// Bit-vector operators of the C `Z3_decl_kind` enum (`Z3_OP_BNUM` is
 /// 0x400; the rest follow it in order). Checked by `nonlinear_terms_are_found`.
+/// Only these first ones are numbered the same in every Z3 release; the rest
+/// of the range, up to the proof operators at 0x500, are told apart by name.
+pub const Z3_OP_BNUM: std::ffi::c_uint = 0x400;
+pub const Z3_OP_BV_END: std::ffi::c_uint = 0x500;
 pub const Z3_OP_BMUL: std::ffi::c_uint = 0x406;
 /// `Z3_OP_BSDIV` .. `Z3_OP_BSMOD`: signed and unsigned division, remainder
 /// and modulus, contiguous.
 pub const Z3_OP_BSDIV: std::ffi::c_uint = 0x407;
 pub const Z3_OP_BSMOD: std::ffi::c_uint = 0x40b;
-/// The same with division by zero left uninterpreted.
-pub const Z3_OP_BSDIV0: std::ffi::c_uint = 0x40c;
-pub const Z3_OP_BSMOD0: std::ffi::c_uint = 0x410;
-/// Overflow checks of a product: signed overflow, unsigned overflow, signed
-/// underflow.
-pub const Z3_OP_BSMUL_NO_OVFL: std::ffi::c_uint = 0x434;
-pub const Z3_OP_BSMUL_NO_UDFL: std::ffi::c_uint = 0x436;
-/// Division and the rest by a divisor known not to be zero.
-pub const Z3_OP_BSDIV_I: std::ffi::c_uint = 0x437;
-pub const Z3_OP_BSMOD_I: std::ffi::c_uint = 0x43b;
 /// `Z3_NUMERAL_AST` of the C `Z3_ast_kind` enum.
 pub const Z3_NUMERAL_AST: c_int = 0;
 /// `Z3_APP_AST`.

@@ -33,7 +33,28 @@ impl<'ctx> Solver<'ctx> {
     /// the same query gives the same search, so a seed is reproducible.
     pub fn set_seed(&self, seed: u32) {
         self.set_uint_param("random_seed", seed);
-        self.set_uint_param("sat.random_seed", seed);
+        // The SAT engine reads the solver's `random_seed` too. Its own name
+        // for it is not a solver parameter: Z3 4.8 ignores it there, and
+        // later releases stop the process on it, so it is set only where
+        // the solver lists it.
+        if self.has_param("sat.random_seed") {
+            self.set_uint_param("sat.random_seed", seed);
+        }
+    }
+
+    /// Whether this solver's parameter descriptions have `key`.
+    fn has_param(&self, key: &str) -> bool {
+        let key = CString::new(key).expect("parameter names have no NUL");
+        // Safety: the descriptions are reference-counted and released here;
+        // `key` is NUL-terminated and outlives the call.
+        unsafe {
+            let descrs = ffi::Z3_solver_get_param_descrs(self.ctx.raw, self.raw);
+            ffi::Z3_param_descrs_inc_ref(self.ctx.raw, descrs);
+            let symbol = ffi::Z3_mk_string_symbol(self.ctx.raw, key.as_ptr());
+            let kind = ffi::Z3_param_descrs_get_kind(self.ctx.raw, descrs, symbol);
+            ffi::Z3_param_descrs_dec_ref(self.ctx.raw, descrs);
+            kind != ffi::Z3_PK_INVALID
+        }
     }
 
     /// Z3's count of resource units the last `check` consumed: the
@@ -167,5 +188,18 @@ impl Context {
                 _ => (CheckOutcome::Unknown(solver.reason_unknown()), Vec::new()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Context;
+
+    #[test]
+    fn a_solver_knows_its_own_parameters() {
+        let ctx = Context::new();
+        let solver = ctx.solver();
+        assert!(solver.has_param("random_seed"));
+        assert!(!solver.has_param("no_such_parameter"));
     }
 }
