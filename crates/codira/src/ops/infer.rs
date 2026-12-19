@@ -530,7 +530,7 @@ fn infer_function(
             .collect();
         (text, placed, loops)
     };
-    let _ = placed_unused(&placed);
+    placed_unused(&placed);
     driver.set_file_text(file.as_str(), &spliced).ok()?;
     let verdict = {
         let db = driver.db();

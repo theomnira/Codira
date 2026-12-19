@@ -193,6 +193,7 @@ fn measure(
 }
 
 /// Tries `clauses` on the function and puts the source back.
+#[allow(clippy::too_many_arguments)]
 fn try_clauses(
     driver: &mut Driver,
     name: &str,

@@ -306,6 +306,7 @@ pub(crate) fn suggest_ensures(driver: &mut Driver, only: Option<&str>) {
         ));
     }
     // Apply them all, in memory, and count what the package is left with.
+    #[allow(clippy::type_complexity)]
     let mut by_file: Vec<(RelativePathBuf, String, Vec<(usize, Vec<String>)>)> = Vec::new();
     for (_, file, _, body_start, text, clauses) in &accepted {
         match by_file.iter_mut().find(|(f, ..)| f == file) {
