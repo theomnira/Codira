@@ -94,7 +94,7 @@ pub fn is_frozen_container(db: &dyn HirDatabase, strukt: crate::Struct) -> bool 
         .is_some_and(|list| {
             list.attributes().any(|attr| {
                 attr.path()
-                    .is_some_and(|p| p.syntax().text().to_string() == "frozen_container")
+                    .is_some_and(|p| p.syntax().text() == "frozen_container")
             })
         })
 }
@@ -187,10 +187,8 @@ fn has_std_attribute(db: &dyn HirDatabase, strukt: crate::Struct, name: &str) ->
         .value
         .attribute_list()
         .is_some_and(|list| {
-            list.attributes().any(|attr| {
-                attr.path()
-                    .is_some_and(|p| p.syntax().text().to_string() == name)
-            })
+            list.attributes()
+                .any(|attr| attr.path().is_some_and(|p| p.syntax().text() == name))
         })
 }
 

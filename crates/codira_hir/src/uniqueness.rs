@@ -355,7 +355,7 @@ fn analyze(db: &dyn HirDatabase, func: Function) -> FunctionUniqueness {
                     Statement::Expr(e) => contains(*e),
                 })
                 .map(|(i, _)| i)
-                .last()
+                .next_back()
                 .unwrap_or(candidate.statement);
             ReleasePoint::AfterStatement(last)
         };

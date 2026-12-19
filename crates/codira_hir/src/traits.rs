@@ -347,11 +347,7 @@ impl Bound {
     }
 
     fn param_ty(&self, db: &dyn HirDatabase) -> Ty {
-        TyKind::TypeParam(
-            self.param,
-            self.param.name(db).unwrap_or_else(|| name![Self]),
-        )
-        .intern()
+        TyKind::TypeParam(self.param, self.param.name(db).unwrap_or(name![Self])).intern()
     }
 }
 
@@ -997,7 +993,7 @@ pub fn resolve_method(
                 .generic_environment(db)
                 .iter()
                 .map(|p| {
-                    if p.owner == GenericDefId::FunctionId(f.id.into()) {
+                    if p.owner == GenericDefId::FunctionId(f.id) {
                         return own
                             .get(p.index as usize)
                             .cloned()

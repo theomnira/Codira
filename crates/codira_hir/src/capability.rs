@@ -450,7 +450,7 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                 let mut report_std =
                     |out: &mut Vec<String>, target: Function, how: &str, id: Option<_>| {
                         for (capability, what) in std_requirements(db, target, &mut memo) {
-                            if held_std.iter().any(|h| *h == capability) {
+                            if held_std.contains(&capability) {
                                 continue;
                             }
                             out.push(format!(

@@ -720,6 +720,7 @@ impl<'db> Txn<'db> {
                     .map(|v| (k, v))
             });
         let written = self.writes.range::<[u8], _>((start, end));
+        #[allow(clippy::type_complexity)]
         let (mut a, mut b): (
             Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)> + '_>,
             Box<dyn Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> + '_>,

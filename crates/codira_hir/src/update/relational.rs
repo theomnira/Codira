@@ -42,9 +42,9 @@
 //! arbitrary -- unless the class has a declared relation.
 //!
 //! Each version's `requires` bounds the inputs. A clause over the scalars is
-//! encoded over the interface; one that reads the heap (`c.n > 0`, `a.len()
-//! > 0`) or divides by anything but a non-zero literal (`10 / k == 5`) is
-//! evaluated by its side over the shared entry heap, and assumed where its
+//! encoded over the interface; one that reads the heap (`c.n > 0`,
+//! `a.len() > 0`) or divides by anything but a non-zero literal (`10 / k == 5`)
+//! is evaluated by its side over the shared entry heap, and assumed where its
 //! own side conditions (an index in bounds, a division that does not trap)
 //! hold, so that an ill-defined clause rules out no input on which it is
 //! undefined. The proof does not lean on every caller having been verified:
@@ -418,12 +418,11 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             },
             Expr::BinaryOp { .. } => None,
             Expr::Path(path) => {
-                if frame.resolve_local(db, id, path).is_some() {
-                    None
-                } else if matches!(
-                    frame.infer[id].interned(),
-                    TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
-                ) && is_callee_position(&frame, id)
+                if frame.resolve_local(db, id, path).is_some()
+                    || (matches!(
+                        frame.infer[id].interned(),
+                        TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
+                    ) && is_callee_position(&frame, id))
                 {
                     None
                 } else {
@@ -2197,6 +2196,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
 
     /// The locals read and assigned in `[condition, body]` that are bound
     /// before the loop.
+    #[allow(clippy::type_complexity)]
     fn loop_locals(
         &self,
         st: &St<'ctx>,
@@ -2926,6 +2926,7 @@ fn encode_wide<'ctx>(
 /// comparison, so a temporary one version allocates and the other does not
 /// is not a difference. Mentioning is syntactic, so an `ite` that may yield
 /// the object keeps it.
+#[allow(clippy::too_many_arguments)]
 fn same_heap<'ctx>(
     ctx: &'ctx Context,
     old: &Side<'_, 'ctx>,
@@ -3155,6 +3156,8 @@ pub fn prove_equivalence(
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
     let mut heap_goals = Vec::new();
     let mut relied: Vec<String> = Vec::new();
+    // The other arm says why it does nothing.
+    #[allow(clippy::single_match)]
     match (&old_out, &new_out) {
         (Some((a, old_heap)), Some((b, new_heap))) => {
             if !same_scalar(*a, *b)

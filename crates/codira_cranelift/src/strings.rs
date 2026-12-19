@@ -43,7 +43,7 @@ impl Translator<'_, '_> {
                     self.state.db,
                     &TyKind::Int(IntTy::u8()).intern(),
                 )
-                .ok_or_else(|| ())
+                .ok_or(())
                 .or_else(|()| self.unsupported("a string buffer without a layout"))?;
                 let payload =
                     self.builder
@@ -99,6 +99,7 @@ impl Translator<'_, '_> {
     }
 
     /// `x.to_string()` for an `x` of type `ty`.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_string_of(&mut self, ty: &Ty, value: &[Value]) -> Lowered {
         match ty.interned() {
             // Immutable, so the value itself is its own copy.

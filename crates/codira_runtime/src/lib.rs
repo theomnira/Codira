@@ -338,7 +338,7 @@ pub(crate) fn heap_exhausted(
     let note = gc.heap_limit_note();
     eprintln!(
         "{}",
-        exhaustion_message(&ty.name(), bytes, err, note.as_deref())
+        exhaustion_message(ty.name(), bytes, err, note.as_deref())
     );
     std::process::exit(HEAP_EXHAUSTED_EXIT_STATUS)
 }

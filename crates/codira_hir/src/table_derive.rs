@@ -480,10 +480,9 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
                             }
                             _ => problem(
                                 &site,
-                                format!(
-                                    "a `migrate` step is `rename old -> new`, `drop column` or \
+                                "a `migrate` step is `rename old -> new`, `drop column` or \
                                      `retype column: OldType via function`"
-                                ),
+                                    .to_string(),
                             ),
                         }
                     }
@@ -690,7 +689,7 @@ fn parse_table(def: &ast::TableDef) -> Parsed {
         steps.push(step);
     }
 
-    let table = problems.is_empty().then(|| Table {
+    let table = problems.is_empty().then_some(Table {
         name,
         visibility: if visibility { "public " } else { "" },
         columns,
@@ -920,7 +919,7 @@ pub(crate) struct Wanted(Option<std::sync::Arc<std::collections::BTreeSet<String
 
 impl Wanted {
     fn has(&self, method: &str) -> bool {
-        self.0.as_ref().map_or(true, |names| names.contains(method))
+        self.0.as_ref().is_none_or(|names| names.contains(method))
     }
 }
 

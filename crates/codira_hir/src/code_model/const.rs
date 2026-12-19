@@ -157,7 +157,7 @@ impl Const {
     /// constant (or has no such function).
     pub fn lazy_init(self, db: &dyn HirDatabase) -> Option<crate::Function> {
         let want = format!("{}{}", crate::lazy_derive::INIT_PREFIX, self.name(db));
-        if matches!(self.value(db), Ok(_)) {
+        if self.value(db).is_ok() {
             return None;
         }
         self.module(db)

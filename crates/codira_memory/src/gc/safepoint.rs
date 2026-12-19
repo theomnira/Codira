@@ -544,10 +544,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
             self.record.low.store(self.previous, Ordering::Relaxed);
         }
     }
-    let resume = Resume {
-        record: &record,
-        previous,
-    };
+    let resume = Resume { record, previous };
     let result = f();
     drop(resume);
     std::hint::black_box(&registers);

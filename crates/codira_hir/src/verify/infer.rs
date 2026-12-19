@@ -1198,6 +1198,7 @@ impl<'ctx> Problem<'ctx> {
 
         let with_interpretations = |survivors: &[Vec<BoolExpr<'ctx>>], f: BoolExpr<'ctx>| {
             let sets: Vec<Vec<BoolExpr<'ctx>>> = survivors.to_vec();
+            #[allow(clippy::type_complexity)]
             let closures: Vec<Box<dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx> + '_>> = (0..self
                 .loops
                 .len())

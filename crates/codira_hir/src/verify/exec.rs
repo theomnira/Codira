@@ -301,7 +301,7 @@ pub(super) fn replace_identifier(text: &str, name: &str, with: &str) -> String {
     while i < chars.len() {
         let matches_here = chars[i..].starts_with(&target)
             && (i == 0 || (!is_word(chars[i - 1]) && chars[i - 1] != '.'))
-            && chars.get(i + target.len()).map_or(true, |c| !is_word(*c));
+            && chars.get(i + target.len()).is_none_or(|c| !is_word(*c));
         if matches_here {
             out.push_str(with);
             i += target.len();
@@ -3541,12 +3541,12 @@ impl<'ctx> Exec<'_, 'ctx> {
         let element = self.fresh_for_ty(&self.frame.infer[pat].clone(), "for");
         // The index at the head of an arbitrary iteration, with what is known
         // of it: not before the start, before the end where there is one.
-        let head_index: Option<Sym<'ctx>> = counter.and_then(|c| {
+        let head_index: Option<Sym<'ctx>> = counter.map(|c| {
             if c.is_loop_var {
-                return Some(element);
+                return element;
             }
             let name = self.fresh_name("index");
-            Some(Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty))
+            Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty)
         });
         let head_facts = match (counter, head_index) {
             (Some(c), Some(Sym::Int(i, _))) if c.start.width() == i.width() => {

@@ -109,7 +109,7 @@ pub extern "C" fn codira_crypto_hasher_new(alg: u32) -> i64 {
     match alg {
         ALG_SHA256 => insert(State::Sha256(Sha256::new())),
         ALG_SHA512 => insert(State::Sha512(Sha512::new())),
-        ALG_BLAKE3 => insert(State::Blake3(Box::new(blake3::Hasher::new()))),
+        ALG_BLAKE3 => insert(State::Blake3(Box::default())),
         _ => i64::from(CRYPTO_ERR_UNSUPPORTED),
     }
 }

@@ -171,6 +171,7 @@ fn scan_black(
 /// `count` returns `None` for a member that must not be reclaimed for a
 /// reason only the caller knows (the Δ-test: touched since the set was
 /// computed, zero, rooted). Returns the units of work used.
+#[allow(clippy::type_complexity)]
 pub(crate) fn validate(
     members: &[usize],
     count: &dyn Fn(usize) -> Option<u32>,

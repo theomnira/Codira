@@ -42,8 +42,8 @@
 //!    itself from those layouts and the intent ([`crate::layout`]), and Z3
 //!    decides it `unsat`; its premises become [`Report::heap_checks`];
 //! 10. a function declared `replaces` that the old program calls has a
-//!    `contract:<f>:callers` obligation (its callers' call-site obligations in
-//!    the new program).
+//!     `contract:<f>:callers` obligation (its callers' call-site obligations in
+//!     the new program).
 //!
 //! # What it does not establish
 //!

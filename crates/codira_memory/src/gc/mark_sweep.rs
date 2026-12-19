@@ -2023,6 +2023,9 @@ where
     /// The world must be stopped (`safepoint::exclusive`) and no code that
     /// expects the new layouts may run afterwards: the caller puts the old
     /// code back in the same stop.
+    // `Type` holds interior-mutable state that is not part of its hash or
+    // equality.
+    #[allow(clippy::mutable_key_type)]
     pub unsafe fn rollback_update(&self, forward: &Mapping) -> Result<usize, String> {
         self.core.force_full.store(true, Ordering::Release);
         let changed: HashMap<Type, ()> = forward

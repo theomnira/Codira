@@ -454,6 +454,7 @@ impl InferenceResultBuilder<'_> {
     /// replaces it with the implementation) and returns `true`. The types
     /// must differ and be known; inside a generic body, `outer` may be a
     /// type parameter bounded by `From[inner]`.
+    #[allow(clippy::wrong_self_convention)]
     fn from_conversion(&mut self, id: ExprId, outer: &Ty, inner: &Ty) -> bool {
         let outer = self.normalize(outer);
         let inner = self.normalize(inner);

@@ -7,10 +7,10 @@
 //!   "C"` declarations (`std/ai/runtime.code`), backed by the `codira_ai`
 //!   engine. A deliberately small slice: `f32` tensors created from a caller's
 //!   buffer and shape, matmul, broadcasting add, relu, softmax, reading a
-//!   tensor back, freeing it; and one training path, a `Linear` layer (`y = x W
-//!   + b`) trained by one step of plain SGD on the mean squared error, through
-//!   the engine's reverse-mode autodiff. Every function is registered in each
-//!   runtime's dispatch table.
+//!   tensor back, freeing it; and one training path, a `Linear` layer computing
+//!   `y = x W + b`, trained by one step of plain SGD on the mean squared error,
+//!   through the engine's reverse-mode autodiff. Every function is registered
+//!   in each runtime's dispatch table.
 //!
 //! The conventions are those of `native_fs` and `native_db`:
 //! addresses and lengths are `usize`, every failure is a return value, never

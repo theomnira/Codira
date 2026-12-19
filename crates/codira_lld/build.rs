@@ -335,9 +335,7 @@ fn main() {
         "lldMinGW",
         "lldWasm",
     ] {
-        let kind = if target_env_is("msvc") {
-            "static"
-        } else if has(&format!("lib{name}.a")) {
+        let kind = if target_env_is("msvc") || has(&format!("lib{name}.a")) {
             "static"
         } else if has(&format!("lib{name}{}", target_dylib_extension())) {
             "dylib"

@@ -40,6 +40,13 @@ use crate::{
     Error, Result, Txn,
 };
 
+/// A range of encoded keys: its start and end bounds.
+type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// A column being converted by a `Step::Retype`: the stored column, the
+/// declared column, and the converted value of every row once set.
+type Retype = (usize, usize, Vec<Option<Value>>);
+
 /// The scalar column types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
@@ -674,7 +681,7 @@ pub struct Rewrite {
     /// Per `Step::Retype` in step order: `None` when nothing needs converting
     /// (the types already agree), else the stored column, the declared
     /// column, and the converted value of every row once set.
-    active: Vec<Option<(usize, usize, Vec<Option<Value>>)>>,
+    active: Vec<Option<Retype>>,
     added: Vec<String>,
 }
 
@@ -993,7 +1000,7 @@ impl Table {
                 .any(|s| matches!(s, Step::Drop { column: c } if c == column))
         };
         let mut sources: Vec<Option<Source>> = vec![None; declared.columns.len()];
-        let mut active: Vec<Option<(usize, usize, Vec<Option<Value>>)>> = Vec::new();
+        let mut active: Vec<Option<Retype>> = Vec::new();
         let mut retype_of: Vec<Option<usize>> = vec![None; declared.columns.len()];
         let mut rewrite = false;
         for step in steps {
@@ -1592,7 +1599,7 @@ impl Table {
         index: &str,
         start: Bound<&[Value]>,
         end: Bound<&[Value]>,
-    ) -> Result<Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>> {
+    ) -> Result<Option<KeyBounds>> {
         let def = self.schema.index(index).ok_or_else(|| {
             Error::Schema(format!("no index `{index}` on `{}`", self.schema.name))
         })?;
@@ -1692,7 +1699,7 @@ impl Table {
     }
 
     /// The key range of the rows whose first key columns are `prefix`.
-    fn prefix_bounds(&self, prefix: &[Value]) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    fn prefix_bounds(&self, prefix: &[Value]) -> Result<KeyBounds> {
         let columns = &self.schema.primary_key;
         if prefix.len() > columns.len() {
             return Err(Error::Schema(format!(
@@ -1946,11 +1953,7 @@ impl Table {
     }
 
     /// The key range of the rows whose primary key is within the bounds.
-    fn key_bounds(
-        &self,
-        start: Bound<&Value>,
-        end: Bound<&Value>,
-    ) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    fn key_bounds(&self, start: Bound<&Value>, end: Bound<&Value>) -> Result<KeyBounds> {
         let map = |b: Bound<&Value>| -> Result<Bound<Vec<u8>>> {
             Ok(match b {
                 Bound::Included(v) => Bound::Included(self.row_key(v)?),
