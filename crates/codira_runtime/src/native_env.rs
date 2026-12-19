@@ -199,9 +199,15 @@ pub extern "C" fn codira_env_exe(buf: usize, cap: usize) -> i64 {
     }
 }
 
-/// The system's temporary directory (`TMPDIR` or `/tmp` on Unix).
+/// The system's temporary directory (`TMPDIR` or `/tmp` on Unix), without a
+/// trailing separator: Windows ends the path it gives with `\`, which the
+/// other directories here (`current_dir`) do not.
 pub extern "C" fn codira_env_temp_dir(buf: usize, cap: usize) -> i64 {
-    give_os(std::env::temp_dir().into_os_string(), buf, cap)
+    give_os(temp_dir().into_os_string(), buf, cap)
+}
+
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().components().collect()
 }
 
 /// The id of this process.
@@ -354,8 +360,9 @@ mod tests {
         let n = codira_env_temp_dir(buf.as_mut_ptr() as usize, buf.len());
         assert_eq!(
             std::str::from_utf8(&buf[..n as usize]).unwrap(),
-            std::env::temp_dir().to_str().unwrap()
+            temp_dir().to_str().unwrap()
         );
+        assert!(!temp_dir().to_str().unwrap().ends_with(['/', '\\']));
         assert_eq!(codira_env_pid(), i64::from(std::process::id()));
     }
 }
