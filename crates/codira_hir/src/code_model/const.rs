@@ -27,20 +27,20 @@
 //! (`lazy_derive`); that function is what runs. Rules, each a compile error
 //! that names the `let`:
 //!
-//! - The type must be *shareable* (`send::is_shareable`): every task reads
-//!   the same value, so it must cross tasks without a copy (scalars, `str`,
+//! - The type must be *shareable* (`send::is_shareable`): every task reads the
+//!   same value, so it must cross tasks without a copy (scalars, `str`,
 //!   `String`, frozen classes, and records, tuples, optionals and enums of
 //!   those). Arrays and maps are not supported yet.
-//! - The initializer only computes: it may allocate, panic and loop, and
-//!   read other lazy `let`s, but it may not block, call runtime services
-//!   (files, network, processes, environment, clock, `extern` code), spawn,
-//!   perform effects, need a capability or handle secrets. So it needs no
-//!   capability in `enforce` mode, and start-up is the same on every run.
+//! - The initializer only computes: it may allocate, panic and loop, and read
+//!   other lazy `let`s, but it may not block, call runtime services (files,
+//!   network, processes, environment, clock, `extern` code), spawn, perform
+//!   effects, need a capability or handle secrets. So it needs no capability in
+//!   `enforce` mode, and start-up is the same on every run.
 //! - No initialization cycle: the initializer must not read its own `let`,
-//!   directly or through the functions it calls or other lazy `let`s that
-//!   read it (found as recursion of the initializer functions in the
-//!   effect analysis; the run-time wait-for check catches what goes through
-//!   function values).
+//!   directly or through the functions it calls or other lazy `let`s that read
+//!   it (found as recursion of the initializer functions in the effect
+//!   analysis; the run-time wait-for check catches what goes through function
+//!   values).
 //!
 //! A read has the initializer's effects plus `Block` (it may wait for
 //! another task's initialisation), so `@noblock` and `@realtime` code cannot
@@ -157,7 +157,7 @@ impl Const {
     /// constant (or has no such function).
     pub fn lazy_init(self, db: &dyn HirDatabase) -> Option<crate::Function> {
         let want = format!("{}{}", crate::lazy_derive::INIT_PREFIX, self.name(db));
-        if matches!(self.value(db), Ok(_)) {
+        if self.value(db).is_ok() {
             return None;
         }
         self.module(db)
@@ -182,7 +182,9 @@ impl Const {
     pub fn lazy_hash(self, db: &dyn HirDatabase) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        crate::HirDisplay::display(&self.ty(db), db).to_string().hash(&mut hasher);
+        crate::HirDisplay::display(&self.ty(db), db)
+            .to_string()
+            .hash(&mut hasher);
         if let Some(init) = self.lazy_init(db) {
             let mut seen = vec![init];
             let mut next = 0;
@@ -464,7 +466,11 @@ impl Eval<'_> {
         match &self.body[expr] {
             Expr::Literal(Literal::Int(lit)) => {
                 let (bitness, signedness) = self.int_ty(expr).ok_or("an untyped literal")?;
-                Ok(Value::Int(wrap(lit.value as i128, bitness, signedness), bitness, signedness))
+                Ok(Value::Int(
+                    wrap(lit.value as i128, bitness, signedness),
+                    bitness,
+                    signedness,
+                ))
             }
             Expr::Literal(Literal::Float(lit)) => match ty.interned() {
                 TyKind::Float(f) => {
@@ -552,7 +558,11 @@ impl Eval<'_> {
         match (v, to.interned()) {
             (Value::Int(v, ..), TyKind::Int(t)) => {
                 let t = t.resolve(&layout);
-                Ok(Value::Int(wrap(v, t.bitness, t.signedness), t.bitness, t.signedness))
+                Ok(Value::Int(
+                    wrap(v, t.bitness, t.signedness),
+                    t.bitness,
+                    t.signedness,
+                ))
             }
             (Value::Bool(b), TyKind::Int(t)) => {
                 let t = t.resolve(&layout);
@@ -561,28 +571,52 @@ impl Eval<'_> {
             (Value::Int(v, ..), TyKind::Float(f)) => {
                 let b = f.resolve(&layout).bitness;
                 let x = v as f64;
-                Ok(Value::Float(if b == FloatBitness::X32 { f64::from(v as f32) } else { x }, b))
+                Ok(Value::Float(
+                    if b == FloatBitness::X32 {
+                        f64::from(v as f32)
+                    } else {
+                        x
+                    },
+                    b,
+                ))
             }
             (Value::Float(v, _), TyKind::Float(f)) => {
                 let b = f.resolve(&layout).bitness;
-                Ok(Value::Float(if b == FloatBitness::X32 { f64::from(v as f32) } else { v }, b))
+                Ok(Value::Float(
+                    if b == FloatBitness::X32 {
+                        f64::from(v as f32)
+                    } else {
+                        v
+                    },
+                    b,
+                ))
             }
             (Value::Float(v, _), TyKind::Int(t)) => {
                 let t = t.resolve(&layout);
                 let n = bits(t.bitness);
                 let (min, max) = match t.signedness {
                     Signedness::Signed if n == 128 => (i128::MIN as f64, i128::MAX as f64),
-                    Signedness::Signed => (-(2f64.powi(n as i32 - 1)), 2f64.powi(n as i32 - 1) - 1.0),
+                    Signedness::Signed => {
+                        (-(2f64.powi(n as i32 - 1)), 2f64.powi(n as i32 - 1) - 1.0)
+                    }
                     Signedness::Unsigned => (0.0, 2f64.powi(n as i32) - 1.0),
                 };
-                let x = if v.is_nan() { 0.0 } else { v.trunc().clamp(min, max) };
+                let x = if v.is_nan() {
+                    0.0
+                } else {
+                    v.trunc().clamp(min, max)
+                };
                 let as_int = if t.signedness == Signedness::Unsigned && n == 128 {
                     // u128::MAX does not fit an i128; saturate through u128.
                     (x as u128) as i128
                 } else {
                     x as i128
                 };
-                Ok(Value::Int(wrap(as_int, t.bitness, t.signedness), t.bitness, t.signedness))
+                Ok(Value::Int(
+                    wrap(as_int, t.bitness, t.signedness),
+                    t.bitness,
+                    t.signedness,
+                ))
             }
             (v @ Value::Bool(_), TyKind::Bool) | (v @ Value::Str(_), TyKind::Str) => Ok(v),
             _ => Err("a conversion it cannot evaluate".to_owned()),
@@ -615,7 +649,14 @@ fn arith(op: ArithOp, a: Value, b: Value) -> Result<Value, String> {
     match (a, b) {
         (Value::Int(x, bitness, s), Value::Int(y, ..)) => {
             let n = bits(bitness);
-            let unsigned = |v: i128| (v as u128) & if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+            let unsigned = |v: i128| {
+                (v as u128)
+                    & if n == 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << n) - 1
+                    }
+            };
             let r = match op {
                 ArithOp::Add => x.wrapping_add(y),
                 ArithOp::Subtract => x.wrapping_sub(y),
@@ -656,7 +697,13 @@ fn arith(op: ArithOp, a: Value, b: Value) -> Result<Value, String> {
             Ok(Value::Int(wrap(r, bitness, s), bitness, s))
         }
         (Value::Float(x, bitness), Value::Float(y, _)) => {
-            let round = |v: f64| if bitness == FloatBitness::X32 { f64::from(v as f32) } else { v };
+            let round = |v: f64| {
+                if bitness == FloatBitness::X32 {
+                    f64::from(v as f32)
+                } else {
+                    v
+                }
+            };
             let r = match op {
                 ArithOp::Add => x + y,
                 ArithOp::Subtract => x - y,

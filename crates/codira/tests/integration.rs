@@ -79,8 +79,8 @@ fn build_and_run(project: &Path) {
     let library_path = project.join("target/mod.codiralib");
     assert!(library_path.is_file());
 
-    // Safety: since we compiled the code ourselves, loading the library should be
-    // safe
+    // Safety: since we compiled the code ourselves, loading the library should
+    // be safe
     let builder = Runtime::builder(&library_path);
     let runtime = unsafe { builder.finish() }.unwrap();
     let ((), output) = capture_output(|| runtime.invoke("main", ()).unwrap());

@@ -5,8 +5,8 @@
 //! Functionality:
 //! - Post-quantum services the runtime provides to Codira programs through
 //!   `extern "C"` declarations (`std/crypto/mlkem.code`,
-//!   `std/crypto/mldsa.code`): ML-KEM-768/1024 key encapsulation (FIPS 203)
-//!   and ML-DSA-65/87 signatures (FIPS 204).
+//!   `std/crypto/mldsa.code`): ML-KEM-768/1024 key encapsulation (FIPS 203) and
+//!   ML-DSA-65/87 signatures (FIPS 204).
 //!
 //! Nothing here implements a lattice scheme. They are the RustCrypto `ml-kem`
 //! and `ml-dsa` crates, pinned to one version each. THIS IMPLEMENTATION HAS
@@ -20,30 +20,33 @@
 //! deterministic in its arguments, and the caller supplies the bytes FIPS 203
 //! and FIPS 204 ask for from the operating system (`std.random.rng`).
 //!
-//! - ML-KEM: a decapsulation key *is* its 64-byte seed `d || z` (the form
-//!   FIPS 203 recommends storing); `keygen` writes the encapsulation key from
-//!   it. `encaps` takes the 32-byte message `m` and writes the ciphertext and
-//!   the 32-byte shared secret. `decaps` takes the seed and a ciphertext and
-//!   always writes a 32-byte secret: a forged ciphertext decapsulates to a
+//! - ML-KEM: a decapsulation key *is* its 64-byte seed `d || z` (the form FIPS
+//!   203 recommends storing); `keygen` writes the encapsulation key from it.
+//!   `encaps` takes the 32-byte message `m` and writes the ciphertext and the
+//!   32-byte shared secret. `decaps` takes the seed and a ciphertext and always
+//!   writes a 32-byte secret: a forged ciphertext decapsulates to a
 //!   pseudorandom secret (implicit rejection), not an error. An encapsulation
 //!   key that fails the FIPS 203 check is refused.
 //! - ML-DSA: a signing key *is* its 32-byte seed `xi`; `keygen` writes the
 //!   verifying key. `sign` is the pure ML-DSA.Sign of FIPS 204 with a context
-//!   string of at most 255 bytes and the 32 bytes `rnd` the caller supplies
-//!   (32 zero bytes is the deterministic variant). `verify` checks a
-//!   signature under a verifying key and a context.
+//!   string of at most 255 bytes and the 32 bytes `rnd` the caller supplies (32
+//!   zero bytes is the deterministic variant). `verify` checks a signature
+//!   under a verifying key and a context.
 //!
 //! The level is the numeric parameter-set name (768 or 1024 for ML-KEM, 65 or
 //! 87 for ML-DSA). Addresses are `usize`; a result of 0 or a negative
 //! `SIGN_ERR_*` as in `native_sign`. A pointer must be non-null and the
 //! memory the sizes below name must be readable (or writable for outputs).
 
-use crate::native_sign::{SIGN_ERR_BAD_SIGNATURE, SIGN_ERR_INVALID_ARGUMENT};
-use crate::{FunctionDefinition, IntoFunctionDefinition};
 use ml_dsa::{Keypair, MlDsa65, MlDsa87, SigningKey, VerifyingKey};
 use ml_kem::{
     kem::{Decapsulate, KeyExport},
     DecapsulationKey, EncapsulationKey, MlKem1024, MlKem768,
+};
+
+use crate::{
+    native_sign::{SIGN_ERR_BAD_SIGNATURE, SIGN_ERR_INVALID_ARGUMENT},
+    FunctionDefinition, IntoFunctionDefinition,
 };
 
 /// # Safety
@@ -105,7 +108,8 @@ pub const MLDSA87_PK: usize = 2592;
 pub const MLDSA87_SIG: usize = 4627;
 /// Bytes of an ML-DSA seed, which is the signing key.
 pub const MLDSA_SEED: usize = 32;
-/// Bytes of the `rnd` of an ML-DSA signature (zeros: the deterministic variant).
+/// Bytes of the `rnd` of an ML-DSA signature (zeros: the deterministic
+/// variant).
 pub const MLDSA_RND: usize = 32;
 
 macro_rules! kem_level {
@@ -157,7 +161,14 @@ macro_rules! kem_level {
     };
 }
 
-kem_level!(kem768_keygen, kem768_encaps, kem768_decaps, MlKem768, MLKEM768_EK, MLKEM768_CT);
+kem_level!(
+    kem768_keygen,
+    kem768_encaps,
+    kem768_decaps,
+    MlKem768,
+    MLKEM768_EK,
+    MLKEM768_CT
+);
 kem_level!(
     kem1024_keygen,
     kem1024_encaps,
@@ -442,16 +453,32 @@ mod tests {
             .collect()
     }
     fn ek_len(level: i32) -> usize {
-        if level == 768 { MLKEM768_EK } else { MLKEM1024_EK }
+        if level == 768 {
+            MLKEM768_EK
+        } else {
+            MLKEM1024_EK
+        }
     }
     fn ct_len(level: i32) -> usize {
-        if level == 768 { MLKEM768_CT } else { MLKEM1024_CT }
+        if level == 768 {
+            MLKEM768_CT
+        } else {
+            MLKEM1024_CT
+        }
     }
     fn pk_len(level: i32) -> usize {
-        if level == 65 { MLDSA65_PK } else { MLDSA87_PK }
+        if level == 65 {
+            MLDSA65_PK
+        } else {
+            MLDSA87_PK
+        }
     }
     fn sig_len(level: i32) -> usize {
-        if level == 65 { MLDSA65_SIG } else { MLDSA87_SIG }
+        if level == 65 {
+            MLDSA65_SIG
+        } else {
+            MLDSA87_SIG
+        }
     }
 
     /// NIST ACVP ML-KEM-keyGen: the encapsulation key of `d || z`.
@@ -531,7 +558,10 @@ mod tests {
             let ek = vec![0u8; ek_len(level)];
             assert_eq!(codira_mlkem_keygen(level, a(&seed), a(&ek)), 0);
             let (mut ct, sent, got) = (vec![0u8; ct_len(level)], [0u8; 32], [0u8; 32]);
-            assert_eq!(codira_mlkem_encaps(level, a(&ek), a(&m), a(&ct), a(&sent)), 0);
+            assert_eq!(
+                codira_mlkem_encaps(level, a(&ek), a(&m), a(&ct), a(&sent)),
+                0
+            );
             assert_eq!(codira_mlkem_decaps(level, a(&seed), a(&ct), a(&got)), 0);
             assert_eq!(sent, got);
             assert_ne!(sent, [0u8; 32]);
@@ -552,9 +582,18 @@ mod tests {
     fn mlkem_refuses_bad_arguments() {
         let seed = vec![1u8; 64];
         let ek = vec![0u8; MLKEM768_EK];
-        assert_eq!(codira_mlkem_keygen(512, a(&seed), a(&ek)), SIGN_ERR_INVALID_ARGUMENT);
-        assert_eq!(codira_mlkem_keygen(768, 0, a(&ek)), SIGN_ERR_INVALID_ARGUMENT);
-        assert_eq!(codira_mlkem_keygen(768, a(&seed), 0), SIGN_ERR_INVALID_ARGUMENT);
+        assert_eq!(
+            codira_mlkem_keygen(512, a(&seed), a(&ek)),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            codira_mlkem_keygen(768, 0, a(&ek)),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            codira_mlkem_keygen(768, a(&seed), 0),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
         assert_eq!(codira_mlkem_keygen(768, a(&seed), a(&ek)), 0);
         let m = vec![2u8; 32];
         let (ct, ss) = (vec![0u8; MLKEM768_CT], [0u8; 32]);
@@ -592,7 +631,16 @@ mod tests {
     fn sign(level: i32, seed: &[u8], msg: &[u8], ctx: &[u8], rnd: &[u8]) -> Vec<u8> {
         let sig = vec![0u8; sig_len(level)];
         assert_eq!(
-            codira_mldsa_sign(level, a(seed), a(msg), msg.len(), a(ctx), ctx.len(), a(rnd), a(&sig)),
+            codira_mldsa_sign(
+                level,
+                a(seed),
+                a(msg),
+                msg.len(),
+                a(ctx),
+                ctx.len(),
+                a(rnd),
+                a(&sig)
+            ),
             0
         );
         sig
@@ -617,34 +665,65 @@ mod tests {
             assert_eq!(det, sign(level, &seed, &msg, &ctx, &[0u8; 32]));
             assert_eq!(verify(level, &pk, &msg, &ctx, &det), 0);
             // Another message, context, key or flipped bit does not verify.
-            assert_eq!(verify(level, &pk, b"attack at dusk", &ctx, &sig), SIGN_ERR_BAD_SIGNATURE);
-            assert_eq!(verify(level, &pk, &msg, b"ctX", &sig), SIGN_ERR_BAD_SIGNATURE);
+            assert_eq!(
+                verify(level, &pk, b"attack at dusk", &ctx, &sig),
+                SIGN_ERR_BAD_SIGNATURE
+            );
+            assert_eq!(
+                verify(level, &pk, &msg, b"ctX", &sig),
+                SIGN_ERR_BAD_SIGNATURE
+            );
             assert_eq!(verify(level, &pk, &msg, b"", &sig), SIGN_ERR_BAD_SIGNATURE);
             let mut bad = sig.clone();
             bad[100] ^= 1;
             assert_eq!(verify(level, &pk, &msg, &ctx, &bad), SIGN_ERR_BAD_SIGNATURE);
             let other_pk = vec![0u8; pk_len(level)];
             assert_eq!(codira_mldsa_keygen(level, a(&[3u8; 32]), a(&other_pk)), 0);
-            assert_eq!(verify(level, &other_pk, &msg, &ctx, &sig), SIGN_ERR_BAD_SIGNATURE);
-            // An empty message and context are fine; a context of 256 bytes is not.
+            assert_eq!(
+                verify(level, &other_pk, &msg, &ctx, &sig),
+                SIGN_ERR_BAD_SIGNATURE
+            );
+            // An empty message and context are fine; a context of 256 bytes is
+            // not.
             let empty = sign(level, &seed, b"", b"", &rnd);
             assert_eq!(verify(level, &pk, b"", b"", &empty), 0);
             let long = vec![1u8; 256];
             let out = vec![0u8; sig_len(level)];
             assert_eq!(
-                codira_mldsa_sign(level, a(&seed), a(&msg), msg.len(), a(&long), 256, a(&rnd), a(&out)),
+                codira_mldsa_sign(
+                    level,
+                    a(&seed),
+                    a(&msg),
+                    msg.len(),
+                    a(&long),
+                    256,
+                    a(&rnd),
+                    a(&out)
+                ),
                 SIGN_ERR_INVALID_ARGUMENT
             );
-            assert_eq!(verify(level, &pk, &msg, &long, &sig), SIGN_ERR_INVALID_ARGUMENT);
+            assert_eq!(
+                verify(level, &pk, &msg, &long, &sig),
+                SIGN_ERR_INVALID_ARGUMENT
+            );
         }
     }
 
     #[test]
     fn mldsa_refuses_bad_arguments() {
         let (seed, pk) = (vec![1u8; 32], vec![0u8; MLDSA65_PK]);
-        assert_eq!(codira_mldsa_keygen(44, a(&seed), a(&pk)), SIGN_ERR_INVALID_ARGUMENT);
-        assert_eq!(codira_mldsa_keygen(65, 0, a(&pk)), SIGN_ERR_INVALID_ARGUMENT);
-        assert_eq!(codira_mldsa_keygen(65, a(&seed), 0), SIGN_ERR_INVALID_ARGUMENT);
+        assert_eq!(
+            codira_mldsa_keygen(44, a(&seed), a(&pk)),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            codira_mldsa_keygen(65, 0, a(&pk)),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            codira_mldsa_keygen(65, a(&seed), 0),
+            SIGN_ERR_INVALID_ARGUMENT
+        );
         let sig = vec![0u8; MLDSA65_SIG];
         assert_eq!(codira_mldsa_keygen(65, a(&seed), a(&pk)), 0);
         // A zeroed signature is well-formed in size and does not verify.

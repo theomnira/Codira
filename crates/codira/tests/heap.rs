@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the heap policy of the `codira` tool, through the
-//!   real binary: a program that allocates far more than the heap limit in
-//!   total, with a small live set, completes; one whose live set exceeds the
-//!   limit ends with the documented diagnostic and exit status; the limit
-//!   comes from `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then
-//!   `[runtime] heap-limit` in `codira.toml`, then the default; `unlimited`
-//!   is warned about; `--runtime-stats` reports the collections; `codira
-//!   test` runs its tests under the same policy.
+//! - End-to-end tests of the heap policy of the `codira` tool, through the real
+//!   binary: a program that allocates far more than the heap limit in total,
+//!   with a small live set, completes; one whose live set exceeds the limit
+//!   ends with the documented diagnostic and exit status; the limit comes from
+//!   `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then `[runtime] heap-limit` in
+//!   `codira.toml`, then the default; `unlimited` is warned about;
+//!   `--runtime-stats` reports the collections; `codira test` runs its tests
+//!   under the same policy.
 
 use std::{
     path::Path,
@@ -214,13 +214,21 @@ fn the_flag_then_the_environment_then_the_manifest_set_the_limit() {
         limit_line(&[], &env),
         "heap limit   2.00 MiB, from CODIRA_HEAP_LIMIT"
     );
+    // The path is the one codira found the manifest at: on macOS the
+    // temporary directory is under /var, a link to /private/var, and the
+    // resolved path is reported.
     let manifest = dir.path().join("codira.toml");
-    assert_eq!(
-        limit_line(&[], &[]),
+    let reported = limit_line(&[], &[]);
+    let expected = |path: &std::path::Path| {
         format!(
             "heap limit   3.00 MiB, from `heap-limit` in {}",
-            manifest.display()
+            path.display()
         )
+    };
+    let resolved = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
+    assert!(
+        reported == expected(&manifest) || reported == expected(&resolved),
+        "{reported}"
     );
 
     let plain = package_with(GROW, None);
@@ -362,11 +370,16 @@ public func small() -> bool { true }
     let output = codira("test", dir.path(), &[], &[]);
     let out = stdout(&output);
     assert!(!output.status.success(), "{out}");
+    // Rust words the exit status "exit status: 102" on Unix and "exit code:
+    // 102" on Windows.
+    let crashed = |status: &str| {
+        format!(
+            "grows_forever ... FAILED: crashed ({status}): fatal: out of memory: cannot allocate \
+             `Node` (24 bytes)"
+        )
+    };
     assert!(
-        out.contains(
-            "grows_forever ... FAILED: crashed (exit status: 102): fatal: out of memory: cannot \
-             allocate `Node` (24 bytes)"
-        ),
+        out.contains(&crashed("exit status: 102")) || out.contains(&crashed("exit code: 102")),
         "{out}\n{}",
         stderr(&output)
     );

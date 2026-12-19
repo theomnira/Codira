@@ -55,8 +55,8 @@ impl log::Log for RelinkFailureLogger {
 fn update_until(runtime: &mut Runtime, what: &str, mut is_done: impl FnMut(bool) -> bool) {
     let start_time = Instant::now();
 
-    // Safety: We compiled the library ourselves, therefor updating the runtime is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor updating the runtime
+    // is safe.
     while !is_done(unsafe { runtime.update() }) {
         if start_time.elapsed() > Duration::from_secs(10) {
             panic!("runtime did not {what} after recompilation within 10 seconds");
@@ -292,8 +292,8 @@ fn failed_reload_does_not_migrate_memory() {
     "#,
     );
 
-    // Safety: We compiled the library ourselves, therefor loading the codiralib is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor loading the codiralib
+    // is safe.
     let mut runtime =
         unsafe { Runtime::builder(compiler.lib_path()).finish() }.expect("Failed to build runtime");
 
@@ -421,8 +421,8 @@ fn a_module_the_runtime_never_loaded_is_ignored_on_update() {
     public func other() -> i32 { 2 }
     "#,
     );
-    // Safety: We compiled the library ourselves, therefor loading the codiralib is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor loading the codiralib
+    // is safe.
     let mut runtime =
         unsafe { Runtime::builder(compiler.lib_path()).finish() }.expect("Failed to build runtime");
     assert_eq!(runtime.invoke::<i32, _>("main", ()).unwrap(), 1);

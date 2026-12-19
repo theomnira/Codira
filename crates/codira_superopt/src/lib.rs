@@ -9,29 +9,27 @@
 //! cheaper instruction sequence computing the same value, under a target
 //! [`Profile`]:
 //!
-//! 1. **Semantics of the original.** The block is run on test vectors with
-//!    the concrete semantics of `codira_mcode`.
-//! 2. **Candidate generation.** Bottom-up enumeration of expression trees
-//!    whose nodes are *instruction templates* of the target (each a real
-//!    instruction with placeholder registers and a chosen immediate), up to
-//!    `max_insts` nodes. Trees that compute the same values on every test
-//!    vector are merged, keeping a small Pareto set by (latency, micro-ops)
-//!    -- "observational equivalence" pruning from enumerative program
-//!    synthesis.
-//! 3. **Reject invalid candidates.** A tree that matches the original on
-//!    all test vectors is lowered to registers (two-address forms get a
-//!    `mov` when their first operand is still needed; only registers the
-//!    original writes or its live-out may be overwritten) and the *lowered
-//!    machine code* is proven equivalent to the original with Z3
-//!    ([`codira_mcode::prove_equivalent`]). A counterexample becomes a new
-//!    test vector and the search is repeated (counterexample-guided
-//!    inductive synthesis).
-//! 4. **Dependencies.** 5. **Target cost.** Every verified candidate is
-//!    costed with the profile (critical path, port pressure, issue width,
-//!    size).
+//! 1. **Semantics of the original.** The block is run on test vectors with the
+//!    concrete semantics of `codira_mcode`.
+//! 2. **Candidate generation.** Bottom-up enumeration of expression trees whose
+//!    nodes are *instruction templates* of the target (each a real instruction
+//!    with placeholder registers and a chosen immediate), up to `max_insts`
+//!    nodes. Trees that compute the same values on every test vector are
+//!    merged, keeping a small Pareto set by (latency, micro-ops) --
+//!    "observational equivalence" pruning from enumerative program synthesis.
+//! 3. **Reject invalid candidates.** A tree that matches the original on all
+//!    test vectors is lowered to registers (two-address forms get a `mov` when
+//!    their first operand is still needed; only registers the original writes
+//!    or its live-out may be overwritten) and the *lowered machine code* is
+//!    proven equivalent to the original with Z3
+//!    ([`codira_mcode::prove_equivalent`]). A counterexample becomes a new test
+//!    vector and the search is repeated (counterexample-guided inductive
+//!    synthesis).
+//! 4. **Dependencies.** 5. **Target cost.** Every verified candidate is costed
+//!    with the profile (critical path, port pressure, issue width, size).
 //! 6. **Measurement** (optional, [`select_by_measurement`]): the best
-//!    candidates and the original are run on the host processor and the
-//!    fastest measured one is chosen.
+//!    candidates and the original are run on the host processor and the fastest
+//!    measured one is chosen.
 //! 7. **Independent validation.** The chosen sequence's equivalence proof is
 //!    stored as a self-contained SMT-LIB2 query; [`Decision::revalidate`]
 //!    re-proves it, and a cache hit is always revalidated before use.
@@ -49,16 +47,21 @@
 
 pub mod library;
 
-use std::collections::HashMap;
-use std::fmt;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use codira_mcode::aarch64::{self, Aarch64, BinOp, ShiftKind};
-use codira_mcode::measure::{Harness, Measurement, Mode};
-use codira_mcode::profile::{Cost, Objective, Profile};
-use codira_mcode::x86::{self, AluOp, ShiftOp, X86_64};
-use codira_mcode::{prove_equivalent, Block, Concrete, Equivalence, Isa};
+use codira_mcode::{
+    aarch64::{self, Aarch64, BinOp, ShiftKind},
+    measure::{Harness, Measurement, Mode},
+    profile::{Cost, Objective, Profile},
+    prove_equivalent,
+    x86::{self, AluOp, ShiftOp, X86_64},
+    Block, Concrete, Equivalence, Isa,
+};
 
 /// An instruction set the search can generate code for.
 pub trait SynthIsa: Isa {

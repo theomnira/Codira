@@ -205,7 +205,7 @@ fn assoc_params_of(
             params.push(AssocParam {
                 param: index as u32,
                 assoc: assoc.clone(),
-                name: Name::new(&format!("{}.{assoc}", declared[index])),
+                name: Name::new(format!("{}.{assoc}", declared[index])),
             });
         }
     }

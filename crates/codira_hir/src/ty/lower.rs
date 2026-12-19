@@ -242,12 +242,12 @@ impl Ty {
                 );
                 Some(TyKind::Array(inner).intern())
             }
-            // TODO: `Type?` and `Type { x | pred }` both lower to the type of `Type`
-            // itself for now; there is no dedicated `TyKind::Optional` yet, so
-            // nil-safety and refinement predicates are not enforced by inference.
-            // Tracked as follow-up work -- introducing it touches unification,
-            // coercion, and codegen's representation of these values, which need a
-            // real LLVM toolchain to verify end-to-end.
+            // TODO: `Type?` and `Type { x | pred }` both lower to the type of
+            // `Type` itself for now; there is no dedicated `TyKind::Optional`
+            // yet, so nil-safety and refinement predicates are not enforced by
+            // inference. Tracked as follow-up work -- introducing it touches
+            // unification, coercion, and codegen's representation of these
+            // values, which need a real LLVM toolchain to verify end-to-end.
             TypeRef::Optional(inner) => Some(
                 TyKind::Optional(Self::from_hir_with_diagnostics(
                     db,

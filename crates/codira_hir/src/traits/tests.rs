@@ -2,9 +2,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Tests of traits: declarations, implementations, bounds, the
-//!   diagnostics for each rule, which function a trait-method call reaches
-//!   at each instance, and how the effect analysis treats such a call.
+//! - Tests of traits: declarations, implementations, bounds, the diagnostics
+//!   for each rule, which function a trait-method call reaches at each
+//!   instance, and how the effect analysis treats such a call.
 
 use std::fmt::Write;
 

@@ -4,28 +4,28 @@
 //!
 //! Functionality:
 //! - Tests of `std.json.json` through the real `codira` binary: one Codira
-//!   program (`HARNESS`) reads a file of cases, parses each with the
-//!   options it names, and prints the result: the compact and the pretty
-//!   text and whether both parse back to an equal value, or the error's
-//!   kind, offset, line and column.
-//! - Conformance: accepted and rejected texts derived from ECMA-404 and
-//!   IETF RFC 8259, with the expected output or error.
+//!   program (`HARNESS`) reads a file of cases, parses each with the options it
+//!   names, and prints the result: the compact and the pretty text and whether
+//!   both parse back to an equal value, or the error's kind, offset, line and
+//!   column.
+//! - Conformance: accepted and rejected texts derived from ECMA-404 and IETF
+//!   RFC 8259, with the expected output or error.
 //! - Property tests with seeded random values: the compact and pretty texts
-//!   Codira prints are byte for byte those `serde_json` prints, and parse
-//!   back to equal values.
+//!   Codira prints are byte for byte those `serde_json` prints, and parse back
+//!   to equal values.
 //! - `serde_json` as the oracle on mutated texts (bytes inserted, deleted,
 //!   replaced, truncated): both accept or both reject, and what both accept
 //!   they read alike.
-//! - Random byte strings and every truncation of valid texts: the parser
-//!   never crashes, and agrees with `serde_json` on which are JSON.
+//! - Random byte strings and every truncation of valid texts: the parser never
+//!   crashes, and agrees with `serde_json` on which are JSON.
 //! - Nesting limits: the default, a configured one and the clamp, with the
 //!   printer and equality run at the deepest nesting allowed.
 //! - Streaming, on every case of every test above: the pull parser
-//!   (`JsonReader`), with a tree rebuilt from its raw events, gives the
-//!   same value as `parse` or the same first error (kind, offset, line and
-//!   column), and the streaming writer (`JsonWriter`) replaying an accepted
-//!   value writes exactly the compact and pretty texts the tree printer
-//!   writes (`run_cases` checks both for every case).
+//!   (`JsonReader`), with a tree rebuilt from its raw events, gives the same
+//!   value as `parse` or the same first error (kind, offset, line and column),
+//!   and the streaming writer (`JsonWriter`) replaying an accepted value writes
+//!   exactly the compact and pretty texts the tree printer writes (`run_cases`
+//!   checks both for every case).
 
 use std::{
     collections::BTreeMap,
@@ -39,8 +39,8 @@ use serde_json::Value;
 /// little-endian `max_depth`, a 4-byte length and the text), and for each
 /// prints either
 ///
-///     ok <compact round-trips: 0/1> <pretty round-trips: 0/1> <compact length> <pretty length>
-///     <compact text>
+///     ok <compact round-trips: 0/1> <pretty round-trips: 0/1> <compact length>
+/// <pretty length>     <compact text>
 ///     <pretty text>
 ///
 /// or `err <kind> <offset> <line> <column>`, then

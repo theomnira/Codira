@@ -3,11 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Measurements of the experimental Cascade engine: the cost per retain
-//!   and release (unpublished and published, against a plain store, naive
-//!   atomic reference counting and a side table), the collector's cost per
-//!   applied operation, cycle reclamation throughput (against tracing), and
-//!   the latency of bounded collector steps.
+//! - Measurements of the experimental Cascade engine: the cost per retain and
+//!   release (unpublished and published, against a plain store, naive atomic
+//!   reference counting and a side table), the collector's cost per applied
+//!   operation, cycle reclamation throughput (against tracing), and the latency
+//!   of bounded collector steps.
 //!
 //! Run with `cargo bench -p codira_memory --bench cascade`. Every number is
 //! the median (and minimum) over several samples. Under `cargo test` (no
@@ -113,18 +113,30 @@ fn retain_release(config: &Config) {
         let value = 0x1000 as *mut u8;
         let mut v = per_op(config.samples, n, || {
             for i in 0..n {
-                let p = if i & 1 == 0 { value } else { std::ptr::null_mut() };
+                let p = if i & 1 == 0 {
+                    value
+                } else {
+                    std::ptr::null_mut()
+                };
                 slot.store(black_box(p), Ordering::Relaxed);
             }
         });
         report("plain field store (no barrier)", "ns", &mut v);
         let mut v = per_op(config.samples, n, || {
             for i in 0..n {
-                let p = if i & 1 == 0 { value } else { std::ptr::null_mut() };
+                let p = if i & 1 == 0 {
+                    value
+                } else {
+                    std::ptr::null_mut()
+                };
                 black_box(slot.swap(black_box(p), Ordering::AcqRel));
             }
         });
-        report("atomic swap of the field (published barrier's store)", "ns", &mut v);
+        report(
+            "atomic swap of the field (published barrier's store)",
+            "ns",
+            &mut v,
+        );
     }
 
     // Naive atomic reference counting: an atomic RMW per retain and release.
@@ -150,7 +162,11 @@ fn retain_release(config: &Config) {
                 }
             });
         });
-        report("naive atomic RC, 4 threads, one shared object", "ns", &mut v);
+        report(
+            "naive atomic RC, 4 threads, one shared object",
+            "ns",
+            &mut v,
+        );
     }
 
     // A side table keyed by address instead of a header word.
@@ -186,7 +202,11 @@ fn retain_release(config: &Config) {
         for x in &mut v {
             *x *= 2.0;
         }
-        report("Cascade store pair, unpublished (owner counts)", "ns", &mut v);
+        report(
+            "Cascade store pair, unpublished (owner counts)",
+            "ns",
+            &mut v,
+        );
         m.drop_local(parent);
         m.drop_local(child);
         m.safepoint();
@@ -304,7 +324,11 @@ fn retain_release(config: &Config) {
                 m.drop_local(object);
             }
         });
-        report("Mutator::hold + drop_local (API stand-in only)", "ns", &mut v);
+        report(
+            "Mutator::hold + drop_local (API stand-in only)",
+            "ns",
+            &mut v,
+        );
         m.drop_local(object);
         m.safepoint();
     }

@@ -3,12 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Unit tests of the runtime's database services: a round trip through
-//!   every operation under each fsync policy and a reopen, snapshot
-//!   isolation and the write-write conflict code, and an error path for each
-//!   service (bad, stale and wrong-kind handles, busy and already-open
-//!   databases, arguments, too-large keys, I/O failure and poisoning,
-//!   corruption found by recovery).
+//! - Unit tests of the runtime's database services: a round trip through every
+//!   operation under each fsync policy and a reopen, snapshot isolation and the
+//!   write-write conflict code, and an error path for each service (bad, stale
+//!   and wrong-kind handles, busy and already-open databases, arguments,
+//!   too-large keys, I/O failure and poisoning, corruption found by recovery).
 
 use super::*;
 

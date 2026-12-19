@@ -139,12 +139,16 @@ impl InferenceResultBuilder<'_> {
         if send {
             for &pat in &frame.captures {
                 let ty = self.resolve_ty_as_far_as_possible(
-                    self.type_of_pat.get(pat).cloned().unwrap_or_else(error_type),
+                    self.type_of_pat
+                        .get(pat)
+                        .cloned()
+                        .unwrap_or_else(error_type),
                 );
                 let why = match crate::send::crossing(self.db, &ty) {
                     Ok(crossing) if !crossing.copies => continue,
-                    Ok(_) => "it holds an array, which the closure would share with the task"
-                        .to_owned(),
+                    Ok(_) => {
+                        "it holds an array, which the closure would share with the task".to_owned()
+                    }
                     Err(why) => why,
                 };
                 self.diagnostics.push(InferenceDiagnostic::ExprError {

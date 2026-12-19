@@ -5,19 +5,19 @@
 //! Functionality:
 //! - The crash-injection harness. A deterministic workload (seeded) of
 //!   transactions, explicit checkpoints and automatic checkpoints runs on a
-//!   `FaultStorage` that crashes during its N-th mutating operation, for
-//!   every N the workload performs. The crash image (unsynced bytes kept as
-//!   a random prefix, unsynced directory operations kept as a random
-//!   prefix) is then recovered, and the recovered state must be exactly the
-//!   state after a prefix of the committed transactions:
+//!   `FaultStorage` that crashes during its N-th mutating operation, for every
+//!   N the workload performs. The crash image (unsynced bytes kept as a random
+//!   prefix, unsynced directory operations kept as a random prefix) is then
+//!   recovered, and the recovered state must be exactly the state after a
+//!   prefix of the committed transactions:
 //!   - with `Always`/`OnCommit`: every acknowledged commit, plus at most the
 //!     one whose commit was in progress;
 //!   - with `Never`: at least everything covered by the last successful
 //!     explicit checkpoint, and nothing beyond the in-progress commit.
 //! - Recovery must never report corruption for a crash image.
 //! - A second crash *during recovery* must recover to the same state.
-//! - After recovery, the database must accept new commits that survive a
-//!   clean reopen (the torn tail was really cut off).
+//! - After recovery, the database must accept new commits that survive a clean
+//!   reopen (the torn tail was really cut off).
 
 use std::{collections::BTreeMap, sync::Arc};
 

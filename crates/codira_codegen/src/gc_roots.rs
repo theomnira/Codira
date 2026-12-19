@@ -3,10 +3,9 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Precise stack roots and safepoint polls for code compiled through
-//!   LLVM. The passes themselves are in `cpp/gc_roots.cpp`; this module
-//!   runs them and documents the contract with the runtime
-//!   (`codira_memory::gc::frames`).
+//! - Precise stack roots and safepoint polls for code compiled through LLVM.
+//!   The passes themselves are in `cpp/gc_roots.cpp`; this module runs them and
+//!   documents the contract with the runtime (`codira_memory::gc::frames`).
 //!
 //! # Frame records
 //!
@@ -31,10 +30,10 @@
 //! is live across a safepoint call, or is an argument of one, is stored
 //! into a spill word when it is defined (an argument passed on the stack
 //! lives in the caller's outgoing-argument area, inside the frame the
-//! collector skips, and the callee may hold it only there). A value "may hold a reference" unless it is provably the
-//! address of a stack slot, a global or a constant; integers only when
-//! `ptrtoint` made them from such a value. A stack slot is a region unless
-//! every use of it provably keeps references out of it.
+//! collector skips, and the callee may hold it only there). A value "may hold a
+//! reference" unless it is provably the address of a stack slot, a global or a
+//! constant; integers only when `ptrtoint` made them from such a value. A stack
+//! slot is a region unless every use of it provably keeps references out of it.
 //!
 //! The record escapes (the chain head points at it), so the optimizer must
 //! keep each spill word up to date at every call that may read memory --

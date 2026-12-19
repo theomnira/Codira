@@ -849,6 +849,8 @@ pub(crate) fn builtin_array_writes(builtin: crate::BuiltinFn) -> (bool, bool) {
     }
 }
 
+// The other arm says why it does nothing.
+#[allow(clippy::single_match)]
 fn builtin_writes(out: &mut LocalWrites, builtin: crate::BuiltinFn, receiver: Option<&Ty>) {
     match builtin {
         crate::BuiltinFn::Array(_) => {

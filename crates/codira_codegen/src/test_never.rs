@@ -2,14 +2,13 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Functions returning `never`: their LLVM type returns `void` and they
-//!   carry `noreturn`; every call to one -- direct, to an `extern "C"`
-//!   function through the dispatch table, or to another module's function
-//!   through it -- is followed by `unreachable`; and the reflected
-//!   signature names `()` as the result, as the runtime's definitions of
-//!   its non-returning hooks do.
-//! - A `uses` function returning `never` is not `noreturn`: an abort out of
-//!   it comes back by an ordinary return.
+//! - Functions returning `never`: their LLVM type returns `void` and they carry
+//!   `noreturn`; every call to one -- direct, to an `extern "C"` function
+//!   through the dispatch table, or to another module's function through it --
+//!   is followed by `unreachable`; and the reflected signature names `()` as
+//!   the result, as the runtime's definitions of its non-returning hooks do.
+//! - A `uses` function returning `never` is not `noreturn`: an abort out of it
+//!   comes back by an ordinary return.
 
 use std::cell::RefCell;
 

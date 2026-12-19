@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - `codira infer`: propose loop invariants for the loops that have none,
-//!   so that obligations the checker could not prove become proven. The
-//!   proposals come from constrained Horn clauses (see
-//!   `codira_hir::verify::infer`), with no model in the loop.
+//! - `codira infer`: propose loop invariants for the loops that have none, so
+//!   that obligations the checker could not prove become proven. The proposals
+//!   come from constrained Horn clauses (see `codira_hir::verify::infer`), with
+//!   no model in the loop.
 //! - The shared driver used by `codira check --infer`.
 //!
 //! Nothing is trusted and nothing is written without being asked. Each
@@ -250,11 +250,16 @@ fn list_unproved(driver: &Driver, only: Option<&str>) {
                         Verdict::Refuted(_) => "refuted".to_string(),
                         Verdict::Unknown(UnknownCause::ResourceLimit) => "budget".to_string(),
                         Verdict::Unknown(UnknownCause::Solver(s)) => format!("solver: {s}"),
-                        Verdict::Unknown(UnknownCause::Unsupported(s)) => format!("unsupported: {s}"),
+                        Verdict::Unknown(UnknownCause::Unsupported(s)) => {
+                            format!("unsupported: {s}")
+                        }
                         Verdict::Proven => continue,
                     };
                     let kind = format!("{:?}", o.kind);
-                    let kind = kind.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+                    let kind = kind
+                        .split(|c: char| !c.is_alphanumeric())
+                        .next()
+                        .unwrap_or("");
                     println!(
                         "{file} | {name} | {kind} | {why} | runtime_checked={} | {}",
                         o.runtime_checked,
@@ -337,7 +342,10 @@ fn snapshot(driver: &Driver) -> Vec<(RelativePathBuf, String)> {
         for module in package.modules(db) {
             if let Some(id) = module.file_id(db) {
                 let path = db.file_relative_path(id);
-                if !seen.iter().any(|(p, _): &(RelativePathBuf, String)| p == &path) {
+                if !seen
+                    .iter()
+                    .any(|(p, _): &(RelativePathBuf, String)| p == &path)
+                {
                     seen.push((path, db.file_text(id).to_string()));
                 }
             }
@@ -499,7 +507,12 @@ fn infer_function(
             }
         };
         let file_id = f.file_id(db);
-        (found, db.file_text(file_id).to_string(), file_id, errors_before)
+        (
+            found,
+            db.file_text(file_id).to_string(),
+            file_id,
+            errors_before,
+        )
     };
     let _ = file_id;
     let oracle_used = found.oracle_used;
@@ -517,7 +530,7 @@ fn infer_function(
             .collect();
         (text, placed, loops)
     };
-    let _ = placed_unused(&placed);
+    placed_unused(&placed);
     driver.set_file_text(file.as_str(), &spliced).ok()?;
     let verdict = {
         let db = driver.db();
@@ -543,7 +556,9 @@ fn infer_function(
                                 .join("; ")
                         ))
                     } else if after >= before {
-                        Err(format!("{after} obligation(s) still unproved, no improvement"))
+                        Err(format!(
+                            "{after} obligation(s) still unproved, no improvement"
+                        ))
                     } else {
                         Ok(after)
                     }
@@ -594,7 +609,11 @@ fn oracle_prompt(request: &infer::OracleRequest) -> String {
     out.push_str("\n\n");
     for (idx, l) in request.loops.iter().enumerate() {
         out.push_str(&format!("Loop {}:\n{}\nvariables: ", idx + 1, l.text));
-        let vars: Vec<String> = l.variables.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let vars: Vec<String> = l
+            .variables
+            .iter()
+            .map(|(n, t)| format!("{n}: {t}"))
+            .collect();
         out.push_str(&vars.join(", "));
         out.push_str("\n\n");
     }

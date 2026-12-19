@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Timing harness: matmul GFLOP/s for the blocked and naive kernels
-//!   (f32 and f64, single thread), the time of one training step for two
-//!   models, and INT8 matmul time and measured error.
+//! - Timing harness: matmul GFLOP/s for the blocked and naive kernels (f32 and
+//!   f64, single thread), the time of one training step for two models, and
+//!   INT8 matmul time and measured error.
 //!
 //! Run with `cargo run --release -p codira_ai --example bench`. Every
 //! number is the best of several repetitions on whatever machine runs it;

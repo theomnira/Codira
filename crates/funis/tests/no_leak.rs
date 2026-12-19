@@ -16,7 +16,10 @@ use object::Architecture;
 
 const LINKS: usize = 1000;
 
+// `common::usage` reads /proc on Unix, which macOS does not have, so it
+// sees no memory there at all.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "process memory is read from /proc")]
 fn a_thousand_links_leave_nothing_behind() {
     let dir = Dir::new("no-leak");
     // Inputs of 200 KiB are mapped; the small ones are read. Both paths must be freed.

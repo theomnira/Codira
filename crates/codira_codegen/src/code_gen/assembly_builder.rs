@@ -51,8 +51,8 @@ impl<'db, 'ink, 'ctx, 't> AssemblyBuilder<'db, 'ink, 'ctx, 't> {
         let group_ir = gen_file_group_ir(self.code_gen, module_group);
         let file = gen_file_ir(self.code_gen, &group_ir, module_group);
 
-        // Clone the LLVM modules so that we can modify it without modifying the cached
-        // value.
+        // Clone the LLVM modules so that we can modify it without modifying the
+        // cached value.
         self.assembly_module
             .link_in_module(group_ir.llvm_module.clone())
             .map_err(|e| CodeGenerationError::ModuleLinkerError(e.to_string()))?;
@@ -71,8 +71,9 @@ impl<'db, 'ink, 'ctx, 't> AssemblyBuilder<'db, 'ink, 'ctx, 't> {
         }
 
         if self.code_gen.db.target().options.is_like_windows {
-            // Add the useless `_fltused` symbol to indicate that the object file supports
-            // floating-point values. This is required for Windows.
+            // Add the useless `_fltused` symbol to indicate that the object
+            // file supports floating-point values. This is required for
+            // Windows.
             let fltused =
                 self.assembly_module
                     .add_global(self.code_gen.context.i32_type(), None, "_fltused");

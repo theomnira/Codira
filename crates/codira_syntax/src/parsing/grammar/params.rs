@@ -121,10 +121,10 @@ fn param(p: &mut Parser<'_>, optional_types: bool) {
 /// * `inout self` -- the receiver passed in place: the method changes the
 ///   caller's variable (a value struct's inherent methods only; see
 ///   `codira_hir::ty::infer::inout`).
-/// * `var self` and `mut self` -- parsed so that `codira_hir::unsupported_syntax`
-///   can reject them with a message: `mut` means in place elsewhere, and on
-///   the receiver either word would be a copy whose changes the caller never
-///   sees.
+/// * `var self` and `mut self` -- parsed so that
+///   `codira_hir::unsupported_syntax` can reject them with a message: `mut`
+///   means in place elsewhere, and on the receiver either word would be a copy
+///   whose changes the caller never sees.
 ///
 /// `mut` is a *contextual* keyword, so it arrives as an `IDENT` and has to
 /// be promoted with `bump_remap`; `p.eat(T![mut])` never matches.

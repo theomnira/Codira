@@ -158,14 +158,15 @@ impl ItemScope {
                     // The name doesnt exist yet in the scope
                     (Entry::Vacant(entry), Some(_)) => {
                         match $def_import_type {
-                            // If this is a wildcard import, add it to the list of items we imported
-                            // via a glob. This information is stored so if we later explicitly
-                            // import this type or value, it doesn't cause a conflict.
+                            // If this is a wildcard import, add it to the list of items
+                            // we imported via a glob. This information is stored so if
+                            // we later explicitly import this type or value, it doesn't
+                            // cause a conflict.
                             ImportType::Glob => {
                                 $glob_imports.$field.insert($lookup.clone());
                             }
-                            // If this is *not* a wildcard import, remove it from the list of items
-                            // imported via a glob.
+                            // If this is *not* a wildcard import, remove it from the
+                            // list of items imported via a glob.
                             ImportType::Named => {
                                 $glob_imports.$field.remove(&$lookup);
                             }
@@ -176,8 +177,9 @@ impl ItemScope {
                         }
                         $changed = true;
                     }
-                    // If there is already an entry for this resolution, but it came from a glob
-                    // pattern, overwrite it and mark it as not included from the glob pattern.
+                    // If there is already an entry for this resolution, but it came
+                    // from a glob pattern, overwrite it and mark it as not included
+                    // from the glob pattern.
                     (Entry::Occupied(mut entry), Some(_))
                         if $glob_imports.$field.contains(&$lookup)
                             && matches!($def_import_type, ImportType::Named) =>

@@ -3,11 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The operations of lazy pipelines: `xs.iter()`, a range, or an object
-//!   with `next(self) -> T?` as the source; `map`, `filter`, `take`, `skip`,
+//! - The operations of lazy pipelines: `xs.iter()`, a range, or an object with
+//!   `next(self) -> T?` as the source; `map`, `filter`, `take`, `skip`,
 //!   `take_while`, `skip_while`, `enumerate`, `zip`, `chain` and `rev` as
-//!   adapters; `sum`, `fold`, `count`, `any`, `all`, `find`, `position`,
-//!   `min`, `max` and `collect` as terminals (and `for x in pipeline`).
+//!   adapters; `sum`, `fold`, `count`, `any`, `all`, `find`, `position`, `min`,
+//!   `max` and `collect` as terminals (and `for x in pipeline`).
 //!
 //! # A pipeline exists only inside one expression
 //!

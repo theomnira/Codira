@@ -3,9 +3,9 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of `std.builtin` modules that a program imports and
-//!   runs: each test builds and runs a program with the real `codira` binary
-//!   and compares what it prints.
+//! - End-to-end tests of `std.builtin` modules that a program imports and runs:
+//!   each test builds and runs a program with the real `codira` binary and
+//!   compares what it prints.
 
 use std::{
     path::{Path, PathBuf},

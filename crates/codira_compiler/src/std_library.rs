@@ -2,10 +2,10 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Finds the standard library (`std/` of the Codira distribution) and
-//!   works out which of its files a program needs: the modules its
-//!   `import std.<module>` lines name, and everything those modules import
-//!   in turn, and nothing else.
+//! - Finds the standard library (`std/` of the Codira distribution) and works
+//!   out which of its files a program needs: the modules its `import
+//!   std.<module>` lines name, and everything those modules import in turn, and
+//!   nothing else.
 //!
 //! The standard library is a second package next to the program, named
 //! `std` (`codira_hir_input::PackageData::name`). It is loaded file by

@@ -3,11 +3,11 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - The calendar and time-zone services of `std/time/date.code`: an instant
-//!   to the calendar fields of a zone (year to second, weekday, day of the
-//!   year, UTC offset, daylight saving, abbreviation), calendar fields to an
-//!   instant with the rule for the hours a zone skips or repeats, the system's
-//!   zone, and RFC 3339 text for an instant and back.
+//! - The calendar and time-zone services of `std/time/date.code`: an instant to
+//!   the calendar fields of a zone (year to second, weekday, day of the year,
+//!   UTC offset, daylight saving, abbreviation), calendar fields to an instant
+//!   with the rule for the hours a zone skips or repeats, the system's zone,
+//!   and RFC 3339 text for an instant and back.
 //!
 //! No calendar or zone rule is written here: all of it is the `jiff` crate
 //! (Andrew Gallant), which reads the IANA time-zone database the operating
@@ -34,12 +34,13 @@
 //! system on first use of a zone (cached afterwards), so it is not
 //! `@noblock`.
 
-use crate::{FunctionDefinition, IntoFunctionDefinition};
 use jiff::{
     civil::DateTime,
     tz::{AmbiguousOffset, Offset, TimeZone},
     Timestamp,
 };
+
+use crate::{FunctionDefinition, IntoFunctionDefinition};
 
 /// An address, length or calendar field was refused.
 pub const ZONE_ERR_INVALID_ARGUMENT: i32 = -1;

@@ -3,10 +3,10 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Asynchronous preemption of compiled code for a stop: a collector that
-//!   has waited more than [`PREEMPT_AFTER`] for a running thread sends it
-//!   `SIGURG`; the handler parks the thread if the signal interrupted code
-//!   of a loaded Codira library, and does nothing otherwise.
+//! - Asynchronous preemption of compiled code for a stop: a collector that has
+//!   waited more than [`PREEMPT_AFTER`] for a running thread sends it `SIGURG`;
+//!   the handler parks the thread if the signal interrupted code of a loaded
+//!   Codira library, and does nothing otherwise.
 //!
 //! # Why
 //!
@@ -19,19 +19,19 @@
 //! # Why parking in the handler is safe
 //!
 //! - The handler parks only when the interrupted instruction is inside the
-//!   executable segments of a loaded Codira library. Compiled code never
-//!   holds a runtime lock (it takes locks only inside calls into the
-//!   runtime, whose code is not in those segments), so the locks parking
-//!   takes cannot be held by the interrupted code.
-//! - The thread parks as at a poll: its whole stack is scanned
-//!   conservatively, the signal frame with every register of the
-//!   interrupted code included (the handler runs on the thread's own
-//!   stack; it is installed without `SA_ONSTACK`). Frame records may be
-//!   half built at an arbitrary instruction; the scan validates what it
-//!   reads from them, and skips nothing in a thread parked this way.
-//! - Code of a library that also links C code (native bitcode) is in the
-//!   same segments; such code that holds a lock of its own while being
-//!   interrupted only waits longer, since the collector does not need it.
+//!   executable segments of a loaded Codira library. Compiled code never holds
+//!   a runtime lock (it takes locks only inside calls into the runtime, whose
+//!   code is not in those segments), so the locks parking takes cannot be held
+//!   by the interrupted code.
+//! - The thread parks as at a poll: its whole stack is scanned conservatively,
+//!   the signal frame with every register of the interrupted code included (the
+//!   handler runs on the thread's own stack; it is installed without
+//!   `SA_ONSTACK`). Frame records may be half built at an arbitrary
+//!   instruction; the scan validates what it reads from them, and skips nothing
+//!   in a thread parked this way.
+//! - Code of a library that also links C code (native bitcode) is in the same
+//!   segments; such code that holds a lock of its own while being interrupted
+//!   only waits longer, since the collector does not need it.
 //!
 //! Only on Linux (x86-64 and AArch64), where the interrupted instruction can
 //! be read from the signal context. Elsewhere nothing is interrupted, and
@@ -44,8 +44,8 @@
 //! constant:
 //!
 //! - `CODIRA_PREEMPT_SIGNAL`, read when the first library is loaded: `off`
-//!   (also `none`, `0`) turns preemption off; a signal name (`SIGURG`,
-//!   `USR2`, `RTMIN+3`) or number moves it there.
+//!   (also `none`, `0`) turns preemption off; a signal name (`SIGURG`, `USR2`,
+//!   `RTMIN+3`) or number moves it there.
 //! - [`set_signal`], and `codira_set_preemption_signal` in the C API, do the
 //!   same at any time before or after the first library is loaded.
 //!
@@ -117,10 +117,14 @@ pub fn parse_signal(text: &str) -> Result<i32, String> {
             "winch" => libc::SIGWINCH,
             other => {
                 if let Some(offset) = other.strip_prefix("rtmin+") {
-                    let offset: i32 = offset.parse().map_err(|_| format!("`{text}` is not a signal"))?;
+                    let offset: i32 = offset
+                        .parse()
+                        .map_err(|_| format!("`{text}` is not a signal"))?;
                     libc::SIGRTMIN() + offset
                 } else {
-                    other.parse().map_err(|_| format!("`{text}` is not a signal"))?
+                    other
+                        .parse()
+                        .map_err(|_| format!("`{text}` is not a signal"))?
                 }
             }
         };
@@ -186,7 +190,10 @@ static HIGHS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
 /// Returns true if `pc` is in the code of a loaded Codira library.
 // Only the Linux signal handler interrupts compiled code.
 #[cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 fn in_codira_code(pc: usize) -> bool {
@@ -211,13 +218,19 @@ impl Drop for CodeRanges {
 
 /// Serializes registration (the handler only reads).
 #[cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 static REGISTER: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 #[cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 fn register_range(lo: usize, hi: usize, ranges: &mut CodeRanges) {
@@ -230,7 +243,10 @@ fn register_range(lo: usize, hi: usize, ranges: &mut CodeRanges) {
     // Out of slots: that library's code is just never interrupted.
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod imp {
     use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -259,8 +275,7 @@ mod imp {
             let search = &mut *data.cast::<Search>();
             let info = &*info;
             let base = info.dlpi_addr as usize;
-            let headers =
-                std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum));
+            let headers = std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum));
             let contains = headers.iter().any(|h| {
                 h.p_type == libc::PT_LOAD && {
                     let lo = base + h.p_vaddr as usize;
@@ -320,7 +335,11 @@ mod imp {
             let ours = previous.sa_sigaction == handler as *const () as usize;
             let chain = !ours && previous.sa_sigaction != libc::SIG_DFL;
             PREVIOUS.store(
-                if chain { Box::into_raw(previous) } else { std::ptr::null_mut() },
+                if chain {
+                    Box::into_raw(previous)
+                } else {
+                    std::ptr::null_mut()
+                },
                 Ordering::SeqCst,
             );
         }
@@ -371,7 +390,11 @@ mod imp {
         reconfigure(new).unwrap();
     }
 
-    extern "C" fn handler(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    extern "C" fn handler(
+        signal: libc::c_int,
+        info: *mut libc::siginfo_t,
+        context: *mut libc::c_void,
+    ) {
         // Safety: the kernel passes a valid `ucontext_t`.
         let pc = unsafe { interrupted_pc(&*context.cast::<libc::ucontext_t>()) };
         if in_codira_code(pc) {
@@ -430,7 +453,10 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 mod imp {
     use super::CodeRanges;
 
@@ -482,7 +508,10 @@ mod tests {
     /// A host's handler for the preemption signal keeps getting the signals
     /// that did not interrupt Codira code, and is put back when preemption
     /// moves to another signal or is turned off.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn the_hosts_handler_for_the_signal_still_runs_and_is_restored() {
         use std::sync::atomic::{AtomicUsize, Ordering};

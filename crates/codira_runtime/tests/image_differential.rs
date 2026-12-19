@@ -248,7 +248,10 @@ const PROGRAMS: &[(&str, &str, Calls)] = &[
     }),
 ];
 
+// The image writer reads ELF and COFF objects; a Mach-O build is always
+// linked by LLD.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "the image writer does not write Mach-O")]
 fn programs_behave_the_same_with_the_image_writer_and_with_lld() {
     std::env::set_var(LINK_VERIFY_ENV, "1");
     // The image writer is tried in direct link mode, the default only on

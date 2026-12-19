@@ -69,6 +69,19 @@ fn arity(args: &[BasicMetadataValueEnum<'_>], expected: usize) -> Result<(), Int
     }
 }
 
+/// The cache line size `cache_line_size()` is for the LLVM target `triple`:
+/// Apple's AArch64 cores use 128-byte lines; every other target Codira
+/// supports uses 64.
+pub(crate) fn cache_line_size_for(triple: &str) -> u64 {
+    let is_apple_arm =
+        (triple.starts_with("arm64") || triple.starts_with("aarch64")) && triple.contains("apple");
+    if is_apple_arm {
+        128
+    } else {
+        64
+    }
+}
+
 /// Emits `name` if it is one of this module's intrinsics.
 pub(super) fn gen_low_level_op<'ink>(
     name: &str,
@@ -143,13 +156,8 @@ pub(super) fn gen_low_level_op<'ink>(
         }
         "cache_line_size" => {
             arity(args, 0)?;
-            // Apple's AArch64 cores use 128-byte lines; every other target
-            // Codira supports uses 64.
             let triple = module.get_triple();
-            let triple = triple.as_str().to_string_lossy();
-            let is_apple_arm = (triple.starts_with("arm64") || triple.starts_with("aarch64"))
-                && triple.contains("apple");
-            let size = if is_apple_arm { 128 } else { 64 };
+            let size = cache_line_size_for(&triple.as_str().to_string_lossy());
             return Ok(Some(Emitted::Value(
                 usize_type.const_int(size, false).into(),
             )));

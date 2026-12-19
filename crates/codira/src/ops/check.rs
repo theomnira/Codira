@@ -188,7 +188,10 @@ pub fn check(args: Args) -> Result<ExitStatus, anyhow::Error> {
     // unclean.
     if let Some(manifest) = &manifest {
         let mut errors = super::envelope::package_envelope_errors(manifest, driver.db());
-        errors.extend(super::envelope::ambient_authority_errors(manifest, driver.db()));
+        errors.extend(super::envelope::ambient_authority_errors(
+            manifest,
+            driver.db(),
+        ));
         errors.extend(super::envelope::strict_shape_errors(manifest, driver.db()));
         for error in &errors {
             eprintln!("error: {error}");

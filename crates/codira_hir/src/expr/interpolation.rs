@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Interpolated string literals: `f"x = {x}, p.y = {p.y:>8.3}"` is a
-//!   `String`, lowered here to `"x = ".to_string() + x.to_string() + ", p.y
-//!   = " + <p.y written as `>8.3` says>`.
+//!   `String`, lowered here to `"x = ".to_string() + x.to_string() + ", p.y = "
+//!   + <p.y written as `>8.3` says>`.
 //!
 //! A hole names a local or a parameter, optionally followed by fields
 //! (`{p.pos.x}`, `{self.name}`), as Rust's `format!("{x}")` names a variable:
@@ -110,8 +110,10 @@ fn pieces(inner: &str) -> Result<Vec<Piece>, String> {
                 pieces.push(Piece::Hole(parts, spec.filter(|spec| !spec.is_empty())));
             }
             '}' => {
-                return Err("unmatched `}` in an interpolated string: write `}}` for a literal brace"
-                    .to_owned())
+                return Err(
+                    "unmatched `}` in an interpolated string: write `}}` for a literal brace"
+                        .to_owned(),
+                )
             }
             c => text.push(c),
         }

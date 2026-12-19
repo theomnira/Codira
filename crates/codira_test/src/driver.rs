@@ -197,8 +197,8 @@ impl CompileAndRunTestDriver {
         let driver = CompileTestDriver::from_fixture(fixture);
         let builder = Runtime::builder(driver.lib_path());
 
-        // Safety: We compiled the library ourselves, therefor loading the codiralib is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor loading the
+        // codiralib is safe.
         let build = config_fn(builder);
         let runtime = unsafe { build.finish() }?;
 
@@ -214,8 +214,8 @@ impl CompileAndRunTestDriver {
         let driver = CompileTestDriver::from_file(text);
         let builder = Runtime::builder(driver.lib_path());
 
-        // Safety: We compiled the library ourselves, therefor loading the codiralib is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor loading the
+        // codiralib is safe.
         let build = config_fn(builder);
         let runtime = unsafe { build.finish() }?;
 
@@ -229,8 +229,8 @@ impl CompileAndRunTestDriver {
         configure: impl FnOnce(&mut Driver),
     ) -> Result<Self, InitError> {
         let driver = CompileTestDriver::from_fixture_with(fixture, configure);
-        // Safety: We compiled the library ourselves, therefor loading the codiralib is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor loading the
+        // codiralib is safe.
         let runtime = unsafe { Runtime::builder(driver.lib_path()).finish() }?;
         Ok(Self { driver, runtime })
     }
@@ -244,8 +244,8 @@ impl CompileAndRunTestDriver {
         let driver = CompileTestDriver::from_file_with(text, |d| d.set_fuel_instrumentation(true));
         let builder = Runtime::builder(driver.lib_path());
 
-        // Safety: We compiled the library ourselves, therefor loading the codiralib is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor loading the
+        // codiralib is safe.
         let build = config_fn(builder);
         let runtime = unsafe { build.finish() }?;
 
@@ -267,8 +267,8 @@ impl CompileAndRunTestDriver {
         let driver = CompileTestDriver::from_file_with(text, |d| d.set_frame_allocation(enabled));
         let builder = Runtime::builder(driver.lib_path());
 
-        // Safety: We compiled the library ourselves, therefor loading the codiralib is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor loading the
+        // codiralib is safe.
         let build = config_fn(builder);
         let runtime = unsafe { build.finish() }?;
 
@@ -301,8 +301,8 @@ impl CompileAndRunTestDriver {
 
         let start_time = Instant::now();
 
-        // Safety: We compiled the library ourselves, therefor updating the runtime is
-        // safe.
+        // Safety: We compiled the library ourselves, therefor updating the
+        // runtime is safe.
         while !unsafe { self.runtime.update() } {
             let now = Instant::now();
             if now - start_time > Duration::from_secs(10) {

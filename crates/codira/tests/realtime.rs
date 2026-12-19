@@ -230,7 +230,10 @@ fn a_proved_budget_builds_runs_and_holds_under_fuel() {
 
     // The budget bounds what `--fuel` meters: a run with exactly the
     // declared fuel finishes.
-    assert_eq!(build(project.path(), &["--fuel"]), codira::ExitStatus::Success);
+    assert_eq!(
+        build(project.path(), &["--fuel"]),
+        codira::ExitStatus::Success
+    );
     // Safety: as above.
     let metered = unsafe { Runtime::builder(&library).fuel(17).finish() }.unwrap();
     let sum: i64 = metered.invoke("sum_steps", ()).unwrap();
