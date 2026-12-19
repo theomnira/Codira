@@ -242,6 +242,11 @@ pub extern "C" fn codira_net_tcp_accept(listener: i64) -> i64 {
         return i64::from(refuse(NET_ERR_WRONG_KIND));
     };
     match blocking_io(|| inner.accept()) {
+        // Closing the listener wakes this call, on some systems with a
+        // connection of its own (`wake_listener`): a connection accepted on a
+        // listener that is closed by now is dropped, and the call fails as a
+        // call on a closed handle does.
+        Ok(_) if SOCKETS.lock().get(listener).is_none() => i64::from(refuse(NET_ERR_BAD_HANDLE)),
         Ok((stream, _)) => register(Socket::Stream(stream)),
         Err(error) => i64::from(error_code(&error)),
     }
@@ -552,16 +557,18 @@ pub extern "C" fn codira_net_close(handle: i64) -> i32 {
 }
 
 /// A thread blocked in `accept` on a listener returns only when a connection
-/// arrives or the descriptor is shut down. Unix has `shutdown(2)` on a
-/// listening socket; elsewhere connecting to ourselves wakes it.
+/// arrives or the descriptor is shut down. On Linux `shutdown(2)` on a
+/// listening socket wakes it; macOS and the BSDs refuse that (`ENOTCONN`) and
+/// leave the call blocked, so there, as on Windows, connecting to ourselves
+/// wakes it, and `codira_net_tcp_accept` drops that connection.
 fn wake_listener(listener: &TcpListener) {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
         // Safety: `shutdown(2)` on a descriptor we own.
         unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         if let Ok(mut addr) = listener.local_addr() {
             if addr.ip().is_unspecified() {

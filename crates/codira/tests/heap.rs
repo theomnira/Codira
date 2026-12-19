@@ -214,13 +214,21 @@ fn the_flag_then_the_environment_then_the_manifest_set_the_limit() {
         limit_line(&[], &env),
         "heap limit   2.00 MiB, from CODIRA_HEAP_LIMIT"
     );
+    // The path is the one codira found the manifest at: on macOS the
+    // temporary directory is under /var, a link to /private/var, and the
+    // resolved path is reported.
     let manifest = dir.path().join("codira.toml");
-    assert_eq!(
-        limit_line(&[], &[]),
+    let reported = limit_line(&[], &[]);
+    let expected = |path: &std::path::Path| {
         format!(
             "heap limit   3.00 MiB, from `heap-limit` in {}",
-            manifest.display()
+            path.display()
         )
+    };
+    let resolved = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
+    assert!(
+        reported == expected(&manifest) || reported == expected(&resolved),
+        "{reported}"
     );
 
     let plain = package_with(GROW, None);

@@ -2593,8 +2593,11 @@ mod tests {
             assert_eq!(read(shared_bases[index].0), "base");
             assert_eq!(read(owned[index].0), "base");
             // Neither thread owns the main thread's buffers, so neither
-            // wrote them.
-            assert_eq!(fill_of(main_bases[index].0), fills[index]);
+            // wrote them. Where no thread pointer is known every buffer is
+            // `SHARED`, and an append wins the swap on those too.
+            if thread_token() != SHARED {
+                assert_eq!(fill_of(main_bases[index].0), fills[index]);
+            }
             // One append to each shared base won the swap.
             shared_in_place += all
                 .iter()
@@ -2653,11 +2656,17 @@ mod tests {
             (Sent(made), unsafe { owner(made.buf) }, thread_token())
         });
         let (made, made_owner, that_thread) = elsewhere.join().unwrap();
-        assert_ne!(made.0.buf, more.buf, "another thread's buffer was written");
+        // Where no thread pointer is known every buffer is `SHARED`, and the
+        // other thread's append wins the swap in place instead.
+        if here != SHARED {
+            assert_ne!(made.0.buf, more.buf, "another thread's buffer was written");
+        }
         assert_eq!(made_owner, that_thread);
         assert_eq!(heap.read(made.0), "abcdefghi");
         // The owner still appends in place.
-        assert_eq!(heap.append(more, "!").buf, more.buf);
+        if here != SHARED {
+            assert_eq!(heap.append(more, "!").buf, more.buf);
+        }
     }
 
     #[test]
