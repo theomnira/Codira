@@ -3058,6 +3058,22 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         if let Some(value) = self.gen_raw_memory_intrinsic(expr, &name, args) {
             return value;
         }
+        // The module bodies are generated in carries no target triple (it is
+        // set on the module they are assembled into), so the line size comes
+        // from the target itself.
+        if matches!(
+            name.as_str(),
+            "cache_line_size" | "__intrinsic_cache_line_size"
+        ) && args.is_empty()
+        {
+            let size = intrinsic_ops::cache_line_size_for(&self.db.target().llvm_target);
+            return Some(
+                self.hir_types
+                    .get_usize_type()
+                    .const_int(size, false)
+                    .into(),
+            );
+        }
         match intrinsic_ops::gen_intrinsic(
             &name,
             args,
