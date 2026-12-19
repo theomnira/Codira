@@ -102,14 +102,6 @@ pub fn compile_native_sources(
         }
 
         let mut args: Vec<String> = vec![format!("--target={}", target.llvm_target)];
-        // The CPU Codira compiles for. LLVM inlines a function only into
-        // callers built for at least its features, and on Apple's AArch64
-        // Clang otherwise picks `apple-m1`, past Codira's `apple-a14`, so no
-        // C function was inlined there. (The x86-64 and generic AArch64
-        // defaults are Codira's already.)
-        if target.arch == "aarch64" && !matches!(target.options.cpu.as_str(), "" | "generic") {
-            args.push(format!("-mcpu={}", target.options.cpu));
-        }
         match language {
             Language::C => args.extend(["-x", "c", "-std=c17"].map(String::from)),
             Language::Cxx => args.extend(["-x", "c++", "-std=c++20"].map(String::from)),
