@@ -18,21 +18,25 @@
 //!
 //! * [`Mode::Latency`]: copies are chained, the first live-out of one copy
 //!   being the first live-in of the next (the two registers are swapped in
-//!   every other copy when they differ). The result is the latency of the
-//!   path from the first live-in to the first live-out, in cycles.
-//! * [`Mode::Throughput`]: copies run on disjoint register sets and the
-//!   inputs are not changed by the block unless a live-out is also a
-//!   live-in. The result is cycles per block in steady state.
+//!   every other copy when they differ). The result is the latency of the path
+//!   from the first live-in to the first live-out, in cycles.
+//! * [`Mode::Throughput`]: copies run on disjoint register sets and the inputs
+//!   are not changed by the block unless a live-out is also a live-in. The
+//!   result is cycles per block in steady state.
 //!
 //! Only x86-64 Linux hosts are supported; anything else is refused with an
 //! explanation, never approximated.
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use crate::x86::{Reg, ALL_REGS, X86_64};
-use crate::{Block, Isa};
+use crate::{
+    x86::{Reg, ALL_REGS, X86_64},
+    Block, Isa,
+};
 
 pub const UNROLL: usize = 16;
 

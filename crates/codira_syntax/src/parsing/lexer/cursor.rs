@@ -50,9 +50,9 @@ impl<'s> Cursor<'s> {
         chars.as_str().starts_with(s)
     }
 
-    //    /// Checks whether the current character satisfies the specified predicate
-    //    pub fn matches_if<F: Fn(char) -> bool>(&self, predicate: F) -> bool {
-    //        self.current().map(predicate) == Some(true)
+    //    /// Checks whether the current character satisfies the specified
+    // predicate    pub fn matches_if<F: Fn(char) -> bool>(&self, predicate: F)
+    // -> bool {        self.current().map(predicate) == Some(true)
     //    }
 
     /// Checks whether the nth character satisfies the specified predicate

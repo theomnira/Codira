@@ -5,9 +5,9 @@
 //! Functionality:
 //! - End-to-end tests of the experimental array alias classes
 //!   (`CODIRA_ARRAY_TBAA=1`, `crates/codira_codegen/src/ir/array_tbaa.rs`):
-//!   programs that read and write arrays print the same output with and
-//!   without them, out-of-range indices still stop the program, and the
-//!   metadata appears in the IR only when asked for.
+//!   programs that read and write arrays print the same output with and without
+//!   them, out-of-range indices still stop the program, and the metadata
+//!   appears in the IR only when asked for.
 
 use std::{path::Path, process::Command};
 
@@ -299,9 +299,16 @@ fn class_field_programs_print_the_same_with_and_without_alias_classes() {
 fn class_field_alias_classes_reach_the_ir() {
     let dir = package_with(FIELDS);
     let out = codira(dir.path(), "build", &["-O", "0", "--emit-ir"], true);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let ir = std::fs::read_to_string(dir.path().join("target/mod.ll")).unwrap();
     assert!(ir.contains("codira class field Acc.0"));
     assert!(ir.contains("codira class field Node.0"));
-    assert!(!ir.contains("codira class field Pair"), "value fields are not tagged");
+    assert!(
+        !ir.contains("codira class field Pair"),
+        "value fields are not tagged"
+    );
 }

@@ -8,30 +8,30 @@
 //!   everything the function calls.
 //! - The bound is an *upper* bound or it is nothing: when a loop's count, a
 //!   call's target or a recursion depth cannot be established, the measure is
-//!   "unknown" and a budget on it is an error that says why. A budget is
-//!   never accepted on a guess.
+//!   "unknown" and a budget on it is an error that says why. A budget is never
+//!   accepted on a guess.
 //!
 //! # What is counted
 //!
 //! * `alloc`: the number of *allocating operations* the function can run. An
-//!   operation is one of the constructs the effect analysis lists as
-//!   allocating ([`super::Effect::Alloc`]): a `class` construction, an array
-//!   literal, a `String` operation, `print`, a closure, a cross-module call
-//!   that boxes its arguments, .. Each execution of such a construct counts
-//!   once, however many buffers the runtime uses inside it, so the number is a
-//!   bound on *constructs run*, not on bytes. An `extern` function counts
-//!   zero only when its declaration asserts `@noalloc` (a trusted assertion,
-//!   as everywhere else), and is unknown otherwise.
+//!   operation is one of the constructs the effect analysis lists as allocating
+//!   ([`super::Effect::Alloc`]): a `class` construction, an array literal, a
+//!   `String` operation, `print`, a closure, a cross-module call that boxes its
+//!   arguments, .. Each execution of such a construct counts once, however many
+//!   buffers the runtime uses inside it, so the number is a bound on
+//!   *constructs run*, not on bytes. An `extern` function counts zero only when
+//!   its declaration asserts `@noalloc` (a trusted assertion, as everywhere
+//!   else), and is unknown otherwise.
 //! * `fuel`: steps of Codira code. A call costs one (charged by the callee on
-//!   entry), and so does every iteration of a `while`, `loop` or `for`. This
-//!   is what `--fuel` instruments (every function entry and every loop
-//!   iteration, `for` loops included), so a function proved within `fuel: N`
-//!   never exhausts `N` units of `--fuel` either. Time spent *inside the runtime* (a `print`, a
-//!   `copy`, a `memcpy`) is not Codira code and is not counted: fuel is a
-//!   count of steps, not a time.
+//!   entry), and so does every iteration of a `while`, `loop` or `for`. This is
+//!   what `--fuel` instruments (every function entry and every loop iteration,
+//!   `for` loops included), so a function proved within `fuel: N` never
+//!   exhausts `N` units of `--fuel` either. Time spent *inside the runtime* (a
+//!   `print`, a `copy`, a `memcpy`) is not Codira code and is not counted: fuel
+//!   is a count of steps, not a time.
 //! * `stack`: the depth of the deepest chain of calls, the function itself
-//!   being 1. Bytes of stack are *not* counted, because frame sizes are
-//!   decided by LLVM after this analysis runs; the budget bounds frames.
+//!   being 1. Bytes of stack are *not* counted, because frame sizes are decided
+//!   by LLVM after this analysis runs; the budget bounds frames.
 //!
 //! # What is bounded, and what is unknown
 //!
@@ -260,7 +260,8 @@ impl Budget {
         let mut budget = Budget::default();
         let Some(args) = attr.arg_list() else {
             budget.errors.push(
-                "`@budget` needs limits, e.g. `@budget(alloc: 0, fuel: 1000, stack: 4)`".to_string(),
+                "`@budget` needs limits, e.g. `@budget(alloc: 0, fuel: 1000, stack: 4)`"
+                    .to_string(),
             );
             return budget;
         };
@@ -290,7 +291,8 @@ impl Budget {
             && budget.stack.is_none()
         {
             budget.errors.push(
-                "`@budget` needs limits, e.g. `@budget(alloc: 0, fuel: 1000, stack: 4)`".to_string(),
+                "`@budget` needs limits, e.g. `@budget(alloc: 0, fuel: 1000, stack: 4)`"
+                    .to_string(),
             );
         }
         budget
@@ -344,9 +346,9 @@ fn budget_attributes(db: &dyn HirDatabase, func: Function) -> Vec<ast::Attribute
     };
     list.attributes()
         .filter(|attr| {
-            attr.path().and_then(|p| p.segment()).is_some_and(|s| {
-                matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == "budget")
-            })
+            attr.path().and_then(|p| p.segment()).is_some_and(
+                |s| matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == "budget"),
+            )
         })
         .collect()
 }
@@ -779,7 +781,11 @@ pub fn runtime_limits(db: &dyn HirDatabase, func: Function) -> Option<RuntimeLim
 
 /// The diagnostics of a build *without* `--enforce-budgets`: a function
 /// that relies on run-time enforcement would be an unchecked promise.
-pub fn unenforced_diagnostics(db: &dyn HirDatabase, module: crate::Module, sink: &mut DiagnosticSink<'_>) {
+pub fn unenforced_diagnostics(
+    db: &dyn HirDatabase,
+    module: crate::Module,
+    sink: &mut DiagnosticSink<'_>,
+) {
     let mut functions: Vec<Function> = module
         .declarations(db)
         .into_iter()
@@ -795,8 +801,10 @@ pub fn unenforced_diagnostics(db: &dyn HirDatabase, module: crate::Module, sink:
         }
     }
     for func in functions {
-        let (Some(limits), Some(attr)) = (runtime_limits(db, func), budget_attributes(db, func).into_iter().next())
-        else {
+        let (Some(limits), Some(attr)) = (
+            runtime_limits(db, func),
+            budget_attributes(db, func).into_iter().next(),
+        ) else {
             continue;
         };
         let what: Vec<&str> = [limits.fuel.map(|_| "fuel"), limits.alloc.map(|_| "alloc")]

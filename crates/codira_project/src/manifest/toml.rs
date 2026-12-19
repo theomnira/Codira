@@ -7,8 +7,8 @@
 use serde_derive::{Deserialize, Serialize};
 
 use super::{
-    CapabilitySettings, EidosSettings, ShapeSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources, PackageId,
-    RuntimeSettings,
+    CapabilitySettings, EidosSettings, EnvelopeTable, Manifest, ManifestMetadata, NativeSources,
+    PackageId, RuntimeSettings, ShapeSettings,
 };
 
 /// A manifest as specified in a codira.toml file.
@@ -55,9 +55,9 @@ impl TomlCapabilities {
         match self.mode.as_deref() {
             None | Some("off") => Ok(CapabilitySettings { enforce: false }),
             Some("enforce") => Ok(CapabilitySettings { enforce: true }),
-            Some(other) => anyhow::bail!(
-                "[capabilities] mode must be \"enforce\" or \"off\", not \"{other}\""
-            ),
+            Some(other) => {
+                anyhow::bail!("[capabilities] mode must be \"enforce\" or \"off\", not \"{other}\"")
+            }
         }
     }
 }

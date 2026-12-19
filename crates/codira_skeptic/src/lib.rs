@@ -295,12 +295,13 @@ fn emit_test_runner(test: &Test) -> io::Result<String> {
 /// different. This ensures that a filesystem write event is only emitted when
 /// the content actually changes.
 fn write_if_contents_changed(name: &Path, contents: &str) -> io::Result<()> {
-    // Can't open in write mode now as that would modify the last changed timestamp
-    // of the file
+    // Can't open in write mode now as that would modify the last changed
+    // timestamp of the file
     match fs::read_to_string(name) {
         Ok(current_contents) => {
             if current_contents == contents {
-                // No change avoid writing to avoid updating the timestamp of the file
+                // No change avoid writing to avoid updating the timestamp of
+                // the file
                 return Ok(());
             }
         }

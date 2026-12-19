@@ -35,8 +35,8 @@ fn url_from_path_with_drive_lowercasing(path: impl AsRef<Path>) -> anyhow::Resul
         false
     });
 
-    // VSCode expects drive letters to be lowercased, whereas rust will uppercase
-    // the drive letters.
+    // VSCode expects drive letters to be lowercased, whereas rust will
+    // uppercase the drive letters.
     if component_has_windows_drive {
         let url_original = Url::from_file_path(&path).map_err(|()| {
             anyhow::anyhow!("can't convert path to url: {}", path.as_ref().display())

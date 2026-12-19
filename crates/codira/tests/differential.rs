@@ -6,25 +6,25 @@
 //! - Differential testing of the two code generators. Random, well-typed
 //!   programs from `differential_gen` (seeded, free of undefined behaviour by
 //!   construction) are run three ways -- the LLVM backend at the default
-//!   optimization level (`codira run`, which also runs Eidos), the LLVM
-//!   backend at `-O 0`, and the Cranelift backend (`codira run --jit`) -- and
-//!   must print the same thing and exit the same way.
-//! - A Cranelift run that falls back to LLVM because the program uses
-//!   something Cranelift does not compile is a generator failure, not a pass:
-//!   it would compare LLVM with itself. A fallback because Cranelift's
-//!   verifier rejected the code is a backend divergence.
+//!   optimization level (`codira run`, which also runs Eidos), the LLVM backend
+//!   at `-O 0`, and the Cranelift backend (`codira run --jit`) -- and must
+//!   print the same thing and exit the same way.
+//! - A Cranelift run that falls back to LLVM because the program uses something
+//!   Cranelift does not compile is a generator failure, not a pass: it would
+//!   compare LLVM with itself. A fallback because Cranelift's verifier rejected
+//!   the code is a backend divergence.
 //! - On a divergence the program is written under the test's temporary
-//!   directory (`CARGO_TARGET_TMPDIR/differential/`), reduced by deleting
-//!   calls and statements while the same divergence persists, and the test
-//!   fails naming the seed and both files.
-//! - `CODIRA_DIFF_PROGRAMS` and `CODIRA_DIFF_SEED` change how many programs
-//!   run and from which seed; `many_programs` (ignored by default) runs
-//!   thousands in parallel.
-//! - A known divergence is tested as such, with its explanation, so that a
-//!   fix is noticed (a `known_divergence_*` test, recognised by
-//!   `known_divergence`). There is none today: every one found so far is
-//!   fixed and has a regression test at the end of this file that explains
-//!   it and how it was found.
+//!   directory (`CARGO_TARGET_TMPDIR/differential/`), reduced by deleting calls
+//!   and statements while the same divergence persists, and the test fails
+//!   naming the seed and both files.
+//! - `CODIRA_DIFF_PROGRAMS` and `CODIRA_DIFF_SEED` change how many programs run
+//!   and from which seed; `many_programs` (ignored by default) runs thousands
+//!   in parallel.
+//! - A known divergence is tested as such, with its explanation, so that a fix
+//!   is noticed (a `known_divergence_*` test, recognised by
+//!   `known_divergence`). There is none today: every one found so far is fixed
+//!   and has a regression test at the end of this file that explains it and how
+//!   it was found.
 //!
 //! Passing is evidence, not proof: it says these programs agree, nothing about
 //! programs the generator cannot write.

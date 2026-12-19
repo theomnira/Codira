@@ -4,18 +4,19 @@
 //!
 //! Functionality:
 //! - The declaration-level rules of in-place parameters (`inout`/`mut`): a
-//!   function with one is not used as a function value (a function type cannot say which parameters are in
-//!   place), and is not called by `spawn` (the spawning code keeps running
-//!   and could use the variable while the task changes it). The call-site
-//!   rules -- and the aliasing rule that makes in-place parameters sound --
-//!   are in `ty::infer::inout`.
+//!   function with one is not used as a function value (a function type cannot
+//!   say which parameters are in place), and is not called by `spawn` (the
+//!   spawning code keeps running and could use the variable while the task
+//!   changes it). The call-site rules -- and the aliasing rule that makes
+//!   in-place parameters sound -- are in `ty::infer::inout`.
 
 use super::ExprValidator;
 use crate::{
+    code_model::StructMemoryKind,
     diagnostics::ExprError,
     expr::{Expr, ExprId},
-    code_model::StructMemoryKind,
-    ids::Lookup, CallableDef, DiagnosticSink, Function, HasSource, TyKind,
+    ids::Lookup,
+    CallableDef, DiagnosticSink, Function, HasSource, TyKind,
 };
 
 impl ExprValidator<'_> {
@@ -85,7 +86,11 @@ impl ExprValidator<'_> {
             if !value_struct {
                 let source = self.func.source(self.db).value;
                 let node = codira_syntax::ast::NameOwner::name(&source).map_or_else(
-                    || codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&source)),
+                    || {
+                        codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(
+                            &source,
+                        ))
+                    },
                     |n| codira_syntax::SyntaxNodePtr::new(codira_syntax::ast::AstNode::syntax(&n)),
                 );
                 push(
@@ -104,22 +109,32 @@ impl ExprValidator<'_> {
         for (id, expr) in self.body.exprs() {
             if let Some(f) = self.infer.function_value(id) {
                 if f.data(self.db).has_inout_params() {
-                    self.report(sink, file, id, format!(
-                        "`{}` takes a parameter in place, so it cannot be used as a function \
+                    self.report(
+                        sink,
+                        file,
+                        id,
+                        format!(
+                            "`{}` takes a parameter in place, so it cannot be used as a function \
                          value: a function type cannot say which parameters are in place",
-                        f.name(self.db)
-                    ));
+                            f.name(self.db)
+                        ),
+                    );
                 }
             }
             if let Expr::Spawn { call } = expr {
                 if let Some(f) = self.callee_of(*call) {
                     if f.data(self.db).has_inout_params() {
-                        self.report(sink, file, id, format!(
-                            "`{}` takes a parameter in place, so it cannot be `spawn`ed: the \
+                        self.report(
+                            sink,
+                            file,
+                            id,
+                            format!(
+                                "`{}` takes a parameter in place, so it cannot be `spawn`ed: the \
                              spawning code keeps running and could use the variable while the \
                              task changes it",
-                            f.name(self.db)
-                        ));
+                                f.name(self.db)
+                            ),
+                        );
                     }
                 }
             }

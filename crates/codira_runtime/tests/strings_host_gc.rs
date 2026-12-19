@@ -6,8 +6,8 @@
 //! - Collections requested by a host thread while Codira code builds, slices
 //!   and compares strings. In a test binary of its own: a collection stops
 //!   every thread of the process that runs Codira code, so beside the other
-//!   string tests it would stall them (a hot reload waiting for its update,
-//!   for one) rather than test anything.
+//!   string tests it would stall them (a hot reload waiting for its update, for
+//!   one) rather than test anything.
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},

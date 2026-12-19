@@ -5,9 +5,9 @@
 //! Functionality:
 //! - End-to-end tests of run-time `@budget(.., check: runtime)`: without
 //!   `--enforce-budgets` such a function is a compile error; with it, a call
-//!   inside its fuel and allocation limits runs and a call over either is
-//!   ended by the runtime with a message naming the function; budgets nest
-//!   and charge the enclosing fuel; a function whose limits are proved is not
+//!   inside its fuel and allocation limits runs and a call over either is ended
+//!   by the runtime with a message naming the function; budgets nest and charge
+//!   the enclosing fuel; a function whose limits are proved is not
 //!   instrumented.
 
 use std::{
@@ -80,7 +80,11 @@ fn codira(dir: &Path, args: &[&str]) -> (bool, String) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(300);
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "`codira {}` hung", args.join(" "));
+        assert!(
+            Instant::now() < deadline,
+            "`codira {}` hung",
+            args.join(" ")
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let output = child.wait_with_output().unwrap();
@@ -98,7 +102,10 @@ fn without_the_flag_a_runtime_budget_is_a_compile_error() {
     write_package(project.path());
     let (ok, out) = codira(project.path(), &["build"]);
     assert!(!ok, "{out}");
-    assert!(out.contains("needs a build with `--enforce-budgets`"), "{out}");
+    assert!(
+        out.contains("needs a build with `--enforce-budgets`"),
+        "{out}"
+    );
     // `check` has no flag: it reports the same, so nothing passes unchecked.
     let (ok, out) = codira(project.path(), &["check"]);
     assert!(!ok, "{out}");
@@ -108,12 +115,7 @@ fn without_the_flag_a_runtime_budget_is_a_compile_error() {
 fn a_call_inside_its_limits_runs_and_one_over_them_is_ended() {
     let project = tempfile::tempdir().unwrap();
     write_package(project.path());
-    let run = |entry: &str| {
-        codira(
-            project.path(),
-            &["run", "--enforce-budgets", entry],
-        )
-    };
+    let run = |entry: &str| codira(project.path(), &["run", "--enforce-budgets", entry]);
     for entry in ["fuel_ok", "alloc_ok"] {
         let (ok, out) = run(entry);
         assert!(ok, "{entry}: {out}");

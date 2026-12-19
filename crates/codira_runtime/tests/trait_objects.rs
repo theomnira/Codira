@@ -3,11 +3,11 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Runtime tests for trait objects (`dyn Trait`): an object keeps the
-//!   class instance it holds alive across collections and is reclaimed with
-//!   it, and an object made before a hot reload calls the reloaded
-//!   implementation afterwards (its vtable cells are repointed like a
-//!   function value's; see `codira_codegen::ir::dyn_objects`).
+//! - Runtime tests for trait objects (`dyn Trait`): an object keeps the class
+//!   instance it holds alive across collections and is reclaimed with it, and
+//!   an object made before a hot reload calls the reloaded implementation
+//!   afterwards (its vtable cells are repointed like a function value's; see
+//!   `codira_codegen::ir::dyn_objects`).
 use codira_runtime::StructRef;
 use codira_test::CompileAndRunTestDriver;
 

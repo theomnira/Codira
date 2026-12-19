@@ -96,10 +96,12 @@ fn get_system_libraries() -> Vec<String> {
                     // Linker flags style, -lfoo
                     if target_os_is("macos") && flag.starts_with("-llib") && flag.ends_with(".tbd")
                     {
-                        // .tdb libraries are "text-based stub" files that provide lists of symbols,
-                        // which refer to libraries shipped with a given system and aren't shipped
-                        // as part of the corresponding SDK. They're named like the underlying
-                        // library object, including the 'lib' prefix that we need to strip.
+                        // .tdb libraries are "text-based stub" files that
+                        // provide lists of symbols, which refer to libraries
+                        // shipped with a given system and aren't shipped
+                        // as part of the corresponding SDK. They're named like
+                        // the underlying library object, including the 'lib'
+                        // prefix that we need to strip.
                         return flag[5..flag.len() - 4].to_owned();
                     }
                     return flag.strip_prefix("-l").unwrap_or(flag).to_owned();
@@ -107,15 +109,17 @@ fn get_system_libraries() -> Vec<String> {
 
                 let maybe_lib = Path::new(&flag);
                 if maybe_lib.is_file() {
-                    // Library on disk, likely an absolute path to a .so. We'll add its location to
-                    // the library search path and specify the file as a link target.
+                    // Library on disk, likely an absolute path to a .so. We'll
+                    // add its location to the library search path and specify
+                    // the file as a link target.
                     println!(
                         "cargo:rustc-link-search={}",
                         maybe_lib.parent().unwrap().display()
                     );
 
-                    // Expect a file named something like libfoo.so, or with a version libfoo.so.1.
-                    // Trim everything after and including the last .so and remove the leading 'lib'
+                    // Expect a file named something like libfoo.so, or with a
+                    // version libfoo.so.1. Trim everything after and including
+                    // the last .so and remove the leading 'lib'
                     let soname = maybe_lib
                         .file_name()
                         .unwrap()

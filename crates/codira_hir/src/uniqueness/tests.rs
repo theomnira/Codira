@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Tests of the uniqueness analysis: which fresh bindings are released,
-//!   where, and why the others are not -- one test per disqualifying use,
-//!   and the release points of nested blocks and loops.
+//!   where, and why the others are not -- one test per disqualifying use, and
+//!   the release points of nested blocks and loops.
 
 use codira_hir_input::WithFixture;
 

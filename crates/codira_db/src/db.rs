@@ -7,12 +7,12 @@
 //!   (`BTreeMap` of version chains) made durable by a write-ahead log and
 //!   periodic checkpoint snapshots.
 //! - `Txn`: snapshot-isolation transactions with buffered writes,
-//!   first-committer-wins write-write conflict detection, and range scans
-//!   over the transaction's snapshot.
+//!   first-committer-wins write-write conflict detection, and range scans over
+//!   the transaction's snapshot.
 //! - Recovery on open: load the snapshot, replay the logs that follow it,
 //!   discard a torn tail, report corruption.
-//! - Checkpoints: switch to a new log, write the snapshot atomically
-//!   (temp file, fsync, rename, fsync directory), delete the old logs.
+//! - Checkpoints: switch to a new log, write the snapshot atomically (temp
+//!   file, fsync, rename, fsync directory), delete the old logs.
 //!
 //! Isolation level: snapshot isolation (Berenson et al., SIGMOD 1995). It
 //! is NOT serializable: two transactions that read overlapping data and
@@ -520,8 +520,8 @@ impl Db {
 
     fn checkpoint_steps(&self, wal: &mut WalState) -> Result<()> {
         let s = &self.storage;
-        // 1. Flush the current log, whatever the policy, so that a torn
-        //    tail can only ever be in the newest log.
+        // 1. Flush the current log, whatever the policy, so that a torn tail
+        //    can only ever be in the newest log.
         s.sync(&wal::file_name(wal.generation), SyncKind::All)?;
         // 2. Switch to a new, durable, empty log.
         let next = wal.generation + 1;
@@ -531,8 +531,8 @@ impl Db {
         s.sync_dir()?;
         wal.generation = next;
         wal.size = wal::FILE_HEADER_LEN as u64;
-        // 3. Collect garbage versions, then encode the latest committed
-        //    state. The commit lock is held, so nothing commits meanwhile.
+        // 3. Collect garbage versions, then encode the latest committed state.
+        //    The commit lock is held, so nothing commits meanwhile.
         {
             let mut st = write(&self.state);
             let horizon = lock(&self.active)
@@ -711,11 +711,14 @@ impl<'db> Txn<'db> {
                 .and_then(|chain| visible(chain, self.snapshot))
                 .and_then(|v| v.value.clone())
         };
-        let committed = st.versions.range::<[u8], _>((start, end)).filter_map(|(k, chain)| {
-            visible(chain, self.snapshot)
-                .and_then(|v| v.value.as_ref())
-                .map(|v| (k, v))
-        });
+        let committed = st
+            .versions
+            .range::<[u8], _>((start, end))
+            .filter_map(|(k, chain)| {
+                visible(chain, self.snapshot)
+                    .and_then(|v| v.value.as_ref())
+                    .map(|v| (k, v))
+            });
         let written = self.writes.range::<[u8], _>((start, end));
         let (mut a, mut b): (
             Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)> + '_>,

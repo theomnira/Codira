@@ -5,8 +5,8 @@
 //! Functionality:
 //! - Solver seed control, so one query can be decided under many different
 //!   search orders (the stability sweep).
-//! - Splitting a premise into its top-level conjuncts and asking for an
-//!   unsat core over them (what the proof cache stores and replays).
+//! - Splitting a premise into its top-level conjuncts and asking for an unsat
+//!   core over them (what the proof cache stores and replays).
 //! - Z3's deterministic work counter (`rlimit count`) for a finished check.
 
 use std::ffi::{c_uint, CStr, CString};

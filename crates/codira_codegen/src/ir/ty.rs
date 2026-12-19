@@ -113,9 +113,9 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
     /// generic struct (`Box[i32]`) gets a layout of its own, built from its
     /// fields read through its arguments (see `codira_hir::mono`).
     pub fn get_struct_type(&self, struct_ty: &Ty) -> StructType<'ink> {
-        // TODO: This assumes the contents of the codira_hir::Struct does not change. It
-        // definitely does  between compilations. We have to have a way to
-        // uniquely identify the `codira_hir::Struct` and  its contents.
+        // TODO: This assumes the contents of the codira_hir::Struct does not
+        // change. It definitely does  between compilations. We have to have a
+        // way to uniquely identify the `codira_hir::Struct` and  its contents.
         let ty = struct_ty.interned().clone();
         assert!(
             matches!(ty, TyKind::Struct(..)),
@@ -506,8 +506,8 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Enum(..) => Some(self.get_enum_type(ty).into()),
             TyKind::Bool => Some(self.get_bool_type().into()),
             TyKind::Str => Some(self.get_str_type().into()),
-            // Boxed on the GC heap like a value struct, so that the host and the
-            // dispatch table pass one pointer (see `ir::body::strings`).
+            // Boxed on the GC heap like a value struct, so that the host and
+            // the dispatch table pass one pointer (see `ir::body::strings`).
             TyKind::String => Some(self.context.ptr_type(AddressSpace::default()).into()),
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).

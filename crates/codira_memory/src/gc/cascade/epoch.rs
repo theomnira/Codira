@@ -3,25 +3,25 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The Cascade epoch protocol: mutator registration, handshakes that hand
-//!   a packet to the collector and announce the epoch, quiescence, and the
-//!   collector's check that every mutator announced the current epoch
-//!   before a boundary is processed.
+//! - The Cascade epoch protocol: mutator registration, handshakes that hand a
+//!   packet to the collector and announce the epoch, quiescence, and the
+//!   collector's check that every mutator announced the current epoch before a
+//!   boundary is processed.
 //!
 //! The protocol is isolated from the heap so that `loom` can check it
 //! (`loom_tests.rs`). Its guarantees, used by `CASCADE.md` section 5:
 //!
 //! 1. When [`EpochCore::try_begin_boundary`] returns boundary `b`, every
-//!    mutator registered at that moment either announced `b` or is
-//!    quiescent, and the packets it pushed before announcing are among the
-//!    drained packets (a push happens-before its announcement, which the
-//!    collector reads with acquire ordering before draining).
+//!    mutator registered at that moment either announced `b` or is quiescent,
+//!    and the packets it pushed before announcing are among the drained packets
+//!    (a push happens-before its announcement, which the collector reads with
+//!    acquire ordering before draining).
 //! 2. The epoch only advances in [`EpochCore::finish_boundary`], so every
 //!    announcement is `E` or `E - 1`, and a packet's segment is at most the
 //!    boundary that drains it.
-//! 3. A thread registered after the check of boundary `b` started cannot
-//!    have announced anything the collector relied on: registration and the
-//!    check both take the registry lock.
+//! 3. A thread registered after the check of boundary `b` started cannot have
+//!    announced anything the collector relied on: registration and the check
+//!    both take the registry lock.
 
 use super::sync::{lock, Arc, AtomicU64, Mutex, Ordering};
 

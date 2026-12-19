@@ -3,8 +3,8 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Tests of the `String` escape analysis: which format plans of a body may
-//!   be kept past the call.
+//! - Tests of the `String` escape analysis: which format plans of a body may be
+//!   kept past the call.
 
 use codira_hir_input::WithFixture;
 
@@ -94,7 +94,10 @@ func flows(i: i64, e: Entry) -> i64 {
 "#;
     // `a` flows into `b`, which is only read; `c`'s view `d` is stored; `t`
     // is the first piece of `u`, which is only printed.
-    assert_eq!(kept_plans(source, "flows"), [false, false, true, false, false]);
+    assert_eq!(
+        kept_plans(source, "flows"),
+        [false, false, true, false, false]
+    );
 }
 
 #[test]

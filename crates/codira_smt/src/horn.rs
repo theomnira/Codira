@@ -261,7 +261,11 @@ fn substitute_vars(
                 }
                 let mut args = Vec::with_capacity(arity as usize);
                 for i in 0..arity {
-                    args.push(substitute_vars(ctx, ffi::Z3_get_app_arg(c, app, i), lookup)?);
+                    args.push(substitute_vars(
+                        ctx,
+                        ffi::Z3_get_app_arg(c, app, i),
+                        lookup,
+                    )?);
                 }
                 let decl = ffi::Z3_get_app_decl(c, app);
                 Some(ffi::Z3_mk_app(c, decl, arity, args.as_ptr()))
@@ -301,7 +305,10 @@ impl<'ctx> BoolExpr<'ctx> {
 
 /// What to put in place of an application of a relation: given the
 /// arguments, a formula.
-pub type Definition<'a, 'ctx> = (&'a FuncDecl<'ctx>, &'a dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx>);
+pub type Definition<'a, 'ctx> = (
+    &'a FuncDecl<'ctx>,
+    &'a dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx>,
+);
 
 impl<'ctx> BoolExpr<'ctx> {
     /// This formula with every application of each relation in `defs`
@@ -309,10 +316,7 @@ impl<'ctx> BoolExpr<'ctx> {
     pub fn replace_relations(self, defs: &[Definition<'_, 'ctx>]) -> BoolExpr<'ctx> {
         let mut memo = std::collections::HashMap::new();
         let raw = rewrite(self.ctx, self.raw, defs, &mut memo);
-        BoolExpr {
-            ctx: self.ctx,
-            raw,
-        }
+        BoolExpr { ctx: self.ctx, raw }
     }
 }
 
@@ -462,11 +466,7 @@ mod tests {
         let i = ctx.bv_var("i", 64);
         let n = ctx.bv_var("n", 64);
         let i2 = ctx.bv_var("i2", 64);
-        fn at<'c>(
-            inv: &FuncDecl<'c>,
-            a: crate::BvExpr<'c>,
-            b: crate::BvExpr<'c>,
-        ) -> BoolExpr<'c> {
+        fn at<'c>(inv: &FuncDecl<'c>, a: crate::BvExpr<'c>, b: crate::BvExpr<'c>) -> BoolExpr<'c> {
             inv.atom(&[a.into(), b.into()])
         }
         let app = |a, b| at(&inv, a, b);
@@ -475,10 +475,7 @@ mod tests {
         // entry: n >= 0  =>  inv(0, n)
         horn.rule(n.sge(zero), app(zero, n));
         // step: inv(i, n) /\ i < n /\ i2 = i + 1  =>  inv(i2, n)
-        horn.rule(
-            app(i, n).and(i.slt(n)).and(i2.eq(i.add(one))),
-            app(i2, n),
-        );
+        horn.rule(app(i, n).and(i.slt(n)).and(i2.eq(i.add(one))), app(i2, n));
         // property: inv(i, n) /\ !(i < n) /\ i != n  =>  bad
         let bad_atom = bad.atom(&[]);
         horn.rule(app(i, n).and(i.slt(n).not()).and(i.eq(n).not()), bad_atom);
@@ -503,7 +500,9 @@ mod tests {
         let bv = Sort::Bv(8);
         let a = ctx.array_var("a", &bv, &bv);
         let zero = ctx.const_array(&bv, Term::Bv(ctx.bv_lit(0, 8)));
-        let formula = a.store(Term::Bv(ctx.bv_lit(1, 8)), Term::Bv(ctx.bv_lit(2, 8))).eq(zero);
+        let formula = a
+            .store(Term::Bv(ctx.bv_lit(1, 8)), Term::Bv(ctx.bv_lit(2, 8)))
+            .eq(zero);
         let mut stack = vec![Term::Bool(formula)];
         let mut seen = 0;
         while let Some(t) = stack.pop() {

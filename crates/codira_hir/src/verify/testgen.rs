@@ -249,16 +249,15 @@ fn counterexample_test_or_reason(
     }
     // A method is called on the receiver the counterexample describes: a
     // class instance, built like the other objects.
-    let receiver = match (method, cex.receiver) {
-        (false, _) => None,
-        (true, Some(Value::Ref(id))) => Some(id),
-        (true, _) => {
-            return Err(
+    let receiver =
+        match (method, cex.receiver) {
+            (false, _) => None,
+            (true, Some(Value::Ref(id))) => Some(id),
+            (true, _) => return Err(
                 "the receiver is a value struct or a value the counterexample gives no value for"
                     .to_string(),
-            )
-        }
-    };
+            ),
+        };
     let mut built = cex.inputs.clone();
     if let Some(id) = receiver {
         built.push(("self".to_string(), Value::Ref(id)));
@@ -319,7 +318,9 @@ fn counterexample_test_or_reason(
         !clause.contains("old(")
             && !clause.contains("forall ")
             && !clause.contains("exists ")
-            && !clause.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "self")
+            && !clause
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == "self")
     };
     let checked_clause = match obligation.kind {
         ObligationKind::Postcondition

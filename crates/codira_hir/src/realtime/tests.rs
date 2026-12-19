@@ -1251,7 +1251,15 @@ fn budget_is_unknown_where_nothing_bounds_the_count() {
     func pong(n: i64) -> i64 { ping(n) }
     func via_value(f: func(i64) -> i64) -> i64 { f(1) }
     "#;
-    for name in ["spin", "forever", "over", "ranged", "fact", "ping", "via_value"] {
+    for name in [
+        "spin",
+        "forever",
+        "over",
+        "ranged",
+        "fact",
+        "ping",
+        "via_value",
+    ] {
         let cost = budget_cost(source, name);
         assert!(
             matches!(cost.fuel, super::budget::Bound::Unknown(_)),
@@ -1353,13 +1361,29 @@ fn budget_misuse_is_diagnosed() {
     );
     let count = |needle: &str| diags.matches(needle).count();
     assert_eq!(count("`@budget` needs limits"), 2, "{diags}");
-    assert_eq!(count("`@budget` key `time` cannot be checked"), 1, "{diags}");
-    assert_eq!(count("`@budget` key `memory` cannot be checked"), 1, "{diags}");
+    assert_eq!(
+        count("`@budget` key `time` cannot be checked"),
+        1,
+        "{diags}"
+    );
+    assert_eq!(
+        count("`@budget` key `memory` cannot be checked"),
+        1,
+        "{diags}"
+    );
     assert_eq!(count("key `fuel` is given more than once"), 1, "{diags}");
-    assert_eq!(count("takes a non-negative integer literal, not `many`"), 1, "{diags}");
+    assert_eq!(
+        count("takes a non-negative integer literal, not `many`"),
+        1,
+        "{diags}"
+    );
     assert_eq!(count("unknown `@budget` key `speed`"), 1, "{diags}");
     assert_eq!(count("at most one `@budget`"), 1, "{diags}");
-    assert_eq!(count("`@budget` on `extern` function `c_thing`"), 1, "{diags}");
+    assert_eq!(
+        count("`@budget` on `extern` function `c_thing`"),
+        1,
+        "{diags}"
+    );
 }
 
 #[test]
@@ -1417,11 +1441,15 @@ fn a_load_passes_nopanic_only_with_a_proven_region() {
     ));
     assert!(!diags.contains("`proven`"), "{diags}");
     assert!(
-        diags.contains("`unchecked_index` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        diags.contains(
+            "`unchecked_index` is `@nopanic` but may panic here: `load_u32` is a raw memory access"
+        ),
         "{diags}"
     );
     assert!(
-        diags.contains("`no_contract` is `@nopanic` but may panic here: `load_u32` is a raw memory access"),
+        diags.contains(
+            "`no_contract` is `@nopanic` but may panic here: `load_u32` is a raw memory access"
+        ),
         "{diags}"
     );
 
@@ -1477,7 +1505,9 @@ fn a_load_from_the_functions_own_stack_memory_is_proven() {
     assert!(!diags.contains("`inside`"), "{diags}");
     assert!(!diags.contains("`indexed`"), "{diags}");
     assert!(
-        diags.contains("`past_the_end` is `@nopanic` but may panic here: `load_u8` is a raw memory access"),
+        diags.contains(
+            "`past_the_end` is `@nopanic` but may panic here: `load_u8` is a raw memory access"
+        ),
         "{diags}"
     );
     // Not an error without a contract: only `@nopanic` was asked for.
@@ -1512,7 +1542,10 @@ fn a_runtime_check_defers_only_what_cannot_be_proved() {
     assert!(!d.contains("`a` is"), "{d}");
     assert!(!d.contains("`b` is"), "{d}");
     // ... a proved-exceeded limit stays an error ...
-    assert!(d.contains("`exceeded` is `@budget(fuel: 1)` but can use"), "{d}");
+    assert!(
+        d.contains("`exceeded` is `@budget(fuel: 1)` but can use"),
+        "{d}"
+    );
     // ... `stack` cannot be enforced at run time ...
     assert!(d.contains("`stack` cannot be enforced at run time"), "{d}");
     // ... and the key takes two values.
@@ -1531,8 +1564,14 @@ fn a_runtime_check_defers_only_what_cannot_be_proved() {
             .unwrap();
         super::budget::runtime_limits(&db, func)
     };
-    assert_eq!(limits("a").map(|l| (l.fuel, l.alloc)), Some((Some(100), None)));
-    assert_eq!(limits("b").map(|l| (l.fuel, l.alloc)), Some((Some(100), Some(4))));
+    assert_eq!(
+        limits("a").map(|l| (l.fuel, l.alloc)),
+        Some((Some(100), None))
+    );
+    assert_eq!(
+        limits("b").map(|l| (l.fuel, l.alloc)),
+        Some((Some(100), Some(4)))
+    );
     // Proved: nothing to enforce.
     assert_eq!(limits("proved"), None);
 }

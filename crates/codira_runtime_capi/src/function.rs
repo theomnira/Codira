@@ -229,8 +229,8 @@ pub(crate) mod tests {
 
         assert!(unsafe { codira_function_release(ffi_function) }.is_ok());
 
-        // This works because the Arc is not shared between threads because it's local
-        // to the runtime created in this test
+        // This works because the Arc is not shared between threads because it's
+        // local to the runtime created in this test
         assert_eq!(Arc::strong_count(&fn_def), strong_count - 1);
     }
 
@@ -248,8 +248,8 @@ pub(crate) mod tests {
 
         assert!(unsafe { codira_function_add_reference(function) }.is_ok());
 
-        // This works because the Arc is not shared between threads because it's local
-        // to the runtime created in this test
+        // This works because the Arc is not shared between threads because it's
+        // local to the runtime created in this test
         assert_eq!(Arc::strong_count(&fn_info_arc), strong_count + 1);
     }
 

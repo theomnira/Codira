@@ -399,7 +399,8 @@ mod tests {
 
     #[test]
     fn splice_rematerializes_const_inside_transparent_region() {
-        // src: `[const true, if { then: [block_arg 0, const 1, add] else: [const 0] }]`
+        // src: `[const true, if { then: [block_arg 0, const 1, add] else:
+        // [const 0] }]`
         let mut src = Body::new();
         let cond = src.push(OpKind::Const(Attr::Bool(true)), []);
         let mut then_b = Body::new();
@@ -437,8 +438,8 @@ mod tests {
 
     #[test]
     fn splice_stops_block_arg_substitution_at_frame_boundary() {
-        // src: `[block_arg 0, c, c, for(...) { body(1): [block_arg 0, yield] }]`
-        // -- the outer block_arg is substituted, the inner one (a fresh
+        // src: `[block_arg 0, c, c, for(...) { body(1): [block_arg 0, yield]
+        // }]` -- the outer block_arg is substituted, the inner one (a fresh
         // frame: num_args == 1) must survive untouched.
         let mut src = Body::new();
         let outer = src.push(OpKind::BlockArg(0), []);

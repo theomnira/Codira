@@ -179,10 +179,14 @@ impl Instance {
 /// Whether a body calls a method declared by a trait that a concrete
 /// implementation will answer.
 fn calls_trait_declaration(db: &dyn HirDatabase, infer: &InferenceResult) -> bool {
-    infer.method_resolutions.values().chain(infer.iterator_nexts.values()).any(|f| {
-        let f = Function::from(*f);
-        f.trait_container(db).is_some_and(|t| t.is_generic(db))
-    })
+    infer
+        .method_resolutions
+        .values()
+        .chain(infer.iterator_nexts.values())
+        .any(|f| {
+            let f = Function::from(*f);
+            f.trait_container(db).is_some_and(|t| t.is_generic(db))
+        })
 }
 
 /// Replaces every call of a trait method whose `Self` is now concrete with a
@@ -527,7 +531,11 @@ pub fn collect_instances_from(
 /// trait's default body, at its arguments. `None` for a slot nothing
 /// implements (which type checking rules out), and an empty list when
 /// `object_ty` is not a trait object or `value_ty` is one itself.
-pub fn dyn_method_instances(db: &dyn HirDatabase, value_ty: &Ty, object_ty: &Ty) -> Vec<Option<Instance>> {
+pub fn dyn_method_instances(
+    db: &dyn HirDatabase,
+    value_ty: &Ty,
+    object_ty: &Ty,
+) -> Vec<Option<Instance>> {
     let TyKind::Dyn(trait_, args) = object_ty.interned() else {
         return Vec::new();
     };

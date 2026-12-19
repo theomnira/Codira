@@ -4,14 +4,13 @@
 //!
 //! Functionality:
 //! - End-to-end test of `std.time.date`: a Codira program run by the real
-//!   `codira` binary converts instants to the calendar fields of several
-//!   zones across a daylight-saving change, converts calendar times back
-//!   (including a time in a gap and one in a fold), formats and parses
-//!   RFC 3339 text, and reads the wall clock. The expected values were
-//!   checked against GNU `date`, whose zone code is independent of the
-//!   `jiff` crate the runtime uses.
-//! - The error paths: an unknown zone, a date that does not exist and text
-//!   that is not a timestamp.
+//!   `codira` binary converts instants to the calendar fields of several zones
+//!   across a daylight-saving change, converts calendar times back (including a
+//!   time in a gap and one in a fold), formats and parses RFC 3339 text, and
+//!   reads the wall clock. The expected values were checked against GNU `date`,
+//!   whose zone code is independent of the `jiff` crate the runtime uses.
+//! - The error paths: an unknown zone, a date that does not exist and text that
+//!   is not a timestamp.
 
 use std::{
     path::{Path, PathBuf},

@@ -3,8 +3,8 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Code generation for trait objects: making one from a value where a
-//!   `dyn Trait` is expected, calling a method through one, and testing and
+//! - Code generation for trait objects: making one from a value where a `dyn
+//!   Trait` is expected, calling a method through one, and testing and
 //!   extracting the value one holds (`downcast`). The representation is
 //!   documented in `ir::dyn_objects`.
 
@@ -127,7 +127,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let method = codira_hir::traits::dyn_methods(self.db, &object)
             .expect("a trait object's trait is object-safe")
             .swap_remove(slot);
-        let fn_ty = dyn_objects::method_fn_ty(self.db, &method.method, &method.trait_ref, &object_ty);
+        let fn_ty =
+            dyn_objects::method_fn_ty(self.db, &method.method, &method.trait_ref, &object_ty);
 
         // The cell of slot `slot`: the object's words are cells first.
         let cell_addr = self.dyn_cell(handle, slot);
@@ -177,14 +178,22 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .expect("failed to load a trait object's cell")
             .into_int_value();
         self.builder
-            .build_int_to_ptr(cell, self.context.ptr_type(AddressSpace::default()), "dyn.cell_ptr")
+            .build_int_to_ptr(
+                cell,
+                self.context.ptr_type(AddressSpace::default()),
+                "dyn.cell_ptr",
+            )
             .expect("failed to convert a cell address")
     }
 
     /// The address of the object a trait object handle refers to.
     fn dyn_object_words(&mut self, handle: PointerValue<'ink>) -> PointerValue<'ink> {
         self.builder
-            .build_load(self.context.ptr_type(AddressSpace::default()), handle, "dyn.object")
+            .build_load(
+                self.context.ptr_type(AddressSpace::default()),
+                handle,
+                "dyn.object",
+            )
             .expect("failed to load a trait object's object")
             .into_pointer_value()
     }
@@ -267,8 +276,12 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let holds = self.gen_dyn_holds(handle, cells, value_ty);
 
         let start = self.builder.get_insert_block().expect("a current block");
-        let read = self.context.append_basic_block(self.fn_value, "downcast.read");
-        let done = self.context.append_basic_block(self.fn_value, "downcast.done");
+        let read = self
+            .context
+            .append_basic_block(self.fn_value, "downcast.read");
+        let done = self
+            .context
+            .append_basic_block(self.fn_value, "downcast.done");
         self.builder
             .build_conditional_branch(holds, read, done)
             .expect("failed to branch on a downcast");

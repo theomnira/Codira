@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand};
 pub use ops::exe;
 use ops::{
     api_diff, attest, audit, bench, bindgen, build, certify, check, daemon, doc, doctor, envelope,
-    fmt, import_c, infer, init, language_server, lint, new, quantum, query, run, start, synth, test,
-    update,
+    fmt, import_c, infer, init, language_server, lint, new, quantum, query, run, start, synth,
+    test, update,
 };
 
 #[derive(Parser)]

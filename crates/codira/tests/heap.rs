@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the heap policy of the `codira` tool, through the
-//!   real binary: a program that allocates far more than the heap limit in
-//!   total, with a small live set, completes; one whose live set exceeds the
-//!   limit ends with the documented diagnostic and exit status; the limit
-//!   comes from `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then
-//!   `[runtime] heap-limit` in `codira.toml`, then the default; `unlimited`
-//!   is warned about; `--runtime-stats` reports the collections; `codira
-//!   test` runs its tests under the same policy.
+//! - End-to-end tests of the heap policy of the `codira` tool, through the real
+//!   binary: a program that allocates far more than the heap limit in total,
+//!   with a small live set, completes; one whose live set exceeds the limit
+//!   ends with the documented diagnostic and exit status; the limit comes from
+//!   `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then `[runtime] heap-limit` in
+//!   `codira.toml`, then the default; `unlimited` is warned about;
+//!   `--runtime-stats` reports the collections; `codira test` runs its tests
+//!   under the same policy.
 
 use std::{
     path::Path,

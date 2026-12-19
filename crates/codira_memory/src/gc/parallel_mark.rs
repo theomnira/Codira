@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Parallel marking for the stop-the-world collector: the transitive
-//!   closure of the roots computed by several threads at once while the
-//!   world is stopped, for heaps large enough that a collection is spent
-//!   re-marking a big live set.
+//! - Parallel marking for the stop-the-world collector: the transitive closure
+//!   of the roots computed by several threads at once while the world is
+//!   stopped, for heaps large enough that a collection is spent re-marking a
+//!   big live set.
 //!
 //! # Why it is sound
 //!

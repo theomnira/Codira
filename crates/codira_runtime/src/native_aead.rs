@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Authenticated encryption the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/crypto/aead.code`): ChaCha20-Poly1305
-//!   (RFC 8439) and AES-256-GCM (NIST SP 800-38D), one-shot.
+//!   `extern "C"` declarations (`std/crypto/aead.code`): ChaCha20-Poly1305 (RFC
+//!   8439) and AES-256-GCM (NIST SP 800-38D), one-shot.
 //!
 //! Nothing here implements a cipher. They are the `chacha20poly1305` and
 //! `aes-gcm` crates of the `RustCrypto` project: widely deployed, maintained
@@ -23,12 +23,13 @@
 //! must not overlap the input. `seal` and `open` allocate (the crates return
 //! a `Vec`), which is why `std.crypto.aead` asserts no `@noalloc`.
 
-use crate::{FunctionDefinition, IntoFunctionDefinition};
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm,
 };
 use chacha20poly1305::ChaCha20Poly1305;
+
+use crate::{FunctionDefinition, IntoFunctionDefinition};
 
 /// `alg`: ChaCha20-Poly1305.
 pub const AEAD_CHACHA20_POLY1305: u32 = 1;

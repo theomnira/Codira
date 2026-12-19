@@ -3,14 +3,14 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Symmetric per-channel INT8 quantisation of a weight `W: [k, n]` (one
-//!   scale per output column, `scale_j = max_i |W_ij| / 127`), the same
-//!   symmetric scheme `std/ai/quantize.code` describes per tensor.
-//! - Per-row symmetric INT8 quantisation of activations, computed at run
-//!   time ("dynamic").
-//! - [`qmatmul`]: `x @ W` with `i8 x i8` products accumulated in `i32` and
-//!   one rescale per output, and [`evaluate`], which reports the measured
-//!   error against the `f32` product.
+//! - Symmetric per-channel INT8 quantisation of a weight `W: [k, n]` (one scale
+//!   per output column, `scale_j = max_i |W_ij| / 127`), the same symmetric
+//!   scheme `std/ai/quantize.code` describes per tensor.
+//! - Per-row symmetric INT8 quantisation of activations, computed at run time
+//!   ("dynamic").
+//! - [`qmatmul`]: `x @ W` with `i8 x i8` products accumulated in `i32` and one
+//!   rescale per output, and [`evaluate`], which reports the measured error
+//!   against the `f32` product.
 //!
 //! # What is and is not claimed
 //!
@@ -249,7 +249,8 @@ mod tests {
         assert_eq!(q.scales[0], 0.0);
         let d = q.dequantize().to_vec();
         assert_eq!((d[0], d[2]), (0.0, 0.0));
-        // the column's absmax is representable exactly; 1.0 is not (2/127 steps)
+        // the column's absmax is representable exactly; 1.0 is not (2/127
+        // steps)
         assert_eq!(d[3], -2.0);
         assert!((d[1] - 1.0).abs() <= q.scales[1] / 2.0);
     }

@@ -3,16 +3,15 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - The empty `String` without an allocation: `"".to_string()` is a view
-//!   of one shared buffer the heap keeps (`codira_runtime`'s
-//!   `Alloc::empty`), which nothing ever appends to in place. Every test
-//!   runs with Cascade's ownership operations off and on.
+//! - The empty `String` without an allocation: `"".to_string()` is a view of
+//!   one shared buffer the heap keeps (`codira_runtime`'s `Alloc::empty`),
+//!   which nothing ever appends to in place. Every test runs with Cascade's
+//!   ownership operations off and on.
 //! - Appends to empty strings, alone and interleaved (two values on the one
 //!   shared buffer must never see each other's bytes), in loops, with the
-//!   inline append of compiled code and through the runtime; an empty
-//!   string crossing to tasks over a channel and as a task's argument and
-//!   result; collections in between; a hot reload in between; and the
-//!   allocation count.
+//!   inline append of compiled code and through the runtime; an empty string
+//!   crossing to tasks over a channel and as a task's argument and result;
+//!   collections in between; a hot reload in between; and the allocation count.
 
 use codira_test::CompileAndRunTestDriver;
 

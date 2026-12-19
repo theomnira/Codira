@@ -12,8 +12,9 @@ use crate::{
     expr::{scope::LocalScopeId, PatId},
     has_module::HasModule,
     ids::{
-        ConstId, DefWithBodyId, EffectId, EnumId, FunctionId, GenericDefId, ImplId, ItemContainerId,
-        ItemDefinitionId, Lookup, SessionId, StructId, TraitId, TypeAliasId, TypeParamId,
+        ConstId, DefWithBodyId, EffectId, EnumId, FunctionId, GenericDefId, ImplId,
+        ItemContainerId, ItemDefinitionId, Lookup, SessionId, StructId, TraitId, TypeAliasId,
+        TypeParamId,
     },
     item_scope::BUILTIN_SCOPE,
     name,
@@ -148,8 +149,8 @@ impl Resolver {
 }
 
 impl Resolver {
-    // TODO: This function is useful when we need to resolve paths between modules
-    // /// Resolves a path
+    // TODO: This function is useful when we need to resolve paths between
+    // modules /// Resolves a path
     // fn resolve_module_path(
     //     &self,
     //     db: &dyn DefDatabase,
@@ -160,8 +161,8 @@ impl Resolver {
     //         Some(it) => it,
     //     };
     //
-    //     let (module_res, segment_index) = defs.resolve_path_in_module(db, module,
-    // &path);
+    //     let (module_res, segment_index) = defs.resolve_path_in_module(db,
+    // module, &path);
     //
     //     // If the `segment_index` contains a value it means the path didn't
     // resolve completely yet     if segment_index.is_some() {

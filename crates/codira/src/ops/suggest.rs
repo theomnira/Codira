@@ -7,8 +7,8 @@
 //!   stores (or checked indices) the verifier cannot prove, propose the
 //!   `requires` clauses that would make them provable (a `readable` or
 //!   `writable` region and its alignment, or a bound on an index), re-prove
-//!   each suggestion with the ordinary checker, and count what the new
-//!   contract would cost the function's callers.
+//!   each suggestion with the ordinary checker, and count what the new contract
+//!   would cost the function's callers.
 //!
 //! A suggestion is only ever printed. Nothing is written, and nothing is
 //! applied to the package being examined: every candidate contract is
@@ -95,7 +95,10 @@ fn facts(driver: &Driver, name: &str, file: &RelativePathBuf, nth: usize) -> Opt
                 }
                 let gname = g.name(db).to_string();
                 let gfile = db.file_relative_path(g.file_id(db));
-                let gnth = match counts.iter_mut().find(|(n, p, _)| n == &gname && p == &gfile) {
+                let gnth = match counts
+                    .iter_mut()
+                    .find(|(n, p, _)| n == &gname && p == &gfile)
+                {
                     Some(entry) => {
                         entry.2 += 1;
                         entry.2
@@ -127,7 +130,9 @@ fn facts(driver: &Driver, name: &str, file: &RelativePathBuf, nth: usize) -> Opt
 /// `original` with `clauses` as `requires` clauses before the body, and the
 /// declaration of `readable`/`writable` if the file has none.
 fn splice(original: &str, body_start: usize, clauses: &[String], prelude: bool) -> String {
-    let blank = original[..body_start].trim_end_matches([' ', '\t', '\n']).len();
+    let blank = original[..body_start]
+        .trim_end_matches([' ', '\t', '\n'])
+        .len();
     let mut text = String::new();
     text.push_str(&original[..blank]);
     for c in clauses {
@@ -205,10 +210,16 @@ fn try_clauses(
         let db = driver.db();
         let errs = find(db, name, file, nth).map(|f| {
             let mut v = Vec::new();
-            f.diagnostics(db, &mut codira_hir::DiagnosticSink::new(|d| v.push(d.message())));
+            f.diagnostics(
+                db,
+                &mut codira_hir::DiagnosticSink::new(|d| v.push(d.message())),
+            );
             v
         });
-        eprintln!("trial {clauses:?} -> {:?} errors {errs:?}", m.map(|m| (m.target, m.all)));
+        eprintln!(
+            "trial {clauses:?} -> {:?} errors {errs:?}",
+            m.map(|m| (m.target, m.all))
+        );
     }
     driver.set_file_text(file.as_str(), &facts.file_text).ok()?;
     m
@@ -556,7 +567,10 @@ fn suggest_one(
     let spliced = splice(&facts.file_text, facts.body_start, &accepted, memory);
     let mut callers = Vec::new();
     if std::env::var("SUGGEST_DEBUG").is_ok() {
-        eprintln!("callers of {name}: {:?}", facts.callers.iter().map(|(n, _, _)| n).collect::<Vec<_>>());
+        eprintln!(
+            "callers of {name}: {:?}",
+            facts.callers.iter().map(|(n, _, _)| n).collect::<Vec<_>>()
+        );
     }
     if driver.set_file_text(file.as_str(), &spliced).is_ok() {
         let db = driver.db();
@@ -634,7 +648,11 @@ pub(crate) fn suggest_requires(driver: &mut Driver, only: Option<&str>) {
         let Some(s) = suggest_one(driver, &name, &file, nth) else {
             continue;
         };
-        let kind = if s.memory { "raw access" } else { "checked index" };
+        let kind = if s.memory {
+            "raw access"
+        } else {
+            "checked index"
+        };
         println!("`{}` ({}): {} unproved {kind}(s)", s.name, s.file, s.before);
         if s.clauses.is_empty() {
             println!("    no contract of the shapes tried makes it provable");
@@ -655,7 +673,12 @@ pub(crate) fn suggest_requires(driver: &mut Driver, only: Option<&str>) {
             s.before
         );
         let owed: usize = s.callers.iter().map(|(_, n, _)| n).sum();
-        let enforced: usize = s.callers.iter().filter(|(_, _, e)| *e).map(|(_, n, _)| n).sum();
+        let enforced: usize = s
+            .callers
+            .iter()
+            .filter(|(_, _, e)| *e)
+            .map(|(_, n, _)| n)
+            .sum();
         if s.callers.is_empty() {
             println!("    -> callers: none would owe a new obligation");
         } else {

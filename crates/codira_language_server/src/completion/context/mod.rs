@@ -110,8 +110,8 @@ impl<'a> CompletionContext<'a> {
         let sema = Semantics::new(db);
 
         let original_file = sema.parse(position.file_id);
-        // Insert a fake identifier to get a valid parse tree. This tree will be used to
-        // determine context. The actual original_file will be used for
+        // Insert a fake identifier to get a valid parse tree. This tree will be
+        // used to determine context. The actual original_file will be used for
         // completion.
         let file_with_fake_ident = {
             let parse = db.parse(position.file_id);

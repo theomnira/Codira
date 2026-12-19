@@ -3,16 +3,16 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the Codira Semantic Envelope (experimental): a
-//!   package whose `@envelope`s hold checks, builds and reports a met
-//!   envelope; `codira check` rejects a broken one with the call chain;
-//!   `codira envelope --json` emits the `codira-envelope/0` schema and
-//!   `--check` fails on a broken declaration.
-//! - Version 1: a package `[envelope]` in `codira.toml` that a public
-//!   function leaves fails `check` and `build` with the call chain, and one
-//!   that every public function fits passes; `build --certify` records each
-//!   function's envelope and `codira certify` re-derives it, rejecting a
-//!   tampered one; `codira api-diff` calls a widened envelope major.
+//! - End-to-end tests of the Codira Semantic Envelope (experimental): a package
+//!   whose `@envelope`s hold checks, builds and reports a met envelope; `codira
+//!   check` rejects a broken one with the call chain; `codira envelope --json`
+//!   emits the `codira-envelope/0` schema and `--check` fails on a broken
+//!   declaration.
+//! - Version 1: a package `[envelope]` in `codira.toml` that a public function
+//!   leaves fails `check` and `build` with the call chain, and one that every
+//!   public function fits passes; `build --certify` records each function's
+//!   envelope and `codira certify` re-derives it, rejecting a tampered one;
+//!   `codira api-diff` calls a widened envelope major.
 
 use std::{
     path::Path,

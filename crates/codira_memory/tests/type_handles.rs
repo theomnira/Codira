@@ -3,10 +3,10 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - Handles to cached pointer and array types count as references: taking
-//!   one again and dropping it must not let the type data collector free a
-//!   type that other handles still hold. (Its own test binary: the type
-//!   store is per process, and these counts must not see other tests'.)
+//! - Handles to cached pointer and array types count as references: taking one
+//!   again and dropping it must not let the type data collector free a type
+//!   that other handles still hold. (Its own test binary: the type store is per
+//!   process, and these counts must not see other tests'.)
 
 use codira_memory::{HasStaticType, StructTypeBuilder, Type};
 
@@ -28,10 +28,7 @@ fn cached_pointer_and_array_types_survive_dropped_extra_handles() {
     let stats = Type::collect_unreferenced_type_data();
     assert_eq!(stats.collected_types, 0, "{stats:?}");
     assert_eq!(array.name(), "[HandleFoo]");
-    assert_eq!(
-        array.as_array().unwrap().element_type().name(),
-        "HandleFoo"
-    );
+    assert_eq!(array.as_array().unwrap().element_type().name(), "HandleFoo");
     assert_eq!(pointer.name(), "*mut HandleFoo");
 
     // Dropped, they go: the counts were balanced, not inflated.

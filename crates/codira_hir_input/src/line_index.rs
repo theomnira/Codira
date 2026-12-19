@@ -58,8 +58,8 @@ impl LineIndex {
         let mut utf16_lines = FxHashMap::default();
         let mut utf16_chars = Vec::new();
 
-        // Iterate over all the characters in the text and record all the newlines and
-        // UTF16 characters.
+        // Iterate over all the characters in the text and record all the
+        // newlines and UTF16 characters.
         let mut newlines = vec![0.into()];
         let mut curr_row = 0.into();
         let mut curr_col = 0.into();
@@ -161,8 +161,9 @@ impl LineIndex {
                 if col > u32::from(c.start) {
                     col += u32::from(c.len()) - c.len_utf16() as u32;
                 } else {
-                    // From here on, all utf16 characters come *after* the character we are mapping,
-                    // so we don't need to take them into account
+                    // From here on, all utf16 characters come *after* the
+                    // character we are mapping, so we don't need to take them
+                    // into account
                     break;
                 }
             }
@@ -180,8 +181,9 @@ impl LineIndex {
                 if c.end <= col {
                     res -= usize::from(c.len()) - c.len_utf16();
                 } else {
-                    // From here on, all utf16 characters come *after* the character we are mapping,
-                    // so we don't need to take them into account
+                    // From here on, all utf16 characters come *after* the
+                    // character we are mapping, so we don't need to take them
+                    // into account
                     break;
                 }
             }
