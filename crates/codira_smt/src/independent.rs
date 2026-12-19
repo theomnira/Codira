@@ -182,8 +182,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    #[cfg(unix)]
     use crate::Context;
 
+    #[cfg(unix)]
     fn query(valid: bool) -> String {
         let ctx = Context::new();
         let x = ctx.bv_var("x", 8);
