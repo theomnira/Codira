@@ -3937,7 +3937,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
             Pat::Literal(literal) => {
                 let negated = self.body.is_negated_pat(pat);
-                Some(self.gen_literal_test(literal, negated, value, &ty))
+                Some(self.gen_literal_test(literal, negated, value, ty))
             }
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
