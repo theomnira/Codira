@@ -489,7 +489,8 @@ pub extern "C" fn codira_net_udp_send_to(
 /// Receives one datagram into `buf_addr..buf_addr + cap` (a longer datagram is
 /// cut). Returns its length; the sender's address as `host:port` text goes to
 /// `from_addr..from_addr + from_cap`, its length to the `i64` at
-/// `from_len_addr` (either may be 0 to ignore the sender).
+/// `from_len_addr` (either may be 0 to ignore the sender; on Windows the
+/// length is 0 when the datagram was cut).
 pub extern "C" fn codira_net_udp_recv_from(
     handle: i64,
     buf_addr: usize,
@@ -523,6 +524,18 @@ pub extern "C" fn codira_net_udp_recv_from(
                 unsafe { (from_len_addr as *mut i64).write_unaligned(n_from.to_le()) };
             }
             n as i64
+        }
+        // Windows fills the buffer with the start of a datagram longer than
+        // it and then fails the call (`WSAEMSGSIZE`); elsewhere the datagram
+        // is cut silently. The result is the same: the buffer's worth. The
+        // sender's address is not known then.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(10040) => {
+            if from_len_addr != 0 {
+                // Safety: the program passes a writable `i64`.
+                unsafe { (from_len_addr as *mut i64).write_unaligned(0) };
+            }
+            cap as i64
         }
         Err(error) => i64::from(error_code(&error)),
     }
@@ -752,8 +765,10 @@ mod tests {
         let (listener, port) = listen();
         assert_eq!(codira_net_close(listener), 0);
         let (a, l) = host(LOOPBACK);
+        // Windows retries a refused connection for about two seconds before
+        // it reports it; the limit is above that.
         assert_eq!(
-            codira_net_tcp_connect(a, l, port, 2000),
+            codira_net_tcp_connect(a, l, port, 10_000),
             i64::from(NET_ERR_REFUSED)
         );
         // The address is taken.
