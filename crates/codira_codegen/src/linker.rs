@@ -875,6 +875,10 @@ impl Linker for MsvcLinker {
         // the DLL then overwrote it. That was a file written purely to be
         // destroyed, at about a millisecond per link.
         self.args.push("/NOIMPLIB".to_owned());
+        // A timestamp made from the contents instead of the clock, so the
+        // same program links to the same bytes: an update certificate names
+        // the old library by its hash.
+        self.args.push("/Brepro".to_owned());
         self.args.push(format!("/OUT:{dll_path_str}"));
         Ok(())
     }
