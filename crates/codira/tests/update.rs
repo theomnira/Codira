@@ -457,6 +457,44 @@ impl Deployed {
     }
 }
 
+/// Panics, naming where they differ, unless `a` and `b` hold the same bytes.
+fn assert_same_bytes(a: &Path, b: &Path) {
+    let (left, right) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+    if left == right {
+        return;
+    }
+    let shown = |bytes: &[u8], at: usize| {
+        let end = (at + 32).min(bytes.len());
+        bytes[at.saturating_sub(16)..end]
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+            .collect::<String>()
+    };
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    let len = left.len().min(right.len());
+    while at < len && ranges.len() < 8 {
+        if left[at] != right[at] {
+            let start = at;
+            while at < len && left[at] != right[at] {
+                at += 1;
+            }
+            ranges.push(format!(
+                "{start:#x}..{at:#x}: {:?} / {:?}",
+                shown(&left, start),
+                shown(&right, start)
+            ));
+        }
+        at += 1;
+    }
+    panic!(
+        "two builds of the same program differ ({} and {} bytes):\n{}",
+        left.len(),
+        right.len(),
+        ranges.join("\n")
+    );
+}
+
 #[test]
 fn the_runtime_swaps_only_a_certified_update() {
     let (fix, status, _) = prove("rate_limiter/v1", "rate_limiter/v2");
@@ -466,6 +504,10 @@ fn the_runtime_swaps_only_a_certified_update() {
     let old_lib = fix.path().join("old/mod.codiralib");
     let new_lib = fix.path().join("new/mod.codiralib");
     let certificate = fix.path().join("update.cert.json");
+    // The second update starts from the library the first one built: v2 is
+    // built twice, in two directories, and the certificate names it by its
+    // hash, so the two builds have to be the same bytes.
+    assert_same_bytes(&new_lib, &cosmetic.path().join("old/mod.codiralib"));
 
     let mut process = Deployed::start(&old_lib);
     // The bug: 65536 * 65536 wraps to 0, so a long-idle client gets nothing.
