@@ -2711,3 +2711,23 @@ fn a_literal_of_a_struct_with_private_fields_is_its_modules_alone() {
         "{diags}"
     );
 }
+
+#[test]
+fn returning_array_slice_coerces_to_optional_array() {
+    let diags = crate::utils::tests::diagnostics_files(
+        r#"
+    //- /mod.code
+    func take_prefix(xs: [u8], n: usize) -> [u8]? {
+        return xs[0..n]
+    }
+    func take_inclusive(xs: [u8], n: usize) -> [u8]? {
+        xs[0..=n]
+    }
+    public func main() {
+        let _ = take_prefix([1u8, 2u8], 1)
+        let _ = take_inclusive([1u8, 2u8], 1)
+    }
+    "#,
+    );
+    assert!(diags.is_empty(), "expected no diagnostics, got:\n{diags}");
+}
