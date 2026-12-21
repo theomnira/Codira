@@ -23,6 +23,7 @@
 //! discoverable at build time. See `build.rs` for how the real Z3 install
 //! is located and linked.
 
+mod abstraction;
 pub mod cache;
 mod cores;
 mod ffi;
