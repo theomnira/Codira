@@ -110,3 +110,32 @@ public func main() {
 "#);
     assert_eq!(out, "21 C\ntrue true false -1\n21\n3 false true\n");
 }
+
+#[test]
+fn bool_values_combine_compare_convert_and_hash() {
+    let out = ok(r#"
+import std.builtin.bool.{Bool}
+
+public func main() {
+    let t = Bool.true_value()
+    let f = Bool.false_value()
+    let a = t.and(f).to_bool()
+    let o = t.or(f).to_bool()
+    let n = t.not().to_bool()
+    let x = t.xor(f).to_bool()
+    println(f"{a} {o} {n} {x}")
+    let e = t.eq(t)
+    let s = t.to_string()
+    let r = f.repr()
+    let h = t.hash_value()
+    println(f"{e} {s} {r} {h}")
+    let d = Bool.default().to_bool()
+    let v = Bool.from_u8(7).to_bool()
+    println(f"{d} {v}")
+    let pick = Bool.select(t, 10, 20)
+    let nand = t.nand(t).to_bool()
+    println(f"{pick} {nand}")
+}
+"#);
+    assert_eq!(out, "false true false true\ntrue true Bool(false) 1\nfalse true\n10 false\n");
+}
