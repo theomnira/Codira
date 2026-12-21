@@ -520,21 +520,27 @@ is stopped and the heap's write lock is held:
    retained, or a cycle whose candidate-making decrement was dropped, would
    fall out of every queue.
 
-   One case is not covered: an **unpublished** object that the
-   conservative scan retained after the sweep freed its referrer. Its
-   recount is zero, but it was never in its owner's zero-count queue (its
-   count was above zero when the owner dropped its last hold), so no queue
-   names it and Cascade does not free it; the next tracing collection that
-   no longer sees the stale word does. That is retention, never a free:
-   resynchronisation cannot queue every unheld zero-count unpublished
-   survivor, because an object compiled code adopted and still holds in a
-   frame looks the same (tracked, held by no API mutator, counted zero).
-   Telling them apart needs an owner recorded in the word. Measured with
-   `randomized_threads_with_tracing_against_the_oracle` over 10,000 seeds
-   (six processes on four cores): four runs left one such object (state
-   Shared, count zero, unpublished, in no queue, no referrers); the test now
-   accepts exactly that leftover and checks that a tracing collection then
-   reclaims it.
+   One case is not covered: garbage that the conservative scan retained
+   after the sweep freed what referred to it, when no queue names it. A
+   single **unpublished** object is recounted to zero but was never in its
+   owner's zero-count queue (its count was above zero when the owner
+   dropped its last hold); a **published cycle** is recounted to the
+   references inside it, nonzero, and no decrement made it a candidate (the
+   sweep issues none, and only survivors that dropped work named, or whose
+   count is zero, become checks). Cascade does not free either; the next
+   tracing collection that no longer sees the stale word does. That is
+   retention, never a free. Resynchronisation cannot simply queue every
+   unheld zero-count unpublished survivor, because an object compiled code
+   adopted and still holds in a frame looks the same (tracked, held by no
+   API mutator, counted zero); telling them apart needs an owner recorded
+   in the word. Measured with `randomized_threads_with_tracing_against_the_oracle`
+   (six processes on four cores): in 10,000 seeds four runs left one
+   unpublished object (state Shared, count zero, in no queue, no
+   referrers), and in the next 1,800 one run left a published object
+   (count 2, touched). The test now accepts a leftover only if it is closed
+   (each object's count equals the references to it from the other
+   leftovers, nothing borrowed, no work queued) and checks that a tracing
+   collection then reclaims it.
 
 So the tracing collector reclaims every garbage cycle, including cycles
 that an abandoned pass or an obstinate mutator left behind. It also

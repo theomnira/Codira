@@ -23,7 +23,7 @@ use std::{
 
 use codira_memory::{
     gc::{
-        cascade::{CascadeConfig, Mutator, OwnershipState},
+        cascade::{CascadeConfig, Mutator, OwnershipState, Word},
         safepoint, Event, GcPolicy, GcPtr, GcRuntime, HasIndirectionPtr, MarkSweep, Observer,
     },
     HasStaticType, StructTypeBuilder, Type,
@@ -921,13 +921,16 @@ fn randomized(seed: u64, threads: usize, ops: usize, allow_trace: bool) {
     drop(main);
 
     // Everything is unreachable now; Cascade alone must reclaim all of it,
-    // with one known exception (`CASCADE.md`, section 8): an unpublished
-    // object that a tracing collection kept only because a stale word on a
-    // parked mutator's stack looked like a pointer to it, after sweeping its
-    // referrer. The resynchronisation recounts it to zero but no queue names
-    // it (it was never queued: its count was above zero when its last hold
-    // was dropped), so it waits for the next tracing collection. Anything
-    // else left over fails here.
+    // with one known exception (`CASCADE.md`, section 8): garbage that a
+    // tracing collection kept only because a stale word on a parked
+    // mutator's stack looked like a pointer into it, after sweeping what
+    // referred to it. Resynchronisation recounts it to the references among
+    // it (zero for a single object, more inside a cycle), but no queue names
+    // it: no decrement made it a candidate, and the sweep issues none. It
+    // waits for the next tracing collection. So the leftover must be closed:
+    // each object's count is exactly the references to it from other
+    // leftovers, nothing is borrowed, and Cascade has no work queued.
+    // Anything else left over fails here.
     for _ in 0..200 {
         model.with(|_| gc.cascade_step(1 << 20).unwrap());
     }
@@ -938,18 +941,30 @@ fn randomized(seed: u64, threads: usize, ops: usize, allow_trace: bool) {
             (0, 0),
             "seed {seed}: Cascade still has work queued; {stats:?}"
         );
-        for &object in shadow.objects.keys() {
-            let word = gc.cascade().unwrap().word(ptr(object));
-            assert!(
-                !word.is_published()
-                    && word.count() == 0
-                    && word.borrows() == 0
-                    && word.state() == OwnershipState::Shared,
-                "seed {seed}: {object:#x} never reclaimed and not explained by conservative \
-                 retention: {word:?}; {stats:?}"
-            );
-        }
-        shadow.objects.len()
+        let leftover: Vec<(usize, Word, u32)> = shadow
+            .objects
+            .keys()
+            .map(|&object| {
+                let referrers = shadow
+                    .objects
+                    .values()
+                    .flat_map(|(fields, _)| fields.iter())
+                    .filter(|field| **field == Some(object))
+                    .count() as u32;
+                (object, gc.cascade().unwrap().word(ptr(object)), referrers)
+            })
+            .collect();
+        let closed = leftover.iter().all(|&(_, word, referrers)| {
+            word.count() == referrers
+                && word.borrows() == 0
+                && word.state() != OwnershipState::Reclaimed
+        });
+        assert!(
+            closed,
+            "seed {seed}: leftover not explained by conservative retention \
+             (object, word, references from other leftovers): {leftover:#x?}; {stats:?}"
+        );
+        leftover.len()
     });
     if retained > 0 {
         // The tracing collector frees them; the oracle checks each one.
