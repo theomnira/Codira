@@ -278,3 +278,29 @@ public func main() {
 "#);
     assert_eq!(out, "5\n2.5\nhi\ntrue\nown\ntrue false true false\n200\n");
 }
+
+#[test]
+fn comparing_assertions_pass_silently_and_print_both_sides_when_they_fail() {
+    let out = run(r#"
+import std.sys.assert_compare.{assert_eq, assert_ne, assert_lt, assert_le}
+
+public func main() {
+    assert_eq(2 + 2, 4)
+    assert_ne("a", "b")
+    assert_lt(1.5, 2.5)
+    assert_le(3, 3)
+    println("all passed")
+    assert_eq(1, 2)
+    println("unreachable")
+}
+"#);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "all passed\n");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "panic: assertion failed: expected the two values to be equal (left: 1, right: 2)"
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
