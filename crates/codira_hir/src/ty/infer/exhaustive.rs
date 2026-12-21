@@ -127,6 +127,10 @@ impl InferenceResultBuilder<'_> {
             }
             // `nil` against a non-optional matches nothing.
             Pat::Literal(Literal::Nil) => DPat::Ctor(Ctor::Literal("nil".into()), Vec::new()),
+            Pat::Range { start, end } => DPat::Ctor(
+                Ctor::Literal(format!("{:?}..={:?}", start.into_raw(), end.into_raw())),
+                Vec::new(),
+            ),
             Pat::Tuple(args) => match ty.interned() {
                 TyKind::Tuple(arity, elements) if *arity == args.len() => {
                     let elements = elements.clone();

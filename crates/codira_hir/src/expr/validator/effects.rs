@@ -416,7 +416,11 @@ impl ExprValidator<'_> {
         match &self.body[pat] {
             Pat::Bind { .. } | Pat::Wild => true,
             Pat::Tuple(args) => args.iter().all(|&arg| self.is_irrefutable(arg)),
-            Pat::Missing | Pat::Path(_) | Pat::Literal(_) | Pat::TupleStruct { .. } => false,
+            Pat::Missing
+            | Pat::Path(_)
+            | Pat::Literal(_)
+            | Pat::Range { .. }
+            | Pat::TupleStruct { .. } => false,
         }
     }
 
