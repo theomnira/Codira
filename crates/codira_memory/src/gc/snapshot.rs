@@ -354,6 +354,11 @@ where
         input: &mut impl Read,
         resolve: impl Fn(&abi::Guid) -> Option<Type>,
     ) -> Result<RestoredHeap, SnapshotError> {
+        // Restored objects are written outside a collection: the next one is
+        // full.
+        self.core
+            .force_full
+            .store(true, std::sync::atomic::Ordering::Release);
         safepoint::stop_the_world(|_| self.read_snapshot_stopped(input, resolve))
     }
 

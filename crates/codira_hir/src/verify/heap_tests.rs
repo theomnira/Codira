@@ -1773,9 +1773,8 @@ fn an_inferred_frame_is_a_fixpoint_over_recursion() {
     assert!(matches!(post(&lost, "lost"), Verdict::Refuted(_)));
 }
 
-/// Inference refuses code it cannot see into -- here a call through a
-/// function value -- and the call loses every object of the types it may
-/// write, as before.
+/// A named function passed for the callee to call counts with its whole
+/// write set: the caller's own `Cell` is lost too.
 #[test]
 fn an_opaque_callee_gets_no_inferred_frame() {
     let source = "
@@ -1787,6 +1786,82 @@ fn an_opaque_callee_gets_no_inferred_frame() {
         k.v
     }";
     assert_ne!(post(source, "keep"), Verdict::Proven);
+}
+
+const EACH: &str = "
+    func each(c: Cell, f: func(Cell) -> i64) -> i64 { f(c) }
+";
+
+/// A closure literal passed to a callee that only calls it runs during the
+/// call: a write through a local it captured is a write to that object,
+/// and the caller's other objects keep their fields.
+#[test]
+fn a_passed_closure_writes_what_it_captured() {
+    let keep = format!(
+        "{EACH}
+    func keep(c: Cell) -> i64 ensures result == 5 {{
+        let k = Cell {{ v: 5 }}
+        let d = Cell {{ v: 0 }}
+        each(c, func(x) {{ d.v = 1; x.v }})
+        k.v
+    }}"
+    );
+    assert_eq!(post(&keep, "keep"), Verdict::Proven);
+    let written = format!(
+        "{EACH}
+    func written(c: Cell) -> i64 ensures result == 0 {{
+        let d = Cell {{ v: 0 }}
+        each(c, func(x) {{ d.v = 7; 0 }})
+        d.v
+    }}"
+    );
+    assert!(matches!(post(&written, "written"), Verdict::Refuted(_)));
+    // Through its own parameter it names nothing here: every `Cell`.
+    let param = format!(
+        "{EACH}
+    func param(c: Cell) -> i64 requires c.v == 5 ensures result == 5 {{
+        each(c, func(x) {{ x.v = 9; 0 }})
+        c.v
+    }}"
+    );
+    assert!(matches!(post(&param, "param"), Verdict::Refuted(_)));
+    // The frame of a function that passes one, for its own callers.
+    let wrap = format!(
+        "{EACH}
+    func wrap(p: Pair) -> i64 {{ each(p.a, func(x) {{ p.b.v = 3; 0 }}) }}
+    func keep(p: Pair) -> i64 ensures result == 5 {{
+        let k = Cell {{ v: 5 }}
+        wrap(p)
+        k.v
+    }}"
+    );
+    assert_eq!(post(&wrap, "keep"), Verdict::Proven);
+}
+
+/// A closure that is stored, or a function value passed on, may run
+/// anywhere: unknown code, the whole heap.
+#[test]
+fn a_stored_closure_stays_unknown() {
+    let stored = format!(
+        "{EACH}
+    func keep(c: Cell) -> i64 ensures result == 5 {{
+        let k = Cell {{ v: 5 }}
+        let f = func(x: Cell) -> i64 {{ x.v = 1; 1 }}
+        each(c, f)
+        k.v
+    }}"
+    );
+    assert_ne!(post(&stored, "keep"), Verdict::Proven);
+    let passed_on = format!(
+        "{EACH}
+    func twice(c: Cell, f: func(Cell) -> i64) -> i64 {{ each(c, f) }}
+    func keep(c: Cell) -> i64 ensures result == 5 {{
+        let k = Cell {{ v: 5 }}
+        twice(c, func(x) {{ k.v = 1; 1 }})
+        k.v
+    }}"
+    );
+    assert_ne!(post(&passed_on, "keep"), Verdict::Proven);
 }
 
 /// A caller with `modifies` clauses can check a callee without them
@@ -1863,4 +1938,31 @@ fn a_spawned_tasks_writes_count_for_the_spawners_caller() {
         a[0]
     }";
     assert_ne!(post(source, "lost"), Verdict::Proven);
+}
+
+/// A function value a function spawns runs as a task, not as a call the
+/// function makes: the parameter is not one it only calls, so what a
+/// caller passes there stays unknown code. (Spawning a function value is
+/// also an error of the task checker.)
+#[test]
+fn a_spawned_function_value_is_not_a_call() {
+    let source = "
+    class Cell { v: i64 }
+    func later(c: Cell, f: func(Cell) -> i64) {
+        scope { spawn f(c) }
+    }
+    func keep(c: Cell) -> i64 ensures result == 5 {
+        let k = Cell { v: 5 }
+        later(c, func(x) { k.v = 1; 1 })
+        k.v
+    }";
+    let r = report(source, "keep");
+    let verdict = r
+        .obligations
+        .iter()
+        .find(|o| o.kind == ObligationKind::Postcondition)
+        .map(|o| o.verdict.clone());
+    assert_ne!(verdict, Some(Verdict::Proven), "{r:#?}");
+    let diags = diagnostics(source);
+    assert!(diags.contains("spawn"), "{diags}");
 }

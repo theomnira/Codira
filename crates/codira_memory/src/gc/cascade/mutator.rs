@@ -3,11 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The Rust-level mutator API of Cascade: allocation, local references,
-//!   the field write barrier, loads, publication, `release_unique`, scoped
-//!   borrows, handshakes and quiescence. It has exactly the entry points
-//!   compiled code will need (`CASCADE.md` section 9), so the mechanisms
-//!   can be driven and verified before compiler integration.
+//! - The Rust-level mutator API of Cascade: allocation, local references, the
+//!   field write barrier, loads, publication, `release_unique`, scoped borrows,
+//!   handshakes and quiescence. It has exactly the entry points compiled code
+//!   will need (`CASCADE.md` section 9), so the mechanisms can be driven and
+//!   verified before compiler integration.
 //!
 //! A [`Mutator`] belongs to one thread (it is not `Send`) and keeps that
 //! thread registered as running Codira code for the safepoint protocol, so
@@ -31,9 +31,9 @@ use super::{
     children_of,
     cycles::{trial_deletion, CycleGraph},
     epoch::Slot,
-    host_roots, publish_word, set_word, word_of,
+    host_roots, publish_word, set_word,
     word::{BUFFERED, MAX_BORROWS, ZCT},
-    Cascade, CascadeHost, Local, OwnershipState, Packet, Standing, ThreadState, Word,
+    word_of, Cascade, CascadeHost, Local, OwnershipState, Packet, Standing, ThreadState, Word,
 };
 use crate::{
     gc::{
@@ -97,11 +97,7 @@ impl Mutator {
 
     /// How many local references this mutator holds to `object`.
     pub fn holds(&mut self, object: GcPtr) -> u32 {
-        self.local()
-            .holds
-            .get(&addr(object))
-            .copied()
-            .unwrap_or(0)
+        self.local().holds.get(&addr(object)).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -177,12 +173,7 @@ impl Mutator {
         }
         if word.count() == 0 {
             if !word.is(ZCT) {
-                unsafe {
-                    set_word(
-                        object,
-                        word.set(ZCT).with_state(OwnershipState::Retiring),
-                    )
-                };
+                unsafe { set_word(object, word.set(ZCT).with_state(OwnershipState::Retiring)) };
                 local.zct.push(object);
             }
         } else if !word.is(BUFFERED) && !word.is(ZCT) && !word.is_sticky() {
@@ -330,12 +321,7 @@ impl Mutator {
         let local = self.local();
         if word.count() == 0 {
             if !word.is(ZCT) {
-                unsafe {
-                    set_word(
-                        object,
-                        word.set(ZCT).with_state(OwnershipState::Retiring),
-                    )
-                };
+                unsafe { set_word(object, word.set(ZCT).with_state(OwnershipState::Retiring)) };
                 local.zct.push(object);
                 return;
             }
@@ -517,8 +503,7 @@ impl Mutator {
                 continue;
             }
             let held = self.local().holds.contains_key(&object);
-            if word.count() > 0 || held || word.borrows() > 0 || unsafe { host_roots(object) } > 0
-            {
+            if word.count() > 0 || held || word.borrows() > 0 || unsafe { host_roots(object) } > 0 {
                 // Still referenced. A later release of a local reference or
                 // borrow queues it again; but a count that rose from zero
                 // while it was queued here may now be kept up by a cycle
@@ -544,7 +529,12 @@ impl Mutator {
 
     /// Marks the dead unpublished `object` reclaimed and releases its
     /// references (outside `except`).
-    fn free_local(&mut self, object: usize, freed: &mut Vec<usize>, except: Option<&FxHashSet<usize>>) {
+    fn free_local(
+        &mut self,
+        object: usize,
+        freed: &mut Vec<usize>,
+        except: Option<&FxHashSet<usize>>,
+    ) {
         let word = unsafe { word_of(object) };
         if word.is(BUFFERED) {
             self.local().candidates.remove(&object);
@@ -570,7 +560,12 @@ impl Mutator {
                 self.dec(child);
             }
         }
-        unsafe { set_word(object, Word::UNTRACKED.with_state(OwnershipState::Reclaimed)) };
+        unsafe {
+            set_word(
+                object,
+                Word::UNTRACKED.with_state(OwnershipState::Reclaimed),
+            )
+        };
         freed.push(object);
     }
 

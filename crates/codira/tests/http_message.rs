@@ -5,13 +5,13 @@
 //! Functionality:
 //! - End-to-end test of `std.http.message`: a Codira program built and run by
 //!   the real `codira` binary parses request and response heads, decides how
-//!   long a body is, reads chunk sizes and writes messages. The cases are
-//!   RFC 9112's rules and the shapes of request-smuggling attacks (space
-//!   before a colon, a folded header line, a bare line feed, a NUL, a
-//!   Content-Length together with Transfer-Encoding, two Content-Lengths that
-//!   disagree, a Transfer-Encoding that is not exactly "chunked"), each of
-//!   which must be refused. The expected output below was written from the
-//!   RFC's text, not copied from the program's output.
+//!   long a body is, reads chunk sizes and writes messages. The cases are RFC
+//!   9112's rules and the shapes of request-smuggling attacks (space before a
+//!   colon, a folded header line, a bare line feed, a NUL, a Content-Length
+//!   together with Transfer-Encoding, two Content-Lengths that disagree, a
+//!   Transfer-Encoding that is not exactly "chunked"), each of which must be
+//!   refused. The expected output below was written from the RFC's text, not
+//!   copied from the program's output.
 
 use std::{
     path::{Path, PathBuf},

@@ -121,6 +121,17 @@ thread_local! {
     static BUDGETS: RefCell<Vec<BudgetFrame>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The open budgets of one task run as a fiber (`tasks::fiber`), kept
+/// while another fiber runs on the thread.
+#[derive(Default)]
+pub(crate) struct FiberBudgets(Vec<BudgetFrame>);
+
+/// Exchanges the thread's open budgets with `state`: a switch to or from a
+/// fiber, whose budgets are its own.
+pub(crate) fn swap_fiber_budgets(state: &mut FiberBudgets) {
+    BUDGETS.with(|budgets| std::mem::swap(&mut *budgets.borrow_mut(), &mut state.0));
+}
+
 /// The names of the open budgets of this thread, innermost first, for a
 /// message.
 fn open_budgets() -> String {
@@ -138,12 +149,14 @@ fn open_budgets() -> String {
 /// Opens a budget for the call of `name` (a function with a run-time
 /// `@budget`). A negative `alloc_limit` enforces none.
 /// How many `@budget` frames this thread is inside.
+#[cfg(unix)]
 pub(crate) fn budget_depth() -> usize {
     BUDGETS.with(|budgets| budgets.borrow().len())
 }
 
 /// Drops the `@budget` frames entered after `depth`: their functions were
 /// abandoned by a probation fault (see `probation`) and never exit.
+#[cfg(unix)]
 pub(crate) fn truncate_budgets(depth: usize) {
     BUDGETS.with(|budgets| budgets.borrow_mut().truncate(depth));
 }

@@ -3,13 +3,13 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The compiler fuzzing gate, on stable Rust: a seeded mutation fuzzer
-//!   over a corpus of real Codira sources (`std/`, `examples/`, and the
-//!   seeds below). Every mutated program goes through the parser and the
-//!   type checker; those that type-check also go through code generation.
-//!   The compiler may reject a program with diagnostics, but must never
-//!   panic. A panic is reported with the seed, the case number and the
-//!   program, written to `CARGO_TARGET_TMPDIR/fuzz/`.
+//! - The compiler fuzzing gate, on stable Rust: a seeded mutation fuzzer over a
+//!   corpus of real Codira sources (`std/`, `examples/`, and the seeds below).
+//!   Every mutated program goes through the parser and the type checker; those
+//!   that type-check also go through code generation. The compiler may reject a
+//!   program with diagnostics, but must never panic. A panic is reported with
+//!   the seed, the case number and the program, written to
+//!   `CARGO_TARGET_TMPDIR/fuzz/`.
 //!
 //! # Mutations
 //!

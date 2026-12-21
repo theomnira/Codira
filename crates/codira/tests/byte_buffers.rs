@@ -6,16 +6,16 @@
 //! - End-to-end tests of the byte-buffer builtins through the real `codira`
 //!   binary: `push_str`, `push_int` and `push_json_float` on `[u8]`,
 //!   `find_json_escape` on `String`, and `string_take_utf8`.
-//! - Rust is the oracle: seeded random integers are written as
-//!   `to_string` writes them, random `f64` bit patterns as `serde_json`
-//!   writes them (`ryu`, `null` for NaN and the infinities), and the escape
-//!   search agrees with a byte-by-byte scan of random strings of every
-//!   length around the 16-byte step.
+//! - Rust is the oracle: seeded random integers are written as `to_string`
+//!   writes them, random `f64` bit patterns as `serde_json` writes them (`ryu`,
+//!   `null` for NaN and the infinities), and the escape search agrees with a
+//!   byte-by-byte scan of random strings of every length around the 16-byte
+//!   step.
 //! - `string_take_utf8` takes a grown array's buffer without copying it and
-//!   leaves the array (and every alias of it) empty; a small array is
-//!   copied and emptied too; bytes that are not UTF-8 leave the array as it
-//!   was. Strings taken this way keep their bytes while the array is
-//!   written again and while other strings append to them.
+//!   leaves the array (and every alias of it) empty; a small array is copied
+//!   and emptied too; bytes that are not UTF-8 leave the array as it was.
+//!   Strings taken this way keep their bytes while the array is written again
+//!   and while other strings append to them.
 
 use std::{fmt::Write as _, path::Path, process::Command};
 
@@ -298,7 +298,15 @@ public func main() {
 "#,
     );
     let output = Command::new(env!("CARGO_BIN_EXE_codira"))
-        .args(["run", "-O", "2", "--runtime-stats", "--color", "disable", "--manifest-path"])
+        .args([
+            "run",
+            "-O",
+            "2",
+            "--runtime-stats",
+            "--color",
+            "disable",
+            "--manifest-path",
+        ])
         .arg(dir.path().join("codira.toml"))
         .env("CODIRA_STD_PATH", std_dir())
         .env("CODIRA_HEAP_LIMIT", "16MiB")
@@ -309,7 +317,10 @@ public func main() {
         .expect("failed to spawn codira");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(output.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
     let mut total = 0;
     for round in 0..300usize {
         total += (100 + round) * (round.to_string().len() + 1);

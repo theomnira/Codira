@@ -241,7 +241,9 @@ impl InferenceResult {
 
     /// The module-level `let` a path expression reads, if it reads one.
     pub fn const_read(&self, expr: ExprId) -> Option<crate::Const> {
-        self.const_reads.get(&expr).map(|&id| crate::Const::from(id))
+        self.const_reads
+            .get(&expr)
+            .map(|&id| crate::Const::from(id))
     }
 
     /// Every path expression of the body that reads a module-level `let`.
@@ -612,6 +614,12 @@ struct InferenceResultBuilder<'a> {
     /// Variant constructions and variant patterns (see `InferenceResult`).
     variant_exprs: FxHashMap<ExprId, EnumVariant>,
     pat_variants: FxHashMap<PatId, EnumVariant>,
+    /// Names nested in a pattern that bind an optional whole
+    /// (`infer_nested_pat`), for the hint on code that expected the payload.
+    nested_optional_binds: FxHashSet<PatId>,
+    /// Names nested in the arm being checked that come after a `nil` at the
+    /// same position in an earlier arm, and so bind the payload.
+    after_nil_binds: FxHashSet<PatId>,
     /// See [`InferenceResult::propagations`].
     propagations: FxHashMap<ExprId, Ty>,
     propagation_wraps: FxHashMap<ExprId, EnumVariant>,
@@ -666,6 +674,8 @@ impl<'a> InferenceResultBuilder<'a> {
             string_conversions: FxHashSet::default(),
             variant_exprs: FxHashMap::default(),
             pat_variants: FxHashMap::default(),
+            nested_optional_binds: FxHashSet::default(),
+            after_nil_binds: FxHashSet::default(),
             propagations: FxHashMap::default(),
             propagation_wraps: FxHashMap::default(),
             instantiations: FxHashMap::default(),
@@ -742,8 +752,8 @@ impl InferenceResultBuilder<'_> {
             self.infer_pat(*self_pat, ty);
         }
 
-        // Iterate over all the parameters and associated types of the body and infer
-        // the types of the parameters.
+        // Iterate over all the parameters and associated types of the body and
+        // infer the types of the parameters.
         // Aliases are seen through exactly as `fn_sig_for_fn` does, so a
         // parameter's binding has the same type callers see in the
         // signature.
@@ -927,6 +937,9 @@ impl InferenceResultBuilder<'_> {
         if let Some(object) = self.try_coerce_dyn(expr, &ty, &expected.ty) {
             return object;
         }
+        if let Some(function) = self.try_coerce_send_function(expr, &ty, &expected.ty) {
+            return function;
+        }
         if let Some(wrapped) = self.try_wrap_optional(expr, &ty, &expected.ty) {
             return wrapped;
         }
@@ -958,7 +971,9 @@ impl InferenceResultBuilder<'_> {
         let expected = self.normalize(expected);
         let (target, optional) = match expected.interned() {
             TyKind::Dyn(..) => (expected.clone(), false),
-            TyKind::Optional(inner) if matches!(self.normalize(inner).interned(), TyKind::Dyn(..)) => {
+            TyKind::Optional(inner)
+                if matches!(self.normalize(inner).interned(), TyKind::Dyn(..)) =>
+            {
                 (self.normalize(inner), true)
             }
             _ => return None,
@@ -1021,8 +1036,48 @@ impl InferenceResultBuilder<'_> {
         Some(expected)
     }
 
+    /// Between `send func` and `func` of one signature: a `send func` is
+    /// used where a `func` is expected freely (it is the same value, which
+    /// may also cross), and a named function where a `send func` is (it
+    /// captures nothing). A closure gets its `send func` type where it is
+    /// created (`infer_closure`); a plain `func` value never becomes one.
+    fn try_coerce_send_function(&mut self, expr: ExprId, ty: &Ty, expected: &Ty) -> Option<Ty> {
+        let actual = self.normalize(ty);
+        let expected = self.normalize(expected);
+        let (TyKind::Function(have, have_send), TyKind::Function(want, want_send)) =
+            (actual.interned(), expected.interned())
+        else {
+            return None;
+        };
+        if have_send == want_send || have.len() != want.len() {
+            return None;
+        }
+        if *want_send && !self.fn_values.contains_key(&expr) {
+            // A `func` value may be a closure whose captures nobody checked.
+            self.diagnostics.push(InferenceDiagnostic::ExprError {
+                id: expr.into(),
+                message: format!(
+                    "a `send func` is expected, and this is a `{}`: a function value of a \
+                     plain `func` type may carry captures that cannot cross to a task; make \
+                     the closure a `send func` where it is created (a named function \
+                     converts as it is)",
+                    actual.display(self.db)
+                ),
+            });
+            return Some(expected.clone());
+        }
+        let (have, want) = (have.clone(), want.clone());
+        for (a, b) in have.iter().zip(want.iter()) {
+            if !self.unify(a, b) {
+                return None;
+            }
+        }
+        Some(self.resolve_ty_as_far_as_possible(expected))
+    }
+
     /// The implicit `T` to `T?` conversion: a value used where an optional
-    /// is expected becomes a present optional. Records `expr` for code
+    /// is expected becomes a present optional (a `str` where a `String?`
+    /// is expected is first converted to a `String`). Records `expr` for code
     /// generation and returns the optional type, or `None` when no wrapping
     /// applies (the value is already optional, still unknown, or diverges).
     fn try_wrap_optional(&mut self, expr: ExprId, ty: &Ty, expected: &Ty) -> Option<Ty> {
@@ -1038,7 +1093,13 @@ impl InferenceResultBuilder<'_> {
             | TyKind::Unknown => return None,
             _ => {}
         }
-        if !self.unify(&actual, inner) {
+        // A `str` where a `String?` is expected is converted, then wrapped
+        // (code generation applies the two in that order).
+        let converted =
+            matches!(actual.interned(), TyKind::Str) && self.normalize(inner).is_string();
+        if converted {
+            self.string_conversions.insert(expr);
+        } else if !self.unify(&actual, inner) {
             return None;
         }
         let expected = self.resolve_ty_as_far_as_possible(expected.clone());
@@ -1219,13 +1280,13 @@ impl InferenceResultBuilder<'_> {
                     kind: LiteralFloatKind::Unsuffixed,
                     ..
                 }) => self.type_variables.new_float_var(),
-                // `nil` should unify with whatever `Type?` it's checked against; there
-                // is no dedicated `TyKind::Optional` yet (see `TypeRef::Optional` in
-                // `type_ref.rs`), so for now it is left as `Unknown` rather than
-                // pretending to enforce a nil-safety guarantee that isn't wired up.
-                // `nil` is the absent value of whatever optional it is used
-                // as; with no optional expected, its payload type is left
-                // for later uses to determine.
+                // `nil` should unify with whatever `Type?` it's checked
+                // against; there is no dedicated `TyKind::Optional` yet (see
+                // `TypeRef::Optional` in `type_ref.rs`), so for now it is left
+                // as `Unknown` rather than pretending to enforce a nil-safety
+                // guarantee that isn't wired up. `nil` is the absent value of
+                // whatever optional it is used as; with no optional expected,
+                // its payload type is left for later uses to determine.
                 Literal::Nil => {
                     let expected_ty = self.normalize(&expected.ty);
                     if let TyKind::Optional(_) = expected_ty.interned() {
@@ -1266,7 +1327,9 @@ impl InferenceResultBuilder<'_> {
                 ..
             } => self.infer_format(*value, *width, *precision),
             // `x^`: the value of `x`, at `x`'s type.
-            Expr::Transfer { expr } => self.infer_expr_inner(*expr, expected, &CheckParams::default()),
+            Expr::Transfer { expr } => {
+                self.infer_expr_inner(*expr, expected, &CheckParams::default())
+            }
             Expr::Unwrap { expr } => {
                 let inner_ty = self.infer_expr(*expr, &Expectation::none());
                 match self.normalize(&inner_ty).interned() {
@@ -1557,9 +1620,14 @@ impl InferenceResultBuilder<'_> {
         // `-9000000000 as i64`, `300 as u8`, `1e40 as f32`: a number
         // literal is typed at the target when it is of the same kind, so it
         // is range-checked there instead of wrapping as the default type.
-        let literal_expectation = match (self.number_literal(operand), self.normalize(&target_ty).interned()) {
+        let literal_expectation = match (
+            self.number_literal(operand),
+            self.normalize(&target_ty).interned(),
+        ) {
             (Some(NumberLiteral::Int), TyKind::Int(_))
-            | (Some(NumberLiteral::Float), TyKind::Float(_)) => Expectation::has_type(target_ty.clone()),
+            | (Some(NumberLiteral::Float), TyKind::Float(_)) => {
+                Expectation::has_type(target_ty.clone())
+            }
             _ => Expectation::none(),
         };
         let source_ty = self.infer_expr(operand, &literal_expectation);
@@ -1708,8 +1776,9 @@ impl InferenceResultBuilder<'_> {
         method_name: &Name,
         expected: &Expectation,
     ) -> Ty {
-        // If the method name is missing from the AST we simply return an error type
-        // since an error would have already been emitted by the AST generation.
+        // If the method name is missing from the AST we simply return an error
+        // type since an error would have already been emitted by the AST
+        // generation.
         if method_name.is_missing() {
             return error_type();
         }
@@ -1768,7 +1837,8 @@ impl InferenceResultBuilder<'_> {
             // A method of a trait object: one of its trait's (or
             // supertraits') methods, called through the object's vtable.
             Err(None) if matches!(self.normalize(&receiver_ty).interned(), TyKind::Dyn(..)) => {
-                let TyKind::Dyn(trait_, trait_args) = self.normalize(&receiver_ty).interned().clone()
+                let TyKind::Dyn(trait_, trait_args) =
+                    self.normalize(&receiver_ty).interned().clone()
                 else {
                     unreachable!("matched above")
                 };
@@ -1777,7 +1847,10 @@ impl InferenceResultBuilder<'_> {
                     args: trait_args,
                 };
                 let methods = crate::traits::dyn_methods(self.db, &object).unwrap_or_default();
-                match methods.iter().position(|m| &m.method.name(self.db) == method_name) {
+                match methods
+                    .iter()
+                    .position(|m| &m.method.name(self.db) == method_name)
+                {
                     Some(slot) => {
                         let found = methods[slot].clone();
                         self.dyn_calls.insert(tgt_expr, slot);
@@ -1943,7 +2016,7 @@ impl InferenceResultBuilder<'_> {
                 // `self.on_event(x)`.
                 if let Some((field_ty, is_visible)) = field {
                     let field_ty = self.normalize(&field_ty);
-                    if matches!(field_ty.interned(), TyKind::Function(_)) {
+                    if matches!(field_ty.interned(), TyKind::Function(..)) {
                         if !is_visible {
                             self.diagnostics
                                 .push(InferenceDiagnostic::AccessPrivateField {
@@ -2295,10 +2368,22 @@ impl InferenceResultBuilder<'_> {
             crate::expr::CmpOp::Ord { ordering, strict } => (
                 "lt",
                 match (ordering, strict) {
-                    (crate::expr::Ordering::Less, true) => OperatorCall { swapped: false, negated: false },
-                    (crate::expr::Ordering::Greater, true) => OperatorCall { swapped: true, negated: false },
-                    (crate::expr::Ordering::Less, false) => OperatorCall { swapped: true, negated: true },
-                    (crate::expr::Ordering::Greater, false) => OperatorCall { swapped: false, negated: true },
+                    (crate::expr::Ordering::Less, true) => OperatorCall {
+                        swapped: false,
+                        negated: false,
+                    },
+                    (crate::expr::Ordering::Greater, true) => OperatorCall {
+                        swapped: true,
+                        negated: false,
+                    },
+                    (crate::expr::Ordering::Less, false) => OperatorCall {
+                        swapped: true,
+                        negated: true,
+                    },
+                    (crate::expr::Ordering::Greater, false) => OperatorCall {
+                        swapped: false,
+                        negated: true,
+                    },
                 },
             ),
         };
@@ -2321,7 +2406,8 @@ impl InferenceResultBuilder<'_> {
             .map(|ty| crate::mono::substitute(ty, &environment, &args))
             .collect();
         let ret = crate::mono::substitute(signature.ret(), &environment, &args);
-        if params.as_slice() != std::slice::from_ref(lhs_ty) || !matches!(ret.interned(), TyKind::Bool)
+        if params.as_slice() != std::slice::from_ref(lhs_ty)
+            || !matches!(ret.interned(), TyKind::Bool)
         {
             return None;
         }
@@ -2553,11 +2639,11 @@ impl InferenceResultBuilder<'_> {
         let callee_ty = self.normalize(&callee_ty);
 
         match callee_ty.interned() {
-            TyKind::Function(_) => self.infer_indirect_call(tgt_expr, &callee_ty, args),
+            TyKind::Function(..) => self.infer_indirect_call(tgt_expr, &callee_ty, args),
             TyKind::Struct(s, _) => {
-                // Erroneously found either a unit struct or record struct literal. Record
-                // struct literals can never be used as a value so that will
-                // have already been reported.
+                // Erroneously found either a unit struct or record struct
+                // literal. Record struct literals can never be used as a value
+                // so that will have already been reported.
                 if s.data(self.db).kind == StructKind::Unit {
                     self.diagnostics
                         .push(InferenceDiagnostic::MismatchedStructLit {
@@ -2978,6 +3064,27 @@ impl InferenceResultBuilder<'_> {
                 names: missed_fields,
             });
         }
+
+        // A literal sets every field, so every field must be visible here:
+        // a struct whose fields are private to its module is built only by
+        // that module (as in Rust), which is what lets the module keep a
+        // promise about them -- a `StringLiteral`-like view built from an
+        // address, or a struct invariant the verifier trusts.
+        let visibilities = self.db.field_visibilities(expected.id.into());
+        let hidden: Vec<Name> = struct_data
+            .fields
+            .iter()
+            .filter(|(idx, _)| !visibilities[*idx].is_visible_from(self.db, self.module()))
+            .map(|(_, d)| d.name.clone())
+            .collect();
+        if !hidden.is_empty() {
+            self.diagnostics
+                .push(InferenceDiagnostic::PrivateFieldsInLiteral {
+                    id: tgt_expr,
+                    struct_ty: ty.clone(),
+                    names: hidden,
+                });
+        }
     }
 
     fn resolve_assoc_item(
@@ -3094,12 +3201,14 @@ impl InferenceResultBuilder<'_> {
                 }
             }
         } else {
-            // If no value was found, try to resolve the path as a type. This will always
-            // result in an error but it does provide much better diagnostics.
+            // If no value was found, try to resolve the path as a type. This
+            // will always result in an error but it does provide much better
+            // diagnostics.
             let ty = resolver.resolve_path_as_type_fully(self.db, path);
             if let Some((TypeNs::StructId(struct_id), _)) = ty {
-                // We can only really get here if the struct is actually a record. Both other
-                // types can be seen as a values because they have a constructor.
+                // We can only really get here if the struct is actually a
+                // record. Both other types can be seen as a values because they
+                // have a constructor.
                 debug_assert_eq!(
                     Struct::from(struct_id).data(self.db).kind,
                     StructKind::Record
@@ -3128,15 +3237,83 @@ impl InferenceResultBuilder<'_> {
                 return Some(ty);
             }
 
-            // If the path also cannot be resolved as type, it must be considered an invalid
-            // value and there is nothing we can make of this path.
+            // If the path also cannot be resolved as type, it must be
+            // considered an invalid value and there is nothing we can make of
+            // this path.
             self.diagnostics
                 .push(InferenceDiagnostic::UnresolvedValue { id: id.into() });
             None
         }
     }
 
+    /// For each error on an expression that reads a name a nested pattern
+    /// bound to a whole optional (`Result.Ok(found)` over `String?`, used
+    /// as a `String`), names the change that fixes it.
+    fn explain_nested_optional_binds(&mut self) {
+        if self.nested_optional_binds.is_empty() {
+            return;
+        }
+        let mut exprs: Vec<ExprId> = Vec::new();
+        for diagnostic in &self.diagnostics {
+            match diagnostic {
+                InferenceDiagnostic::MismatchedTypes { id, .. }
+                | InferenceDiagnostic::CannotApplyUnaryOp { id, .. }
+                | InferenceDiagnostic::AccessUnknownField { id, .. }
+                | InferenceDiagnostic::NoFields { id, .. }
+                | InferenceDiagnostic::MethodNotFound { id, .. } => exprs.push(*id),
+                InferenceDiagnostic::CannotApplyBinaryOp { id, .. } => {
+                    if let Expr::BinaryOp { lhs, rhs, .. } = &self.body[*id] {
+                        exprs.push(*lhs);
+                        exprs.push(*rhs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut explained: FxHashSet<PatId> = FxHashSet::default();
+        for expr in exprs {
+            // The expression itself, or the receiver/operand it starts with.
+            let mut probe = expr;
+            loop {
+                match &self.body[probe] {
+                    Expr::Field { expr, .. } | Expr::UnaryOp { expr, .. } => probe = *expr,
+                    Expr::MethodCall { receiver, .. } => probe = *receiver,
+                    _ => break,
+                }
+            }
+            let Expr::Path(path) = &self.body[probe] else {
+                continue;
+            };
+            let resolver = resolver_for_expr(self.db, self.body.owner(), probe);
+            let Some((ValueNs::LocalBinding(pat), _)) =
+                resolver.resolve_path_as_value_fully(self.db, path)
+            else {
+                continue;
+            };
+            if !self.nested_optional_binds.contains(&pat) || !explained.insert(pat) {
+                continue;
+            }
+            let name = match &self.body[pat] {
+                Pat::Bind { name } => name.to_string(),
+                _ => continue,
+            };
+            let ty = self
+                .type_of_pat
+                .get(pat)
+                .map_or_else(String::new, |t| t.display(self.db).to_string());
+            self.diagnostics.push(InferenceDiagnostic::ExprError {
+                id: probe.into(),
+                message: format!(
+                    "`{name}` is a `{ty}` here: a name inside a pattern binds an optional \
+                     whole, `nil` included. Match the `nil` case in an earlier arm (then \
+                     `{name}` binds the present value), or unwrap it with `if let`"
+                ),
+            });
+        }
+    }
+
     fn resolve_all(mut self) -> InferenceResult {
+        self.explain_nested_optional_binds();
         self.improve_from_impls();
         // FIXME resolve obligations as well (use Guidance if necessary)
         //let mut tv_stack = Vec::new();
@@ -3473,9 +3650,9 @@ impl InferenceResultBuilder<'_> {
             }
         }
         let ty = if let Some(expr) = tail {
-            // Perform coercion of the trailing expression unless the expression has a Never
-            // return type because we want the block to get the Never type in
-            // that case.
+            // Perform coercion of the trailing expression unless the expression
+            // has a Never return type because we want the block to get the
+            // Never type in that case.
             let ty = self.infer_expr_inner(expr, expected, &CheckParams::default());
             if self.is_never(&ty) {
                 ty
@@ -3553,7 +3730,8 @@ impl InferenceResultBuilder<'_> {
         // Infer the body of the loop
         self.infer_expr_coerce(body, &Expectation::has_type(Ty::unit()));
 
-        // Take the result of the loop information and replace with top level loop
+        // Take the result of the loop information and replace with top level
+        // loop
         std::mem::replace(&mut self.active_loop, top_level_loop).unwrap()
     }
 
@@ -3635,6 +3813,11 @@ impl InferenceResultBuilder<'_> {
         let scrutinee_ty = self.infer_expr(scrutinee, &Expectation::none());
         let scrutinee_ty = self.normalize(&scrutinee_ty);
         for (index, arm) in arms.iter().enumerate() {
+            let mut after_nil = FxHashSet::default();
+            for earlier in &arms[..index] {
+                self.names_after_nil(arm.pat, earlier.pat, true, &mut after_nil);
+            }
+            self.after_nil_binds = after_nil;
             // `if let _ = maybe` (and `while let _`) asks whether a value is
             // present, as `if let x = maybe` does: the pattern written there
             // matches the payload. (A `match` arm `_` matches the optional
@@ -3652,6 +3835,7 @@ impl InferenceResultBuilder<'_> {
             }
             self.infer_match_pat(arm.pat, &scrutinee_ty);
         }
+        self.after_nil_binds.clear();
 
         let mut result: Option<Ty> = None;
         for arm in arms {
@@ -3702,6 +3886,50 @@ impl InferenceResultBuilder<'_> {
     /// every other pattern matches the *payload* of a present value -- so
     /// `if let x = maybe` binds the unwrapped value, and `match maybe { nil
     /// -> .., x -> .. }` covers both cases.
+    /// Checks `pat`, a pattern inside a tuple or a variant's payload,
+    /// against a value of type `ty`. There a name binds the value whatever
+    /// it is: against an optional (`Result.Ok(found)` over a
+    /// `Result[String?, E]`) it binds the optional and so covers `nil` too.
+    /// Only at the top of an arm or an `if let` does a name match a present
+    /// optional's payload (`infer_match_pat`).
+    fn infer_nested_pat(&mut self, pat: PatId, ty: &Ty) {
+        let normalized = self.normalize(ty);
+        if matches!(normalized.interned(), TyKind::Optional(_))
+            && matches!(self.body[pat], Pat::Bind { .. })
+            && !self.after_nil_binds.contains(&pat)
+        {
+            self.nested_optional_binds.insert(pat);
+            self.set_pat_type(pat, normalized);
+            return;
+        }
+        self.infer_match_pat(pat, ty);
+    }
+
+    /// The names nested in `pat` that an earlier arm's pattern has `nil` in
+    /// place of (`Maybe(v)` after `Maybe(nil)`): those see only a present
+    /// value, so they bind its payload. Positions are matched through
+    /// tuples and the same variant.
+    fn names_after_nil(&self, pat: PatId, earlier: PatId, top: bool, out: &mut FxHashSet<PatId>) {
+        match (&self.body[pat], &self.body[earlier]) {
+            (Pat::Bind { .. }, Pat::Literal(Literal::Nil)) if !top => {
+                out.insert(pat);
+            }
+            (Pat::Tuple(a), Pat::Tuple(b)) if a.len() == b.len() => {
+                for (&x, &y) in a.iter().zip(b) {
+                    self.names_after_nil(x, y, false, out);
+                }
+            }
+            (Pat::TupleStruct { path: pa, args: a }, Pat::TupleStruct { path: pb, args: b })
+                if pa == pb && a.len() == b.len() =>
+            {
+                for (&x, &y) in a.iter().zip(b) {
+                    self.names_after_nil(x, y, false, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn infer_match_pat(&mut self, pat: PatId, ty: &Ty) {
         let ty = self.normalize(ty);
         let pattern = self.body[pat].clone();
@@ -3763,6 +3991,27 @@ impl InferenceResultBuilder<'_> {
                         ),
                     });
                 }
+                // `-` applies to a number literal of a signed type only.
+                if self.body.is_negated_pat(pat) {
+                    let message = match (&literal, self.normalize(&ty).interned()) {
+                        (Literal::Int(_), TyKind::Int(int))
+                            if int.signedness == crate::Signedness::Unsigned =>
+                        {
+                            Some(format!(
+                                "a negative pattern cannot match an unsigned `{}`",
+                                ty.display(self.db)
+                            ))
+                        }
+                        (Literal::Int(_), _) => None,
+                        _ => Some("`-` in a pattern applies only to a number literal".to_owned()),
+                    };
+                    if let Some(message) = message {
+                        self.diagnostics.push(InferenceDiagnostic::ExprError {
+                            id: pat.into(),
+                            message,
+                        });
+                    }
+                }
                 self.set_pat_type(pat, ty);
             }
             Pat::Tuple(args) => {
@@ -3770,7 +4019,7 @@ impl InferenceResultBuilder<'_> {
                     TyKind::Tuple(arity, substs) if *arity == args.len() => {
                         let substs = substs.clone();
                         for (&arg, elem_ty) in args.iter().zip(substs.iter()) {
-                            self.infer_match_pat(arg, elem_ty);
+                            self.infer_nested_pat(arg, elem_ty);
                         }
                     }
                     TyKind::Unknown => {
@@ -4019,7 +4268,7 @@ impl InferenceResultBuilder<'_> {
         }
         for (idx, &arg) in args.iter().enumerate() {
             let field_ty = field_tys.get(idx).cloned().unwrap_or_else(error_type);
-            self.infer_match_pat(arg, &field_ty);
+            self.infer_nested_pat(arg, &field_ty);
         }
         self.pat_variants.insert(pat, variant);
     }
@@ -4319,6 +4568,8 @@ impl From<PatId> for ExprOrPatId {
 }
 
 mod diagnostics {
+    use codira_syntax::{AstNode, SyntaxNodePtr};
+
     use crate::{
         code_model::{src::HasSource, StructKind},
         diagnostics::{
@@ -4327,15 +4578,14 @@ mod diagnostics {
             FieldCountMismatch, IncompatibleBranch, InvalidCast, InvalidLhs,
             InvalidTupleDestructure, LiteralOutOfRange, MethodNotFound, MethodNotInScope,
             MismatchedStructLit, MismatchedType, MissingElseBranch, MissingFields, NoFields,
-            NoSuchField, ParameterCountMismatch, PrivateAccess, ReturnMissingExpression,
-            TypeAnnotationNeeded, UnresolvedType, UnresolvedValue,
+            NoSuchField, ParameterCountMismatch, PrivateAccess, PrivateFieldsInLiteral,
+            ReturnMissingExpression, TypeAnnotationNeeded, UnresolvedType, UnresolvedValue,
         },
         ids::FunctionId,
         ty::{cast::InvalidCastReason, infer::ExprOrPatId},
         type_ref::LocalTypeRefId,
         ExprId, Function, HirDatabase, IntTy, Name, PatId, Ty,
     };
-    use codira_syntax::{AstNode, SyntaxNodePtr};
 
     #[derive(Debug, PartialEq, Eq, Clone)]
     pub(crate) enum InferenceDiagnostic {
@@ -4430,6 +4680,11 @@ mod diagnostics {
             expected: usize,
         },
         MissingFields {
+            id: ExprId,
+            struct_ty: Ty,
+            names: Vec<Name>,
+        },
+        PrivateFieldsInLiteral {
             id: ExprId,
             struct_ty: Ty,
             names: Vec<Name>,
@@ -4878,6 +5133,18 @@ mod diagnostics {
                         method_name: method_name.clone(),
                         field_with_same_name: field_with_same_name.clone(),
                         associated_function_with_same_name: *associated_function_with_same_name,
+                    });
+                }
+                InferenceDiagnostic::PrivateFieldsInLiteral {
+                    id,
+                    struct_ty,
+                    names,
+                } => {
+                    sink.push(PrivateFieldsInLiteral {
+                        file,
+                        expr: expr_node(*id),
+                        struct_ty: struct_ty.clone(),
+                        field_names: names.clone(),
                     });
                 }
                 InferenceDiagnostic::AccessPrivateField { id, .. } => {

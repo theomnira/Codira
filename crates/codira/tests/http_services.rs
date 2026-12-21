@@ -127,7 +127,8 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                // The probe is a connection the server serves (and finds closed).
+                // The probe is a connection the server serves (and finds
+                // closed).
                 count_connection();
                 return server;
             }
@@ -166,8 +167,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // A server still running is stopped; one that already ended (it crashed,
-        // or finished) tells its standard error, which a failing test needs.
+        // A server still running is stopped; one that already ended (it
+        // crashed, or finished) tells its standard error, which a failing test
+        // needs.
         let ended = self.child.try_wait().unwrap().is_some();
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -354,7 +356,8 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
     assert_eq!((r.status, r.body.len()), (204, 0));
     assert_eq!(r.header("content-length"), None);
 
-    // 3. Keep-alive: three requests pipelined in one write, answered in order on
+    // 3. Keep-alive: three requests pipelined in one write, answered in order
+    //    on
     // one connection; the last one asks to close, and the server does.
     let mut stream = conn(port);
     stream
@@ -458,7 +461,8 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
     assert_eq!(r.body, b"hello\n");
     assert!(closed(&mut stream));
 
-    // 10. A handler that returns something unwritable gives a 500, not a split response.
+    // 10. A handler that returns something unwritable gives a 500, not a split
+    //     response.
     let mut stream = conn(port);
     stream
         .write_all(b"GET /bad HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -524,6 +528,9 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
 }
 
 /// Runs `curl` with `args`; returns its standard output.
+/// Where curl writes a body nobody reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn curl(args: &[&str]) -> String {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "30"])
@@ -590,7 +597,7 @@ fn curl_talks_to_a_codira_server() {
     assert_eq!(curl(&["-X", "DELETE", &url("/method")]), "DELETE");
     curl_connections += 1;
     assert_eq!(
-        curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/nope")]),
+        curl(&["-o", NULL_DEVICE, "-w", "%{http_code}", &url("/nope")]),
         "404"
     );
     curl_connections += 1;
@@ -751,8 +758,9 @@ fn rust_server(limit: usize) -> (u16, std::thread::JoinHandle<Vec<Vec<Seen>>>) {
 
 #[test]
 fn a_codira_client_reads_every_kind_of_response_and_refuses_bad_ones() {
-    // 13 connections: one per request that connects (twelve), and one carrying a pair.
-    // (The https URL, the refused port and the unknown host never connect.)
+    // 13 connections: one per request that connects (twelve), and one carrying
+    // a pair. (The https URL, to a port nothing listens on, the refused port
+    // and the unknown host never reach a server.)
     let (port, server) = rust_server(13);
     let program = format!(
         r#"
@@ -800,7 +808,7 @@ public func main() {{
     show("silent", get(at("/silent")))
     show("too big", get(at("/big")))
     show("post", post(at("/anything"), "text/plain", "twelve bytes".bytes()))
-    show("https", get("https://127.0.0.1/"))
+    show("https", get("https://127.0.0.1:1/"))
     show("nothing listening", get("http://127.0.0.1:1/"))
     show("unknown host", get("http://no-such-host.invalid/"))
     match connect("127.0.0.1", {port}) {{
@@ -849,7 +857,7 @@ truncated: error connection closed inside a message
 silent: error connection closed inside a message
 too big: error message body too large
 post: 200 [12] got 12 bytes
-https: error malformed start line
+https: error network error -3
 nothing listening: error network error -3
 unknown host: error network error -2
 kept 1: 200 [5] hello
@@ -1105,7 +1113,8 @@ fn a_codira_server_ends_slow_requests_and_idle_connections() {
     );
 
     // 5. A fast, whole request on a connection that was idle between requests
-    // is not affected by the request budget: the clock only runs while one arrives.
+    // is not affected by the request budget: the clock only runs while one
+    // arrives.
     let mut stream = conn(port);
     stream
         .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")

@@ -72,10 +72,11 @@
 //! parameter, a shaped `let` or a shaped result takes a value: a value whose
 //! shape the checker cannot establish (read from a field or an array, returned
 //! by an unshaped function, produced by an unrecognised expression) is
-//! *unknown*, reported only under `[shapes] strict = true`. A dimension the checker cannot prove equal to what is
-//! required -- `N` where `4` is -- is a mismatch. Shapes are claims about
-//! values: a host that calls a Codira function through the runtime is trusted
-//! to pass tensors of the declared shape, as it is trusted to meet `requires`.
+//! *unknown*, reported only under `[shapes] strict = true`. A dimension the
+//! checker cannot prove equal to what is required -- `N` where `4` is -- is a
+//! mismatch. Shapes are claims about values: a host that calls a Codira
+//! function through the runtime is trusted to pass tensors of the declared
+//! shape, as it is trusted to meet `requires`.
 //!
 //! The qualifier lowers to its base type, so shapes cost nothing at run time
 //! and code generation never sees them.
@@ -1314,7 +1315,9 @@ impl Checker<'_> {
                 if a.dims.len() != b.dims.len() {
                     self.error(
                         expr,
-                        format!("shape mismatch: `{name}` of shapes `{a}` and `{b}`: the ranks differ"),
+                        format!(
+                            "shape mismatch: `{name}` of shapes `{a}` and `{b}`: the ranks differ"
+                        ),
                     );
                     return S::Unknown;
                 }
@@ -1598,11 +1601,28 @@ mod tests {
         "
         );
         let d = check(&src);
-        assert!(d.contains("range 3..6 does not fit dimension 0 of `(5, 3)` (extent 5)"), "{d}");
+        assert!(
+            d.contains("range 3..6 does not fit dimension 0 of `(5, 3)` (extent 5)"),
+            "{d}"
+        );
         assert!(d.contains("range 3..2 is not a range"), "{d}");
-        assert!(d.contains("`slice` axis 2 is out of range for shape `(5, 3)` of rank 2"), "{d}");
-        assert!(d.contains("the result: shape `(2, 3)` does not fit `(3, 3)`"), "{d}");
-        for ok in ["`head`", "`tail`", "`cols`", "`empty`", "`symbolic`", "`open`", "`hidden`"] {
+        assert!(
+            d.contains("`slice` axis 2 is out of range for shape `(5, 3)` of rank 2"),
+            "{d}"
+        );
+        assert!(
+            d.contains("the result: shape `(2, 3)` does not fit `(3, 3)`"),
+            "{d}"
+        );
+        for ok in [
+            "`head`",
+            "`tail`",
+            "`cols`",
+            "`empty`",
+            "`symbolic`",
+            "`open`",
+            "`hidden`",
+        ] {
             assert!(!d.contains(ok), "{ok} in {d}");
         }
         let s = strict(&src);
@@ -1625,14 +1645,27 @@ mod tests {
         "
         );
         let d = check(&src);
-        assert!(d.contains("dimension 1 is `3` and `4`, which must be equal"), "{d}");
+        assert!(
+            d.contains("dimension 1 is `3` and `4`, which must be equal"),
+            "{d}"
+        );
         assert!(d.contains("the ranks differ"), "{d}");
-        assert!(d.contains("`concat` axis 2 is out of range for shape `(2, 3)` of rank 2"), "{d}");
-        assert!(d.contains("the result: shape `(6, 3)` does not fit `(5, 3)`"), "{d}");
+        assert!(
+            d.contains("`concat` axis 2 is out of range for shape `(2, 3)` of rank 2"),
+            "{d}"
+        );
+        assert!(
+            d.contains("the result: shape `(6, 3)` does not fit `(5, 3)`"),
+            "{d}"
+        );
         for ok in ["`rows`", "`cols`", "`symbolic`", "`twice`", "`hidden`"] {
             assert!(!d.contains(ok), "{ok} in {d}");
         }
-        assert!(strict(&src).contains("is not known, so `concat`"), "{}", strict(&src));
+        assert!(
+            strict(&src).contains("is not known, so `concat`"),
+            "{}",
+            strict(&src)
+        );
     }
 
     #[test]
@@ -1649,12 +1682,22 @@ mod tests {
         "
         );
         let d = check(&src);
-        assert!(d.contains("the result: shape `(3)` does not fit `(2)`"), "{d}");
-        assert!(d.contains("`rsum` axis 2 is out of range for shape `(2, 3)` of rank 2"), "{d}");
+        assert!(
+            d.contains("the result: shape `(3)` does not fit `(2)`"),
+            "{d}"
+        );
+        assert!(
+            d.contains("`rsum` axis 2 is out of range for shape `(2, 3)` of rank 2"),
+            "{d}"
+        );
         for ok in ["`drop`", "`keep`", "`vector`", "`symbolic`", "`hidden`"] {
             assert!(!d.contains(ok), "{ok} in {d}");
         }
-        assert!(strict(&src).contains("rank of `(..S, 3)` is not known"), "{}", strict(&src));
+        assert!(
+            strict(&src).contains("rank of `(..S, 3)` is not known"),
+            "{}",
+            strict(&src)
+        );
     }
 
     #[test]

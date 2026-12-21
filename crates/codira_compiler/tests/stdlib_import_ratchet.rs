@@ -14,13 +14,12 @@
 //! This test does, for every `std/**/*.code` file, what a program importing
 //! it does, with the one-line program `import std.<module>.*`:
 //!
-//! 1. *check*: the program and every standard-library file it reaches have
-//!    no diagnostics;
+//! 1. *check*: the program and every standard-library file it reaches have no
+//!    diagnostics;
 //! 2. *build*: the code generator compiles them all into libraries (each
 //!    imported module is compiled whole, whatever the program uses);
 //! 3. *load*: the runtime loads the program's library and the standard
-//!    library's, resolving every symbol they call, `extern "C"` ones
-//!    included.
+//!    library's, resolving every symbol they call, `extern "C"` ones included.
 //!
 //! A module is importable when all three pass. Otherwise the snapshot shows
 //! the stage that failed and its first error (for a check, in the module
@@ -51,15 +50,6 @@ use codira_compiler::{Config, Driver, OptimizationLevel, Target};
 const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     // What the compiler does not have yet.
     (
-        "sys.assert_compare",
-        "operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)",
-    ),
-    (
-        "hashlib.hasher",
-        "in-place parameters: its writers take the hasher as `mut`, and the compiler has \
-         only by-copy parameters (it rejects `mut`); and `String`",
-    ),
-    (
         "random.random",
         "module-level mutable state (its generator is a global, and the compiler rejects a \
          module-level `var`)",
@@ -69,33 +59,29 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare",
     ),
     (
-        "builtin.traits",
-        "generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) and `String`",
-    ),
-    (
-        "memory.pointer",
-        "std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler \
-         does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)",
-    ),
-    (
         "collections.list",
-        "`Pointer[T]` (std.memory.pointer); superseded by the growable `[T]`, whose \
-         `push`, `pop`, `insert`, `sort`, `map`, .. are builtin methods",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, \
+         `sort`, `map`, .. are builtin methods",
     ),
-    ("collections.span", "`Pointer[T]` (std.memory.pointer)"),
+    (
+        "collections.span",
+        "a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only)",
+    ),
     (
         "collections.linked_list",
-        "`Pointer[T]` (std.memory.pointer)",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only)",
     ),
-    ("collections.bitset", "`Pointer[u64]` (std.memory.pointer)"),
+    (
+        "collections.bitset",
+        "an import of `Pointer` (std.memory.pointer), and its own fixes",
+    ),
     (
         "collections.dict",
-        "`Pointer[T]` (std.memory.pointer); superseded by `Map` (std.collections.map)",
-    ),
-    (
-        "atomic.atomic",
-        "module-level `let` (its orderings), `String`, and in-place parameters (`mut`), \
-         none of which the compiler has: it rejects the first and the last",
+        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
+         data only); superseded by `Map` (std.collections.map)",
     ),
 ];
 

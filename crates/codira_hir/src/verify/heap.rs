@@ -94,8 +94,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     code_model::{Function, Struct},
     expr::{BinaryOp, Expr},
+    ids::DefWithBodyId,
+    resolve::{resolver_for_expr, ValueNs},
     ty::lower::CallableDef,
-    HirDatabase, Ty, TyKind,
+    ExprId, HirDatabase, PatId, Ty, TyKind,
 };
 
 /// The width of an object identity.
@@ -197,6 +199,9 @@ enum Gen<'ctx> {
     Havoc { prev: u32, set: Rc<WriteSet> },
     /// `sel ? a : b`.
     Merge { sel: BoolExpr<'ctx>, a: u32, b: u32 },
+    /// A heap every model of the context shares: each component's array
+    /// is the constant `<name>@<tag>` (see [`HeapModel::named`]).
+    Named(Rc<str>),
 }
 
 /// The heap at one program point: a generation and the components written
@@ -228,6 +233,8 @@ pub(crate) struct HeapModel<'ctx> {
     /// so that two models in one context (the old and the new version of a
     /// function, in the update prover's product) start from the same heap.
     shared_entry: bool,
+    /// The components read in a named heap: (tag, name, sort).
+    named_reads: RefCell<Vec<(Rc<str>, String, Sort)>>,
 }
 
 impl<'ctx> HeapModel<'ctx> {
@@ -238,6 +245,7 @@ impl<'ctx> HeapModel<'ctx> {
             memo: RefCell::default(),
             fresh: std::cell::Cell::new(0),
             shared_entry: false,
+            named_reads: RefCell::default(),
         }
     }
 
@@ -267,8 +275,25 @@ impl<'ctx> HeapModel<'ctx> {
         if let Some(a) = self.memo.borrow().get(&(gen, loc.clone())) {
             return *a;
         }
+        let named = match &self.gens.borrow()[gen as usize] {
+            Gen::Named(tag) => Some(Rc::clone(tag)),
+            _ => None,
+        };
+        if let Some(tag) = named {
+            let read = (Rc::clone(&tag), name.to_string(), sort.clone());
+            if !self.named_reads.borrow().contains(&read) {
+                self.named_reads.borrow_mut().push(read);
+            }
+            let value = match self.ctx.var(&format!("{name}@{tag}"), sort) {
+                Term::Array(a) => a,
+                _ => unreachable!("a component's sort is an array sort"),
+            };
+            self.memo.borrow_mut().insert((gen, loc.clone()), value);
+            return value;
+        }
         let step = match &self.gens.borrow()[gen as usize] {
             Gen::Entry => None,
+            Gen::Named(_) => unreachable!("handled above"),
             Gen::Havoc { prev, set } => Some((*prev, Some(Rc::clone(set)), None)),
             Gen::Merge { sel, a, b } => Some((*a, None, Some((*sel, *b)))),
         };
@@ -297,6 +322,30 @@ impl<'ctx> HeapModel<'ctx> {
         };
         self.memo.borrow_mut().insert((gen, loc.clone()), value);
         value
+    }
+
+    /// A heap shared by every model of the context that names its
+    /// components the same way: a component's array in it is determined by
+    /// its name, its sort and `tag`. Two versions of a function's contract
+    /// read the same heap through two models this way.
+    pub(crate) fn named(&self, tag: &str) -> HeapState<'ctx> {
+        let mut gens = self.gens.borrow_mut();
+        gens.push(Gen::Named(Rc::from(tag)));
+        HeapState {
+            gen: u32::try_from(gens.len() - 1).expect("fewer than 2^32 generations"),
+            overrides: FxHashMap::default(),
+        }
+    }
+
+    /// The components read so far in the named heap `tag` (see
+    /// [`HeapModel::named`]), each with its sort, in the order first read.
+    pub(crate) fn named_reads(&self, tag: &str) -> Vec<(String, Sort)> {
+        self.named_reads
+            .borrow()
+            .iter()
+            .filter(|(t, _, _)| &**t == tag)
+            .map(|(_, name, sort)| (name.clone(), sort.clone()))
+            .collect()
     }
 
     /// The component's array in `state`.
@@ -397,9 +446,9 @@ fn merge_arrays<'ctx>(sel: BoolExpr<'ctx>, x: ArrExpr<'ctx>, y: ArrExpr<'ctx>) -
 // --------------------------------------------------------------
 
 /// What one function's own body writes, and the functions it calls.
-struct LocalWrites {
-    writes: WriteSet,
-    callees: Vec<Function>,
+pub(crate) struct LocalWrites {
+    pub writes: WriteSet,
+    pub callees: Vec<Function>,
 }
 
 /// The element type of an array type, if `ty` is one.
@@ -427,7 +476,196 @@ pub(crate) fn elem_key(elem: &Ty) -> Option<Ty> {
     (!generic).then(|| elem.clone())
 }
 
+// ---- code passed as a value
+// ---------------------------------------------------
+
+/// The local or parameter a path expression names, if it names one.
+pub(crate) fn local_of(
+    db: &dyn HirDatabase,
+    owner: DefWithBodyId,
+    body: &crate::Body,
+    expr: ExprId,
+) -> Option<PatId> {
+    let Expr::Path(path) = &body[expr] else {
+        return None;
+    };
+    match resolver_for_expr(db, owner, expr).resolve_path_as_value_fully(db, path) {
+        Some((ValueNs::LocalBinding(pat), _)) => Some(pat),
+        _ => None,
+    }
+}
+
+/// Every expression inside a closure literal of `body`.
+fn inside_closures(body: &crate::Body) -> FxHashSet<ExprId> {
+    let mut inside = FxHashSet::default();
+    let mut stack = Vec::new();
+    for (_, expr) in body.exprs() {
+        if let Expr::Closure { body: inner, .. } = expr {
+            stack.push(*inner);
+        }
+    }
+    while let Some(expr) = stack.pop() {
+        if inside.insert(expr) {
+            body[expr].walk_child_exprs(|child| stack.push(child));
+        }
+    }
+    inside
+}
+
+/// The parameters of `func` (by index) holding a function value that it
+/// only ever calls, directly (`f(x)`): never passes on, stores, returns,
+/// assigns or mentions inside a closure. What such a call runs is the code
+/// the caller passed, and the caller accounts for its writes (see
+/// [`passed_code`]), so the call is no unknown code in `func`.
+pub(crate) fn invoked_params(db: &dyn HirDatabase, func: Function) -> Vec<u32> {
+    if func.is_extern(db) {
+        return Vec::new();
+    }
+    let owner: DefWithBodyId = func.id.into();
+    let body = db.body(owner);
+    let infer = db.infer(owner);
+    let params: Vec<PatId> = body.params().iter().map(|(pat, _)| *pat).collect();
+    let inside = inside_closures(&body);
+    // A call a `spawn` makes runs as a task: not a direct call here. (The
+    // task checker rejects spawning a function value anyway.)
+    let spawned: FxHashSet<ExprId> = body
+        .exprs()
+        .filter_map(|(_, expr)| match expr {
+            Expr::Spawn { call } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    // Per parameter: (direct calls, other mentions).
+    let mut uses = vec![(0usize, 0usize); params.len()];
+    let mut callee_positions = FxHashSet::default();
+    for (id, expr) in body.exprs() {
+        if let Expr::Call { callee, .. } = expr {
+            if infer.is_indirect_call(id) && !inside.contains(&id) && !spawned.contains(&id) {
+                callee_positions.insert(*callee);
+            }
+        }
+    }
+    for (id, expr) in body.exprs() {
+        if !matches!(expr, Expr::Path(_)) {
+            continue;
+        }
+        let Some(pat) = local_of(db, owner, &body, id) else {
+            continue;
+        };
+        if let Some(idx) = params.iter().position(|p| *p == pat) {
+            if callee_positions.contains(&id) {
+                uses[idx].0 += 1;
+            } else {
+                uses[idx].1 += 1;
+            }
+        }
+    }
+    uses.iter()
+        .enumerate()
+        .filter(|(_, (calls, other))| *calls > 0 && *other == 0)
+        .map(|(idx, _)| idx as u32)
+        .collect()
+}
+
+/// The code a function's body passes to callees' [`invoked_params`]: closure
+/// literals (their bodies are this function's own code, so their writes are
+/// counted with its own) and named functions (whose writes are added as a
+/// callee's). `opaque` when anything else is passed there -- a function
+/// value from a local, a field or a parameter, whose code is unknown.
+#[derive(Default)]
+pub(crate) struct PassedCode {
+    pub closures: FxHashSet<ExprId>,
+    pub functions: Vec<Function>,
+    pub opaque: bool,
+}
+
+/// The arguments a call passes to its callee's [`invoked_params`].
+pub(crate) fn invoked_args(
+    db: &dyn HirDatabase,
+    infer: &crate::InferenceResult,
+    body: &crate::Body,
+    call: ExprId,
+) -> Vec<ExprId> {
+    let (callee, args) = match &body[call] {
+        Expr::Call { callee, args } if !infer.is_indirect_call(call) => {
+            match infer[*callee].as_callable_def() {
+                Some(CallableDef::Function(f)) => (f, args),
+                _ => return Vec::new(),
+            }
+        }
+        Expr::MethodCall { args, .. } if !infer.is_indirect_call(call) => {
+            match infer.method_resolution(call) {
+                Some(f) => (Function::from(f), args),
+                None => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    // A call through a path to a method passes the receiver first.
+    let has_self = db.body(callee.id.into()).self_param().is_some();
+    let shift = usize::from(has_self && matches!(body[call], Expr::Call { .. }));
+    invoked_params(db, callee)
+        .into_iter()
+        .filter_map(|idx| args.get(idx as usize + shift).copied())
+        .collect()
+}
+
+pub(crate) fn passed_code(db: &dyn HirDatabase, func: Function) -> PassedCode {
+    let mut out = PassedCode::default();
+    if func.is_extern(db) {
+        out.opaque = true;
+        return out;
+    }
+    let owner: DefWithBodyId = func.id.into();
+    let body = db.body(owner);
+    let infer = db.infer(owner);
+    for (id, expr) in body.exprs() {
+        if !matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            continue;
+        }
+        for arg in invoked_args(db, &infer, &body, id) {
+            match &body[arg] {
+                Expr::Closure { .. } => {
+                    out.closures.insert(arg);
+                }
+                Expr::Path(path) => {
+                    let resolved = resolver_for_expr(db, owner, arg)
+                        .resolve_path_as_value_fully(db, path)
+                        .map(|(ns, _)| ns);
+                    match resolved {
+                        Some(ValueNs::FunctionId(f)) => out.functions.push(Function::from(f)),
+                        _ => out.opaque = true,
+                    }
+                }
+                _ => out.opaque = true,
+            }
+        }
+    }
+    out
+}
+
 fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
+    writes_in(db, func, None, &mut |_, _| false)
+}
+
+/// One heap write of a body, by the expression of the object written: a
+/// top-level field of a class instance, an array's elements, or its length.
+pub(crate) enum Write {
+    Field(Struct, u32),
+    Elems(Option<Ty>),
+    Len(Option<Ty>),
+}
+
+/// The writes of `func`'s body -- of only the expressions in `within`, if
+/// given -- and the functions it calls. `take` sees each write into an
+/// object an expression names, and may take it: then it is not added to the
+/// write set (the caller accounts for it per object).
+pub(crate) fn writes_in(
+    db: &dyn HirDatabase,
+    func: Function,
+    within: Option<&FxHashSet<ExprId>>,
+    take: &mut dyn FnMut(ExprId, &Write) -> bool,
+) -> LocalWrites {
     let mut out = LocalWrites {
         writes: WriteSet::default(),
         callees: Vec::new(),
@@ -436,28 +674,40 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
         out.writes.all = true;
         return out;
     }
-    let owner = func.id.into();
+    let owner: DefWithBodyId = func.id.into();
     let body = db.body(owner);
     let infer = db.infer(owner);
     let ghost = &body.contracts().ghost_exprs;
-    let array_write = |out: &mut LocalWrites, ty: &Ty, len_too: bool| match elem_of(ty) {
-        Some(elem) => {
-            let key = elem_key(&elem);
+    // Code passed to callees that only call it, and this function's own
+    // parameters of that kind.
+    let passed = passed_code(db, func);
+    if passed.opaque {
+        out.writes.all = true;
+        return out;
+    }
+    out.callees.extend(passed.functions.iter().copied());
+    let params: Vec<PatId> = body.params().iter().map(|(pat, _)| *pat).collect();
+    let invoked: FxHashSet<PatId> = invoked_params(db, func)
+        .into_iter()
+        .map(|idx| params[idx as usize])
+        .collect();
+    // An array behind an alias or of unknown type: every array (`None`).
+    let array_write = |out: &mut LocalWrites,
+                       take: &mut dyn FnMut(ExprId, &Write) -> bool,
+                       object: ExprId,
+                       ty: &Ty,
+                       elems: bool,
+                       len_too: bool| {
+        let key = elem_of(ty).as_ref().and_then(elem_key);
+        if elems && !take(object, &Write::Elems(key.clone())) {
             out.writes.elems.insert(key.clone());
-            if len_too {
-                out.writes.lens.insert(key);
-            }
         }
-        // An array behind an alias or of unknown type: every array.
-        None => {
-            out.writes.elems.insert(None);
-            if len_too {
-                out.writes.lens.insert(None);
-            }
+        if len_too && !take(object, &Write::Len(key.clone())) {
+            out.writes.lens.insert(key);
         }
     };
     for (id, expr) in body.exprs() {
-        if ghost.contains(&id) {
+        if ghost.contains(&id) || within.is_some_and(|w| !w.contains(&id)) {
             continue;
         }
         match expr {
@@ -478,7 +728,10 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
                             {
                                 match s.field(db, name) {
                                     Some(f) => {
-                                        out.writes.fields.insert((*s, f.index(db)));
+                                        let write = Write::Field(*s, f.index(db));
+                                        if !take(*base, &write) {
+                                            out.writes.fields.insert((*s, f.index(db)));
+                                        }
                                     }
                                     None => out.writes.all = true,
                                 }
@@ -491,7 +744,7 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
                             }
                         },
                         Expr::Index { base, .. } => {
-                            array_write(&mut out, &infer[*base], false);
+                            array_write(&mut out, take, *base, &infer[*base], true, false);
                             break;
                         }
                         // A local: no heap.
@@ -503,9 +756,13 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
                 if let Some(builtin) = infer.builtin_call(id) {
                     builtin_writes(&mut out, builtin, None);
                 } else if infer.is_indirect_call(id) || infer.variant_of_expr(id).is_some() {
-                    // A call through a function value is unknown code; an
-                    // enum variant constructor writes nothing.
-                    if infer.is_indirect_call(id) {
+                    // A call through a function value is unknown code --
+                    // except through a parameter this function only calls,
+                    // whose code its callers account for; an enum variant
+                    // constructor writes nothing.
+                    let through_invoked = local_of(db, owner, &body, *callee)
+                        .is_some_and(|pat| invoked.contains(&pat));
+                    if infer.is_indirect_call(id) && !through_invoked {
                         out.writes.all = true;
                     }
                 } else {
@@ -518,7 +775,8 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
             }
             Expr::MethodCall { receiver, .. } => {
                 if let Some(builtin) = infer.builtin_call(id) {
-                    builtin_writes(&mut out, builtin, Some(&infer[*receiver]));
+                    let (elems, len) = builtin_array_writes(builtin);
+                    array_write(&mut out, take, *receiver, &infer[*receiver], elems, len);
                 } else if infer.is_indirect_call(id) {
                     out.writes.all = true;
                 } else {
@@ -528,15 +786,50 @@ fn local_writes(db: &dyn HirDatabase, func: Function) -> LocalWrites {
                     }
                 }
             }
-            // Effects run handler code the analysis cannot see; closures
-            // may be called by anything they are passed to.
-            Expr::Perform { .. } | Expr::Resume { .. } | Expr::Closure { .. } => {
+            // Effects run handler code the analysis cannot see; a closure
+            // may be called by anything it is passed to -- unless it is
+            // passed straight to a callee that only calls it, during the
+            // call: its body's writes are this function's own, counted
+            // above.
+            Expr::Perform { .. } | Expr::Resume { .. } => {
+                out.writes.all = true;
+            }
+            Expr::Closure { .. } if !passed.closures.contains(&id) => {
                 out.writes.all = true;
             }
             _ => {}
         }
     }
     out
+}
+
+/// What the closure literal `closure` of `func`'s body may write when it
+/// runs: its own writes (with `take` as for [`writes_in`]) and everything its
+/// callees may write.
+pub(crate) fn closure_writes(
+    db: &dyn HirDatabase,
+    func: Function,
+    closure: ExprId,
+    take: &mut dyn FnMut(ExprId, &Write) -> bool,
+    cache: &mut FxHashMap<Function, Rc<WriteSet>>,
+) -> WriteSet {
+    let body = db.body(func.id.into());
+    let Expr::Closure { body: inner, .. } = &body[closure] else {
+        return WriteSet::everything();
+    };
+    let mut within = FxHashSet::default();
+    let mut stack = vec![*inner];
+    while let Some(expr) = stack.pop() {
+        if within.insert(expr) {
+            body[expr].walk_child_exprs(|child| stack.push(child));
+        }
+    }
+    let local = writes_in(db, func, Some(&within), take);
+    let mut total = local.writes;
+    for callee in local.callees {
+        total.union(&write_set(db, callee, cache));
+    }
+    total
 }
 
 /// Whether the builtin writes its array receiver's elements, and its length.
@@ -556,6 +849,8 @@ pub(crate) fn builtin_array_writes(builtin: crate::BuiltinFn) -> (bool, bool) {
     }
 }
 
+// The other arm says why it does nothing.
+#[allow(clippy::single_match)]
 fn builtin_writes(out: &mut LocalWrites, builtin: crate::BuiltinFn, receiver: Option<&Ty>) {
     match builtin {
         crate::BuiltinFn::Array(_) => {

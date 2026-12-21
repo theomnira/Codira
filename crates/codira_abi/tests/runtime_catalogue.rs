@@ -3,12 +3,12 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Checks that every runtime symbol the two code generators mention is in
-//!   the runtime function catalogue, by reading their sources: a `"codira.*"`
+//! - Checks that every runtime symbol the two code generators mention is in the
+//!   runtime function catalogue, by reading their sources: a `"codira.*"`
 //!   string literal in `codira_codegen` or `codira_cranelift` names either a
-//!   catalogued function or one of the few symbols the generated object
-//!   defines itself (listed below). A runtime call added without a catalogue
-//!   entry fails here even before anything calls it.
+//!   catalogued function or one of the few symbols the generated object defines
+//!   itself (listed below). A runtime call added without a catalogue entry
+//!   fails here even before anything calls it.
 
 use std::path::{Path, PathBuf};
 

@@ -5,17 +5,21 @@
 //! Functionality:
 //! - End-to-end tests of `std.crypto.stream`, `std.crypto.mac` and
 //!   `std.crypto.kdf`: a Codira program built and run by the real `codira`
-//!   binary imports them and prints digests, tags and derived keys, which
-//!   are compared with the published test vectors (FIPS 180-4, RFC 4231,
-//!   RFC 5869) and with `std.crypto.hash`'s one-shot digest.
-//! - `std.crypto.aead`: a message sealed and opened under both algorithms
-//!   (the ciphertext of AES-256-GCM's empty-message case is the published
-//!   tag), and a tampered message refused without writing.
+//!   binary imports them and prints digests, tags and derived keys, which are
+//!   compared with the published test vectors (FIPS 180-4, RFC 4231, RFC 5869)
+//!   and with `std.crypto.hash`'s one-shot digest.
+//! - `std.crypto.aead`: a message sealed and opened under both algorithms (the
+//!   ciphertext of AES-256-GCM's empty-message case is the published tag), and
+//!   a tampered message refused without writing.
 //! - `std.crypto.ed25519` and `std.crypto.x25519`: the RFC 8032 and RFC 7748
-//!   vectors through a program, and a forged signature and a small-order
-//!   peer refused.
-//! - The error paths: a finished stream's handle, an unsupported algorithm,
-//!   a mismatched tag and an output longer than HKDF allows.
+//!   vectors through a program, and a forged signature and a small-order peer
+//!   refused.
+//! - `std.crypto.mlkem` and `std.crypto.mldsa`: a NIST ACVP key-generation
+//!   vector through a program (the first bytes of the key), a key exchange and
+//!   a signature end to end, and a forged ciphertext, a changed message and a
+//!   wrong context refused.
+//! - The error paths: a finished stream's handle, an unsupported algorithm, a
+//!   mismatched tag and an output longer than HKDF allows.
 
 use std::{
     path::{Path, PathBuf},
@@ -319,6 +323,112 @@ public func main() {{
              92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
              085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00\n0\n-7\n\
              8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a\n0\n0\n{shared}\n{shared}\n-8\n"
+        )
+    );
+}
+
+/// The first vector of `kind` at `level` in the shared known-answer file.
+fn first_vector(kind: &str, level: &str) -> Vec<&'static str> {
+    include_str!("../../codira_runtime/tests/data/pq_kat.txt")
+        .lines()
+        .find(|l| l.starts_with(&format!("{kind} {level} ")))
+        .unwrap()
+        .split(' ')
+        .skip(2)
+        .collect()
+}
+
+#[test]
+fn mlkem_and_mldsa_work_through_a_program() {
+    let kem = first_vector("mlkem-keygen", "768");
+    let dsa = first_vector("mldsa-keygen", "65");
+    let program = format!(
+        r#"{PRELUDE}
+import std.crypto.mlkem.*
+import std.crypto.mldsa.*
+
+func unhex_into(addr: usize, text: str) {{
+    let base = str_data(text)
+    let n = str_len(text) / 2
+    var i: usize = 0
+    while i < n {{
+        let hi = nib(load_u8(base + 2 * i))
+        let lo = nib(load_u8(base + 2 * i + 1))
+        store_u8(addr + i, hi * 16 + lo)
+        i += 1
+    }}
+}}
+
+func nib(c: u8) -> u8 {{
+    if c >= 97 {{ return c - 87; }}
+    c - 48
+}}
+
+func same(a: usize, b: usize, len: usize) -> i32 {{
+    var i: usize = 0
+    while i < len {{
+        if load_u8(a + i) != load_u8(b + i) {{ return 0; }}
+        i += 1
+    }}
+    1
+}}
+
+public func main() {{
+    // ML-KEM-768: the NIST ACVP key-generation vector (first 32 bytes of the key).
+    let seed = stack_alloc(64, 8)
+    unhex_into(seed, "{kem_seed}")
+    let ek = stack_alloc(mlkem_encapsulation_key_len(768), 8)
+    println(mlkem_keygen(768, seed, ek))
+    print_hex(ek, 32)
+    // A key exchange: both sides get the same secret; a forged ciphertext does not.
+    let m = stack_alloc(32, 8)
+    fill(m, 32, 77)
+    let ct = stack_alloc(mlkem_ciphertext_len(768), 8)
+    let sent = stack_alloc(32, 8)
+    let got = stack_alloc(32, 8)
+    println(mlkem_encaps(768, ek, m, ct, sent))
+    println(mlkem_decaps(768, seed, ct, got))
+    println(same(sent, got, 32))
+    store_u8(ct + 9, load_u8(ct + 9) ^ 1)
+    println(mlkem_decaps(768, seed, ct, got))
+    println(same(sent, got, 32))
+    println(mlkem_keygen(512, seed, ek))
+
+    // ML-DSA-65: the NIST ACVP key-generation vector, then sign and verify.
+    let xi = stack_alloc(32, 8)
+    unhex_into(xi, "{dsa_seed}")
+    let pk = stack_alloc(mldsa_public_key_len(65), 8)
+    println(mldsa_public_key(65, xi, pk))
+    print_hex(pk, 32)
+    let rnd = stack_alloc(32, 8)
+    fill(rnd, 32, 5)
+    let msg = stack_alloc(4, 8)
+    store_u8(msg, 100)
+    store_u8(msg + 1, 111)
+    store_u8(msg + 2, 110)
+    store_u8(msg + 3, 101)
+    let ctx = stack_alloc(1, 8)
+    store_u8(ctx, 99)
+    let sig = stack_alloc(mldsa_signature_len(65), 8)
+    println(mldsa_sign(65, xi, msg, 4, ctx, 1, rnd, sig))
+    println(mldsa_verify(65, pk, msg, 4, ctx, 1, sig))
+    store_u8(msg, 68)
+    println(mldsa_verify(65, pk, msg, 4, ctx, 1, sig))
+    store_u8(msg, 100)
+    println(mldsa_verify(65, pk, msg, 4, ctx, 0, sig))
+    println(mldsa_verify(65, pk, msg, 4, 0, 1, sig))
+}}
+"#,
+        kem_seed = kem[0],
+        dsa_seed = dsa[0],
+    );
+    let stdout = run(&program);
+    assert_eq!(
+        stdout,
+        format!(
+            "0\n{}\n0\n0\n1\n0\n0\n-1\n0\n{}\n0\n0\n-7\n-7\n-1\n",
+            &kem[1][..64],
+            &dsa[1][..64]
         )
     );
 }

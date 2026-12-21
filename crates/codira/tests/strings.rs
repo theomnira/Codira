@@ -557,6 +557,8 @@ public func main() {
     println(f"missing = {nope}")
     println(f"unbalanced {p.x")
     println(f"call {f(1)}")
+    println(f"stray } brace")
+    println(f"empty {} hole")
 }
 "#,
     );
@@ -573,11 +575,24 @@ public func main() {
         "{out}"
     );
     assert!(out.contains("error: cannot find value"), "{out}");
-    assert_eq!(
-        out.matches("error: invalid literal value").count(),
-        2,
+    assert!(
+        out.contains("error: unclosed hole `{p.x` in an interpolated string"),
         "{out}"
     );
+    assert!(
+        out.contains(
+            "error: a hole of an interpolated string names a variable, optionally followed by \
+             fields (`{p.x}`), not an expression like `{f(1)}`: bind it to a `let` first \
+             (`let v = f(1)`, then `{v}`)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("error: unmatched `}` in an interpolated string"),
+        "{out}"
+    );
+    assert!(out.contains("error: an empty hole `{}`"), "{out}");
+    assert!(!out.contains("invalid literal value"), "{out}");
 }
 
 /// `String`s run on the Cranelift backend and print what LLVM prints; a
@@ -701,4 +716,46 @@ public func main() { println(kind("a".to_string())) }
         stderr.contains("any `String` no literal arm matches is not covered"),
         "{stderr}"
     );
+}
+
+/// A string literal (`str`) where a `String?` is expected is converted to a
+/// `String` and wrapped: as an `if` or `match` branch next to `nil`, a
+/// `return`, and a `let` with the optional type. It used to be rejected
+/// ("expected `String?`, found `str`"). Numbers and trait objects already
+/// converted there. On the LLVM backend and on Cranelift (`--jit`), which
+/// compiles the functions without a `match` itself.
+#[test]
+fn string_literals_convert_where_an_optional_string_is_expected() {
+    let source = r##"
+trait Show { func show(self) -> String; }
+extend i64: Show { func show(self) -> String { let v = self; f"#{v}" } }
+func pick(c: bool) -> String? { if c { nil } else { "w" } }
+func pick2(c: i64) -> String? { match c { 0 -> nil, 1 -> "one", _ -> "many" } }
+func early(c: bool) -> String? { if c { return "early" } nil }
+func shown(c: bool) -> dyn Show? { if c { nil } else { 42 } }
+func num(c: bool) -> i64? { if c { nil } else { 5 } }
+func len_of(s: String?) -> i64 { if s == nil { -1 } else { s!.len() as i64 } }
+public func main() {
+    let a: String? = if true { "lit" } else { nil }
+    println(len_of(a))
+    println(len_of(pick(false)))
+    println(len_of(pick(true)))
+    println(len_of(pick2(1)))
+    println(len_of(pick2(0)))
+    println(len_of(early(true)))
+    println(len_of(early(false)))
+    if let d = shown(false) { println(d.show()) }
+    if let n = num(false) { println(n) }
+}
+"##;
+    let expected = "3\n1\n-1\n3\n-1\n5\n-1\n#42\n5\n";
+    assert_eq!(run_ok(source), expected);
+    let dir = package_with(source);
+    let output = codira_run(dir.path(), &["--jit"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 }

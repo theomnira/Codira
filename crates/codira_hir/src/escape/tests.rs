@@ -4,8 +4,7 @@
 //!
 //! Functionality:
 //! - Tests of the escape analysis: one per escape reason, the conservative
-//!   cases, summaries through recursion, and the placement of each
-//!   allocation.
+//!   cases, summaries through recursion, and the placement of each allocation.
 
 use codira_hir_input::WithFixture;
 

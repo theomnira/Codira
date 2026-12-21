@@ -628,7 +628,7 @@ pub const FUEL_EXHAUSTED: RuntimeFunction = RuntimeFunction {
 
 /// `codira.lazy_enter`.
 pub const LAZY_ENTER: RuntimeFunction = RuntimeFunction {
-    panics: Panics::Always,
+    panics: Panics::OnBadArgument,
     shared: &[Shared::Stderr, Shared::Process],
     realtime_safe: false,
     ..RuntimeFunction::pure(
@@ -664,7 +664,11 @@ pub const BUDGET_ENTER: RuntimeFunction = RuntimeFunction {
     ..RuntimeFunction::pure(
         "codira.budget_enter",
         Group::Fuel,
-        &[("name", ConstBytes), ("name_len", Usize), ("alloc_limit", I64)],
+        &[
+            ("name", ConstBytes),
+            ("name_len", Usize),
+            ("alloc_limit", I64),
+        ],
         Unit,
         "Opens the run-time budget of a `@budget(.., check: runtime)` function on this \
          thread: `alloc_limit` allocating operations (a negative limit means none is \

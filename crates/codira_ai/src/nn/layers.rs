@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - `Linear` (`y = x W + b`, `W` stored `[in, out]` as in
-//!   `std/ai/nn/layer.code`), `Embedding`, `LayerNorm` over the last axis,
-//!   and `Mlp`, all built from the differentiable ops in `autograd::ops`,
-//!   so their gradients follow from rules that are individually checked.
+//!   `std/ai/nn/layer.code`), `Embedding`, `LayerNorm` over the last axis, and
+//!   `Mlp`, all built from the differentiable ops in `autograd::ops`, so their
+//!   gradients follow from rules that are individually checked.
 
 use super::{init::Init, Bound, ParamId, ParamStore};
 use crate::{autograd::Var, error::Result, float::Float, rng::Rng, tensor::Tensor, TensorError};

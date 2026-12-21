@@ -228,7 +228,7 @@ pub(crate) fn build_target_assembly(
         .with_symbol_table(db.keep_function_symbols());
 
     // Construct a temporary file for the assembly
-    let file = NamedTempFile::new().expect("could not create temp file for shared object");
+    let file = temp_file().expect("could not create temp file for shared object");
 
     // Every `@export("C")` function in this group must survive into the
     // assembly's export table; see `linker::Linker::build_shared_object`.
@@ -306,7 +306,7 @@ pub(crate) fn build_assembly_ir(
     let assembly = build_assembly(db, &code_gen_context, module_group);
 
     // Construct a temporary file for the assembly
-    let file = NamedTempFile::new().expect("could not create temp file for shared object");
+    let file = temp_file().expect("could not create temp file for shared object");
 
     // Write the assembly's IR to disk
     assembly
@@ -314,4 +314,20 @@ pub(crate) fn build_assembly_ir(
         .expect("could not write to temp file");
 
     Arc::new(AssemblyIr { file })
+}
+
+/// A new temporary file. On Windows a name another process has just deleted
+/// is refused with access denied until the deletion completes, and tempfile
+/// retries only names that exist, so a refused name is tried again under a
+/// new one.
+fn temp_file() -> std::io::Result<NamedTempFile> {
+    let mut attempt = 0;
+    loop {
+        match NamedTempFile::new() {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 8 => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }

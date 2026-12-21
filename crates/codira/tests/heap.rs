@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the heap policy of the `codira` tool, through the
-//!   real binary: a program that allocates far more than the heap limit in
-//!   total, with a small live set, completes; one whose live set exceeds the
-//!   limit ends with the documented diagnostic and exit status; the limit
-//!   comes from `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then
-//!   `[runtime] heap-limit` in `codira.toml`, then the default; `unlimited`
-//!   is warned about; `--runtime-stats` reports the collections; `codira
-//!   test` runs its tests under the same policy.
+//! - End-to-end tests of the heap policy of the `codira` tool, through the real
+//!   binary: a program that allocates far more than the heap limit in total,
+//!   with a small live set, completes; one whose live set exceeds the limit
+//!   ends with the documented diagnostic and exit status; the limit comes from
+//!   `--heap-limit`, then `CODIRA_HEAP_LIMIT`, then `[runtime] heap-limit` in
+//!   `codira.toml`, then the default; `unlimited` is warned about;
+//!   `--runtime-stats` reports the collections; `codira test` runs its tests
+//!   under the same policy.
 
 use std::{
     path::Path,
@@ -137,12 +137,24 @@ fn a_program_allocating_far_more_than_the_limit_completes() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no collection count in:\n{err}"));
     assert!(collections >= 10, "{collections} collections:\n{err}");
+    // The peak is printed with whatever unit fits (KiB when the heap stays
+    // small, as under GC stress mode).
     let peak_mib: f64 = err
         .lines()
         .find_map(|line| line.trim().strip_prefix("heap         "))
         .and_then(|rest| rest.split(" now, ").nth(1))
-        .and_then(|rest| rest.split(" MiB peak").next())
-        .and_then(|n| n.trim().parse().ok())
+        .and_then(|rest| rest.split(" peak").next())
+        .and_then(|peak| {
+            let (number, unit) = peak.trim().split_once(' ')?;
+            let scale = match unit {
+                "B" => 1.0 / (1024.0 * 1024.0),
+                "KiB" => 1.0 / 1024.0,
+                "MiB" => 1.0,
+                "GiB" => 1024.0,
+                _ => return None,
+            };
+            number.parse::<f64>().ok().map(|n| n * scale)
+        })
         .unwrap_or_else(|| panic!("no peak in:\n{err}"));
     assert!(peak_mib <= 8.0, "peak {peak_mib} MiB:\n{err}");
 }
@@ -202,13 +214,21 @@ fn the_flag_then_the_environment_then_the_manifest_set_the_limit() {
         limit_line(&[], &env),
         "heap limit   2.00 MiB, from CODIRA_HEAP_LIMIT"
     );
+    // The path is the one codira found the manifest at: on macOS the
+    // temporary directory is under /var, a link to /private/var, and the
+    // resolved path is reported.
     let manifest = dir.path().join("codira.toml");
-    assert_eq!(
-        limit_line(&[], &[]),
+    let reported = limit_line(&[], &[]);
+    let expected = |path: &std::path::Path| {
         format!(
             "heap limit   3.00 MiB, from `heap-limit` in {}",
-            manifest.display()
+            path.display()
         )
+    };
+    let resolved = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
+    assert!(
+        reported == expected(&manifest) || reported == expected(&resolved),
+        "{reported}"
     );
 
     let plain = package_with(GROW, None);
@@ -304,6 +324,12 @@ fn pacing_collects_before_the_limit_and_off_collects_at_it() {
         paced.contains("gc growth    100%, from the default"),
         "{paced}"
     );
+    // GC stress mode collects first, at safepoints (counted as explicit):
+    // neither pacing nor the limit gets to start a collection, so only the
+    // program's completion and check value are tested there.
+    if std::env::var("CODIRA_GC_STRESS").is_ok_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
     assert!(paced.contains(" 0 at the heap limit"), "{paced}");
     assert!(!paced.contains(": 0 paced, "), "{paced}");
 
@@ -344,11 +370,16 @@ public func small() -> bool { true }
     let output = codira("test", dir.path(), &[], &[]);
     let out = stdout(&output);
     assert!(!output.status.success(), "{out}");
+    // Rust words the exit status "exit status: 102" on Unix and "exit code:
+    // 102" on Windows.
+    let crashed = |status: &str| {
+        format!(
+            "grows_forever ... FAILED: crashed ({status}): fatal: out of memory: cannot allocate \
+             `Node` (24 bytes)"
+        )
+    };
     assert!(
-        out.contains(
-            "grows_forever ... FAILED: crashed (exit status: 102): fatal: out of memory: cannot \
-             allocate `Node` (24 bytes)"
-        ),
+        out.contains(&crashed("exit status: 102")) || out.contains(&crashed("exit code: 102")),
         "{out}\n{}",
         stderr(&output)
     );

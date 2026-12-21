@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Capability types: unforgeable values that gate effects (the file
-//!   system, the network, the clock, FFI). A function can only perform a
-//!   gated effect if it holds the capability, and it holds one only because
-//!   its caller passed it.
+//! - Capability types: unforgeable values that gate effects (the file system,
+//!   the network, the clock, FFI). A function can only perform a gated effect
+//!   if it holds the capability, and it holds one only because its caller
+//!   passed it.
 //!
 //! ```text
 //! @capability struct Fs { token: i64 }
@@ -19,27 +19,26 @@
 //! # The rules
 //!
 //! * `@capability` on a `struct` or `class` makes it a capability type.
-//! * `@gated(C)` on a function (usually an `extern` service) says that
-//!   calling it needs capability `C`. The caller must have a parameter of
-//!   type `C`: the capability is passed explicitly, down the call chain, and
-//!   a function that does not take one cannot perform the effect, directly
-//!   or through anything it calls (the callee's own gate makes the caller
-//!   pass one on).
-//! * A capability value cannot be made: a record literal, a tuple
-//!   constructor call or a unit value of a capability type is an error --
-//!   except in a `@mints` function, which must be declared in the same
-//!   module as the capability, must take a parameter of that capability type
-//!   and return one. That is attenuation: a smaller or different capability
-//!   derived from one already held (`func subdir(fs: Fs, name: str) -> Fs`).
-//!   A first capability has no parameter to derive from, so it can only
-//!   come from outside the program: the host passes it to an entry point, or
-//!   an `extern` function returns it.
+//! * `@gated(C)` on a function (usually an `extern` service) says that calling
+//!   it needs capability `C`. The caller must have a parameter of type `C`: the
+//!   capability is passed explicitly, down the call chain, and a function that
+//!   does not take one cannot perform the effect, directly or through anything
+//!   it calls (the callee's own gate makes the caller pass one on).
+//! * A capability value cannot be made: a record literal, a tuple constructor
+//!   call or a unit value of a capability type is an error -- except in a
+//!   `@mints` function, which must be declared in the same module as the
+//!   capability, must take a parameter of that capability type and return one.
+//!   That is attenuation: a smaller or different capability derived from one
+//!   already held (`func subdir(fs: Fs, name: str) -> Fs`). A first capability
+//!   has no parameter to derive from, so it can only come from outside the
+//!   program: the host passes it to an entry point, or an `extern` function
+//!   returns it.
 //! * `@envelope(capability: none)` (and `capability = "none"` in a package
 //!   envelope) rules out needing any capability: a function that takes or
 //!   returns a capability value or is `@gated` has the
-//!   [`Effect::Capability`](crate::realtime::Effect::Capability) effect, and
-//!   so does everything that calls it. That is how an envelope that says "no
-//!   file system, no network, no clock" is checked.
+//!   [`Effect::Capability`](crate::realtime::Effect::Capability) effect, and so
+//!   does everything that calls it. That is how an envelope that says "no file
+//!   system, no network, no clock" is checked.
 //!
 //! # What this does not do
 //!
@@ -68,11 +67,13 @@ fn attribute<'a>(
     list: Option<ast::AttributeList>,
     wanted: &'a str,
 ) -> impl Iterator<Item = ast::Attribute> + 'a {
-    list.into_iter().flat_map(|l| l.attributes()).filter(move |attr| {
-        attr.path().and_then(|p| p.segment()).is_some_and(|s| {
-            matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == wanted)
+    list.into_iter()
+        .flat_map(|l| l.attributes())
+        .filter(move |attr| {
+            attr.path().and_then(|p| p.segment()).is_some_and(
+                |s| matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == wanted),
+            )
         })
-    })
 }
 
 /// Whether `s` is a `@capability` type.
@@ -194,7 +195,10 @@ pub(crate) fn capability_diagnostics(
                     );
                 }
                 let holds = sig.as_ref().is_some_and(|s| {
-                    s.params().iter().filter_map(crate::Ty::as_struct).any(|p| p == cap)
+                    s.params()
+                        .iter()
+                        .filter_map(crate::Ty::as_struct)
+                        .any(|p| p == cap)
                 });
                 if !holds {
                     push(
@@ -246,7 +250,8 @@ pub(crate) fn capability_diagnostics(
             // package built with `[capabilities] mode = "enforce"`, and by
             // `ambient_authority_violations`; the standard library itself
             // calls its own gated functions freely.
-            let in_std = callee.module(db).package().is_std(db) || func.module(db).package().is_std(db);
+            let in_std =
+                callee.module(db).package().is_std(db) || func.module(db).package().is_std(db);
             for cap in gates(db, callee).0.into_iter().filter(|_| !in_std) {
                 if !held.contains(&cap) {
                     report(format!(
@@ -264,10 +269,12 @@ pub(crate) fn capability_diagnostics(
             Expr::RecordLit { .. } => frame.infer[id].as_struct(),
             Expr::Call { callee, .. } => match frame.infer[*callee].interned() {
                 TyKind::FnDef(CallableDef::Struct(s), _) => Some(*s),
-                _ => frame.infer[*callee].as_callable_def().and_then(|d| match d {
-                    CallableDef::Struct(s) => Some(s),
-                    _ => None,
-                }),
+                _ => frame.infer[*callee]
+                    .as_callable_def()
+                    .and_then(|d| match d {
+                        CallableDef::Struct(s) => Some(s),
+                        _ => None,
+                    }),
             },
             // A unit struct used as a value constructs it.
             Expr::Path(path) => {
@@ -301,13 +308,20 @@ pub(crate) fn capability_diagnostics(
 pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> {
     const SERVICES: &[(&str, &str, &str)] = &[
         ("codira_fs_", "Fs", "the file system"),
-        ("codira_db_open", "Fs", "the file system (it opens a database directory)"),
+        (
+            "codira_db_open",
+            "Fs",
+            "the file system (it opens a database directory)",
+        ),
         ("codira_time_", "Clock", "the clock"),
         ("codira_process_", "Process", "other processes"),
         ("codira_exit", "Process", "the process (it ends it)"),
         ("codira_abort", "Process", "the process (it ends it)"),
         ("codira_env_", "Env", "the environment"),
         ("codira_net_", "Net", "the network"),
+        // TLS runs over a network connection and does its own network
+        // reads and writes (the handshake, the records).
+        ("codira_tls_", "Net", "the network (TLS)"),
     ];
     for (prefix, capability, what) in SERVICES {
         if symbol.starts_with(prefix) {
@@ -329,7 +343,10 @@ pub fn service_capability(symbol: &str) -> Option<(&'static str, &'static str)> 
 /// standard-library functions it calls reach. So no standard-library function
 /// has to say so by hand, and one that begins to use a service later is gated
 /// without anyone remembering to. A call through a function value or a trait
-/// object is not followed (the callee is not known).
+/// object is not followed (the callee is not known); a trait method called
+/// through a generic parameter of a standard-library function is not followed
+/// either (the program that instantiates it is checked: see
+/// `ambient_authority_violations`).
 fn std_requirements(
     db: &dyn HirDatabase,
     func: Function,
@@ -414,28 +431,29 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                     .filter_map(|(pat, _)| frame.infer[*pat].as_struct())
                     .filter(|s| is_capability(db, *s))
                     .collect();
-                let held: Vec<String> =
-                    capability_params.iter().map(|s| s.name(db).to_string()).collect();
+                let held: Vec<String> = capability_params
+                    .iter()
+                    .map(|s| s.name(db).to_string())
+                    .collect();
                 let held_std: Vec<String> = capability_params
                     .iter()
                     .filter(|s| s.module(db).package().is_std(db))
                     .map(|s| s.name(db).to_string())
                     .collect();
-                let at = |id| {
-                    frame.site(id).map_or_else(String::new, |site| {
-                        format!(
-                            " ({})",
-                            crate::realtime::location(db, frame.file_id, &site)
-                        )
-                    })
+                let at = |id: Option<_>| {
+                    id.and_then(|id| frame.site(id))
+                        .map_or_else(String::new, |site| {
+                            format!(" ({})", crate::realtime::location(db, frame.file_id, &site))
+                        })
                 };
                 // The standard-library function `target`, reached by `how`.
-                let mut report_std = |out: &mut Vec<String>, target: Function, how: &str, id| {
-                    for (capability, what) in std_requirements(db, target, &mut memo) {
-                        if held_std.iter().any(|h| *h == capability) {
-                            continue;
-                        }
-                        out.push(format!(
+                let mut report_std =
+                    |out: &mut Vec<String>, target: Function, how: &str, id: Option<_>| {
+                        for (capability, what) in std_requirements(db, target, &mut memo) {
+                            if held_std.contains(&capability) {
+                                continue;
+                            }
+                            out.push(format!(
                             "`{}` {how} the standard-library function `{}`{}, which uses {what}, \
                              but holds no `{capability}` capability from `std.cap.cap` \
                              (`[capabilities] mode = \"enforce\"` in codira.toml): take a \
@@ -444,8 +462,8 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                             target.name(db),
                             at(id),
                         ));
-                    }
-                };
+                        }
+                    };
                 // A named function used as a value (`let f = tcp_connect;`, or
                 // passed on): whoever holds the value can call it, so the
                 // function that names it needs what it reaches.
@@ -467,10 +485,57 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                              codira.toml): take a `@capability` `{capability}` as a parameter and \
                              pass it down",
                             func.name(db),
-                            at(id),
+                            at(Some(id)),
                         ));
                     } else if target.module(db).package().is_std(db) {
-                        report_std(&mut out, target, "uses as a value", id);
+                        report_std(&mut out, target, "uses as a value", Some(id));
+                    }
+                }
+                // A trait method called through a generic parameter, or on a
+                // concrete type of a generic trait, runs whatever
+                // implementation the instance's types select: in `func run[T: Source](s: T)`
+                // the call `s.read()` is checked nowhere but where `run` is
+                // instantiated with a standard-library type whose `read`
+                // reaches a service. So the function that makes the
+                // instantiation (a non-generic one: a generic function is
+                // checked where it is instantiated) holds the capability, as it
+                // does for a call to that implementation made directly. The
+                // instances reached are followed through generic callees only:
+                // a non-generic program function is checked on its own.
+                if !func.is_generic(db) {
+                    if let Ok(instances) = crate::mono::collect_instances_from(
+                        db,
+                        [crate::mono::Instance::of(func)],
+                        |_| false,
+                    ) {
+                        for (instance, resolved) in instances {
+                            let declared = instance.function().infer(db);
+                            let instance_body = instance.function().body(db);
+                            for (call, expr) in instance_body.exprs() {
+                                if !matches!(expr, Expr::MethodCall { .. }) {
+                                    continue;
+                                }
+                                let (Some(now), Some(before)) = (
+                                    resolved.method_resolution(call),
+                                    declared.method_resolution(call),
+                                ) else {
+                                    continue;
+                                };
+                                let (now, before) = (Function::from(now), Function::from(before));
+                                if now == before
+                                    || now.is_extern(db)
+                                    || !now.module(db).package().is_std(db)
+                                {
+                                    continue;
+                                }
+                                report_std(
+                                    &mut out,
+                                    now,
+                                    "reaches, through a generic or trait call of",
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
                 for (id, expr) in body.exprs() {
@@ -484,7 +549,12 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                         {
                             let target = instance.function();
                             if !target.is_extern(db) && target.module(db).package().is_std(db) {
-                                report_std(&mut out, target, "makes a trait object whose vtable runs", id);
+                                report_std(
+                                    &mut out,
+                                    target,
+                                    "makes a trait object whose vtable runs",
+                                    Some(id),
+                                );
                             }
                         }
                     }
@@ -518,10 +588,10 @@ pub fn ambient_authority_violations(db: &dyn HirDatabase) -> Vec<String> {
                              codira.toml): take a `@capability` `{capability}` as a parameter and \
                              pass it down",
                             func.name(db),
-                            at(id),
+                            at(Some(id)),
                         ));
                     } else if callee.module(db).package().is_std(db) {
-                        report_std(&mut out, callee, "calls", id);
+                        report_std(&mut out, callee, "calls", Some(id));
                     }
                 }
             }
@@ -594,9 +664,18 @@ mod tests {
         ",
         );
         assert!(d.contains("`forge` makes a `Fs` out of nothing"), "{d}");
-        assert!(d.contains("`root` is `@mints` but takes no `Fs` parameter"), "{d}");
-        assert!(d.contains("`other` is `@mints` but takes no `Fs` parameter"), "{d}");
-        assert!(d.contains("`not_a_cap` is `@mints` but does not return a `@capability` value"), "{d}");
+        assert!(
+            d.contains("`root` is `@mints` but takes no `Fs` parameter"),
+            "{d}"
+        );
+        assert!(
+            d.contains("`other` is `@mints` but takes no `Fs` parameter"),
+            "{d}"
+        );
+        assert!(
+            d.contains("`not_a_cap` is `@mints` but does not return a `@capability` value"),
+            "{d}"
+        );
     }
 
     #[test]
@@ -629,7 +708,10 @@ mod tests {
         func calls_plain() -> i64 { plain_caller() }
         ",
         );
-        assert!(d.contains("`touches` is `@envelope(capability: none)` but needs a capability"), "{d}");
+        assert!(
+            d.contains("`touches` is `@envelope(capability: none)` but needs a capability"),
+            "{d}"
+        );
         assert!(d.contains("`transitive`"), "{d}");
         assert!(!d.contains("`pure`"), "{d}");
         assert!(!d.contains("`calls_plain`"), "{d}");
@@ -637,8 +719,9 @@ mod tests {
 
     #[test]
     fn enforce_mode_gates_the_runtime_services_by_name() {
-        use crate::{mock::MockDatabase, utils::tests::diagnostics};
         use codira_hir_input::WithFixture;
+
+        use crate::{mock::MockDatabase, utils::tests::diagnostics};
         let _ = diagnostics;
         let (db, _) = MockDatabase::with_single_file(
             r#"
@@ -660,10 +743,22 @@ mod tests {
         "#,
         );
         let v = super::ambient_authority_violations(&db).join("\n");
-        assert!(v.contains("`no_fs` calls `codira_fs_open`") && v.contains("holds no `Fs` capability"), "{v}");
-        assert!(v.contains("`no_clock` calls `codira_time_monotonic_ns`") && v.contains("`Clock`"), "{v}");
-        assert!(v.contains("`ends` calls `codira_exit`") && v.contains("`Process`"), "{v}");
-        assert!(v.contains("`foreign` calls `sqrt`") && v.contains("`Ffi`"), "{v}");
+        assert!(
+            v.contains("`no_fs` calls `codira_fs_open`") && v.contains("holds no `Fs` capability"),
+            "{v}"
+        );
+        assert!(
+            v.contains("`no_clock` calls `codira_time_monotonic_ns`") && v.contains("`Clock`"),
+            "{v}"
+        );
+        assert!(
+            v.contains("`ends` calls `codira_exit`") && v.contains("`Process`"),
+            "{v}"
+        );
+        assert!(
+            v.contains("`foreign` calls `sqrt`") && v.contains("`Ffi`"),
+            "{v}"
+        );
         assert!(!v.contains("`ok`") && !v.contains("`hashes`"), "{v}");
     }
 
@@ -673,7 +768,9 @@ mod tests {
     fn with_std(program: &str, std: Option<&str>) -> crate::mock::MockDatabase {
         use std::sync::Arc;
 
-        use codira_hir_input::{FileId, Fixture, PackageSet, SourceDatabase, SourceRoot, SourceRootId};
+        use codira_hir_input::{
+            FileId, Fixture, PackageSet, SourceDatabase, SourceRoot, SourceRootId,
+        };
 
         let mut db = crate::mock::MockDatabase::default();
         let mut next = 0;
@@ -757,16 +854,27 @@ mod tests {
         // Holding it is enough, however deep the std call chain is.
         assert!(!v.contains("`holds_net`"), "{v}");
         // `both` reaches the network and the file system.
-        assert!(v.contains("`needs_two_holds_one` calls the standard-library function `both`") && v.contains("holds no `Fs`"), "{v}");
+        assert!(
+            v.contains("`needs_two_holds_one` calls the standard-library function `both`")
+                && v.contains("holds no `Fs`"),
+            "{v}"
+        );
         assert!(!v.contains("`holds_both`"), "{v}");
         // A recursive std function is followed once, not forever.
-        assert!(v.contains("`recursive_without` calls the standard-library function `loops`") && v.contains("`Fs`"), "{v}");
+        assert!(
+            v.contains("`recursive_without` calls the standard-library function `loops`")
+                && v.contains("`Fs`"),
+            "{v}"
+        );
         assert!(!v.contains("`recursive_only_fs`"), "{v}");
         // Hashing is not an outside-world service.
         assert!(!v.contains("`pure`"), "{v}");
         // The standard library's own functions are not checked: `net_connect`
         // calls an extern service and holds nothing.
-        assert!(!v.contains("`net_connect` calls") && !v.contains("`size` calls"), "{v}");
+        assert!(
+            !v.contains("`net_connect` calls") && !v.contains("`size` calls"),
+            "{v}"
+        );
     }
 
     #[test]
@@ -783,7 +891,10 @@ mod tests {
             Some(STD_NET),
         );
         let v = super::ambient_authority_violations(&db).join("\n");
-        assert!(v.contains("`own_net` calls the standard-library function `tcp_connect`"), "{v}");
+        assert!(
+            v.contains("`own_net` calls the standard-library function `tcp_connect`"),
+            "{v}"
+        );
         assert!(v.contains("`Net` capability from `std.cap.cap`"), "{v}");
         assert!(!v.contains("`std_net`"), "{v}");
     }
@@ -818,7 +929,49 @@ mod tests {
         ] {
             assert!(v.contains(needle), "wanted `{needle}` in:\n{v}");
         }
-        for clean in ["`value_with`", "`object_with`", "`harmless_object`", "`calls_directly_only`"] {
+        for clean in [
+            "`value_with`",
+            "`object_with`",
+            "`harmless_object`",
+            "`calls_directly_only`",
+        ] {
+            assert!(!v.contains(clean), "{clean} in:\n{v}");
+        }
+    }
+
+    #[test]
+    fn a_trait_method_called_through_a_generic_parameter_needs_the_capability() {
+        let db = with_std(
+            r#"
+        //- /mod.code
+        import std.io.{Reader, Sock, Plain}
+        import std.cap.Net
+        func run[T: Reader](r: T) -> i64 { r.read() }
+        func twice[T: Reader](r: T) -> i64 { run(r) + 1 }
+        func generic_without(s: Sock) -> i64 { run(s) }
+        func generic_with(net: Net, s: Sock) -> i64 { run(s) }
+        func nested_without(s: Sock) -> i64 { twice(s) }
+        func nested_with(net: Net, s: Sock) -> i64 { twice(s) }
+        func harmless(p: Plain) -> i64 { run(p) + twice(p) }
+        "#,
+            Some(STD_NET),
+        );
+        let v = super::ambient_authority_violations(&db).join("\n");
+        for needle in [
+            "`generic_without` reaches, through a generic or trait call of the standard-library function `read`",
+            "`nested_without` reaches, through a generic or trait call of the standard-library function `read`",
+        ] {
+            assert!(v.contains(needle), "wanted `{needle}` in:\n{v}");
+        }
+        // The generic functions themselves are checked where they are
+        // instantiated.
+        for clean in [
+            "`run`",
+            "`twice`",
+            "`generic_with`",
+            "`nested_with`",
+            "`harmless`",
+        ] {
             assert!(!v.contains(clean), "{clean} in:\n{v}");
         }
     }
@@ -839,7 +992,10 @@ mod tests {
             None,
         );
         let v = super::ambient_authority_violations(&db).join("\n");
-        assert!(v.contains("`sneak` calls `codira_net_tcp_accept`") && v.contains("`Net`"), "{v}");
+        assert!(
+            v.contains("`sneak` calls `codira_net_tcp_accept`") && v.contains("`Net`"),
+            "{v}"
+        );
     }
 
     #[test]
@@ -874,18 +1030,44 @@ mod tests {
         assert!(!text.contains("which is `@gated"), "{text}");
         // In enforce mode the declared gate counts as well.
         let v = super::ambient_authority_violations(&db).join("\n");
-        assert!(v.contains("`caller` calls the standard-library function `read`") && v.contains("`Fs`"), "{v}");
+        assert!(
+            v.contains("`caller` calls the standard-library function `read`") && v.contains("`Fs`"),
+            "{v}"
+        );
     }
 
     #[test]
     fn service_names_map_to_capabilities() {
         use super::service_capability;
-        assert_eq!(service_capability("codira_fs_read").map(|s| s.0), Some("Fs"));
-        assert_eq!(service_capability("codira_db_open").map(|s| s.0), Some("Fs"));
+        assert_eq!(
+            service_capability("codira_fs_read").map(|s| s.0),
+            Some("Fs")
+        );
+        assert_eq!(
+            service_capability("codira_db_open").map(|s| s.0),
+            Some("Fs")
+        );
         assert_eq!(service_capability("codira_db_get"), None);
-        assert_eq!(service_capability("codira_time_now").map(|s| s.0), Some("Clock"));
-        assert_eq!(service_capability("codira_env_count").map(|s| s.0), Some("Env"));
-        assert_eq!(service_capability("codira_abort").map(|s| s.0), Some("Process"));
+        assert_eq!(
+            service_capability("codira_time_now").map(|s| s.0),
+            Some("Clock")
+        );
+        assert_eq!(
+            service_capability("codira_env_count").map(|s| s.0),
+            Some("Env")
+        );
+        assert_eq!(
+            service_capability("codira_net_tcp_connect").map(|s| s.0),
+            Some("Net")
+        );
+        assert_eq!(
+            service_capability("codira_tls_connect").map(|s| s.0),
+            Some("Net")
+        );
+        assert_eq!(
+            service_capability("codira_abort").map(|s| s.0),
+            Some("Process")
+        );
         assert_eq!(service_capability("codira_ai_matmul"), None);
         assert_eq!(service_capability("puts").map(|s| s.0), Some("Ffi"));
     }

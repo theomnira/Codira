@@ -4,10 +4,9 @@
 //!
 //! Functionality:
 //! - The GC stress gate: seeded random object graphs built and mutated by
-//!   Codira code and through the host API, with collections forced at
-//!   random points -- from inside Codira code, from a host thread, and by a
-//!   heap limit -- while a shadow model in Rust, run on the same seed, is
-//!   the oracle.
+//!   Codira code and through the host API, with collections forced at random
+//!   points -- from inside Codira code, from a host thread, and by a heap limit
+//!   -- while a shadow model in Rust, run on the same seed, is the oracle.
 //!
 //! # The oracle
 //!
@@ -788,9 +787,9 @@ fn host_graph(runtime: &codira_runtime::Runtime, seed: i64, slots_n: usize, ops:
 /// stack -- and others rooted, used with no guard; every object must keep
 /// what was written into it. (Without a guard, an object between its
 /// allocation and its root is unprotected from a collection on another
-/// thread: the runtime documents that the host takes a guard there.) This is the shape of the use-after-free in which a
-/// paced collection started by one host thread freed another host thread's
-/// unrooted object.
+/// thread: the runtime documents that the host takes a guard there.) This is
+/// the shape of the use-after-free in which a paced collection started by one
+/// host thread freed another host thread's unrooted object.
 #[test]
 fn host_threads_allocate_while_codira_code_collects() {
     let _serial = serial();
@@ -899,7 +898,7 @@ fn host_threads_allocate_while_codira_code_collects() {
 /// the tasks of a `group` and with `@region` scratch work in every garbage
 /// burst, under collections from a host thread and from inside the
 /// program: every graph must still match the shadow model, and the
-/// collections must have moved objects.
+/// collections must have moved objects (outside GC stress mode).
 #[test]
 fn relocation_with_regions_and_groups_keeps_graphs_intact() {
     let _serial = serial();
@@ -917,6 +916,11 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
     let done = AtomicBool::new(false);
     let host_collections = AtomicUsize::new(0);
     let mut runs = 0;
+    // GC stress mode collects every few hundred safepoints, freeing garbage
+    // before any block gets sparse enough to evacuate: measured, 1000 runs
+    // and 124,029 host collections moved nothing. There, only the graphs
+    // are checked.
+    let stress_mode = std::env::var("CODIRA_GC_STRESS").is_ok_and(|v| !v.is_empty() && v != "0");
     std::thread::scope(|s| {
         host_collector(
             s,
@@ -934,7 +938,7 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
             // pins at the moment a collection runs, which this workload
             // produces only now and then: measured, the first move comes
             // after 30 to 180 runs (and did at the branch base too).
-            || (gc.objects_moved() == moved_before && runs < 1000)
+            || (!stress_mode && gc.objects_moved() == moved_before && runs < 1000)
         {
             POINT_SEED.store(seed as u64, Ordering::Relaxed);
             let tasks = 3i64;
@@ -959,7 +963,7 @@ fn relocation_with_regions_and_groups_keeps_graphs_intact() {
         "gc stress (relocation, regions, groups): {runs} runs from seed {first}, {} host collections, {moved} objects moved",
         host_collections.load(Ordering::Relaxed)
     );
-    assert!(moved > 0, "no collection moved an object");
+    assert!(stress_mode || moved > 0, "no collection moved an object");
     assert!(gc.region_stats().closed > 0, "no region was used");
     assert_no_leak(&driver);
 }

@@ -2,12 +2,12 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of traits and bounded generics: the real `codira`
-//!   binary builds and runs programs whose generic functions call trait
-//!   methods on primitive, struct, class, enum and generic struct types,
-//!   with default methods, supertraits, `where` clauses and traits declared
-//!   in another module, and checks their output; a program that breaks a
-//!   bound, or an effect promise through a bound, does not build.
+//! - End-to-end tests of traits and bounded generics: the real `codira` binary
+//!   builds and runs programs whose generic functions call trait methods on
+//!   primitive, struct, class, enum and generic struct types, with default
+//!   methods, supertraits, `where` clauses and traits declared in another
+//!   module, and checks their output; a program that breaks a bound, or an
+//!   effect promise through a bound, does not build.
 
 use std::{path::Path, process::Command};
 
@@ -854,10 +854,96 @@ public func main() { println("unreachable") }
         "`type Item` gives an associated type, and this `extend` block implements no trait",
         "the associated type `Item` needs a type: `type Item = T`",
         "`Source` has associated types, so it can bound only a function's own parameters for now",
-        "`Source` has associated types, so it cannot be a trait object yet",
+        "a trait object of `Source` gives each of its associated types: write `dyn Source[Item = T]`",
         "`S` has no associated type `Item`",
     ] {
         assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
-    assert!(!stderr.contains("does not match its declaration"), "{stderr}");
+    assert!(
+        !stderr.contains("does not match its declaration"),
+        "{stderr}"
+    );
+}
+
+/// A trait with associated types is a trait object when the object gives
+/// each of them (`dyn Source[Item = i64]`): values of different types that
+/// implement it with that `Item` share one array, and calls go through the
+/// vtable at the given types. A bound may give one too (`[S: Source[Item =
+/// i64]]`), and `S.Item` is then that type. Errors: an object that leaves
+/// one out, names one the trait lacks or gives one twice, and a value or
+/// argument whose implementation has another `Item`.
+#[test]
+fn trait_objects_and_bounds_give_associated_types() {
+    let source = r#"
+trait Source {
+    type Item;
+    func next(self) -> Self.Item?;
+}
+class Counter { n: i64 }
+extend Counter: Source {
+    type Item = i64;
+    func next(self) -> i64? { self.n += 1; if self.n > 3 { nil } else { self.n } }
+}
+class Evens { n: i64 }
+extend Evens: Source {
+    type Item = i64;
+    func next(self) -> i64? { self.n += 2; if self.n > 6 { nil } else { self.n } }
+}
+class Words { i: i64 }
+extend Words: Source {
+    type Item = String;
+    func next(self) -> String? { self.i += 1; if self.i > 2 { return nil } let w: String = "w"; w }
+}
+func total(s: dyn Source[Item = i64]) -> i64 {
+    var t: i64 = 0
+    while let x = s.next() { t += x }
+    t
+}
+func count_words(s: dyn Source[Item = String]) -> i64 {
+    var n: i64 = 0
+    while let w = s.next() { n += w.len() as i64 }
+    n
+}
+func sum_i64[S: Source[Item = i64]](s: S) -> i64 {
+    var t: i64 = 0
+    while let x = s.next() { t += x }
+    t
+}
+func first_of[S: Source[Item = i64]](s: S) -> S.Item? { s.next() }
+public func main() {
+    let sources: [dyn Source[Item = i64]] = [Counter { n: 0 }, Evens { n: 0 }]
+    for s in sources { println(total(s)) }
+    println(count_words(Words { i: 0 }))
+    println(sum_i64(Counter { n: 0 }))
+    if let v = first_of(Evens { n: 0 }) { println(v) }
+}
+"#;
+    let (stdout, _) = run_ok(&[("mod.code", source)], &[]);
+    assert_eq!(stdout, "6\n12\n2\n6\n2\n");
+
+    let errors = r#"
+trait Source { type Item; func next(self) -> Self.Item?; }
+class Words { i: i64 }
+extend Words: Source { type Item = String; func next(self) -> String? { nil } }
+func sum_i64[S: Source[Item = i64]](s: S) -> i64 { 0 }
+func a(s: dyn Source) {}
+func b(s: dyn Source[Kind = i64]) {}
+func c(s: dyn Source[Item = i64, Item = i32]) {}
+func d[S: Source[Kind = i64]](s: S) {}
+public func main() {
+    let w: dyn Source[Item = i64] = Words { i: 0 }
+    println(sum_i64(Words { i: 0 }))
+    println("unreachable")
+}
+"#;
+    let stderr = run_err(&[("mod.code", errors)]);
+    for expected in [
+        "a trait object of `Source` gives each of its associated types: write `dyn Source[Item = T]`",
+        "`Kind` is not an associated type of `Source`",
+        "the associated type `Item` is given twice",
+        "the type `Words` does not implement `Source[Item = i64]`, so it cannot be used as a `dyn Source[Item = i64]`",
+        "the type `Words` does not implement the trait `Source[Item = i64]`, which `sum_i64` requires",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
 }

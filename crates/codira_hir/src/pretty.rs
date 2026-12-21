@@ -60,10 +60,10 @@ pub(crate) fn print_type_ref<W: Write>(
             write!(write, "dual ")?;
             print_type_ref(db, type_ref, *elem, write)
         }
-        TypeRef::Dyn(path, args) => {
+        TypeRef::Dyn(path, args, assoc) => {
             write!(write, "dyn ")?;
             print_path(db, path, write)?;
-            if args.is_empty() {
+            if args.is_empty() && assoc.is_empty() {
                 return Ok(());
             }
             write!(write, "[")?;
@@ -73,9 +73,19 @@ pub(crate) fn print_type_ref<W: Write>(
                 }
                 print_type_ref(db, type_ref, *arg, write)?;
             }
+            for (i, (name, arg)) in assoc.iter().enumerate() {
+                if i > 0 || !args.is_empty() {
+                    write!(write, ", ")?;
+                }
+                write!(write, "{name} = ")?;
+                print_type_ref(db, type_ref, *arg, write)?;
+            }
             write!(write, "]")
         }
-        TypeRef::Function { params, ret } => {
+        TypeRef::Function { params, ret, send } => {
+            if *send {
+                write!(write, "send ")?;
+            }
             write!(write, "func(")?;
             for (i, param) in params.iter().enumerate() {
                 if i != 0 {
@@ -99,8 +109,8 @@ pub(crate) fn print_path(_db: &dyn DefDatabase, path: &Path, buf: &mut dyn Write
     }
     .map(Either::Left);
 
-    // Chain the segments of the path to the prefix iterator to get an iterator that
-    // yields the individual segments of the path.
+    // Chain the segments of the path to the prefix iterator to get an iterator
+    // that yields the individual segments of the path.
     let segments = prefix_iter.chain(path.segments.iter().map(either::Right));
 
     // Format the segments of the path seperated by '::'.

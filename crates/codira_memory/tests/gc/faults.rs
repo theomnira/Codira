@@ -3,12 +3,12 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Allocation fault injection (`MarkSweep::fail_nth_allocation`) through
-//!   the host API: the injected failure fires exactly once, at exactly the
+//! - Allocation fault injection (`MarkSweep::fail_nth_allocation`) through the
+//!   host API: the injected failure fires exactly once, at exactly the
 //!   requested allocation point, on any thread, and for every `N` up to the
 //!   number of allocations a workload makes, failing at the `N`th leaves the
-//!   heap consistent -- what was built and rooted before is intact, the
-//!   partial work is reclaimable, and allocation works again afterwards.
+//!   heap consistent -- what was built and rooted before is intact, the partial
+//!   work is reclaimable, and allocation works again afterwards.
 //!
 //! These tests arm the heap they own only. They check the host-facing
 //! error paths; the out-of-memory exit of generated code is checked in
@@ -135,6 +135,7 @@ fn verify(gc: &Arc<Gc>, out: &GcRootPtr<Gc>, complete: usize, per: usize) {
 
 #[test]
 fn the_nth_allocation_fails_exactly_once() {
+    let _serial = crate::serial();
     let t = types();
     let gc = Arc::new(Gc::default());
     gc.fail_nth_allocation(Some(3));
@@ -173,6 +174,7 @@ fn the_nth_allocation_fails_exactly_once() {
 /// allocation fails, whichever thread makes it.
 #[test]
 fn exactly_one_allocation_fails_across_threads() {
+    let _serial = crate::serial();
     let t = types();
     let gc = Arc::new(Gc::default());
     for n in [1u64, 17, 999, 3_999] {
@@ -200,6 +202,7 @@ fn exactly_one_allocation_fails_across_threads() {
 /// heap after each failure.
 #[test]
 fn failing_every_allocation_point_leaves_the_heap_consistent() {
+    let _serial = crate::serial();
     const HOLDERS: usize = 6;
     const PER: usize = 5;
     let t = types();
@@ -254,6 +257,7 @@ fn failing_every_allocation_point_leaves_the_heap_consistent() {
 /// and leaves only collectable garbage, for every allocation it makes.
 #[test]
 fn a_failed_snapshot_restore_leaves_collectable_garbage() {
+    let _serial = crate::serial();
     let t = types();
     let source = Arc::new(Gc::default());
     let out = GcRootPtr::new(&source, source.alloc_array(&t.holders, 0).as_raw());

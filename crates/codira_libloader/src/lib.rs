@@ -44,13 +44,13 @@ impl CodiraLibrary {
     ///
     /// See [`libloading::Library::new`] for more information.
     pub unsafe fn new(library_path: &Path) -> Result<Self, InitError> {
-        // Although loading a library is technically unsafe, we assume here that this is
-        // not the case for codiralibs.
+        // Although loading a library is technically unsafe, we assume here that
+        // this is not the case for codiralibs.
         let library = TempLibrary::new(library_path)?;
 
-        // Verify that the `*.codiralib` contains all required functions. Note that this
-        // is an unsafe operation because the loaded symbols don't actually
-        // contain type information. Casting is therefore unsafe.
+        // Verify that the `*.codiralib` contains all required functions. Note
+        // that this is an unsafe operation because the loaded symbols don't
+        // actually contain type information. Casting is therefore unsafe.
         let _get_abi_version_fn: libloading::Symbol<'_, extern "C" fn() -> u32> = library
             .library()
             .get(abi::GET_VERSION_FN_NAME.as_bytes())

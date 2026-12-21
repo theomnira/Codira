@@ -41,6 +41,7 @@ use crate::{
 mod arrays;
 mod cascade;
 pub(crate) use cascade::cascade_releases;
+mod budget;
 mod closures;
 mod crossing;
 mod dyn_objects;
@@ -48,7 +49,6 @@ mod effects;
 mod fabric;
 mod format;
 mod frame;
-mod budget;
 mod lazy;
 mod merge;
 mod pipelines;
@@ -273,8 +273,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             }
         }
 
-        // Iterate over all parameters and their type and store them so we can reference
-        // them later in code.
+        // Iterate over all parameters and their type and store them so we can
+        // reference them later in code.
         //
         // The `self` receiver, when present, is LLVM parameter 0 (see
         // `HirTypeCache::receiver_and_param_tys`), so the value parameters
@@ -292,9 +292,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             .map(|(pat, _ty)| *pat)
             .collect();
 
-        let inout = self
-            .hir_types
-            .inout_slots(&self.instance.clone());
+        let inout = self.hir_types.inout_slots(&self.instance.clone());
         for (i, pat) in param_pats.iter().enumerate() {
             let body = self.body.clone(); // Avoid borrow issues
 
@@ -367,9 +365,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         // Generate code for the body of the function
         let ret_value = self.gen_expr(self.body.body_expr());
 
-        // Construct a return statement from the returned value of the body if a return
-        // is expected in the first place. If the return type of the body is
-        // `never` there is no need to generate a return statement.
+        // Construct a return statement from the returned value of the body if a
+        // return is expected in the first place. If the return type of the body
+        // is `never` there is no need to generate a return statement.
         let block_ret_type = &self.infer[self.body.body_expr()];
         let fn_ret_type = self.instance.sig(self.db).ret().clone();
         // A body whose every path already ended its block (`if c { exit(1) }
@@ -450,11 +448,16 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             .into_iter()
             .chain(fn_sig.params().iter().cloned())
             .collect();
+        let inout = self.hir_types.inout_slots(&Instance::of(self.hir_function));
         let args: Vec<BasicMetadataValueEnum<'_>> = param_tys
             .iter()
             .enumerate()
             .map(|(idx, ty)| {
                 let param = self.fn_value.get_nth_param(idx as u32).unwrap();
+                if inout.get(idx).copied().unwrap_or(false) {
+                    // In place: the caller's address, passed on as it is.
+                    return param.into();
+                }
                 if let Some(s) = ty.as_struct() {
                     if s.data(self.db).memory_kind == abi::StructMemoryKind::Value {
                         deref_heap_value(&self.builder, param, self.hir_types.get_struct_type(ty))
@@ -1219,7 +1222,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 let signed = int_ty.signedness == codira_hir::Signedness::Signed;
                 let i64_type = self.context.i64_type();
                 if int_value.get_type().get_bit_width() > 64 {
-                    // 128-bit: passed as two halves, see `intrinsics::print_i128`.
+                    // 128-bit: passed as two halves, see
+                    // `intrinsics::print_i128`.
                     let low = self
                         .builder
                         .build_int_truncate(int_value, i64_type, "low")
@@ -1764,10 +1768,19 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         let mut call_args: Vec<BasicMetadataValueEnum<'ink>> = Vec::with_capacity(args.len() + 1);
         if function.data(self.db).self_param().is_some() {
-            // A diverging receiver or argument makes the call itself
-            // unreachable; propagate that rather than emitting a call that
-            // can never run.
-            call_args.push(self.gen_expr(receiver)?.into());
+            if function.data(self.db).inout_self() {
+                // `inout self`: the address of the caller's variable.
+                call_args.push(
+                    self.gen_place_expr(receiver)
+                        .expect("an in-place receiver is a place")
+                        .into(),
+                );
+            } else {
+                // A diverging receiver or argument makes the call itself
+                // unreachable; propagate that rather than emitting a call
+                // that can never run.
+                call_args.push(self.gen_expr(receiver)?.into());
+            }
         }
         let inout = function.data(self.db).inout_params().to_vec();
         for (i, arg) in args.iter().enumerate() {
@@ -1858,13 +1871,15 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 Statement::Let {
                     pat, initializer, ..
                 } => {
-                    // If the let statement never finishes, there is no need to generate more code
+                    // If the let statement never finishes, there is no need to
+                    // generate more code
                     if !self.gen_let_statement(*pat, *initializer) {
                         return None;
                     }
                 }
                 Statement::Expr(expr) => {
-                    // No need to generate code after a statement that has a `never` return type.
+                    // No need to generate code after a statement that has a
+                    // `never` return type.
                     self.gen_expr(*expr)?;
                 }
             };
@@ -2175,7 +2190,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 | TyKind::Str
                 | TyKind::Tuple(..)
                 | TyKind::Enum(..)
-                | TyKind::Function(_)
+                | TyKind::Function(..)
                 | TyKind::Dyn(..)
                 | TyKind::Array(_)
                 | TyKind::String,
@@ -2205,7 +2220,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             }
             // A function value is a GC reference like a class instance;
             // inference admits only plain assignment for it.
-            TyKind::Function(_) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
+            TyKind::Function(..) | TyKind::Dyn(..) => self.gen_binary_op_heap_struct(lhs, rhs, op),
             _ => {
                 let rhs_type = self.infer[rhs].clone();
                 unimplemented!(
@@ -3040,6 +3055,25 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         if let safety::Lowered::Emitted(value) = self.gen_safety_intrinsic(expr, &name, args) {
             return value;
         }
+        if let Some(value) = self.gen_raw_memory_intrinsic(expr, &name, args) {
+            return value;
+        }
+        // The module bodies are generated in carries no target triple (it is
+        // set on the module they are assembled into), so the line size comes
+        // from the target itself.
+        if matches!(
+            name.as_str(),
+            "cache_line_size" | "__intrinsic_cache_line_size"
+        ) && args.is_empty()
+        {
+            let size = intrinsic_ops::cache_line_size_for(&self.db.target().llvm_target);
+            return Some(
+                self.hir_types
+                    .get_usize_type()
+                    .const_int(size, false)
+                    .into(),
+            );
+        }
         match intrinsic_ops::gen_intrinsic(
             &name,
             args,
@@ -3063,6 +3097,77 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 "intrinsic `{name}` takes {expected} argument(s) but was declared with {found}"
             ),
         }
+    }
+
+    /// The generic raw-memory intrinsics, which need the call's type and so
+    /// cannot live in `intrinsic_ops` (which sees only values):
+    ///
+    /// * `__intrinsic_load[T](addr: usize) -> T` loads a `T` -- its whole
+    ///   layout, a record or an enum as much as a scalar -- from `addr`, at
+    ///   `T`'s ABI alignment;
+    /// * `__intrinsic_store[T](addr: usize, value: T)` stores it;
+    /// * `__intrinsic_zeroed[T]() -> T` is `T`'s all-zero value, with no memory
+    ///   access.
+    ///
+    /// `T` is plain data at every instance: the HIR validator refuses any
+    /// other (`codira_hir::expr::validator::raw_memory`). Returns `None`
+    /// when `name` is none of these.
+    fn gen_raw_memory_intrinsic(
+        &mut self,
+        expr: ExprId,
+        name: &str,
+        args: &[BasicMetadataValueEnum<'ink>],
+    ) -> Option<Option<BasicValueEnum<'ink>>> {
+        use inkwell::values::BasicValue;
+        let op = name.strip_prefix("__intrinsic_").unwrap_or(name);
+        if !matches!(op, "load" | "store" | "zeroed") {
+            return None;
+        }
+        let target_data = self.hir_types.target_data();
+        let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
+        let address = |args: &[BasicMetadataValueEnum<'ink>]| {
+            self.builder
+                .build_int_to_ptr(args[0].into_int_value(), ptr_type, "raw.addr")
+                .expect("could not build a raw address cast")
+        };
+        Some(match op {
+            "load" => {
+                let ty = self
+                    .hir_types
+                    .get_basic_type(&self.infer[expr])
+                    .expect("a raw load's type is plain data, which has a basic type");
+                let loaded = self
+                    .builder
+                    .build_load(ty, address(args), "raw.load")
+                    .expect("could not build a raw load");
+                loaded
+                    .as_instruction_value()
+                    .expect("a load is an instruction")
+                    .set_alignment(target_data.get_abi_alignment(&ty))
+                    .expect("an ABI alignment is a power of two");
+                Some(loaded)
+            }
+            "store" => {
+                let value: BasicValueEnum<'ink> = args[1]
+                    .try_into()
+                    .expect("a raw store's value is a basic value");
+                let stored = self
+                    .builder
+                    .build_store(address(args), value)
+                    .expect("could not build a raw store");
+                stored
+                    .set_alignment(target_data.get_abi_alignment(&value.get_type()))
+                    .expect("an ABI alignment is a power of two");
+                Some(self.context.const_struct(&[], false).into())
+            }
+            _ => {
+                let ty = self
+                    .hir_types
+                    .get_basic_type(&self.infer[expr])
+                    .expect("a zeroed value's type is plain data, which has a basic type");
+                Some(ty.const_zero())
+            }
+        })
     }
 
     ///
@@ -3126,10 +3231,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .into_iter()
                 .chain(sig.params().iter().cloned())
                 .collect();
+            let inout = self.hir_types.inout_slots(&instance);
             let boxed_args: Vec<BasicMetadataValueEnum<'ink>> = args
                 .iter()
                 .zip(param_tys.iter())
-                .map(|(arg, param_ty)| {
+                .enumerate()
+                .map(|(idx, (arg, param_ty))| {
+                    if inout.get(idx).copied().unwrap_or(false) {
+                        // In place: already the address of the caller's
+                        // storage, never boxed.
+                        return *arg;
+                    }
                     if let Some(hir_struct) = param_ty.as_struct() {
                         if hir_struct.data(self.db).memory_kind
                             == codira_hir::StructMemoryKind::Value
@@ -3316,9 +3428,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 None => Some(self.gen_empty()),
             }
         } else if let Some((else_block_ir, _else_block)) = else_ir_and_block {
-            // If both the then and the else block never return, the entire if statement
-            // will never return. Therefor we have to remove the merge block
-            // because it has no predecessor.
+            // If both the then and the else block never return, the entire if
+            // statement will never return. Therefor we have to remove the merge
+            // block because it has no predecessor.
             if else_block_ir.is_none() {
                 merge_block
                     .remove_from_function()
@@ -3393,8 +3505,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     .expect("failed to build unconditional_branch");
             }
         } else {
-            // If the break expression doesnt contain a break statement. Add a none to the
-            // break values.
+            // If the break expression doesnt contain a break statement. Add a
+            // none to the break values.
             self.gen_end_loop_scopes();
             let loop_info = self.active_loop.as_mut().unwrap();
             loop_info.break_values.push(None);
@@ -3451,7 +3563,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let loop_block = context.append_basic_block(self.fn_value, "while");
         let exit_block = context.append_basic_block(self.fn_value, "afterwhile");
 
-        // Insert an explicit fall through from the current block to the condition check
+        // Insert an explicit fall through from the current block to the
+        // condition check
         self.builder
             .build_unconditional_branch(cond_block)
             .expect("failed to build unconditional_branch");
@@ -3508,9 +3621,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         }
 
         if break_values.is_empty() {
-            // Not a single code entry point jumped to the exit block through a break.
-            // Therefor we can completely remove the exit block since it doesnt
-            // have a predecessor.
+            // Not a single code entry point jumped to the exit block through a
+            // break. Therefor we can completely remove the exit block since it
+            // doesnt have a predecessor.
             exit_block
                 .remove_from_function()
                 .expect("the exit block must have a parent");
@@ -3519,9 +3632,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             // Move the builder to the exit block
             self.builder.position_at_end(exit_block);
 
-            // If the break values contain values, (so there where `break x;` statements),
-            // generate a phi value. This then assumes that all breaks had
-            // values.
+            // If the break values contain values, (so there where `break x;`
+            // statements), generate a phi value. This then assumes that all
+            // breaks had values.
             if let Some(Some((value, _))) = break_values.first() {
                 let phi = self
                     .builder
@@ -3532,8 +3645,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 }
                 Some(phi.as_basic_value())
             } else {
-                // Otherwise, in the case of `break;` (without an expression) the return value
-                // is just empty.
+                // Otherwise, in the case of `break;` (without an expression)
+                // the return value is just empty.
                 Some(self.gen_empty())
             }
         }
@@ -3804,6 +3917,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 Pat::Wild if !matches!(self.infer[pat].interned(), TyKind::Optional(_)) => {
                     Some(self.optional_present(value))
                 }
+                // A name nested in a tuple or a payload binds the optional
+                // itself, `nil` included (`infer_nested_pat`).
+                Pat::Bind { .. } if matches!(self.infer[pat].interned(), TyKind::Optional(_)) => {
+                    None
+                }
                 Pat::Wild | Pat::Missing => None,
                 Pat::Literal(Literal::Nil) => {
                     let present = self.optional_present(value);
@@ -3833,7 +3951,10 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
         match &body[pat] {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => None,
-            Pat::Literal(literal) => Some(self.gen_literal_test(literal, value, &ty)),
+            Pat::Literal(literal) => {
+                let negated = self.body.is_negated_pat(pat);
+                Some(self.gen_literal_test(literal, negated, value, ty))
+            }
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -3915,6 +4036,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn gen_literal_test(
         &mut self,
         literal: &Literal,
+        negated: bool,
         value: BasicValueEnum<'ink>,
         ty: &Ty,
     ) -> IntValue<'ink> {
@@ -3928,13 +4050,17 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             Literal::Int(int) => {
                 let int_value = value.into_int_value();
                 let int_type = int_value.get_type();
-                let constant = if int_type.get_bit_width() > 64 {
-                    int_type.const_int_arbitrary_precision(&[
-                        int.value as u64,
-                        (int.value >> 64) as u64,
-                    ])
+                // `-4`: the literal is the magnitude; its two's complement,
+                // truncated to the type's width, is the value.
+                let bits = if negated {
+                    0u128.wrapping_sub(int.value)
                 } else {
-                    int_type.const_int(int.value as u64, false)
+                    int.value
+                };
+                let constant = if int_type.get_bit_width() > 64 {
+                    int_type.const_int_arbitrary_precision(&[bits as u64, (bits >> 64) as u64])
+                } else {
+                    int_type.const_int(bits as u64, false)
                 };
                 self.builder
                     .build_int_compare(IntPredicate::EQ, int_value, constant, "is_lit")
@@ -3987,7 +4113,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     fn gen_pat_bind(&mut self, pat: PatId, value: BasicValueEnum<'ink>, ty: &Ty) {
         let body = self.body.clone();
         if let TyKind::Optional(payload) = ty.interned() {
-            if !matches!(
+            let binds_optional = matches!(&body[pat], Pat::Bind { .. })
+                && matches!(self.infer[pat].interned(), TyKind::Optional(_));
+            if binds_optional {
+                self.bind_pattern_to_value(pat, value);
+            } else if !matches!(
                 &body[pat],
                 Pat::Wild | Pat::Missing | Pat::Literal(Literal::Nil)
             ) {
@@ -4475,7 +4605,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .build_load(field_ty, field_ptr, field_ir_name)
                 .expect("failed to build load for struct field");
             if let Some((class, index)) = self.class_field_of(expr) {
-                if let Some(instruction) = inkwell::values::BasicValue::as_instruction_value(&load) {
+                if let Some(instruction) = inkwell::values::BasicValue::as_instruction_value(&load)
+                {
                     array_tbaa::tag_field(instruction, &class, index);
                 }
             }
@@ -4649,8 +4780,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             )
         };
 
-        // No bitcast needed under opaque pointers -- see gen_struct_alloc_on_heap's
-        // note.
+        // No bitcast needed under opaque pointers -- see
+        // gen_struct_alloc_on_heap's note.
         let type_info_ptr = self.type_table.gen_type_info_lookup(
             self.context,
             &self.builder,
@@ -4721,7 +4852,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             array_tbaa::tag(store, ArrayAccess::Element);
         }
 
-        // Once all values have been stored in the array, update the length of the array
+        // Once all values have been stored in the array, update the length of
+        // the array
         let length = array.length_ty().const_int(exprs.len() as u64, false);
         let array_length_ptr = array.get_length_ptr(&self.builder);
         let store = self
@@ -4779,7 +4911,8 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
 
     /// The address of the element `index_value` of the array `base_value`
     /// (the values of `base` and `index` in `expr`, already evaluated),
-    /// checking that the index is in range first; see [`Self::gen_place_index`].
+    /// checking that the index is in range first; see
+    /// [`Self::gen_place_index`].
     fn gen_element_ptr(
         &mut self,
         expr: ExprId,

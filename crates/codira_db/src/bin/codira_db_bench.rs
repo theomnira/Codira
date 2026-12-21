@@ -3,10 +3,10 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - A throughput benchmark for `codira_db` on the local file system:
-//!   bulk puts, point gets, range scans, small-transaction commits under
-//!   each fsync policy, checkpoint, and recovery (from a snapshot and from
-//!   a log). Prints one line per measurement.
+//! - A throughput benchmark for `codira_db` on the local file system: bulk
+//!   puts, point gets, range scans, small-transaction commits under each fsync
+//!   policy, checkpoint, and recovery (from a snapshot and from a log). Prints
+//!   one line per measurement.
 //!
 //! Usage: `cargo run --release -p codira_db --bin codira_db_bench [DIR]`.
 //! DIR defaults to a fresh directory under the system temporary directory

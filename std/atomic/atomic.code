@@ -1,221 +1,296 @@
 // std/atomic/atomic.code
 // Atomic operations for Codira.
-// Provides the Atomic struct and MemoryOrder enum for lock-free concurrent
-// programming. Operations map directly to hardware atomic instructions via
-// compiler intrinsics.
+//
+// An atomic is a handle to a cell of untraced memory taken from a `Region`
+// (std.memory.region): every copy of the handle, including one sent to
+// another task, names the same cell, so the tasks see each other's writes.
+// The cell lives as long as its region: after `region_free` or
+// `region_reset` the handle is stale, and using it is undefined, as with
+// any address into the region.
+//
+//     let region = region_new()
+//     let hits = AtomicU64.new_in(region, 0)
+//     // ... each task: hits.fetch_add(1, MemoryOrder.Relaxed)
+//     println(hits.load(MemoryOrder.SeqCst))
+//
+// Every operation is sequentially consistent whatever ordering it is
+// given (the compiler's atomic intrinsics are), which is at least as strong
+// as any ordering asked for, so a program correct under the requested
+// orderings is correct here.
+
+import root.memory.region.{Region, region_alloc}
+import root.sys.terminate.{panic}
+
+extern "codira-intrinsic" {
+    func atomic_load_u64(addr: usize) -> u64;
+    func atomic_store_u64(addr: usize, value: u64);
+    func atomic_add_u64(addr: usize, value: u64) -> u64;
+    func atomic_sub_u64(addr: usize, value: u64) -> u64;
+    func atomic_and_u64(addr: usize, value: u64) -> u64;
+    func atomic_or_u64(addr: usize, value: u64) -> u64;
+    func atomic_xor_u64(addr: usize, value: u64) -> u64;
+    func atomic_swap_u64(addr: usize, value: u64) -> u64;
+    func atomic_cas_u64(addr: usize, expected: u64, new: u64) -> u64;
+    func atomic_load_i64(addr: usize) -> i64;
+    func atomic_store_i64(addr: usize, value: i64);
+    func atomic_add_i64(addr: usize, value: i64) -> i64;
+    func atomic_sub_i64(addr: usize, value: i64) -> i64;
+    func atomic_swap_i64(addr: usize, value: i64) -> i64;
+    func atomic_cas_i64(addr: usize, expected: i64, new: i64) -> i64;
+    func atomic_load_u32(addr: usize) -> u32;
+    func atomic_store_u32(addr: usize, value: u32);
+    func atomic_add_u32(addr: usize, value: u32) -> u32;
+    func atomic_sub_u32(addr: usize, value: u32) -> u32;
+    func atomic_swap_u32(addr: usize, value: u32) -> u32;
+    func atomic_cas_u32(addr: usize, expected: u32, new: u32) -> u32;
+    func atomic_load_u8(addr: usize) -> u8;
+    func atomic_store_u8(addr: usize, value: u8);
+    func atomic_swap_u8(addr: usize, value: u8) -> u8;
+    func atomic_cas_u8(addr: usize, expected: u8, new: u8) -> u8;
+    func fence_acquire();
+    func fence_release();
+    func fence_acq_rel();
+    func fence_seq_cst();
+}
 
 // ---------------------------------------------------------------------------
 // MemoryOrder
-// Specifies memory ordering constraints for atomic operations.
-// Mirrors the C++11 / LLVM memory ordering model.
+// The C++11 / LLVM memory orderings. Operations here are always
+// sequentially consistent, which satisfies each of them.
 // ---------------------------------------------------------------------------
-public struct MemoryOrder {
-    _value: u8,
+public enum MemoryOrder {
+    Relaxed
+    Consume
+    Acquire
+    Release
+    AcqRel
+    SeqCst
 }
-
-// Memory ordering constants.
-public let RELAXED: MemoryOrder       = MemoryOrder { _value: 0 };
-public let CONSUME: MemoryOrder       = MemoryOrder { _value: 1 };
-public let ACQUIRE: MemoryOrder       = MemoryOrder { _value: 2 };
-public let RELEASE: MemoryOrder       = MemoryOrder { _value: 3 };
-public let ACQ_REL: MemoryOrder       = MemoryOrder { _value: 4 };
-public let SEQ_CST: MemoryOrder       = MemoryOrder { _value: 5 };
 
 // Returns a human-readable name for the ordering.
 public func memory_order_name(order: MemoryOrder) -> String {
-    if order._value == 0 { return "Relaxed"; }
-    if order._value == 1 { return "Consume"; }
-    if order._value == 2 { return "Acquire"; }
-    if order._value == 3 { return "Release"; }
-    if order._value == 4 { return "AcqRel"; }
-    if order._value == 5 { return "SeqCst"; }
-    return "Unknown";
+    match order {
+        MemoryOrder.Relaxed -> "Relaxed"
+        MemoryOrder.Consume -> "Consume"
+        MemoryOrder.Acquire -> "Acquire"
+        MemoryOrder.Release -> "Release"
+        MemoryOrder.AcqRel -> "AcqRel"
+        MemoryOrder.SeqCst -> "SeqCst"
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Atomic<T>
-// A wrapper around a value that supports atomic load, store, and
-// read-modify-write operations. T must be an integer type that fits in
-// a machine word (u8, u16, u32, u64, i8, i16, i32, i64, usize, isize, bool).
-// ---------------------------------------------------------------------------
-public struct Atomic[T] {
-    _value: T,
-}
-
-// ---------------------------------------------------------------------------
-// atomic_new
-// Creates a new Atomic with the given initial value.
-// ---------------------------------------------------------------------------
-public func atomic_new[T](initial: T) -> Atomic[T] {
-    return Atomic { _value: initial };
-}
-
-// ===========================================================================
-// Atomic u64
-// ===========================================================================
-
-// load – atomically reads the current value.
-public func atomic_load_u64(this: Atomic[u64], order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_load_u64(this._value, order._value);
-}
-
-// store – atomically writes a new value.
-public func atomic_store_u64(this: mut Atomic[u64], value: u64, order: MemoryOrder) {
-    _intrinsic_atomic_store_u64(this._value, value, order._value);
-}
-
-// compare_exchange – atomically compares and conditionally swaps.
-// If current value equals `expected`, stores `desired` and returns true.
-// Otherwise stores the current value into `expected` and returns false.
+// The result of a compare-exchange: whether it stored, and the value the
+// cell held before (equal to `expected` exactly when it stored).
 public struct CasResult[T] {
-    success: bool,
-    old_value: T,
+    public success: bool,
+    public old_value: T,
 }
 
-public func atomic_compare_exchange_u64(
-    this: mut Atomic[u64],
-    expected: u64,
-    desired: u64,
-    success_order: MemoryOrder,
-    failure_order: MemoryOrder,
-) -> CasResult[u64] {
-    let old: u64 = _intrinsic_atomic_cmpxchg_u64(
-        this._value, expected, desired,
-        success_order._value, failure_order._value,
-    );
-    return CasResult { success: old == expected, old_value: old };
-}
-
-// fetch_add – atomically adds `delta` to the value and returns the old value.
-public func atomic_fetch_add_u64(this: mut Atomic[u64], delta: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_fetch_add_u64(this._value, delta, order._value);
-}
-
-// fetch_sub – atomically subtracts `delta` and returns the old value.
-public func atomic_fetch_sub_u64(this: mut Atomic[u64], delta: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_fetch_sub_u64(this._value, delta, order._value);
-}
-
-// fetch_and – atomically performs bitwise AND and returns the old value.
-public func atomic_fetch_and_u64(this: mut Atomic[u64], mask: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_fetch_and_u64(this._value, mask, order._value);
-}
-
-// fetch_or – atomically performs bitwise OR and returns the old value.
-public func atomic_fetch_or_u64(this: mut Atomic[u64], mask: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_fetch_or_u64(this._value, mask, order._value);
-}
-
-// fetch_xor – atomically performs bitwise XOR and returns the old value.
-public func atomic_fetch_xor_u64(this: mut Atomic[u64], mask: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_fetch_xor_u64(this._value, mask, order._value);
-}
-
-// exchange – atomically replaces the value and returns the old value.
-public func atomic_exchange_u64(this: mut Atomic[u64], value: u64, order: MemoryOrder) -> u64 {
-    return _intrinsic_atomic_exchange_u64(this._value, value, order._value);
+// A zeroed cell of `size` bytes from `region`; panics if the region is out
+// of quota (or was never created).
+func cell_in(region: Region, size: usize) -> usize {
+    let addr = region_alloc(region, size, size)
+    if addr == 0 {
+        panic("std.atomic: the region could not allocate an atomic cell")
+    }
+    addr
 }
 
 // ===========================================================================
-// Atomic i64
+// AtomicU64
 // ===========================================================================
-
-public func atomic_load_i64(this: Atomic[i64], order: MemoryOrder) -> i64 {
-    return _intrinsic_atomic_load_i64(this._value, order._value);
+public struct AtomicU64 {
+    _addr: usize,
 }
 
-public func atomic_store_i64(this: mut Atomic[i64], value: i64, order: MemoryOrder) {
-    _intrinsic_atomic_store_i64(this._value, value, order._value);
-}
+extend AtomicU64 {
+    // A new atomic holding `initial`, in a cell of `region`.
+    public func new_in(region: Region, initial: u64) -> AtomicU64 {
+        let addr = cell_in(region, 8)
+        atomic_store_u64(addr, initial)
+        AtomicU64 { _addr: addr }
+    }
 
-public func atomic_fetch_add_i64(this: mut Atomic[i64], delta: i64, order: MemoryOrder) -> i64 {
-    return _intrinsic_atomic_fetch_add_i64(this._value, delta, order._value);
-}
+    // Atomically reads the value.
+    public func load(self, order: MemoryOrder) -> u64 {
+        atomic_load_u64(self._addr)
+    }
 
-public func atomic_fetch_sub_i64(this: mut Atomic[i64], delta: i64, order: MemoryOrder) -> i64 {
-    return _intrinsic_atomic_fetch_sub_i64(this._value, delta, order._value);
-}
+    // Atomically writes `value`.
+    public func store(self, value: u64, order: MemoryOrder) {
+        atomic_store_u64(self._addr, value)
+    }
 
-public func atomic_compare_exchange_i64(
-    this: mut Atomic[i64],
-    expected: i64,
-    desired: i64,
-    success_order: MemoryOrder,
-    failure_order: MemoryOrder,
-) -> CasResult[i64] {
-    let old: i64 = _intrinsic_atomic_cmpxchg_i64(
-        this._value, expected, desired,
-        success_order._value, failure_order._value,
-    );
-    return CasResult { success: old == expected, old_value: old };
+    // Adds `delta` (wrapping) and returns the old value.
+    public func fetch_add(self, delta: u64, order: MemoryOrder) -> u64 {
+        atomic_add_u64(self._addr, delta)
+    }
+
+    // Subtracts `delta` (wrapping) and returns the old value.
+    public func fetch_sub(self, delta: u64, order: MemoryOrder) -> u64 {
+        atomic_sub_u64(self._addr, delta)
+    }
+
+    // Bitwise AND with `mask`; returns the old value.
+    public func fetch_and(self, mask: u64, order: MemoryOrder) -> u64 {
+        atomic_and_u64(self._addr, mask)
+    }
+
+    // Bitwise OR with `mask`; returns the old value.
+    public func fetch_or(self, mask: u64, order: MemoryOrder) -> u64 {
+        atomic_or_u64(self._addr, mask)
+    }
+
+    // Bitwise XOR with `mask`; returns the old value.
+    public func fetch_xor(self, mask: u64, order: MemoryOrder) -> u64 {
+        atomic_xor_u64(self._addr, mask)
+    }
+
+    // Replaces the value and returns the old one.
+    public func exchange(self, value: u64, order: MemoryOrder) -> u64 {
+        atomic_swap_u64(self._addr, value)
+    }
+
+    // Stores `desired` if the value is `expected`.
+    public func compare_exchange(self, expected: u64, desired: u64, success_order: MemoryOrder, failure_order: MemoryOrder) -> CasResult[u64] {
+        let old = atomic_cas_u64(self._addr, expected, desired)
+        CasResult { success: old == expected, old_value: old }
+    }
 }
 
 // ===========================================================================
-// Atomic u32
+// AtomicI64
 // ===========================================================================
-
-public func atomic_load_u32(this: Atomic[u32], order: MemoryOrder) -> u32 {
-    return _intrinsic_atomic_load_u32(this._value, order._value);
+public struct AtomicI64 {
+    _addr: usize,
 }
 
-public func atomic_store_u32(this: mut Atomic[u32], value: u32, order: MemoryOrder) {
-    _intrinsic_atomic_store_u32(this._value, value, order._value);
-}
+extend AtomicI64 {
+    // A new atomic holding `initial`, in a cell of `region`.
+    public func new_in(region: Region, initial: i64) -> AtomicI64 {
+        let addr = cell_in(region, 8)
+        atomic_store_i64(addr, initial)
+        AtomicI64 { _addr: addr }
+    }
 
-public func atomic_fetch_add_u32(this: mut Atomic[u32], delta: u32, order: MemoryOrder) -> u32 {
-    return _intrinsic_atomic_fetch_add_u32(this._value, delta, order._value);
-}
+    public func load(self, order: MemoryOrder) -> i64 {
+        atomic_load_i64(self._addr)
+    }
 
-public func atomic_fetch_sub_u32(this: mut Atomic[u32], delta: u32, order: MemoryOrder) -> u32 {
-    return _intrinsic_atomic_fetch_sub_u32(this._value, delta, order._value);
+    public func store(self, value: i64, order: MemoryOrder) {
+        atomic_store_i64(self._addr, value)
+    }
+
+    // Adds `delta` (wrapping) and returns the old value.
+    public func fetch_add(self, delta: i64, order: MemoryOrder) -> i64 {
+        atomic_add_i64(self._addr, delta)
+    }
+
+    // Subtracts `delta` (wrapping) and returns the old value.
+    public func fetch_sub(self, delta: i64, order: MemoryOrder) -> i64 {
+        atomic_sub_i64(self._addr, delta)
+    }
+
+    public func exchange(self, value: i64, order: MemoryOrder) -> i64 {
+        atomic_swap_i64(self._addr, value)
+    }
+
+    public func compare_exchange(self, expected: i64, desired: i64, success_order: MemoryOrder, failure_order: MemoryOrder) -> CasResult[i64] {
+        let old = atomic_cas_i64(self._addr, expected, desired)
+        CasResult { success: old == expected, old_value: old }
+    }
 }
 
 // ===========================================================================
-// Atomic bool
+// AtomicU32
 // ===========================================================================
-
-public func atomic_load_bool(this: Atomic[bool], order: MemoryOrder) -> bool {
-    return _intrinsic_atomic_load_bool(this._value, order._value);
+public struct AtomicU32 {
+    _addr: usize,
 }
 
-public func atomic_store_bool(this: mut Atomic[bool], value: bool, order: MemoryOrder) {
-    _intrinsic_atomic_store_bool(this._value, value, order._value);
+extend AtomicU32 {
+    // A new atomic holding `initial`, in a cell of `region`.
+    public func new_in(region: Region, initial: u32) -> AtomicU32 {
+        let addr = cell_in(region, 4)
+        atomic_store_u32(addr, initial)
+        AtomicU32 { _addr: addr }
+    }
+
+    public func load(self, order: MemoryOrder) -> u32 {
+        atomic_load_u32(self._addr)
+    }
+
+    public func store(self, value: u32, order: MemoryOrder) {
+        atomic_store_u32(self._addr, value)
+    }
+
+    public func fetch_add(self, delta: u32, order: MemoryOrder) -> u32 {
+        atomic_add_u32(self._addr, delta)
+    }
+
+    public func fetch_sub(self, delta: u32, order: MemoryOrder) -> u32 {
+        atomic_sub_u32(self._addr, delta)
+    }
+
+    public func exchange(self, value: u32, order: MemoryOrder) -> u32 {
+        atomic_swap_u32(self._addr, value)
+    }
+
+    public func compare_exchange(self, expected: u32, desired: u32, success_order: MemoryOrder, failure_order: MemoryOrder) -> CasResult[u32] {
+        let old = atomic_cas_u32(self._addr, expected, desired)
+        CasResult { success: old == expected, old_value: old }
+    }
 }
 
-public func atomic_exchange_bool(this: mut Atomic[bool], value: bool, order: MemoryOrder) -> bool {
-    return _intrinsic_atomic_exchange_bool(this._value, value, order._value);
+// ===========================================================================
+// AtomicBool (a one-byte cell holding 0 or 1)
+// ===========================================================================
+public struct AtomicBool {
+    _addr: usize,
+}
+
+func bool_byte(value: bool) -> u8 {
+    if value { 1 } else { 0 }
+}
+
+extend AtomicBool {
+    // A new atomic holding `initial`, in a cell of `region`.
+    public func new_in(region: Region, initial: bool) -> AtomicBool {
+        let addr = cell_in(region, 1)
+        atomic_store_u8(addr, bool_byte(initial))
+        AtomicBool { _addr: addr }
+    }
+
+    public func load(self, order: MemoryOrder) -> bool {
+        atomic_load_u8(self._addr) != 0
+    }
+
+    public func store(self, value: bool, order: MemoryOrder) {
+        atomic_store_u8(self._addr, bool_byte(value))
+    }
+
+    public func exchange(self, value: bool, order: MemoryOrder) -> bool {
+        atomic_swap_u8(self._addr, bool_byte(value)) != 0
+    }
+
+    public func compare_exchange(self, expected: bool, desired: bool, success_order: MemoryOrder, failure_order: MemoryOrder) -> CasResult[bool] {
+        let old = atomic_cas_u8(self._addr, bool_byte(expected), bool_byte(desired)) != 0
+        CasResult { success: old == expected, old_value: old }
+    }
 }
 
 // ===========================================================================
 // Fence
-// Issues a memory fence with the specified ordering.
+// Issues a memory fence with at least the given ordering (`Relaxed` issues
+// none).
 // ===========================================================================
 public func atomic_fence(order: MemoryOrder) {
-    _intrinsic_atomic_fence(order._value);
+    match order {
+        MemoryOrder.Relaxed -> {}
+        MemoryOrder.Consume -> fence_acquire()
+        MemoryOrder.Acquire -> fence_acquire()
+        MemoryOrder.Release -> fence_release()
+        MemoryOrder.AcqRel -> fence_acq_rel()
+        MemoryOrder.SeqCst -> fence_seq_cst()
+    }
 }
-
-// ===========================================================================
-// Compiler intrinsic stubs (provided by the compiler backend).
-// ===========================================================================
-extern func _intrinsic_atomic_load_u64(addr: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_store_u64(addr: u64, value: u64, order: u8);
-extern func _intrinsic_atomic_cmpxchg_u64(addr: u64, expected: u64, desired: u64, s: u8, f: u8) -> u64;
-extern func _intrinsic_atomic_fetch_add_u64(addr: u64, delta: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_fetch_sub_u64(addr: u64, delta: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_fetch_and_u64(addr: u64, mask: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_fetch_or_u64(addr: u64, mask: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_fetch_xor_u64(addr: u64, mask: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_exchange_u64(addr: u64, value: u64, order: u8) -> u64;
-extern func _intrinsic_atomic_load_i64(addr: i64, order: u8) -> i64;
-extern func _intrinsic_atomic_store_i64(addr: i64, value: i64, order: u8);
-extern func _intrinsic_atomic_fetch_add_i64(addr: i64, delta: i64, order: u8) -> i64;
-extern func _intrinsic_atomic_fetch_sub_i64(addr: i64, delta: i64, order: u8) -> i64;
-extern func _intrinsic_atomic_cmpxchg_i64(addr: i64, expected: i64, desired: i64, s: u8, f: u8) -> i64;
-extern func _intrinsic_atomic_load_u32(addr: u32, order: u8) -> u32;
-extern func _intrinsic_atomic_store_u32(addr: u32, value: u32, order: u8);
-extern func _intrinsic_atomic_fetch_add_u32(addr: u32, delta: u32, order: u8) -> u32;
-extern func _intrinsic_atomic_fetch_sub_u32(addr: u32, delta: u32, order: u8) -> u32;
-extern func _intrinsic_atomic_load_bool(addr: bool, order: u8) -> bool;
-extern func _intrinsic_atomic_store_bool(addr: bool, value: bool, order: u8);
-extern func _intrinsic_atomic_exchange_bool(addr: bool, value: bool, order: u8) -> bool;
-extern func _intrinsic_atomic_fence(order: u8);

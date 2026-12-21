@@ -438,3 +438,227 @@ public func main() {
     // ids: 4 * (0 + 1 + 2 + 3); trails: 4 * len("s12").
     assert_eq!(stdout, "24 12\n3 2\n");
 }
+
+/// The standard library's pointers carry the attributes the crossing rules
+/// read (`codira_hir::send`).
+#[test]
+fn the_standard_librarys_pointers_declare_how_they_cross() {
+    let memory = std_dir().join("memory");
+    for (file, attribute) in [
+        (
+            "pointer.code",
+            "@task_local_pointer\npublic struct Pointer[T]",
+        ),
+        (
+            "unsafe_pointer.code",
+            "@task_local_pointer\npublic struct UnsafePointer[T]",
+        ),
+        (
+            "arc_pointer.code",
+            "@shared_pointee\npublic struct ArcPointer[T]",
+        ),
+    ] {
+        let source = std::fs::read_to_string(memory.join(file)).unwrap();
+        assert!(source.contains(attribute), "{file} lacks `{attribute}`");
+    }
+}
+
+/// The standard library's pointers compile, import and work.
+#[test]
+fn the_standard_librarys_pointers_import_and_work() {
+    let (code, stdout, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
+import std.memory.unsafe_pointer.{UnsafePointer}
+import std.memory.arc_pointer.{ArcPointer}
+
+struct Pair { a: u8, b: f64 }
+
+public func main() {
+    let p: Pointer[i64] = Pointer.alloc(42)
+    p.write(p.read() + 1)
+    println(p.read(), " ", p.to_string().starts_with("Pointer(0x"))
+    p.free()
+
+    let u: UnsafePointer[Pair] = UnsafePointer.alloc(4)
+    u.store_element(2, Pair { a: 7, b: 2.5 })
+    let q = u.load_element(2)
+    println(q.a, " ", q.b, " ", u.load_element(1).b, " ", u.add(2).distance(u))
+    u.free(4)
+
+    let a: ArcPointer[Pair] = ArcPointer.new(Pair { a: 3, b: 1.5 })
+    let b = a.clone()
+    println(a.strong_count(), " ", a.ptr_eq(b), " ", b.read().b)
+    b.destroy()
+    println(a.is_unique())
+    a.destroy()
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "43 true\n7 2.5 0.0 2\n2 true 1.5\ntrue\n");
+}
+
+#[test]
+fn pointers_that_write_never_cross_between_tasks() {
+    // Passed to a task: both tasks could write what it points to.
+    let (code, _, stderr) = run(r#"
+import std.memory.unsafe_pointer.{UnsafePointer}
+
+func keep(p: UnsafePointer[i64]) -> i64 { p.load() }
+
+public func main() {
+    let p: UnsafePointer[i64] = UnsafePointer.alloc(1)
+    let r = group { spawn keep(p); }
+    println(r[0])
+}
+"#);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("writes through its address"), "{stderr}");
+
+    // As the element of a channel: the same.
+    let (code, _, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
+
+func pass(c: Channel[Pointer[i64]]) { c <- Pointer.alloc(8) }
+
+public func main() {
+    let n = scope {
+        let c = channel(1)
+        spawn pass(c)
+        let p = <-c
+        p.read()
+    }
+    println(n)
+}
+"#);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("writes through its address"), "{stderr}");
+}
+
+#[test]
+fn an_arc_pointer_crosses_when_its_pointee_can_be_shared() {
+    let (code, stdout, stderr) = run(r#"
+import std.memory.arc_pointer.{ArcPointer}
+
+struct Pair { a: u8, b: f64 }
+
+func weigh(p: ArcPointer[Pair]) -> f64 { p.read().b * (p.read().a as f64) }
+
+public func main() {
+    let p: ArcPointer[Pair] = ArcPointer.new(Pair { a: 3, b: 1.5 })
+    let r = group { spawn weigh(p); spawn weigh(p); }
+    println(r[0] + r[1])
+    p.destroy()
+}
+"#);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "9.0\n");
+
+    // A class is not shareable: an `ArcPointer` to one does not cross (nor
+    // could it be built: raw memory holds only plain data).
+    let (code, _, stderr) = run(r#"
+import std.memory.arc_pointer.{ArcPointer}
+
+class Counter { var n: i64 }
+
+func read(p: ArcPointer[Counter]) -> i64 { p.read().n }
+
+public func main() {
+    let p: ArcPointer[Counter] = ArcPointer.new(Counter { n: 1 })
+    let r = group { spawn read(p); }
+    println(r[0])
+}
+"#);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("shares what it points to between tasks")
+            && stderr.contains("cannot be shared"),
+        "{stderr}"
+    );
+}
+
+/// A `Pointer` to a `String` is refused even when the program only reaches
+/// it through a generic wrapper: the collector could not see the string's
+/// bytes in raw memory.
+#[test]
+fn a_pointer_to_a_string_is_refused_through_a_generic_wrapper() {
+    let (code, _, stderr) = run(r#"
+import std.memory.pointer.{Pointer}
+
+func boxed[T](value: T) -> Pointer[T] { Pointer.alloc(value) }
+
+public func main() {
+    let p = boxed("hello".to_string())
+    println(p.is_null())
+}
+"#);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("`__intrinsic_store` at `String`") && stderr.contains("garbage-collected"),
+        "{stderr}"
+    );
+}
+
+/// `run` with extra environment variables.
+fn run_with_env(source: &str, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let dir = package_with(&[("mod.code", source)]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codira"));
+    command
+        .arg("run")
+        .arg("--manifest-path")
+        .arg(dir.path().join("codira.toml"))
+        .arg("--color")
+        .arg("disable")
+        .env("CODIRA_STD_PATH", std_dir());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output: Output = command.output().expect("failed to spawn codira");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    (
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr),
+    )
+}
+
+/// Lazily initialised `let`s read by sibling tasks at once, one of them
+/// computed from the other by a slow initializer: every reader waits for the
+/// one value, computed once. With tasks as fibers a reader that finds the
+/// initialisation running on another worker suspends (its worker runs other
+/// tasks meanwhile) instead of blocking its worker, so the initialisation is
+/// owned by the reader's fiber, not its thread.
+#[test]
+fn lazy_lets_read_by_sibling_tasks_are_computed_once() {
+    let source = r#"
+func spin(n: i64) -> i64 {
+    var x = 0
+    var i = 0
+    while i < n { x = (x * 31 + i) % 1000003; i += 1 }
+    x
+}
+
+let BASE: i64 = spin(3000000) * 0 + 40
+let ANSWER: i64 = BASE + spin(2000000) * 0 + 2
+
+func read(i: i64) -> i64 { ANSWER * 10 + i }
+
+public func main() {
+    let r = group {
+        spawn read(0); spawn read(1); spawn read(2); spawn read(3);
+        spawn read(4); spawn read(5); spawn read(6); spawn read(7);
+    }
+    println(r[0], " ", r[3], " ", r[7])
+}
+"#;
+    for (fibers, workers) in [("0", "4"), ("1", "1"), ("1", "4")] {
+        let (code, stdout, stderr) = run_with_env(
+            source,
+            &[
+                ("CODIRA_TASK_FIBERS", fibers),
+                ("CODIRA_TASK_WORKERS", workers),
+            ],
+        );
+        assert_eq!(code, Some(0), "fibers={fibers} workers={workers}: {stderr}");
+        assert_eq!(stdout, "420 423 427\n", "fibers={fibers} workers={workers}");
+    }
+}

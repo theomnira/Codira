@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Weight initialisers. Xavier/Glorot (Glorot and Bengio, AISTATS 2010)
-//!   keeps activation variance roughly constant for `tanh`-like layers;
-//!   Kaiming/He (He et al., ICCV 2015) compensates for `ReLU` zeroing half
-//!   its inputs. Both take an explicit [`Rng`], so a model initialised from
-//!   a seed is reproducible.
+//! - Weight initialisers. Xavier/Glorot (Glorot and Bengio, AISTATS 2010) keeps
+//!   activation variance roughly constant for `tanh`-like layers; Kaiming/He
+//!   (He et al., ICCV 2015) compensates for `ReLU` zeroing half its inputs.
+//!   Both take an explicit [`Rng`], so a model initialised from a seed is
+//!   reproducible.
 
 use crate::{float::Float, rng::Rng, tensor::Tensor};
 

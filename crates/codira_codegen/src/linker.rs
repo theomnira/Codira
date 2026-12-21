@@ -623,7 +623,8 @@ impl Ld64Linker {
         let mut undefined = std::collections::BTreeSet::new();
         for path in &self.objects {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let file = object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file =
+                object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
             for symbol in file.symbols() {
                 if symbol.is_undefined() && symbol.is_global() {
                     if let Ok(name) = symbol.name() {
@@ -703,8 +704,8 @@ impl Linker for Ld64Linker {
         self.args.push("-o".to_owned());
         self.args.push(path_str.to_owned());
 
-        // Ensure that the `install_name` is not a full path as it is used as a unique
-        // identifier on MacOS
+        // Ensure that the `install_name` is not a full path as it is used as a
+        // unique identifier on MacOS
         self.args.push("-install_name".to_owned());
         self.args.push(filename_str.to_owned());
 
@@ -874,6 +875,10 @@ impl Linker for MsvcLinker {
         // the DLL then overwrote it. That was a file written purely to be
         // destroyed, at about a millisecond per link.
         self.args.push("/NOIMPLIB".to_owned());
+        // A timestamp made from the contents instead of the clock, so the
+        // same program links to the same bytes: an update certificate names
+        // the old library by its hash.
+        self.args.push("/Brepro".to_owned());
         self.args.push(format!("/OUT:{dll_path_str}"));
         Ok(())
     }

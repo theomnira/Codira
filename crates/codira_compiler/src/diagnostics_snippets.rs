@@ -170,8 +170,19 @@ fn emit_diagnostic(
         slices: annotations
             .iter()
             .filter_map(|file| {
+                // An annotation past the end of the text the programmer wrote
+                // points into compiler-generated source (spliced onto the end
+                // of the file before parsing, see `codira_hir::lazy_derive`):
+                // the HIR reports those at the code they were made from, so
+                // one here is a bug, shown without a snippet rather than
+                // crashing the renderer.
+                let in_text: Vec<_> = file
+                    .annotations
+                    .iter()
+                    .filter(|a| usize::from(a.range.end()) <= file.source_code.len())
+                    .collect();
                 let first_offset = {
-                    let mut iter = file.annotations.iter();
+                    let mut iter = in_text.iter();
                     match iter.next() {
                         Some(first) => {
                             let first = first.range.start();
@@ -186,8 +197,7 @@ fn emit_diagnostic(
                     source: &file.source_code[line_offset..],
                     line_start: first_offset_line.line as usize + 1,
                     origin: Some(file.relative_file_path.as_ref()),
-                    annotations: file
-                        .annotations
+                    annotations: in_text
                         .iter()
                         .map(|annotation| SourceAnnotation {
                             range: (

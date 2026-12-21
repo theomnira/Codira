@@ -73,9 +73,9 @@
 //! running rolls back. A window that ends without a fault commits the swap
 //! at the next `update`.
 
+#[cfg(unix)]
+use std::{cell::RefCell, ffi::c_void};
 use std::{
-    cell::RefCell,
-    ffi::c_void,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -109,6 +109,7 @@ pub(crate) struct Window {
     calls: AtomicU64,
     /// Every function start the dispatch table knows, sorted, with the
     /// function's name and whether the update replaced it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     starts: Vec<(usize, String, bool)>,
     /// The first fault, if any.
     pub(crate) fault: Mutex<Option<Fault>>,
@@ -148,6 +149,7 @@ impl Window {
     }
 
     /// The replaced function `pc` is in, if it is in one.
+    #[cfg(unix)]
     fn replaced_at(&self, pc: usize) -> Option<&str> {
         let idx = self.starts.partition_point(|(start, _, _)| *start <= pc);
         let (_, name, replaced) = self.starts.get(idx.checked_sub(1)?)?;
@@ -158,6 +160,7 @@ impl Window {
 /// The thread's runtime state when a guarded call starts: what a fault's
 /// jump back to the guard must put back or end. See "What the jump skips"
 /// in the module documentation.
+#[cfg(unix)]
 struct ThreadMark {
     /// Mutator mode and guard depth, stack bound, frame-record chain.
     safepoint: codira_memory::gc::safepoint::ThreadCheckpoint,
@@ -171,6 +174,7 @@ struct ThreadMark {
     debug: usize,
 }
 
+#[cfg(unix)]
 impl ThreadMark {
     fn save() -> ThreadMark {
         ThreadMark {
@@ -184,6 +188,7 @@ impl ThreadMark {
 }
 
 /// A guarded call in progress on this thread.
+#[cfg(unix)]
 #[derive(Clone)]
 struct Active {
     window: Arc<Window>,
@@ -193,6 +198,7 @@ struct Active {
     db: (usize, usize),
 }
 
+#[cfg(unix)]
 thread_local! {
     /// The guarded call this thread is in.
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
@@ -271,8 +277,10 @@ pub(crate) unsafe fn guarded<F: FnOnce()>(window: &Arc<Window>, call: F) -> Resu
 /// A compile-time check that a guarded call owns nothing with a
 /// destructor (see [`guarded`]): naming `ASSERTED` fails to compile
 /// otherwise.
+#[cfg(unix)]
 struct NoDrop<F>(std::marker::PhantomData<F>);
 
+#[cfg(unix)]
 impl<F> NoDrop<F> {
     const ASSERTED: () = assert!(
         !std::mem::needs_drop::<F>(),
@@ -292,6 +300,7 @@ pub(crate) unsafe fn guarded<F: FnOnce()>(_window: &Arc<Window>, call: F) -> Res
 /// `report`: it does when the call is guarded and `pc` is in a function
 /// the update replaced. The report is printed either way by the caller or
 /// here, so a fault is never silent.
+#[cfg(unix)]
 fn escapes(report: String, pc: *const c_void) -> u8 {
     // A Rust panic here would have to unwind through Codira frames, which
     // have no unwind tables: the process would abort. One that happens
@@ -304,6 +313,7 @@ fn escapes(report: String, pc: *const c_void) -> u8 {
     .unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn decide(report: String, pc: *const c_void) -> u8 {
     let Some(active) = ACTIVE.with(|active| active.borrow().clone()) else {
         return 0;

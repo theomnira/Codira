@@ -463,7 +463,8 @@ mod tests {
         contract.memoizable = true;
         engine.register_contract(contract);
 
-        // First fault -> ReturnDefault -> 0, and the site's last_result caches it.
+        // First fault -> ReturnDefault -> 0, and the site's last_result caches
+        // it.
         let _ = engine.handle_fault(1, FaultClass::Timeout);
         let sites = engine.sites.lock();
         let site = sites.get(&1).unwrap().lock();

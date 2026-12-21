@@ -1087,6 +1087,7 @@ fn prove(args: ProveArgs) -> anyhow::Result<ExitStatus> {
                 target: None,
             },
             intent_sha256: sha256_hex(intent_text.as_bytes()),
+            prover_revision: codira_update::PROVER_REVISION,
         },
         intent: intent_text,
         level,

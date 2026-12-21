@@ -41,6 +41,7 @@ unsafe fn read<T: Copy>(handle: GcPtr, offset: usize) -> T {
 
 #[test]
 fn reference_fields_are_pointer_sized() {
+    let _serial = crate::serial();
     let (node, leaf) = node_type();
     let two_refs = StructTypeBuilder::new("TwoRefs")
         .add_field("a", leaf.clone())
@@ -60,6 +61,7 @@ fn reference_fields_are_pointer_sized() {
 
 #[test]
 fn struct_field_holding_an_array_keeps_the_array_alive() {
+    let _serial = crate::serial();
     let (_, leaf) = node_type();
     let leaves = leaf.array_type();
     let holder = StructTypeBuilder::new("Holder")
@@ -122,6 +124,7 @@ fn struct_field_holding_an_array_keeps_the_array_alive() {
 
 #[test]
 fn references_inside_inline_value_structs_are_traced() {
+    let _serial = crate::serial();
     let (_, leaf) = node_type();
     let pair = StructTypeBuilder::new("Pair")
         .set_memory_kind(StructMemoryKind::Value)
@@ -158,6 +161,7 @@ fn references_inside_inline_value_structs_are_traced() {
 
 #[test]
 fn arrays_of_value_structs_trace_their_references() {
+    let _serial = crate::serial();
     let (_, leaf) = node_type();
     let pair = StructTypeBuilder::new("Pair")
         .set_memory_kind(StructMemoryKind::Value)
@@ -185,6 +189,7 @@ fn arrays_of_value_structs_trace_their_references() {
 
 #[test]
 fn large_objects_are_allocated_and_freed() {
+    let _serial = crate::serial();
     let big = StructTypeBuilder::new("Big")
         .add_fields((0..600).map(|i| (format!("f{i}"), i64::type_info().clone())))
         .finish();
@@ -214,6 +219,7 @@ fn large_objects_are_allocated_and_freed() {
 
 #[test]
 fn freed_cells_are_reused() {
+    let _serial = crate::serial();
     let (node, _) = node_type();
     let gc = Gc::default();
 
@@ -241,6 +247,7 @@ const PER_THREAD: usize = 5_000;
 
 #[test]
 fn allocation_from_many_threads() {
+    let _serial = crate::serial();
     let (node, leaf) = node_type();
     let gc = Arc::new(Gc::default());
 
@@ -297,6 +304,7 @@ fn allocation_from_many_threads() {
 
 #[test]
 fn heap_outlives_thread_caches_and_vice_versa() {
+    let _serial = crate::serial();
     let (node, _) = node_type();
     // A thread allocates in a heap that is dropped while the thread lives on
     // and allocates in a second heap.
@@ -334,6 +342,7 @@ const BLOCK: usize = 64 * 1024;
 
 #[test]
 fn heap_limit_collects_then_retries_with_stack_roots() {
+    let _serial = crate::serial();
     let (node, leaf) = node_type();
     let gc = Arc::new(Gc::default());
     gc.set_heap_limit(Some(4 * BLOCK));
@@ -365,6 +374,7 @@ fn heap_limit_collects_then_retries_with_stack_roots() {
 
 #[test]
 fn heap_limit_exhaustion_is_an_error() {
+    let _serial = crate::serial();
     let (_, leaf) = node_type();
     let gc = Arc::new(Gc::default());
     gc.set_heap_limit(Some(2 * BLOCK));
@@ -397,6 +407,7 @@ fn heap_limit_exhaustion_is_an_error() {
 
 #[test]
 fn a_thread_outside_codira_code_does_not_hold_up_a_collection() {
+    let _serial = crate::serial();
     let (_, leaf) = node_type();
     let gc = Arc::new(Gc::default());
     gc.set_heap_limit(Some(2 * BLOCK));

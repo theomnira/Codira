@@ -95,6 +95,7 @@
 //! operation passes its payload's size, because one session carries
 //! different types at different steps; the compiler has checked that both
 //! sides agree on every step (`codira_hir::expr::session`).
+mod fiber;
 mod group;
 mod in_flight;
 mod ring;
@@ -109,9 +110,16 @@ use std::{
 };
 
 use codira_memory::gc::safepoint::blocking;
-use parking_lot::{Condvar, Mutex};
+pub(crate) use fiber::{identity as fiber_identity, WaitQueue};
+use parking_lot::Mutex;
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
+
+/// Whether tasks run as fibers in this process (`CODIRA_TASK_FIBERS=1`,
+/// read once; see `fiber`).
+pub fn fibers_enabled() -> bool {
+    fiber::enabled()
+}
 
 use crate::{FunctionDefinition, IntoFunctionDefinition};
 
@@ -174,7 +182,7 @@ pub(crate) struct TaskSet {
     /// Tasks spawned and not yet finished.
     pending: AtomicUsize,
     lock: Mutex<()>,
-    finished: Condvar,
+    finished: WaitQueue,
     /// The task that opened the set; `None` on a thread that is not running
     /// a task (the host), unless a [`CancelToken`] is in force.
     parent: Option<Arc<TaskCtx>>,
@@ -224,7 +232,7 @@ impl TaskSet {
         Arc::new(TaskSet {
             pending: AtomicUsize::new(0),
             lock: Mutex::new(()),
-            finished: Condvar::new(),
+            finished: WaitQueue::new(),
             parent: CURRENT.with(|current| current.borrow().clone()),
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(0),
@@ -297,8 +305,8 @@ impl TaskSet {
 /// [`run`], after the task's body returned and, for a group's task, after
 /// its result was copied into the group's root region. What a region must
 /// never contain: anything reachable from a task's *result* (a group hands
-/// it to the joining task) or from a channel (only scalars cross them
-/// today). Until the compiler can prove that, no task allocates in a
+/// it to the joining task) or from a channel (values that hold references
+/// cross them). Until the compiler can prove that, no task allocates in a
 /// region, so this stays empty and costs nothing.
 struct TaskRegion;
 
@@ -398,7 +406,7 @@ impl CancelToken {
         let set = Arc::new(TaskSet {
             pending: AtomicUsize::new(0),
             lock: Mutex::new(()),
-            finished: Condvar::new(),
+            finished: WaitQueue::new(),
             parent: CURRENT.with(|current| current.borrow().clone()),
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(1),
@@ -434,16 +442,28 @@ impl CancelToken {
     }
 }
 
-/// Waits on `condvar` while `blocked` holds, letting the scheduler
-/// compensate. Called inside a blocking region.
+/// Waits on `queue` while `blocked` holds: a fiber suspends; a thread
+/// waits, letting the scheduler compensate. Called inside a blocking
+/// region.
 fn wait_while<T>(
-    condvar: &Condvar,
+    queue: &WaitQueue,
     guard: &mut parking_lot::MutexGuard<'_, T>,
     mut blocked: impl FnMut(&T) -> bool,
 ) {
     while blocked(guard) {
+        wait_on(queue, guard);
+    }
+}
+
+/// One wait on `queue` (see [`wait_while`]); a thread that is a worker
+/// leaves the cooperative set meanwhile, a fiber does not (its worker runs
+/// other fibers).
+fn wait_on<T>(queue: &WaitQueue, guard: &mut parking_lot::MutexGuard<'_, T>) {
+    if fiber::on_fiber() {
+        queue.wait(guard);
+    } else {
         scheduler().block_begin();
-        condvar.wait(guard);
+        queue.wait(guard);
         scheduler().block_end();
     }
 }
@@ -483,8 +503,8 @@ struct Channel {
     /// registered on the channel. Taken only to sleep and to wake sleepers,
     /// never to move an element.
     sleepers: Mutex<Vec<Arc<SelectWaiter>>>,
-    not_empty: Condvar,
-    not_full: Condvar,
+    not_empty: WaitQueue,
+    not_full: WaitQueue,
     /// Sends and receives that are (about to be) asleep on this channel. A
     /// waker clears it as it notifies them all; one that must sleep again
     /// raises it again. So a burst of operations after one sleeper went to
@@ -497,7 +517,7 @@ struct Channel {
 /// One sleeping `select`, registered on every channel it waits on.
 struct SelectWaiter {
     woken: Mutex<bool>,
-    wake: Condvar,
+    wake: WaitQueue,
 }
 
 impl Channel {
@@ -513,7 +533,7 @@ impl Channel {
     /// this read, which then sees the sleeper -- and takes `sleepers` to
     /// notify it once it waits. No fence is needed on the common path, where
     /// nobody sleeps.
-    fn wake(&self, condvar: &Condvar) {
+    fn wake(&self, condvar: &WaitQueue) {
         // A load first: the common path, nobody asleep, writes nothing.
         if self.sleeping.load(Ordering::SeqCst) == 0 && self.selecting.load(Ordering::SeqCst) == 0 {
             return;
@@ -559,7 +579,7 @@ impl Channel {
 
     /// Sleeps on `condvar` while `blocked` says the ring is still full (or
     /// empty). Called inside a blocking region; moves no element.
-    fn sleep_while(&self, condvar: &Condvar, blocked: impl Fn(&ring::Ring) -> bool) {
+    fn sleep_while(&self, condvar: &WaitQueue, blocked: impl Fn(&ring::Ring) -> bool) {
         let mut guard = self.sleepers.lock();
         loop {
             self.sleeping.fetch_add(1, Ordering::SeqCst);
@@ -571,9 +591,7 @@ impl Channel {
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
                 return;
             }
-            scheduler().block_begin();
-            condvar.wait(&mut guard);
-            scheduler().block_end();
+            wait_on(condvar, &mut guard);
             // Woken (the waker cleared the count) or spuriously: look again,
             // raising the count again if it must sleep on.
         }
@@ -604,6 +622,12 @@ pub(crate) enum Open {
     Group(usize),
 }
 
+/// Exchanges the thread's open scopes and groups with `state`: a switch to
+/// or from a fiber (`fiber`), whose scopes are its own.
+fn swap_fiber_open(state: &mut Vec<Open>) {
+    OPEN.with(|open| std::mem::swap(&mut *open.borrow_mut(), state));
+}
+
 fn note_opened(open: Open) {
     OPEN.with(|o| o.borrow_mut().push(open));
 }
@@ -621,6 +645,7 @@ fn note_closed(handle: usize) {
 }
 
 /// How many scopes and groups this thread has open.
+#[cfg(unix)]
 pub(crate) fn open_depth() -> usize {
     OPEN.with(|o| o.borrow().len())
 }
@@ -631,6 +656,7 @@ pub(crate) fn open_depth() -> usize {
 /// joined, then the scope or group is released. For a call a probation
 /// fault abandons (see `probation`), before its frames are gone: a task
 /// may borrow from them until it is joined.
+#[cfg(unix)]
 pub(crate) fn abandon_since(depth: usize) {
     let opened = OPEN.with(|o| {
         let mut open = o.borrow_mut();
@@ -654,12 +680,14 @@ pub(crate) fn abandon_since(depth: usize) {
 
 /// The task this thread runs and its priority, as saved by
 /// [`task_context`].
+#[cfg(unix)]
 pub(crate) struct TaskContext {
     current: Option<Arc<TaskCtx>>,
     priority: scheduler::Priority,
 }
 
 /// Saves which task this thread runs and at what priority.
+#[cfg(unix)]
 pub(crate) fn task_context() -> TaskContext {
     TaskContext {
         current: CURRENT.with(|c| c.borrow().clone()),
@@ -668,6 +696,7 @@ pub(crate) fn task_context() -> TaskContext {
 }
 
 /// Puts back what [`task_context`] saved.
+#[cfg(unix)]
 pub(crate) fn restore_task_context(context: TaskContext) {
     scheduler::set_current_priority(context.priority);
     CURRENT.with(|c| *c.borrow_mut() = context.current);
@@ -730,7 +759,13 @@ extern "C" fn scope_end(scope: usize) {
 
 /// `cancelled()`: 1 if the current task has been cancelled, 0 otherwise.
 extern "C" fn task_cancelled() -> usize {
-    usize::from(is_cancelled())
+    let cancelled = is_cancelled();
+    if !cancelled {
+        // A task that polls `cancelled()` waits for another to cancel it:
+        // on a fiber, let that one run.
+        fiber::yield_now();
+    }
+    usize::from(cancelled)
 }
 
 extern "C" fn channel_new(scope: usize, capacity: usize, element_size: usize) -> usize {
@@ -752,8 +787,8 @@ fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool)
         ring: ring::Ring::new(capacity, stride, rooted),
         element_size,
         sleepers: Mutex::new(Vec::new()),
-        not_empty: Condvar::new(),
-        not_full: Condvar::new(),
+        not_empty: WaitQueue::new(),
+        not_full: WaitQueue::new(),
         sleeping: AtomicUsize::new(0),
         selecting: AtomicUsize::new(0),
     });
@@ -791,6 +826,11 @@ fn with_backoff(ready: impl Fn() -> bool, mut attempt: impl FnMut() -> bool) -> 
     if attempt() {
         return true;
     }
+    // On a fiber whose worker has other fibers ready, the partner is
+    // likely one of them: suspending lets it run, spinning only delays it.
+    if fiber::on_fiber() && fiber::others_ready() {
+        return false;
+    }
     for step in 0..=SPIN_STEPS + YIELD_STEPS {
         if step <= SPIN_STEPS {
             for _ in 0..1u32 << step {
@@ -815,7 +855,7 @@ fn with_backoff(ready: impl Fn() -> bool, mut attempt: impl FnMut() -> bool) -> 
 /// able to look at either while that happens.
 fn transfer(
     channel: &Channel,
-    condvar: &Condvar,
+    condvar: &WaitQueue,
     ready: impl Fn(&ring::Ring) -> bool,
     blocked: impl Fn(&ring::Ring) -> bool,
     mut attempt: impl FnMut() -> bool,
@@ -1018,7 +1058,7 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     }
     let waiter = Arc::new(SelectWaiter {
         woken: Mutex::new(false),
-        wake: Condvar::new(),
+        wake: WaitQueue::new(),
     });
     // The attempts run on a running thread, the sleeps inside a blocking
     // region: an operation moves an element, which may hold references,
@@ -1059,6 +1099,9 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             }
         }
         if has_default != 0 {
+            // A loop that polls with `default` must not keep its worker
+            // from the fibers it waits for.
+            fiber::yield_now();
             return count;
         }
         if !registered {
@@ -1638,5 +1681,381 @@ mod tests {
             assert_eq!(total, expected);
             scope_end(scope);
         });
+    }
+
+    // ---- fiber mode (`fiber`) ----------------------------------------------
+    //
+    // The `fiber_*` tests need `CODIRA_TASK_FIBERS=1`, read once per
+    // process, one worker (so every fiber shares it) and the process to
+    // themselves: `fiber_tests_run_in_fiber_mode` runs them in such a child
+    // process (`CODIRA_FIBER_TESTS=1`), and each one does nothing in any
+    // other.
+
+    /// Runs the `fiber_*` tests of this module in a child process with
+    /// fibers on and one worker.
+    #[test]
+    fn fiber_tests_run_in_fiber_mode() {
+        if std::env::var_os("CODIRA_FIBER_TESTS").is_some() || !fiber_mode_supported() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tasks::tests::fiber_", "--test-threads=1"])
+            .env("CODIRA_TASK_FIBERS", "1")
+            .env("CODIRA_TASK_WORKERS", "1")
+            .env("CODIRA_FIBER_TESTS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "fiber-mode tests failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Five tests, and this one (which returns at once there).
+        assert!(stdout.contains("test result: ok. 6 passed"), "{stdout}");
+    }
+
+    fn fiber_mode_supported() -> bool {
+        cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    }
+
+    fn fiber_test(test: impl FnOnce() + Send + 'static) {
+        if std::env::var_os("CODIRA_FIBER_TESTS").is_none() || !fiber::enabled() {
+            return;
+        }
+        with_timeout(test);
+    }
+
+    extern "C" fn receive_one(args: *mut u8) {
+        // SAFETY: the test passes a channel handle.
+        let channel = unsafe { *args.cast::<usize>() };
+        let _ = receive(channel);
+    }
+
+    /// Fibers suspended on a channel count as inside Codira code: what a
+    /// reload, the drain gate and an update need (`exclusive`) is refused
+    /// until their tasks have ended, as for parked threads.
+    #[test]
+    fn fiber_suspended_tasks_count_as_inside_codira() {
+        fiber_test(|| {
+            let before = stats().fiber_suspends;
+            let scope = scope_begin();
+            let channel = channel_new(scope, 8, 8);
+            for _ in 0..4 {
+                scope_spawn(
+                    scope,
+                    receive_one as TaskEntry as usize,
+                    std::ptr::from_ref(&channel) as usize,
+                    std::mem::size_of::<usize>(),
+                );
+            }
+            while stats().fiber_suspends < before + 4 {
+                std::thread::yield_now();
+            }
+            assert!(
+                codira_memory::gc::safepoint::exclusive(|| ()).is_none(),
+                "exclusive ran while fibers were suspended inside their tasks"
+            );
+            for value in 0..4 {
+                send(channel, value);
+            }
+            scope_end(scope);
+            assert!(
+                codira_memory::gc::safepoint::exclusive(|| ()).is_some(),
+                "exclusive refused after every task ended"
+            );
+        });
+    }
+
+    static PING_STOP: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn ping(args: *mut u8) {
+        // SAFETY: the test passes two channel handles.
+        let (to, from) = unsafe { *args.cast::<(usize, usize)>() };
+        loop {
+            let stop = PING_STOP.load(Ordering::SeqCst);
+            send(to, if stop { -1 } else { 1 });
+            if stop {
+                return;
+            }
+            let _ = receive(from);
+        }
+    }
+
+    extern "C" fn pong(args: *mut u8) {
+        // SAFETY: as in `ping`.
+        let (from, to) = unsafe { *args.cast::<(usize, usize)>() };
+        while receive(from) >= 0 {
+            send(to, 1);
+        }
+    }
+
+    extern "C" fn stopper(args: *mut u8) {
+        // SAFETY: the test passes a channel handle.
+        let channel = unsafe { *args.cast::<usize>() };
+        let _ = receive(channel);
+        PING_STOP.store(true, Ordering::SeqCst);
+    }
+
+    /// Two fibers that keep readying each other through run-next do not
+    /// keep their worker from a third that became ready meanwhile: the
+    /// run-next streak is bounded. With one worker, an unbounded streak
+    /// would never run the stopper, and the pair would never end.
+    #[test]
+    fn fiber_ping_pong_pair_does_not_starve_its_worker() {
+        fiber_test(|| {
+            PING_STOP.store(false, Ordering::SeqCst);
+            let scope = scope_begin();
+            let a = channel_new(scope, 1, 8);
+            let b = channel_new(scope, 1, 8);
+            let start = channel_new(scope, 1, 8);
+            scope_spawn(
+                scope,
+                stopper as TaskEntry as usize,
+                std::ptr::from_ref(&start) as usize,
+                std::mem::size_of::<usize>(),
+            );
+            let suspends = stats().fiber_suspends;
+            while stats().fiber_suspends == suspends {
+                std::thread::yield_now();
+            }
+            let pair = (a, b);
+            scope_spawn(
+                scope,
+                ping as TaskEntry as usize,
+                std::ptr::from_ref(&pair) as usize,
+                std::mem::size_of::<(usize, usize)>(),
+            );
+            scope_spawn(
+                scope,
+                pong as TaskEntry as usize,
+                std::ptr::from_ref(&pair) as usize,
+                std::mem::size_of::<(usize, usize)>(),
+            );
+            // Let the pair get going, then ready the stopper from here.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            send(start, 1);
+            scope_end(scope);
+            assert!(PING_STOP.load(Ordering::SeqCst));
+        });
+    }
+
+    extern "C" fn sleep_briefly(_args: *mut u8) {
+        blocking_io(|| std::thread::sleep(std::time::Duration::from_millis(50)));
+    }
+
+    /// `blocking_io` on a fiber runs on an I/O thread: forty 50 ms sleeps
+    /// on one worker overlap instead of taking two seconds, and the worker
+    /// is not replaced (it never blocks).
+    #[test]
+    fn fiber_blocking_calls_do_not_block_the_worker() {
+        fiber_test(|| {
+            let started = stats().threads_started;
+            let begin = std::time::Instant::now();
+            let scope = scope_begin();
+            for _ in 0..40 {
+                scope_spawn(scope, sleep_briefly as TaskEntry as usize, 0, 0);
+            }
+            scope_end(scope);
+            let elapsed = begin.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(1000),
+                "forty 50 ms sleeps took {elapsed:?} on one worker"
+            );
+            assert!(
+                stats().threads_started <= started.max(1),
+                "a worker was started for a blocked fiber: {:?}",
+                stats()
+            );
+        });
+    }
+
+    extern "C" fn poll_until_value(args: *mut u8) {
+        // SAFETY: the test passes two channel handles.
+        let (input, output) = unsafe { *args.cast::<(usize, usize)>() };
+        let mut value = 0i64;
+        // Waits by polling with `default`, as a loop that also does
+        // something else between looks would.
+        while select(&[receive_case(input, &mut value)], true) != 0 {}
+        send(output, value);
+    }
+
+    extern "C" fn send_seven_later(args: *mut u8) {
+        // SAFETY: the test passes a channel handle.
+        let channel = unsafe { *args.cast::<usize>() };
+        send(channel, 7);
+    }
+
+    /// A fiber that polls with `select`/`default` lets the fiber it waits
+    /// for run on the same worker.
+    #[test]
+    fn fiber_polling_select_lets_others_run() {
+        fiber_test(|| {
+            let scope = scope_begin();
+            let input = channel_new(scope, 1, 8);
+            let output = channel_new(scope, 1, 8);
+            let pair = (input, output);
+            scope_spawn(
+                scope,
+                poll_until_value as TaskEntry as usize,
+                std::ptr::from_ref(&pair) as usize,
+                std::mem::size_of::<(usize, usize)>(),
+            );
+            scope_spawn(
+                scope,
+                send_seven_later as TaskEntry as usize,
+                std::ptr::from_ref(&input) as usize,
+                std::mem::size_of::<usize>(),
+            );
+            assert_eq!(receive(output), 7);
+            scope_end(scope);
+        });
+    }
+
+    extern "C" fn relay_many(args: *mut u8) {
+        // SAFETY: the test passes two channel handles.
+        let (from, to) = unsafe { *args.cast::<(usize, usize)>() };
+        for _ in 0..10_000 {
+            let value = receive(from);
+            send(to, value + 1);
+        }
+    }
+
+    extern "C" fn source_many(args: *mut u8) {
+        // SAFETY: the test passes a channel handle.
+        let channel = unsafe { *args.cast::<usize>() };
+        for value in 0..10_000i64 {
+            send(channel, value);
+        }
+    }
+
+    extern "C" fn check_many(args: *mut u8) {
+        // SAFETY: the test passes two channel handles.
+        let (from, report) = unsafe { *args.cast::<(usize, usize)>() };
+        let mut bad = 0i64;
+        for expected in 0..10_000i64 {
+            if receive(from) != expected + 2 {
+                bad += 1;
+            }
+        }
+        send(report, bad);
+    }
+
+    /// A pipeline of fibers on one worker -- source, two relays, checker --
+    /// delivers every element in order, its stages suspending and readying
+    /// each other.
+    #[test]
+    fn fiber_pipeline_on_one_worker_delivers_in_order() {
+        fiber_test(|| {
+            let before = stats();
+            let scope = scope_begin();
+            let a = channel_new(scope, 4, 8);
+            let b = channel_new(scope, 4, 8);
+            let c = channel_new(scope, 4, 8);
+            let report = channel_new(scope, 1, 8);
+            scope_spawn(
+                scope,
+                source_many as TaskEntry as usize,
+                std::ptr::from_ref(&a) as usize,
+                std::mem::size_of::<usize>(),
+            );
+            for pair in [(a, b), (b, c)] {
+                scope_spawn(
+                    scope,
+                    relay_many as TaskEntry as usize,
+                    std::ptr::from_ref(&pair) as usize,
+                    std::mem::size_of::<(usize, usize)>(),
+                );
+            }
+            let checker = (c, report);
+            scope_spawn(
+                scope,
+                check_many as TaskEntry as usize,
+                std::ptr::from_ref(&checker) as usize,
+                std::mem::size_of::<(usize, usize)>(),
+            );
+            assert_eq!(
+                receive(report),
+                0,
+                "elements arrived out of order or changed"
+            );
+            scope_end(scope);
+            let after = stats();
+            assert_eq!(after.fibers - before.fibers, 4);
+            assert!(after.fiber_suspends > before.fiber_suspends);
+            assert_eq!(after.threads, 1, "one worker: {after:?}");
+        });
+    }
+
+    /// Recurses until the stack runs out.
+    #[inline(never)]
+    fn recurse(depth: u64) -> u64 {
+        let frame = [depth; 64];
+        std::hint::black_box(&frame);
+        if std::hint::black_box(depth) == u64::MAX {
+            return 0;
+        }
+        recurse(depth + 1).wrapping_add(frame[3])
+    }
+
+    extern "C" fn recurse_forever(_args: *mut u8) {
+        std::hint::black_box(recurse(0));
+    }
+
+    /// In a child process (`CODIRA_TEST_STACK_OVERFLOW=1`): a task that
+    /// recurses without end.
+    #[test]
+    fn stack_overflow_child() {
+        if std::env::var_os("CODIRA_TEST_STACK_OVERFLOW").is_none() {
+            return;
+        }
+        let scope = scope_begin();
+        scope_spawn(scope, recurse_forever as TaskEntry as usize, 0, 0);
+        scope_end(scope);
+    }
+
+    /// A task that overflows its stack ends the process with the standard
+    /// library's stack-overflow error, on a fiber (its guard page) as on a
+    /// thread -- not with a bare segmentation fault.
+    #[test]
+    fn a_task_overflowing_its_stack_reports_it_in_both_modes() {
+        if std::env::var_os("CODIRA_TEST_STACK_OVERFLOW").is_some() || !fiber_mode_supported() {
+            return;
+        }
+        for fibers in ["0", "1"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "tasks::tests::stack_overflow_child",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .env("CODIRA_TEST_STACK_OVERFLOW", "1")
+                .env("CODIRA_TASK_FIBERS", fibers)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "fibers={fibers}: the child did not fail"
+            );
+            assert!(
+                stderr.contains("has overflowed its stack")
+                    && stderr.contains("fatal runtime error: stack overflow"),
+                "fibers={fibers}: {stderr}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGABRT),
+                    "fibers={fibers}: {:?}",
+                    output.status
+                );
+            }
+        }
     }
 }

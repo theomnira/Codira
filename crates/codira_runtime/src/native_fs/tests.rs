@@ -146,11 +146,8 @@ fn directories_are_not_files() {
     let dir_path = dir.path().to_str().unwrap();
     let result = open(dir_path, FS_READ);
     // Unix opens the directory and the runtime refuses it; Windows refuses
-    // to open it at all.
-    assert!(
-        result == i64::from(FS_ERR_IS_A_DIRECTORY) || result == i64::from(FS_ERR_PERMISSION_DENIED),
-        "{result}"
-    );
+    // to open it at all, which the runtime reports the same way.
+    assert_eq!(result, i64::from(FS_ERR_IS_A_DIRECTORY));
     let (addr, len) = raw(dir_path);
     assert!(codira_fs_remove(addr, len) < 0);
 

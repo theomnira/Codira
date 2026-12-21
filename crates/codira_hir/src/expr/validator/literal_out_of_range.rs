@@ -3,11 +3,10 @@
 //! Date: August 6, 2026
 //!
 //! Functionality:
-//! - Reports a number literal that does not fit its type: an integer above
-//!   the type's maximum (or, directly under unary minus, below its
-//!   minimum), and a finite float literal typed `f32` that rounds to
-//!   infinity there.
-//!   Every literal of the body is checked, wherever it is nested.
+//! - Reports a number literal that does not fit its type: an integer above the
+//!   type's maximum (or, directly under unary minus, below its minimum), and a
+//!   finite float literal typed `f32` that rounds to infinity there. Every
+//!   literal of the body is checked, wherever it is nested.
 use rustc_hash::FxHashSet;
 
 use super::ExprValidator;
@@ -72,6 +71,60 @@ impl ExprValidator<'_> {
                 continue;
             };
             let Some(literal) = source.value.left().and_then(|ptr| ptr.cast()) else {
+                continue;
+            };
+            sink.push(LiteralOutOfRange {
+                literal: InFile::new(source.file_id, literal),
+                ty,
+            });
+        }
+
+        // Literal patterns too: `300 -> ..` cannot match a `u8`, nor `-129`
+        // an `i8`, and an `f32` pattern beyond its range would never match.
+        for (pat_id, pat) in self.body.pats() {
+            let crate::expr::Pat::Literal(literal) = pat else {
+                continue;
+            };
+            let out_of_range = match (literal, self.infer[pat_id].interned()) {
+                (Literal::Int(lit), TyKind::Int(int_ty)) => {
+                    let resolved = int_ty.resolve(&layout);
+                    let max = resolved.max();
+                    let limit = if self.body.is_negated_pat(pat_id)
+                        && resolved.signedness == Signedness::Signed
+                    {
+                        max + 1
+                    } else {
+                        max
+                    };
+                    (lit.value > limit).then(|| int_ty.as_str())
+                }
+                (Literal::Float(lit), TyKind::Float(float_ty))
+                    if float_ty.bitness == FloatBitness::X32 =>
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let rounded = lit.value as f32;
+                    (lit.value.is_finite() && rounded.is_infinite()).then(|| float_ty.as_str())
+                }
+                _ => None,
+            };
+            let Some(ty) = out_of_range else {
+                continue;
+            };
+            let Some(source) = self.body_source_map.pat_syntax(pat_id) else {
+                continue;
+            };
+            let Some(literal) = source
+                .value
+                .left()
+                .and_then(|ptr| {
+                    let node = ptr.to_node(&self.db.parse(source.file_id).syntax_node());
+                    match node.kind() {
+                        codira_syntax::ast::PatKind::LiteralPat(lit) => lit.literal(),
+                        _ => None,
+                    }
+                })
+                .map(|lit| codira_syntax::AstPtr::new(&lit))
+            else {
                 continue;
             };
             sink.push(LiteralOutOfRange {

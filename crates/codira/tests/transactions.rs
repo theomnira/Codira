@@ -23,7 +23,10 @@ fn std_dir() -> PathBuf {
 }
 
 fn literal(path: &Path) -> String {
-    path.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"")
+    path.to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn run(source: &str) -> Output {
@@ -209,7 +212,11 @@ fn transact_commits_on_ok_and_aborts_rows_and_indexes_otherwise() {
     );
     let output = run(&source);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(stdout.contains("step 0"), "{stdout}");
 }
 
@@ -243,7 +250,10 @@ public func main() {
         .replace("DIR", &literal(data.path())),
     ));
     assert!(!first.status.success(), "{first:?}");
-    assert!(String::from_utf8_lossy(&first.stderr).contains("boom"), "{first:?}");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("boom"),
+        "{first:?}"
+    );
     assert!(!String::from_utf8_lossy(&first.stdout).contains("not reached"));
     let second = run(&program(
         r#"
@@ -257,6 +267,10 @@ public func main() {
         .replace("DIR", &literal(data.path())),
     ));
     let stdout = String::from_utf8_lossy(&second.stdout);
-    assert!(second.status.success(), "{stdout}{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert!(stdout.contains("rows 0"), "{stdout}");
 }

@@ -20,8 +20,9 @@
 //! array elements, `a.len()`, and class and array literals (allocation).
 //! Anything else -- a value-struct literal, a spread, a string, a `match`, a
 //! closure, a method call, another builtin, a function value, an allocation
-//! inside a `while` loop, a heap-touching call to a callee declared changed
-//! -- is *unsupported*, with the construct named, and the update is refused.
+//! inside a `while` loop, a heap call to a callee `equal` only under `when`
+//! or one that may write anything -- is *unsupported*, with the construct
+//! named, and the update is refused.
 //!
 //! # The heap level
 //!
@@ -40,6 +41,15 @@
 //! type keeps its value (the runtime's rule), and every other field is
 //! arbitrary -- unless the class has a declared relation.
 //!
+//! Each version's `requires` bounds the inputs. A clause over the scalars is
+//! encoded over the interface; one that reads the heap (`c.n > 0`,
+//! `a.len() > 0`) or divides by anything but a non-zero literal (`10 / k == 5`)
+//! is evaluated by its side over the shared entry heap, and assumed where its
+//! own side conditions (an index in bounds, a division that does not trap)
+//! hold, so that an ill-defined clause rules out no input on which it is
+//! undefined. The proof does not lean on every caller having been verified:
+//! an unverified caller may still pass such an input to the new version.
+//!
 //! # Declared relations
 //!
 //! A class whose layout changes may come with the intent's relation `rho`
@@ -48,16 +58,18 @@
 //! migration obligation proves every migrated object satisfies `rho` and the
 //! new invariant given the old one, which the gate checks on the live heap.
 //! The product relies on that at every object of the class either side
-//! touches (and at every class-typed parameter): the premise assumes `rho`
-//! and both invariants of the entry values there, except at objects the
-//! function allocates. The goal requires `rho` of the values each version
-//! leaves at every such object, new ones included. Components of fields that
-//! exist under the same name and type in both versions are still compared
-//! for equality; the others (renamed, retyped, added, dropped) only through
-//! `rho`. Every object a function can write a field of is one it touched,
-//! except through a call or a loop summary: a call or a loop that may write
-//! such a field is unsupported. The query assumes `migration:<class>`, the
-//! obligation that justifies the premise.
+//! touches that certainly existed on entry -- a class-typed parameter, or an
+//! object reached before any call or loop summary that may allocate (an
+//! object reached later may be one a callee created, which the migration
+//! never related): the premise assumes `rho` and both invariants of the
+//! entry values there, except at objects the function allocates. The goal
+//! requires `rho` of the values each version leaves at every such object, new
+//! ones included. Components of fields that exist under the same name and type
+//! in both versions are still compared for equality; the others (renamed,
+//! retyped, added, dropped) only through `rho`. Every object a function can
+//! write a field of is one it touched, except through a call or a loop summary:
+//! a call or a loop that may write such a field is unsupported. The query
+//! assumes `migration:<class>`, the obligation that justifies the premise.
 //!
 //! The observable is the result *and the final heap*: every component
 //! either version touched must hold the same array in both final states. Two
@@ -83,6 +95,21 @@
 //! the heap as input and output. The footprint is part of the functions'
 //! names, so two versions of a callee that touch different components are
 //! not shared. A reference passed to such a call escapes.
+//!
+//! A call to a heap-touching callee the update declares changed (`refines`,
+//! `replaces`, `added`) runs each side's own version, so nothing about it is
+//! shared. Each side havocs its version's frame -- the frame
+//! [`crate::verify::frame_infer`] infers from that body (fields of objects
+//! named from the arguments, and whole components), or its type-level write set
+//! where inference refuses; a callee that may write anything is unsupported --
+//! with fresh values of its own, and assumes its version's `ensures`, evaluated
+//! over the heap after the call with `old(e)` read in the heap before it. A
+//! clause with an index or a division adds its side conditions (in bounds,
+//! no trap) as goals at the call and is assumed only where they hold, so an
+//! ill-defined clause cannot rule out the inputs on which its own goal
+//! fails. A clause that cannot be encoded is not assumed. The query assumes
+//! `contract:<callee>:body`. A component such a call may write counts as
+//! written by a call for the declared relations.
 //!
 //! A `while` loop's summary is extended the same way: the loop's footprint
 //! (its condition and body, and everything they call) joins the locals it
@@ -391,12 +418,11 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             },
             Expr::BinaryOp { .. } => None,
             Expr::Path(path) => {
-                if frame.resolve_local(db, id, path).is_some() {
-                    None
-                } else if matches!(
-                    frame.infer[id].interned(),
-                    TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
-                ) && is_callee_position(&frame, id)
+                if frame.resolve_local(db, id, path).is_some()
+                    || (matches!(
+                        frame.infer[id].interned(),
+                        TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
+                    ) && is_callee_position(&frame, id))
                 {
                     None
                 } else {
@@ -427,6 +453,9 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             {
                 None
             }
+            // Only in a contract clause; read by a changed callee's
+            // `ensures` (see `Side::changed_heap_call`).
+            Expr::Old { .. } if heap => None,
             Expr::Index { .. } => Some("indexing".to_string()),
             Expr::Field { .. } => Some("a field access".to_string()),
             Expr::RecordLit { spread: None, .. }
@@ -470,6 +499,11 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
     for (pat, p) in frame.body.pats() {
         if !matches!(p, Pat::Bind { .. }) {
             return Some("a destructuring pattern".to_string());
+        }
+        // A contract's `result` binding has the result's type, which may be
+        // `()` (checked with the result above).
+        if Some(pat) == frame.body.contracts().result_pat {
+            continue;
         }
         if !modelled(db, &frame.infer[pat], heap) {
             return Some(format!(
@@ -809,10 +843,18 @@ struct Side<'a, 'ctx> {
     /// of the locals the loop reads, by loop id.
     loop_entries: Vec<(String, BoolExpr<'ctx>, Vec<Sym<'ctx>>)>,
     /// Every class instance whose fields this side reads or writes, with
-    /// its class's full path.
-    objects: Vec<(String, BvExpr<'ctx>)>,
+    /// its class's full path, and whether it certainly existed when the
+    /// function was entered (it was reached before any call or loop summary
+    /// that may allocate).
+    objects: Vec<(String, BvExpr<'ctx>, bool)>,
     /// The components a call or a loop summary gives an unknown value.
     havocked: BTreeSet<String>,
+    /// Whether a call or a loop summary that may allocate has run: from
+    /// then on an object reached may be one it created.
+    calls_seen: bool,
+    /// While a callee's `ensures` is evaluated: the heap it was called in,
+    /// which `old(e)` reads.
+    old_heap: Option<HeapState<'ctx>>,
 }
 
 type Ev<'ctx> = Result<Option<Sym<'ctx>>, String>;
@@ -850,6 +892,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             loop_entries: Vec::new(),
             objects: Vec::new(),
             havocked: BTreeSet::new(),
+            calls_seen: false,
+            old_heap: None,
         }
     }
 
@@ -1041,7 +1085,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         value: Sym<'ctx>,
     ) -> Result<(BvExpr<'ctx>, crate::code_model::Struct), String> {
         let (obj, class) = self.object_of(value)?;
-        self.objects.push((class.full_name(self.db), obj));
+        self.objects
+            .push((class.full_name(self.db), obj, !self.calls_seen));
         Ok((obj, class))
     }
 
@@ -1466,6 +1511,16 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 let elems = elems.clone();
                 self.array_literal(st, expr, &elems)
             }
+            Expr::Old { expr: inner } => {
+                // Only in a callee's `ensures` (see `changed_heap_call`): the
+                // value in the heap the callee was called in.
+                let Some(before) = self.old_heap.clone() else {
+                    return Err("`old(e)` outside a contract".to_string());
+                };
+                let mut then = st.clone();
+                then.heap = before;
+                self.eval(&mut then, *inner)
+            }
             Expr::Missing => Err("a missing expression".to_string()),
             _ => Err("an expression outside the integer fragment".to_string()),
         }
@@ -1763,6 +1818,212 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         Ok((touched.into_values().collect(), written))
     }
 
+    /// The components and objects a changed callee may write, as this side
+    /// sees it: the frame inferred from this version's body
+    /// ([`crate::verify::frame_infer`]), else its type-level write set.
+    /// Each is given a fresh value of this side's own -- the two versions
+    /// of the callee are different code -- so nothing about them is shared
+    /// but what each side's `ensures` says.
+    fn havoc_frame(
+        &mut self,
+        st: &mut St<'ctx>,
+        callee: Function,
+        args: &[Sym<'ctx>],
+    ) -> Result<(), String> {
+        use crate::verify::{
+            frame_infer::{inferred_frame, Item},
+            heap::{write_set, WriteSet},
+        };
+        let mut frames = FxHashMap::default();
+        let mut write_sets = FxHashMap::default();
+        let (items, rest): (Vec<Item>, WriteSet) =
+            match inferred_frame(self.db, callee, &mut frames, &mut write_sets) {
+                Some(frame) => (frame.items.clone(), frame.rest.clone()),
+                None => (
+                    Vec::new(),
+                    (*write_set(self.db, callee, &mut write_sets)).clone(),
+                ),
+            };
+        if rest.all {
+            return Err("a call to a changed function that may write anything".to_string());
+        }
+        let field_named = |db: &dyn HirDatabase, class: crate::code_model::Struct, top: u32| {
+            class
+                .fields(db)
+                .into_iter()
+                .nth(top as usize)
+                .map(|f| f.name(db))
+                .ok_or_else(|| "a field the class does not have".to_string())
+        };
+        let fresh_array = |side: &mut Self, comp: &Comp| -> ArrExpr<'ctx> {
+            let name = side.fresh_name(&format!("havoc!{}", comp.name));
+            match side.ctx.var(&name, &comp.sort) {
+                Term::Array(a) => a,
+                _ => unreachable!("a component is an array"),
+            }
+        };
+        let fresh_leaf = |side: &mut Self, sort: &Sort| -> Term<'ctx> {
+            let name = side.fresh_name("havoc!value");
+            side.ctx.var(&name, sort)
+        };
+        // Whole components first.
+        let mut comps = Vec::new();
+        for (class, top) in &rest.fields {
+            let name = field_named(self.db, *class, *top)?;
+            comps.push(self.field_comp(*class, &name)?.0);
+        }
+        for key in rest.elems.iter() {
+            let elem = key
+                .clone()
+                .ok_or("a call to a changed function that writes arrays of any type")?;
+            comps.push(self.elems_comp(&elem)?);
+        }
+        for key in rest.lens.iter() {
+            let elem = key
+                .clone()
+                .ok_or("a call to a changed function that resizes arrays of any type")?;
+            comps.push(self.len_comp(&elem));
+        }
+        for comp in comps {
+            self.havocked.insert(comp.name.clone());
+            let fresh = fresh_array(self, &comp);
+            self.heap.write(&mut st.heap, comp.loc.clone(), fresh);
+        }
+        // Then the objects named by the arguments, read in the heap the
+        // callee was called in.
+        let before = st.heap.clone();
+        for item in items {
+            let (root, rest_of_item) = match &item {
+                Item::Field(root, class, top) => (root, Ok((*class, *top))),
+                Item::Array(root, key, len) => (root, Err((key.clone(), *len))),
+            };
+            let index = root
+                .param
+                .ok_or("a call to a changed method (its receiver is not modelled)")?;
+            let mut object = *args
+                .get(index as usize)
+                .ok_or("a frame item over a parameter the call does not pass")?;
+            for step in &root.path {
+                let (obj, class) = self.object_of(object)?;
+                let name = field_named(self.db, class, *step)?;
+                let (comp, ty) = self.field_comp(class, &name)?;
+                let term = self.read_comp(&before, &comp).select(Term::Bv(obj));
+                object = self.sym_of(term, &ty)?;
+            }
+            match rest_of_item {
+                Ok((class, top)) => {
+                    let (obj, _) = self.object(object)?;
+                    let name = field_named(self.db, class, top)?;
+                    let (comp, _) = self.field_comp(class, &name)?;
+                    self.havocked.insert(comp.name.clone());
+                    let Sort::Array(_, leaf) = comp.sort.clone() else {
+                        unreachable!("a component is an array")
+                    };
+                    let value = fresh_leaf(self, &leaf);
+                    let arr = self.read_comp(&st.heap, &comp).store(Term::Bv(obj), value);
+                    self.heap.write(&mut st.heap, comp.loc, arr);
+                }
+                Err((key, len)) => {
+                    let elem =
+                        key.ok_or("a call to a changed function that writes arrays of any type")?;
+                    let (arr, _) = self.array(object)?;
+                    let comp = self.elems_comp(&elem)?;
+                    self.havocked.insert(comp.name.clone());
+                    let Sort::Array(_, inner) = comp.sort.clone() else {
+                        unreachable!("a component is an array")
+                    };
+                    let value = fresh_leaf(self, &inner);
+                    let all = self.read_comp(&st.heap, &comp).store(Term::Bv(arr), value);
+                    self.heap.write(&mut st.heap, comp.loc, all);
+                    if len {
+                        let comp = self.len_comp(&elem);
+                        self.havocked.insert(comp.name.clone());
+                        let value = fresh_leaf(self, &Sort::Bv(64));
+                        let lens = self.read_comp(&st.heap, &comp).store(Term::Bv(arr), value);
+                        self.heap.write(&mut st.heap, comp.loc, lens);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A call to a function that touches the heap and that the update
+    /// declares changed (`replaces`, `added`): each side calls its own
+    /// version, so each havocs its own version's frame and assumes its own
+    /// version's `ensures` -- over the heap after the call, with `old(e)`
+    /// read in the heap before it. The query assumes the new body's proof
+    /// (`contract:<callee>:body`), as for a scalar changed callee. A clause
+    /// with an index or a division is assumed where its side conditions
+    /// hold, and they are goals at the call; one that cannot be encoded is
+    /// not assumed: the result is only less constrained.
+    fn changed_heap_call(
+        &mut self,
+        st: &mut St<'ctx>,
+        callee: Function,
+        name: &str,
+        args: &[Sym<'ctx>],
+    ) -> Result<Sym<'ctx>, String> {
+        self.abstracted = true;
+        self.level = self.level.max(2);
+        self.assumes.insert(format!("contract:{name}:body"));
+        for arg in args {
+            if let Sym::Ref(r, _) = arg {
+                self.stored_refs.push(*r);
+            }
+        }
+        let before = st.heap.clone();
+        self.havoc_frame(st, callee, args)?;
+        let ret_ty = callee.ret_type(self.db);
+        let result = match kind_of(self.db, &ret_ty) {
+            Kind::Unit => Sym::Unit,
+            Kind::Int(_) | Kind::Bool => self.fresh_of_ty(&ret_ty, "result"),
+            Kind::Class | Kind::Array if heap_ref(self.db, &ret_ty) => {
+                let name = self.fresh_name("result");
+                let r = self.ctx.bv_var(&name, REF_WIDTH);
+                Sym::Ref(r, self.intern(&ret_ty))
+            }
+            _ => return Err("a call with a result that is not modelled".to_string()),
+        };
+        // Each `ensures` of this side's version, in its own frame.
+        let callee_frame = Frame::new(self.db, callee);
+        let mut vars = FxHashMap::default();
+        for ((pat, _), value) in callee_frame.body.params().iter().zip(args) {
+            vars.insert(*pat, *value);
+        }
+        if let Some(result_pat) = callee_frame.body.contracts().result_pat {
+            vars.insert(result_pat, result);
+        }
+        let clauses = callee_frame.body.contracts().ensures.clone();
+        let caller_frame = std::mem::replace(&mut self.frame, callee_frame);
+        let saved_old = self.old_heap.replace(before);
+        for clause in clauses {
+            // A clause with an index or a division adds its side conditions
+            // (in bounds, does not trap) as goals at the call. It is assumed
+            // only where they hold: in a state where one fails, an
+            // ill-defined clause (`x / 0 == 3`) could be false and would
+            // hide that very failure.
+            let goals = self.goals.len();
+            let mut at = St {
+                pc: st.pc,
+                vars: vars.clone(),
+                heap: st.heap.clone(),
+                allocs: st.allocs.clone(),
+            };
+            match self.eval(&mut at, clause) {
+                Ok(Some(Sym::Bool(b))) => {
+                    let sides = BoolExpr::conjunction(self.ctx, &self.goals[goals..]);
+                    self.assumptions.push(st.pc.and(sides).implies(b));
+                }
+                // Not assumed, and nothing of it is proven either.
+                _ => self.goals.truncate(goals),
+            }
+        }
+        self.old_heap = saved_old;
+        self.frame = caller_frame;
+        Ok(result)
+    }
+
     /// A call to a function that touches the heap. Only a *shared* callee
     /// (unchanged, or `equal`) is modelled: its result and each component it
     /// may write are uninterpreted functions of its arguments and of every
@@ -1779,11 +2040,11 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         model: CalleeModel,
         args: &[Sym<'ctx>],
     ) -> Result<Sym<'ctx>, String> {
+        // A callee may allocate: an object reached from here on may be one
+        // it created, not one the migration related.
+        self.calls_seen = true;
         let CalleeModel::Shared { when } = model else {
-            return Err(format!(
-                "a call to `{name}`, which touches the heap and is declared changed (only an \
-                 unchanged or `equal` callee is modelled at the heap level)"
-            ));
+            return self.changed_heap_call(st, callee, name, args);
         };
         if when.is_some() {
             return Err(format!(
@@ -1857,8 +2118,10 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         let model = self.env.callees.get(&name).cloned().ok_or_else(|| {
             format!("a call to `{name}`, which the update neither keeps unchanged nor declares")
         })?;
-        if let Err(why) = purity::check(self.db, callee) {
-            if purity::check_heap(self.db, callee).is_err() {
+        if purity::check(self.db, callee).is_err() {
+            // Not pure without the heap: the reason that matters is why it
+            // is not pure with it either.
+            if let Err(why) = purity::check_heap(self.db, callee) {
                 return Err(format!("a call to an impure function: {why}"));
             }
             return self.heap_call(st, callee, &name, model, args);
@@ -1933,6 +2196,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
 
     /// The locals read and assigned in `[condition, body]` that are bound
     /// before the loop.
+    #[allow(clippy::type_complexity)]
     fn loop_locals(
         &self,
         st: &St<'ctx>,
@@ -1996,6 +2260,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         self.assumes
             .insert(format!("equivalence:{}:loop{id}", self.func_name));
         let (footprint, heap_writes) = self.loop_footprint(condition, body)?;
+        if !footprint.is_empty() || !heap_writes.is_empty() {
+            self.calls_seen = true;
+        }
         self.loop_entries.push((
             id.clone(),
             st.pc,
@@ -2235,7 +2502,8 @@ fn same_scalar(a: Sym<'_>, b: Sym<'_>) -> bool {
 }
 
 /// `requires` of one version, over the shared inputs. A clause that cannot
-/// be encoded is dropped: the premise only gets weaker.
+/// be encoded over the interface is left to `run_body`, which evaluates it
+/// over the entry heap.
 fn requires_over<'ctx>(
     db: &dyn HirDatabase,
     ctx: &'ctx Context,
@@ -2252,12 +2520,45 @@ fn requires_over<'ctx>(
         }
     }
     let mut premise = ctx.bool_true();
-    for (_, clause) in &terms.requires {
+    for (idx, (_, clause)) in terms.requires.iter().enumerate() {
+        if requires_by_side(&frame, idx) {
+            continue;
+        }
         if let Ok(b) = clause {
             premise = premise.and(b.substitute(&pairs));
         }
     }
     premise
+}
+
+/// Whether `requires` clause `idx` of `frame` is left to its side
+/// (`run_body`) although the interface could encode it: it divides by
+/// something other than a non-zero literal, so it has a side condition it
+/// must be assumed under. (A literal is never negative: `-1` is a
+/// negation, so a literal divisor cannot trap.)
+fn requires_by_side(frame: &Frame, idx: usize) -> bool {
+    fn divides(frame: &Frame, expr: ExprId) -> bool {
+        let here = match &frame.body[expr] {
+            Expr::BinaryOp {
+                rhs,
+                op: Some(BinaryOp::ArithOp(ArithOp::Divide | ArithOp::Remainder)),
+                ..
+            } => !matches!(
+                &frame.body[*rhs],
+                Expr::Literal(Literal::Int(int)) if int.value != 0
+            ),
+            _ => false,
+        };
+        let mut below = false;
+        frame.body[expr].walk_child_exprs(|child| below |= divides(frame, child));
+        here || below
+    }
+    frame
+        .body
+        .contracts()
+        .requires
+        .get(idx)
+        .is_some_and(|&clause| divides(frame, clause))
 }
 
 fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(), String> {
@@ -2276,6 +2577,28 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
             v => *v,
         };
         st.vars.insert(*pat, value);
+    }
+    // A `requires` the interface encoding cannot express (it reads the
+    // heap) is evaluated here, over the entry heap both sides share. It is
+    // assumed where its own side conditions hold (an index in bounds, a
+    // division that does not trap); those are the caller's to establish,
+    // not goals of this query, and an ill-defined clause must not rule out
+    // the inputs on which it is undefined.
+    let plain = exec::contract_terms(side.db, side.frame.func, side.ctx);
+    for (idx, &clause) in body.contracts().requires.iter().enumerate() {
+        if plain.requires.get(idx).is_some_and(|(_, c)| c.is_ok())
+            && !requires_by_side(&side.frame, idx)
+        {
+            continue;
+        }
+        let goals = side.goals.len();
+        let mut at = st.clone();
+        let value = side.eval(&mut at, clause);
+        let sides = BoolExpr::conjunction(side.ctx, &side.goals[goals..]);
+        side.goals.truncate(goals);
+        if let Ok(Some(Sym::Bool(b))) = value {
+            side.assumptions.push(sides.implies(b));
+        }
     }
     if let Some(v) = side.eval(&mut st, body.body_expr())? {
         side.returns.push((st.pc, v, st.heap));
@@ -2355,7 +2678,7 @@ fn related_fields<'r>(
             .objects
             .iter()
             .chain(&new.objects)
-            .any(|(c, _)| c == class);
+            .any(|(c, _, _)| c == class);
         if !touched {
             continue;
         }
@@ -2447,10 +2770,18 @@ fn relation_goals<'ctx>(
     let mut out = Vec::new();
     for r in related {
         let mut kept = Vec::new();
-        let mut objects: Vec<BvExpr<'ctx>> = Vec::new();
-        for (c, obj) in old.objects.iter().chain(&new.objects) {
-            if c == &r.class && !objects.iter().any(|o| o.is_identical(*obj)) {
-                objects.push(*obj);
+        // `entry` is whether the object certainly existed on entry: only
+        // there does the migration obligation's conclusion hold.
+        let mut objects: Vec<(BvExpr<'ctx>, bool)> = Vec::new();
+        for (c, obj, entry) in old.objects.iter().chain(&new.objects) {
+            if c != &r.class {
+                continue;
+            }
+            match objects.iter_mut().find(|(o, _)| o.is_identical(*obj)) {
+                // One term, one object: one sighting before any call
+                // that may allocate makes it certain.
+                Some((_, known)) => *known |= *entry,
+                None => objects.push((*obj, *entry)),
             }
         }
         let fresh = |obj: BvExpr<'ctx>| {
@@ -2475,12 +2806,12 @@ fn relation_goals<'ctx>(
             }
             names
         };
-        for obj in objects {
+        for (obj, entry) in objects {
             let end = names(obj, true);
             kept.push(encode_wide(ctx, &r.relation.relation, &end).map_err(|why| {
                 format!("`{}`'s declared relation cannot be encoded: {why}", r.class)
             })?);
-            if fresh(obj) {
+            if fresh(obj) || !entry {
                 continue;
             }
             let entry = names(obj, false);
@@ -2595,6 +2926,7 @@ fn encode_wide<'ctx>(
 /// comparison, so a temporary one version allocates and the other does not
 /// is not a difference. Mentioning is syntactic, so an `ite` that may yield
 /// the object keeps it.
+#[allow(clippy::too_many_arguments)]
 fn same_heap<'ctx>(
     ctx: &'ctx Context,
     old: &Side<'_, 'ctx>,
@@ -2735,7 +3067,7 @@ fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
         Sym::Ref(r, _) => model
             .eval_bv_bits(r)
             .map_or_else(|| "?".to_string(), |bits| format!("object #{bits}")),
-        Sym::Opaque | Sym::Struct(_) => "?".to_string(),
+        Sym::Opaque | Sym::Struct(_) | Sym::Text(_) => "?".to_string(),
     }
 }
 
@@ -2824,6 +3156,8 @@ pub fn prove_equivalence(
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
     let mut heap_goals = Vec::new();
     let mut relied: Vec<String> = Vec::new();
+    // The other arm says why it does nothing.
+    #[allow(clippy::single_match)]
     match (&old_out, &new_out) {
         (Some((a, old_heap)), Some((b, new_heap))) => {
             if !same_scalar(*a, *b)

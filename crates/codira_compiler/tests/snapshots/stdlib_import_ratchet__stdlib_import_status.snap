@@ -3,18 +3,26 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-64 of 117 std modules are importable from a program
+86 of 120 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
+  std.ai.algorithm.reduction
+  std.ai.linalg.matmul
+  std.ai.linalg.vector
+  std.ai.nn.activation
+  std.ai.nn.layer
+  std.ai.quantize
   std.ai.runtime
   std.ai.tensor.buffer
   std.ai.tensor.raw
   std.ai.tensor.shape
+  std.atomic.atomic
   std.base64.base64
   std.base64.base64_string
   std.bit.bit
   std.bit.mask
+  std.builtin.string_literal
   std.builtin.type_aliases
   std.cap.cap
   std.cmp.cmp
@@ -35,18 +43,24 @@ importable:
   std.crypto.hash
   std.crypto.kdf
   std.crypto.mac
+  std.crypto.mldsa
+  std.crypto.mlkem
   std.crypto.stream
   std.crypto.x25519
   std.db.db
   std.db.transaction
   std.env.env
   std.error.error
+  std.ffi.cstring
+  std.ffi.unsafe_union
   std.format.format
   std.format.repr
   std.fs.dir
   std.fs.file
   std.fs.fs
+  std.gpu.profiler
   std.hashlib.hash
+  std.hashlib.hasher
   std.hashlib.string_hash
   std.http.client
   std.http.message
@@ -57,36 +71,29 @@ importable:
   std.math.constants
   std.math.fast
   std.math.math
+  std.math.polynomial
+  std.math.sequence
+  std.memory.arc_pointer
   std.memory.page
+  std.memory.pointer
   std.memory.region
+  std.memory.unsafe_pointer
   std.net.net
   std.net.socket
+  std.net.tls
+  std.os.path
   std.process.process
   std.random.rng
   std.result.result
   std.sys.arg
   std.sys.terminate
   std.task.send
+  std.testing.suite
   std.text.ascii
   std.time.date
   std.time.time
 
 blocked:
-std.ai.algorithm.reduction
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.linalg.matmul
-    check (16 diagnostics): std/ai/linalg/matmul.code:49: access of private type `a.shape`
-std.ai.linalg.vector
-    check (10 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.nn.activation
-    check (10 diagnostics): std/ai/nn/activation.code:298: access of private type `src.shape`
-std.ai.nn.layer
-    check (38 diagnostics): std/ai/nn/layer.code:42: access of private type `y.shape`
-std.ai.quantize
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.atomic.atomic
-    check (17 diagnostics): std/atomic/atomic.code:63: mutable references (`mut T`, `&mut T`) are not supported: to let a function change a caller's variable, declare its parameter `inout x: T`; otherwise return the new value instead, or use a class, whose instances are shared `mut Atomic[u64]`
-    needs: module-level `let` (its orderings), `String`, and in-place parameters (`mut`), none of which the compiler has: it rejects the first and the last
 std.builtin.bool
     check (10 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
 std.builtin.dtype
@@ -100,11 +107,9 @@ std.builtin.range
 std.builtin.simd
     check (82 diagnostics): std/builtin/simd.code:28: undefined type `__simd_storage[T, N]`
 std.builtin.slice
-    check (48 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
+    check (26 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
 std.builtin.sort
-    check (91 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
-std.builtin.string_literal
-    check (7 diagnostics): std/builtin/types.code:81: undefined type `f16`
+    check (69 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
 std.builtin.swap
     check (36 diagnostics): std/builtin/swap.code:34: undefined type `Pointer[T]`
 std.builtin.traits
@@ -119,65 +124,41 @@ std.collections.array
     check (50 diagnostics): std/collections/array.code:12: undefined type `FixedBuf[T, N]`
 std.collections.bitset
     check (37 diagnostics): std/collections/bitset.code:13: undefined type `Pointer[u64]`
-    needs: `Pointer[u64]` (std.memory.pointer)
+    needs: an import of `Pointer` (std.memory.pointer), and its own fixes
 std.collections.dict
     check (90 diagnostics): std/collections/dict.code:34: undefined type `Pointer[Entry[K, V]]`
-    needs: `Pointer[T]` (std.memory.pointer); superseded by `Map` (std.collections.map)
+    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only); superseded by `Map` (std.collections.map)
 std.collections.linked_list
     check (134 diagnostics): std/collections/linked_list.code:11: undefined type `Pointer[Node[T]]`
-    needs: `Pointer[T]` (std.memory.pointer)
+    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)
 std.collections.list
     check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
-    needs: `Pointer[T]` (std.memory.pointer); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, `sort`, `map`, .. are builtin methods
+    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, `sort`, `map`, .. are builtin methods
 std.collections.span
     check (31 diagnostics): std/collections/span.code:11: undefined type `Pointer[T]`
-    needs: `Pointer[T]` (std.memory.pointer)
-std.ffi.cstring
-    check (45 diagnostics): std/ffi/cstring.code:12: undefined type `Array[u8]`
-std.ffi.unsafe_union
-    check (38 diagnostics): std/ffi/unsafe_union.code:15: undefined type `Array[u8]`
+    needs: a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)
 std.gpu.globals
     check (102 diagnostics): std/gpu/globals.code:40: the module-level `let` `WARP_SIZE` is lazily initialised (its initializer is not a constant: it calls a function, which would run when the program starts; compute the value in a function and call that where it is needed), which needs an initializer that only computes (it may allocate, panic and loop, and read other lazy `let`s), but it does this: a method call the analysis cannot resolve (runs code outside the analysis, starts concurrent tasks, performs algebraic effects, handles `secret` data and needs a capability) `public let WARP_SIZE: usize = _resolve_warp_size();`
 std.gpu.host_info
     check (19 diagnostics): std/gpu/host_info.code:69: use of possibly-uninitialized variable `info`
 std.gpu.id
-    check (446 diagnostics): std/gpu/id.code:32: undefined type `StringLiteral`
+    check (431 diagnostics): std/gpu/id.code:32: undefined type `StringLiteral`
 std.gpu.intrinsics
-    check (600 diagnostics): std/gpu/intrinsics.code:69: undefined type `StringLiteral`
-std.gpu.profiler
-    check (9 diagnostics): std/gpu/profiler.code:40: method `perf_counter_ns` does not exist `time.perf_counter_ns()`
+    check (585 diagnostics): std/gpu/intrinsics.code:69: undefined type `StringLiteral`
 std.gpu.warp
-    check (446 diagnostics): std/gpu/warp.code:33: attempted to access a non-existent field in a struct. `globals.WARP_SIZE`
-std.hashlib.hasher
-    check (33 diagnostics): std/hashlib/hasher.code:14: undefined type `Array[u8]`
-    needs: in-place parameters: its writers take the hasher as `mut`, and the compiler has only by-copy parameters (it rejects `mut`); and `String`
-std.math.polynomial
-    check (52 diagnostics): std/math/polynomial.code:19: undefined type `List[f64]`
-    needs: `List` (std.collections.list)
-std.math.sequence
-    check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
-    needs: `List` (std.collections.list)
+    check (431 diagnostics): std/gpu/warp.code:33: attempted to access a non-existent field in a struct. `globals.WARP_SIZE`
 std.memory.alloc
     check (51 diagnostics): std/memory/alloc.code:59: mismatched type `0`
-std.memory.arc_pointer
-    check (69 diagnostics): std/memory/arc_pointer.code:59: undefined value `__intrinsic_sizeof`
 std.memory.memory
     check (37 diagnostics): std/memory/memory.code:31: undefined value `__intrinsic_memcpy`
 std.memory.owned_pointer
-    check (46 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
-std.memory.pointer
-    check (30 diagnostics): std/memory/pointer.code:143: undefined value `__panic`
-    needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)
-std.memory.unsafe_pointer
-    check (39 diagnostics): std/memory/unsafe_pointer.code:89: undefined type `Pointer[T]`
+    check (22 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
 std.os.os
     check (9 diagnostics): std/os/os.code:35: undefined value `default`
-std.os.path
-    check (18 diagnostics): std/os/path.code:82: mismatched type `path.rfind("/")`
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (700 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
+    check (641 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
 std.random.random
     check (34 diagnostics): std/random/random.code:27: module-level `var` is not supported: `spawn`ed tasks run in parallel, so state every task could write (`_global_rng`) would be a data race; keep the state in a class instance passed to the code that needs it (and hand it to one task at a time, or through a channel), or make it a module-level `let` if it never changes `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)
@@ -187,8 +168,6 @@ std.sys.assert_compare
 std.sys.info
     check (61 diagnostics): std/sys/info.code:27: undefined value `__intrinsic_target_os`
 std.sys.intrinsics
-    check (166 diagnostics): std/sys/intrinsics.code:40: undefined trait `StringLiteral`
-std.testing.suite
-    check (23 diagnostics): std/testing/suite.code:32: undefined type `Array[TestResult]`
+    check (151 diagnostics): std/sys/intrinsics.code:40: undefined trait `StringLiteral`
 std.testing.testing
     check (39 diagnostics): std/testing/testing.code:22: undefined value `panic`

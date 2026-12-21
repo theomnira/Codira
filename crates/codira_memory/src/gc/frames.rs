@@ -5,9 +5,9 @@
 //! Functionality:
 //! - The runtime half of precise stack roots: the per-thread chain of frame
 //!   records compiled code links itself into, the hooks a loaded library is
-//!   given (`set_gc_hooks`), the poll word and poll entry point loop
-//!   back-edges call, the choice between precise and conservative stack
-//!   scanning, and the stress mode that collects at every safepoint.
+//!   given (`set_gc_hooks`), the poll word and poll entry point loop back-edges
+//!   call, the choice between precise and conservative stack scanning, and the
+//!   stress mode that collects at every safepoint.
 //!
 //! The record layout and the compiler's side of the contract are described
 //! in `codira_codegen::gc_roots`. In short: a record names the stack slots
@@ -50,30 +50,56 @@ thread_local! {
     /// code may unlink its records while thread-local storage is being torn
     /// down.
     static CHAIN: Cell<*const FrameRecord> = const { Cell::new(std::ptr::null()) };
+    /// The chain head compiled code links into when it is not the thread's
+    /// own [`CHAIN`]: the head of the fiber running on the thread
+    /// (`safepoint::FiberMutator`); null otherwise.
+    static SLOT: Cell<*mut *const FrameRecord> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Returns the address of the current thread's chain head. Compiled code
-/// calls it (through `codira.gc.chain_fn`) at the entry of every function
-/// with a frame record.
+/// Returns the address of the chain head of the code running on this
+/// thread: the thread's own, or that of the fiber running on it. Compiled
+/// code calls it (through `codira.gc.chain_fn`) at the entry of every
+/// function with a frame record, and unlinks through the same address at
+/// its exit: a fiber only ever resumes on the thread it started on, so the
+/// address stays the fiber's for the activation's whole life.
 pub extern "C" fn codira_gc_chain_slot() -> *mut *const FrameRecord {
-    CHAIN.with(|chain| chain.as_ptr())
+    let slot = SLOT.with(Cell::get);
+    if slot.is_null() {
+        CHAIN.with(|chain| chain.as_ptr())
+    } else {
+        slot
+    }
 }
 
-/// The address of the current thread's chain head, as an integer the
-/// thread registry keeps.
+/// The address of the current thread's own chain head (not a fiber's), as
+/// an integer the thread registry keeps.
 pub(crate) fn chain_slot_address() -> usize {
-    codira_gc_chain_slot() as usize
+    CHAIN.with(|chain| chain.as_ptr()) as usize
 }
 
-/// The innermost record of the current thread.
+/// The slot [`codira_gc_chain_slot`] returns other than the thread's own:
+/// a running fiber's head, or null.
+pub(crate) fn slot_override() -> *mut *const FrameRecord {
+    SLOT.with(Cell::get)
+}
+
+/// Sets [`slot_override`]: on a switch to a fiber (its head) or back
+/// (null).
+pub(crate) fn set_slot_override(slot: *mut *const FrameRecord) {
+    SLOT.with(|current| current.set(slot));
+}
+
+/// The innermost record of the code running on this thread.
 pub(crate) fn chain_head() -> *const FrameRecord {
-    CHAIN.with(Cell::get)
+    // Safety: the slot is the thread's own head or a live fiber's.
+    unsafe { *codira_gc_chain_slot() }
 }
 
-/// Replaces the innermost record of the current thread (after a non-local
-/// exit abandoned the frames above it).
+/// Replaces the innermost record of the code running on this thread (after
+/// a non-local exit abandoned the frames above it).
 pub(crate) fn set_chain_head(head: *const FrameRecord) {
-    CHAIN.with(|chain| chain.set(head));
+    // Safety: as in `chain_head`.
+    unsafe { *codira_gc_chain_slot() = head };
 }
 
 /// Non-zero while compiled code must call [`codira_gc_poll`] at its next
@@ -240,7 +266,18 @@ pub(crate) fn stress_period_for_tests() -> usize {
 
 /// Returns true if stress mode wants this safepoint of the current thread
 /// to collect.
+#[inline]
 pub(crate) fn stress_due() -> bool {
+    // The common case, one load: stress mode was read and is off.
+    if STRESS.load(Ordering::Relaxed) == 1 {
+        return false;
+    }
+    stress_due_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn stress_due_slow() -> bool {
     let period = stress_period();
     if period == 0 {
         return false;
@@ -264,8 +301,8 @@ static STRESS_COLLECTORS: parking_lot::Mutex<Vec<StressCollector>> =
 
 /// Adds what a poll calls to collect in stress mode: a runtime's collector.
 /// Called with `true` it collects; either way it returns `false` once its
-/// collector is gone, and is then dropped. Polls collect every registered heap (a poll does not know
-/// whose code it is in).
+/// collector is gone, and is then dropped. Polls collect every registered heap
+/// (a poll does not know whose code it is in).
 pub fn add_stress_collector(collect: StressCollector) {
     STRESS_COLLECTORS.lock().push(collect);
 }
@@ -399,7 +436,10 @@ impl ParkedStack {
                 break;
             }
         }
-        if mode == RootMode::Conservative || self.conservative || !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        if mode == RootMode::Conservative
+            || self.conservative
+            || !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        {
             skip.clear();
         }
         skip.sort_unstable();

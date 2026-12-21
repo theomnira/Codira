@@ -4,13 +4,13 @@
 //!
 //! Functionality:
 //! - End-to-end tests of a table's `migrate` block: programs built and run by
-//!   the real `codira` binary declare a table, store rows, and a later
-//!   program declares it renamed, retyped and with a column dropped, with a
-//!   conversion function in Codira.
+//!   the real `codira` binary declare a table, store rows, and a later program
+//!   declares it renamed, retyped and with a column dropped, with a conversion
+//!   function in Codira.
 //! - The migration runs once (the second run converts nothing and the schema
-//!   version stays), keeps a composite index working through a rename, and
-//!   is all-or-nothing: a conversion that panics leaves the old table, rows
-//!   and indexes exactly as they were.
+//!   version stays), keeps a composite index working through a rename, and is
+//!   all-or-nothing: a conversion that panics leaves the old table, rows and
+//!   indexes exactly as they were.
 
 use std::{
     path::{Path, PathBuf},
@@ -25,7 +25,10 @@ fn std_dir() -> PathBuf {
 }
 
 fn literal(path: &Path) -> String {
-    path.to_str().unwrap().replace('\\', "\\\\").replace('"', "\\\"")
+    path.to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn run(source: &str) -> Output {
@@ -222,10 +225,20 @@ fn a_migration_renames_retypes_and_drops_then_does_nothing_the_second_time() {
     let migrated = v2(converter);
     let first = run(&program(data.path(), &[&migrated], "new_steps"));
     succeeded(&first, "step 0");
-    assert_eq!(stdout(&first).matches("convert").count(), 4, "{}", stdout(&first));
+    assert_eq!(
+        stdout(&first).matches("convert").count(),
+        4,
+        "{}",
+        stdout(&first)
+    );
     let second = run(&program(data.path(), &[&migrated], "again_steps"));
     succeeded(&second, "step 0");
-    assert_eq!(stdout(&second).matches("convert").count(), 0, "{}", stdout(&second));
+    assert_eq!(
+        stdout(&second).matches("convert").count(),
+        0,
+        "{}",
+        stdout(&second)
+    );
 }
 
 #[test]
@@ -237,7 +250,10 @@ fn a_conversion_that_panics_leaves_the_old_table_rows_and_indexes() {
     let migrated = v2(converter);
     let crashed = run(&program(data.path(), &[&migrated], "new_steps"));
     assert!(!crashed.status.success());
-    assert!(String::from_utf8_lossy(&crashed.stderr).contains("boom"), "{crashed:?}");
+    assert!(
+        String::from_utf8_lossy(&crashed.stderr).contains("boom"),
+        "{crashed:?}"
+    );
     // The old declaration still reads the old table: version 1, every row,
     // and the composite index on the old column.
     succeeded(&run(&program(data.path(), &[V1], "old_read")), "step 0");
@@ -269,7 +285,11 @@ func try_open() -> i64 {
 }
 "#;
     let output = run(&program(data.path(), &[retyped], "try_open"));
-    let all = format!("{}{}", stdout(&output), String::from_utf8_lossy(&output.stderr));
+    let all = format!(
+        "{}{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(all.contains("step -16"), "{all}");
     assert!(
         all.contains("column `age` is i64 in the database and String in the declaration")

@@ -178,10 +178,14 @@ pub struct SchedulerStats {
     pub skipped: usize,
     /// Tasks started per priority class: high, normal, background.
     pub started_by_priority: [usize; 3],
+    /// Tasks run as fibers (`CODIRA_TASK_FIBERS=1`).
+    pub fibers: usize,
+    /// Waits in which a fiber suspended (and its worker ran other work).
+    pub fiber_suspends: usize,
 }
 
 #[derive(Default)]
-struct Counters {
+pub(super) struct Counters {
     threads_started: AtomicUsize,
     peak_threads: AtomicUsize,
     spawned: AtomicUsize,
@@ -190,6 +194,8 @@ struct Counters {
     blocked: AtomicUsize,
     skipped: AtomicUsize,
     started: [AtomicUsize; 3],
+    pub(super) fibers: AtomicUsize,
+    pub(super) fiber_suspends: AtomicUsize,
 }
 
 /// What the sleep lock protects.
@@ -304,6 +310,8 @@ pub fn stats() -> SchedulerStats {
             c.started[1].load(Ordering::Relaxed),
             c.started[2].load(Ordering::Relaxed),
         ],
+        fibers: c.fibers.load(Ordering::Relaxed),
+        fiber_suspends: c.fiber_suspends.load(Ordering::Relaxed),
     }
 }
 
@@ -315,6 +323,15 @@ impl Scheduler {
     #[cfg(test)]
     pub(super) fn target(&self) -> usize {
         self.target
+    }
+
+    /// Whether tasks are queued and not yet started.
+    pub(super) fn has_queued(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) > 0
+    }
+
+    pub(super) fn counters(&self) -> &Counters {
+        &self.counters
     }
 
     /// Queues `job`: on this worker's own deque, or the injector.
@@ -425,7 +442,19 @@ impl Scheduler {
     /// The body of a worker thread.
     fn work(&'static self) {
         self.register();
+        let fibers = super::fiber::enabled();
+        if fibers {
+            super::fiber::register_worker();
+        }
         loop {
+            // A fiber of this worker that is ready goes first (see `fiber`
+            // for the order and its bounds).
+            if fibers {
+                if let Some(fiber) = super::fiber::next() {
+                    super::fiber::resume(&fiber);
+                    continue;
+                }
+            }
             self.searching.fetch_add(1, Ordering::SeqCst);
             let job = self.find_job().or_else(|| self.spin_for_job());
             self.searching.fetch_sub(1, Ordering::SeqCst);
@@ -438,9 +467,14 @@ impl Scheduler {
                 {
                     self.wake_or_start();
                 }
-                self.execute(job);
-                // Back from a wait with the cooperative set full: retire.
-                if self.active.load(Ordering::SeqCst) > self.target {
+                if fibers {
+                    super::fiber::start(job);
+                } else {
+                    self.execute(job);
+                }
+                // Back from a wait with the cooperative set full: retire --
+                // unless fibers pinned here still have to finish.
+                if self.active.load(Ordering::SeqCst) > self.target && super::fiber::live() == 0 {
                     let mut sleep = self.sleep.lock();
                     if self.active.load(Ordering::SeqCst) > self.target {
                         self.retire(&mut sleep);
@@ -468,9 +502,13 @@ impl Scheduler {
         }
     }
 
-    /// Looks for work a few more times, yielding now and then.
+    /// Looks for work a few more times, yielding now and then; gives up at
+    /// once when a fiber of this worker became ready.
     fn spin_for_job(&self) -> Option<Job> {
         for round in 0..SPIN_ROUNDS {
+            if super::fiber::has_work() {
+                return None;
+            }
             if self.queued.load(Ordering::SeqCst) > 0 {
                 if let Some(job) = self.find_job() {
                     return Some(job);
@@ -490,18 +528,33 @@ impl Scheduler {
     fn sleep_until_work(&'static self) -> bool {
         let mut sleep = self.sleep.lock();
         self.active.fetch_sub(1, Ordering::SeqCst);
-        if sleep.threads > self.target && self.queued.load(Ordering::SeqCst) == 0 {
+        if sleep.threads > self.target
+            && self.queued.load(Ordering::SeqCst) == 0
+            && super::fiber::live() == 0
+        {
             sleep.threads -= 1;
             self.unregister();
             return false;
         }
         self.sleepers.fetch_add(1, Ordering::SeqCst);
-        while self.queued.load(Ordering::SeqCst) == 0 {
+        // A push to this worker's fiber inbox raises its count and then
+        // reads the flag; this sets the flag and then reads the count (both
+        // `SeqCst`), and the pusher wakes sleepers under the sleep lock.
+        super::fiber::set_asleep(true);
+        while self.queued.load(Ordering::SeqCst) == 0 && !super::fiber::has_work() {
             self.wake.wait(&mut sleep);
         }
+        super::fiber::set_asleep(false);
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    /// Wakes every sleeping worker: a fiber pinned to one of them became
+    /// ready (the pinned worker finds it; the others sleep again).
+    pub(super) fn wake_sleepers(&self) {
+        let _sleep = self.sleep.lock();
+        self.wake.notify_all();
     }
 
     /// Takes a task, by the weighted round robin.
@@ -625,7 +678,13 @@ impl Scheduler {
 /// Runs `f` -- a wait or blocking I/O that touches neither the GC heap nor
 /// Codira values -- parked for the collector and, on a worker, outside the
 /// cooperative set (see "Blocking and compensation").
-pub fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
+///
+/// On a fiber (`fiber`), `f` runs on an I/O thread while the fiber is
+/// suspended, so it does not block the other fibers of its worker.
+pub fn blocking_io<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if super::fiber::on_fiber() {
+        return super::fiber::offload(f);
+    }
     codira_memory::gc::safepoint::blocking(|| {
         let scheduler = scheduler();
         scheduler.block_begin();

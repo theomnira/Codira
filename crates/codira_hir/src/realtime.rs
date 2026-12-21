@@ -42,8 +42,7 @@
 //!   tuple-constructor call, or a unit value -- the `new` intrinsic;
 //! * an array literal -- `new_array`; `xs.push(..)`, `insert`, `reserve` and
 //!   `append`, which grow the buffer when it is full (`codira.array_grow`);
-//!   `copy`, `map`, `filter` and slicing `xs[lo..hi]`, which make a new
-//!   array;
+//!   `copy`, `map`, `filter` and slicing `xs[lo..hi]`, which make a new array;
 //! * `print`/`println`: the runtime formats numbers into a heap string and
 //!   writes under standard output's lock;
 //! * `channel(n)`, `scope { .. }` (its task bookkeeping; its end waits for
@@ -614,14 +613,11 @@ pub(crate) fn effect_sources_query(db: &dyn HirDatabase, func: Function) -> Arc<
 fn push_secret_source(db: &dyn HirDatabase, func: Function, out: &mut EffectSources) {
     let src = func.source(db).value;
     let mentions_secret = src.is_oblivious()
-        || src
-            .syntax()
-            .descendants()
-            .any(|node| {
-                node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE
-                    || ast::TypeRef::cast(node.clone())
-                        .is_some_and(|t| crate::verify::domains::is_secret_domain(&t))
-            });
+        || src.syntax().descendants().any(|node| {
+            node.kind() == codira_syntax::SyntaxKind::SECRET_TYPE
+                || ast::TypeRef::cast(node.clone())
+                    .is_some_and(|t| crate::verify::domains::is_secret_domain(&t))
+        });
     if mentions_secret {
         out.sources.push(Source {
             effects: EffectSet::of(&[Effect::Secret]),

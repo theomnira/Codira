@@ -3,9 +3,9 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of lazily initialised module-level `let`s: programs
-//!   built and run by the real `codira` binary read `let`s whose initializers
-//!   call functions or build records and strings, from one task and from many.
+//! - End-to-end tests of lazily initialised module-level `let`s: programs built
+//!   and run by the real `codira` binary read `let`s whose initializers call
+//!   functions or build records and strings, from one task and from many.
 //! - The refusals each have a test in `codira_hir::lazy_derive` (types,
 //!   effects, cycles); here the programs that must be accepted run, and the
 //!   run-time cycle backstop (through a function value) is checked.
@@ -130,7 +130,8 @@ public func main() {
     }
 }
 "#);
-    // 8_999_994 (the sum of i % 7 for i < 3_000_000) plus the label's length, 11.
+    // 8_999_994 (the sum of i % 7 for i < 3_000_000) plus the label's length,
+    // 11.
     assert_eq!(out, "true 9000005\n");
 }
 
@@ -298,7 +299,10 @@ public func main() { println(FAKE.items.len()) }
 "#);
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("`FAKE` is lazily initialised") && err.contains("a shareable type"), "{err}");
+    assert!(
+        err.contains("`FAKE` is lazily initialised") && err.contains("a shareable type"),
+        "{err}"
+    );
 
     // A frozen array of arrays is not shareable either: the inner arrays are
     // mutable objects.
@@ -518,9 +522,45 @@ public func main() {
     println(f"{total} {pairs}")
 }
 "#);
-    assert_eq!(out, "1 3 3
+    assert_eq!(
+        out,
+        "1 3 3
 3 2 30 3
 2
 6 50
-");
+"
+    );
+}
+
+/// What the checks of a function body find in a lazy `let`'s initializer --
+/// a precondition the verifier cannot prove, a literal out of range -- is
+/// reported at the initializer as it is written. The initializer function
+/// the compiler makes from it is spliced onto the end of the file, past the
+/// programmer's text: a diagnostic pointing there crashed the renderer
+/// ("SourceAnnotation range ... is beyond the end of buffer"), and then was
+/// dropped altogether, so a violated precondition went unreported.
+#[test]
+fn an_initializers_errors_are_reported_where_it_is_written() {
+    let output = run(r#"
+func make(n: i64) -> String
+    requires n > 0
+{ f"{n}" }
+let S: String = make(0)
+let T: String = make(300 as u8 as i64)
+public func main() { println(S) }
+"#);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("__lazy_init"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: precondition of `make` might not hold: `n > 0` (counterexample: the \
+             initializer of `S`"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" --> mod.code:5:17"), "{stderr}");
+    assert!(stderr.contains("5 | let S: String = make(0)"), "{stderr}");
+    assert!(stderr.contains(" --> mod.code:6:22"), "{stderr}");
 }

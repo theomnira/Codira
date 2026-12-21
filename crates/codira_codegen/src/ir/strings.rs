@@ -3,9 +3,9 @@
 //! Date: November 5, 2026
 //!
 //! Functionality:
-//! - What the collection passes need to know about `String`: which
-//!   expressions call the runtime's string functions, and which array types
-//!   those functions allocate. The lowering itself is in `ir::body::strings`.
+//! - What the collection passes need to know about `String`: which expressions
+//!   call the runtime's string functions, and which array types those functions
+//!   allocate. The lowering itself is in `ir::body::strings`.
 
 use codira_hir::{BinaryOp, Body, BuiltinFn, Expr, ExprId, InferenceResult, IntTy, Ty, TyKind};
 

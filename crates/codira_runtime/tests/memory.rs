@@ -2259,8 +2259,8 @@ fn nested_structs() {
         Ok(b.into())
     );
 
-    // Tests mapping of different struct type, when `gc -> value`, `value -> gc`,
-    // and retention of an old library (due to removal of `GcStruct` and
+    // Tests mapping of different struct type, when `gc -> value`, `value ->
+    // gc`, and retention of an old library (due to removal of `GcStruct` and
     // `ValueStruct`)
     driver.update_file(
         "mod.code",
@@ -2471,7 +2471,7 @@ fn test_type_table() {
 
     //- /src/bar.code
     public struct Bar {
-        value: i32
+        public value: i32
     }
     "#,
         |builder| builder,

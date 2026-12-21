@@ -5,23 +5,27 @@
 //! Functionality:
 //! - A persistent, content-addressed proof cache: one small file per proved
 //!   query, named by the SHA-256 of the query's SMT-LIB2 text.
-//! - An entry holds the unsat core of the proof (which conjuncts of the
-//!   premise it used), in the manner of F* hints. A hit is never believed:
-//!   it is replayed -- the core plus the negated goal go to Z3 again -- so a
-//!   tampered or stale entry can cost time but cannot make a false claim
-//!   verify. A replay that fails marks the proof brittle.
-//! - Process-wide hit/miss/brittle counters, and a global handle the
-//!   verifier consults (set by the command line or `CODIRA_PROOF_CACHE`).
+//! - An entry holds the unsat core of the proof (which conjuncts of the premise
+//!   it used), in the manner of F* hints. A hit is never believed: it is
+//!   replayed -- the core plus the negated goal go to Z3 again -- so a tampered
+//!   or stale entry can cost time but cannot make a false claim verify. A
+//!   replay that fails marks the proof brittle.
+//! - Process-wide hit/miss/brittle counters, and a global handle the verifier
+//!   consults (set by the command line or `CODIRA_PROOF_CACHE`).
 //!
 //! The key is the hash of the exact query text, so a changed query is a
 //! different key and can never reuse another query's entry. The solver's
 //! version is recorded in the entry for reporting; it is not part of the key
 //! because a replay re-decides the query with whatever solver is running.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+};
 
 use sha2::{Digest, Sha256};
 

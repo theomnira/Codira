@@ -6,8 +6,8 @@
 //! - Part of the Codira compiler and runtime toolchain.
 use super::{
     expressions, generics, name_ref, paths, CompletedMarker, Parser, TokenSet, ARRAY_TYPE,
-    DUAL_TYPE, DYN_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE, REFERENCE_TYPE,
-    REFINEMENT_TYPE, RET_TYPE, SECRET_TYPE, TUPLE_TYPE, UNIT_TYPE, VARIADIC_TYPE,
+    DUAL_TYPE, DYN_TYPE, FUNCTION_TYPE, NEVER_TYPE, OPTIONAL_TYPE, PAREN_TYPE, PATH_TYPE,
+    REFERENCE_TYPE, REFINEMENT_TYPE, RET_TYPE, SECRET_TYPE, TUPLE_TYPE, UNIT_TYPE, VARIADIC_TYPE,
 };
 
 pub(super) const TYPE_FIRST: TokenSet = paths::PATH_FIRST.union(TokenSet::new(&[
@@ -101,6 +101,9 @@ fn type_inner(p: &mut Parser<'_>, allow_refinement: bool) {
             type_inner(p, allow_refinement);
             m.complete(p, DUAL_TYPE)
         }
+        // `send func(A) -> R` -- a function value that may cross to a task.
+        // Contextual: only a `send` directly followed by `func`.
+        _ if p.at_contextual_kw("send") && p.nth_at(1, T![func]) => function_type(p),
         // `dyn Trait` -- a trait object. Contextual, like `secret`: only a
         // `dyn` directly followed by a path is the qualifier.
         _ if p.at_contextual_kw("dyn") && paths::PATH_FIRST.contains(p.nth(1)) => {
@@ -291,8 +294,11 @@ fn reference_type(p: &mut Parser<'_>) -> CompletedMarker {
 /// The return type is optional: `func()` is a function returning unit, which
 /// is how `std/gpu/profiler.code` writes a callback parameter.
 fn function_type(p: &mut Parser<'_>) -> CompletedMarker {
-    assert!(p.at(T![func]));
     let m = p.start();
+    if p.at_contextual_kw("send") {
+        p.bump_remap(T![send]);
+    }
+    assert!(p.at(T![func]));
     p.bump(T![func]);
 
     p.expect(T!['(']);

@@ -739,9 +739,9 @@ fn fibonacci_loop() {
 
 #[test]
 fn loop_issue_llvm13() {
-    // A bug was surfaced by switching to LLVM13. When using a loop in code an exit
-    // block was generated which didnt have a predecessor (because nobody jumped
-    // to it), this caused LLVM13 to crash.
+    // A bug was surfaced by switching to LLVM13. When using a loop in code an
+    // exit block was generated which didnt have a predecessor (because nobody
+    // jumped to it), this caused LLVM13 to crash.
     test_snapshot(
         "loop_issue_llvm13",
         r#"
@@ -1105,10 +1105,10 @@ fn string_literal() {
     // A literal is `{ ptr, usize }` over a private constant global. Three
     // things this asserts, each load-bearing:
     //
-    //   - the global is `private unnamed_addr constant`, so the linker may merge
-    //     the two identical literals below into one copy;
-    //   - the length is the byte count and excludes the trailing NUL, which exists
-    //     only so the pointer can be handed to C unchanged;
+    //   - the global is `private unnamed_addr constant`, so the linker may
+    //     merge the two identical literals below into one copy;
+    //   - the length is the byte count and excludes the trailing NUL, which
+    //     exists only so the pointer can be handed to C unchanged;
     //   - the value is a constant struct, so a literal costs no instructions.
     test_snapshot_unoptimized(
         "string_literal",
@@ -1481,9 +1481,23 @@ fn test_snapshot_unoptimized(name: &str, text: &str) {
 }
 
 fn test_snapshot_with_optimization(name: &str, text: &str, opt: OptimizationLevel) {
+    test_snapshot_for(name, text, opt, Target::host_target().unwrap());
+}
+
+/// For a snapshot whose code LLVM shapes by the target's costs: on AArch64,
+/// which has no remainder instruction, a division and remainder pair becomes
+/// a division, a product and a difference. Taken for x86-64 Linux on every
+/// host, so the one snapshot holds everywhere.
+#[cfg(feature = "target-x86")]
+fn test_snapshot_on_x86_64(name: &str, text: &str) {
+    let target = Target::search("x86_64-unknown-linux-gnu").unwrap();
+    test_snapshot_for(name, text, OptimizationLevel::Default, target);
+}
+
+fn test_snapshot_for(name: &str, text: &str, opt: OptimizationLevel, target: Target) {
     let mut db = MockDatabase::with_files(text);
     db.set_optimization_level(opt);
-    db.set_target(Target::host_target().unwrap());
+    db.set_target(target);
 
     // Build and extra diagnostics
     let messages = RefCell::new(Vec::new());
@@ -1807,8 +1821,9 @@ fn tuple_expr() {
 /// a tuple costs nothing versus returning the values some other way, so
 /// stdlib signatures never have to trade clarity for speed.
 #[test]
+#[cfg(feature = "target-x86")]
 fn tuple_is_zero_overhead() {
-    test_snapshot(
+    test_snapshot_on_x86_64(
         "tuple_is_zero_overhead",
         r#"
     func divmod(a: i32, b: i32) -> (i32, i32) {
@@ -1936,8 +1951,9 @@ fn tuple_pattern() {
 /// function at once. Optimised, so the whole thing folds to a constant --
 /// destructuring costs nothing.
 #[test]
+#[cfg(feature = "target-x86")]
 fn tuple_pattern_is_zero_overhead() {
-    test_snapshot(
+    test_snapshot_on_x86_64(
         "tuple_pattern_is_zero_overhead",
         r#"
     func divmod(a: i64, b: i64) -> (i64, i64) {
@@ -2153,4 +2169,61 @@ fn a_region_function_allocates_in_its_region_and_closes_it_before_every_return()
         .filter(|l| l.contains("call void %codira.region_close_ptr"))
         .count();
     assert_eq!(closes, returns, "{kept}");
+}
+
+/// Every function the frame-record pass gave a record (`gc.frame`) must
+/// still link it with its `prev` field written, and none of its calls may
+/// keep a `tail` marker: the record escapes to every callee (the collector
+/// reads it through the chain head), so a `tail` call -- marked by the file
+/// module's optimization, before the record existed -- let dead store
+/// elimination drop the `prev` store before it. The collector then walked
+/// a chain through stale stack words (GC stress on the JSON parser:
+/// `next_event` returning `step(...)`).
+#[test]
+fn frame_records_survive_optimization_before_a_call_in_tail_position() {
+    let text = r#"
+    class Reader { peeked: bool, n: i64 }
+    struct Event { kind: i64, value: i64, extra: i64 }
+    func step(r: Reader) -> Event {
+        if r.n > 100 {
+            Event { kind: 0, value: r.n, extra: 1 }
+        } else {
+            r.n += 1
+            step(r)
+        }
+    }
+    public func next_event(r: Reader) -> Event {
+        if r.peeked {
+            r.peeked = false
+            Event { kind: 1, value: 0, extra: 2 }
+        } else {
+            step(r)
+        }
+    }"#;
+    let (mut db, file_id) = MockDatabase::with_single_file(text);
+    db.set_optimization_level(OptimizationLevel::Default);
+    let group = db
+        .module_partition()
+        .group_for_file(file_id)
+        .expect("a group for the file");
+    let ir = std::fs::read_to_string(db.assembly_ir(group).path()).expect("the assembly IR");
+    let mut checked = 0;
+    for function in ir.split("\ndefine ").skip(1) {
+        let function = function.split("\n}\n").next().unwrap_or(function);
+        if !function.contains("%gc.frame = alloca") {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            function.contains("store ptr %gc.prev, ptr %gc.frame"),
+            "the record's prev store is gone:\ndefine {function}"
+        );
+        for line in function.lines() {
+            assert!(
+                !(line.contains(" tail call ") && !line.contains("@llvm.")),
+                "a call in a function with a record is still marked tail: {line}"
+            );
+        }
+    }
+    assert!(checked >= 2, "fewer records than expected:\n{ir}");
 }

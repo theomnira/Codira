@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - `codira infer`: propose loop invariants for the loops that have none,
-//!   so that obligations the checker could not prove become proven. The
-//!   proposals come from constrained Horn clauses (see
-//!   `codira_hir::verify::infer`), with no model in the loop.
+//! - `codira infer`: propose loop invariants for the loops that have none, so
+//!   that obligations the checker could not prove become proven. The proposals
+//!   come from constrained Horn clauses (see `codira_hir::verify::infer`), with
+//!   no model in the loop.
 //! - The shared driver used by `codira check --infer`.
 //!
 //! Nothing is trusted and nothing is written without being asked. Each
@@ -76,6 +76,14 @@ pub struct Args {
     #[clap(long)]
     suggest_requires: bool,
 
+    /// Suggest `ensures` clauses for public functions with an integer result
+    /// and none (not negative, ordered against a parameter, bounded by an
+    /// array's length), prove each with the checker, and count the
+    /// obligations of the package they would discharge. Prints only:
+    /// nothing is written and nothing is applied
+    #[clap(long)]
+    suggest_ensures: bool,
+
     /// Only list every unproved obligation (function, kind, verdict, clause)
     /// and do not infer anything
     #[clap(long)]
@@ -113,6 +121,35 @@ pub(crate) struct Options<'a> {
     pub attempts: usize,
 }
 
+/// Stops before inferring anything when a file's imports do not resolve.
+/// Everything the engines would then say is about types the checker could
+/// not read (a field of an unresolved class is `Unknown`), so it would look
+/// like a verification result and be none. The usual cause is `--path` on a
+/// package of several files, which loads the directory without its module
+/// graph; `--manifest-path` loads the package.
+fn refuse_unresolved_imports(driver: &Driver, by_path: bool) -> anyhow::Result<()> {
+    for file in driver.collect_diagnostics() {
+        if let Some(d) = file
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("unresolved import"))
+        {
+            anyhow::bail!(
+                "{}:{}: {}; nothing can be inferred over code that does not resolve{}",
+                file.relative_path,
+                d.line,
+                d.message,
+                if by_path {
+                    " (`--path` loads a directory without its module graph: use `--manifest-path` for a package of several files)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
     let config = Config {
         target: Target::host_target().expect("unable to determine host target"),
@@ -130,6 +167,11 @@ pub fn infer(args: Args) -> anyhow::Result<ExitStatus> {
         (Driver::with_package_path(&manifest, config)?.1, dir)
     };
 
+    refuse_unresolved_imports(&driver, args.path.is_some())?;
+    if args.suggest_ensures {
+        super::suggest_ensures::suggest_ensures(&mut driver, args.function.as_deref());
+        return Ok(ExitStatus::Success);
+    }
     if args.suggest_requires {
         super::suggest::suggest_requires(&mut driver, args.function.as_deref());
         return Ok(ExitStatus::Success);
@@ -208,11 +250,16 @@ fn list_unproved(driver: &Driver, only: Option<&str>) {
                         Verdict::Refuted(_) => "refuted".to_string(),
                         Verdict::Unknown(UnknownCause::ResourceLimit) => "budget".to_string(),
                         Verdict::Unknown(UnknownCause::Solver(s)) => format!("solver: {s}"),
-                        Verdict::Unknown(UnknownCause::Unsupported(s)) => format!("unsupported: {s}"),
+                        Verdict::Unknown(UnknownCause::Unsupported(s)) => {
+                            format!("unsupported: {s}")
+                        }
                         Verdict::Proven => continue,
                     };
                     let kind = format!("{:?}", o.kind);
-                    let kind = kind.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+                    let kind = kind
+                        .split(|c: char| !c.is_alphanumeric())
+                        .next()
+                        .unwrap_or("");
                     println!(
                         "{file} | {name} | {kind} | {why} | runtime_checked={} | {}",
                         o.runtime_checked,
@@ -295,7 +342,10 @@ fn snapshot(driver: &Driver) -> Vec<(RelativePathBuf, String)> {
         for module in package.modules(db) {
             if let Some(id) = module.file_id(db) {
                 let path = db.file_relative_path(id);
-                if !seen.iter().any(|(p, _): &(RelativePathBuf, String)| p == &path) {
+                if !seen
+                    .iter()
+                    .any(|(p, _): &(RelativePathBuf, String)| p == &path)
+                {
                     seen.push((path, db.file_text(id).to_string()));
                 }
             }
@@ -457,7 +507,12 @@ fn infer_function(
             }
         };
         let file_id = f.file_id(db);
-        (found, db.file_text(file_id).to_string(), file_id, errors_before)
+        (
+            found,
+            db.file_text(file_id).to_string(),
+            file_id,
+            errors_before,
+        )
     };
     let _ = file_id;
     let oracle_used = found.oracle_used;
@@ -475,7 +530,7 @@ fn infer_function(
             .collect();
         (text, placed, loops)
     };
-    let _ = placed_unused(&placed);
+    placed_unused(&placed);
     driver.set_file_text(file.as_str(), &spliced).ok()?;
     let verdict = {
         let db = driver.db();
@@ -501,7 +556,9 @@ fn infer_function(
                                 .join("; ")
                         ))
                     } else if after >= before {
-                        Err(format!("{after} obligation(s) still unproved, no improvement"))
+                        Err(format!(
+                            "{after} obligation(s) still unproved, no improvement"
+                        ))
                     } else {
                         Ok(after)
                     }
@@ -552,7 +609,11 @@ fn oracle_prompt(request: &infer::OracleRequest) -> String {
     out.push_str("\n\n");
     for (idx, l) in request.loops.iter().enumerate() {
         out.push_str(&format!("Loop {}:\n{}\nvariables: ", idx + 1, l.text));
-        let vars: Vec<String> = l.variables.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let vars: Vec<String> = l
+            .variables
+            .iter()
+            .map(|(n, t)| format!("{n}: {t}"))
+            .collect();
         out.push_str(&vars.join(", "));
         out.push_str("\n\n");
     }

@@ -113,9 +113,9 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
     /// generic struct (`Box[i32]`) gets a layout of its own, built from its
     /// fields read through its arguments (see `codira_hir::mono`).
     pub fn get_struct_type(&self, struct_ty: &Ty) -> StructType<'ink> {
-        // TODO: This assumes the contents of the codira_hir::Struct does not change. It
-        // definitely does  between compilations. We have to have a way to
-        // uniquely identify the `codira_hir::Struct` and  its contents.
+        // TODO: This assumes the contents of the codira_hir::Struct does not
+        // change. It definitely does  between compilations. We have to have a
+        // way to uniquely identify the `codira_hir::Struct` and  its contents.
         let ty = struct_ty.interned().clone();
         assert!(
             matches!(ty, TyKind::Struct(..)),
@@ -301,7 +301,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             return Vec::new();
         }
         func.self_param_ty(self.db)
-            .map(|_| false)
+            .map(|_| data.inout_self())
             .into_iter()
             .chain(data.inout_params().iter().copied())
             .collect()
@@ -360,9 +360,15 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
         if let Some(report) = codira_hir::main_result(self.db, func.function()) {
             ty = codira_hir::FnSig::from_params_and_return(ty.params().to_vec(), report.ok_ty);
         }
+        let inout = self.inout_slots(func);
         let param_tys: Vec<_> = self
             .receiver_and_param_tys(func, &ty)
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
+                if inout.get(i).copied().unwrap_or(false) {
+                    // Passed in place: the caller's storage, never boxed.
+                    return self.context.ptr_type(AddressSpace::default()).into();
+                }
                 self.get_public_basic_type(&p)
                     .expect("could not convert function argument to public basic type")
                     .into()
@@ -451,7 +457,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // `ir::body::closures`).
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -500,15 +506,15 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Enum(..) => Some(self.get_enum_type(ty).into()),
             TyKind::Bool => Some(self.get_bool_type().into()),
             TyKind::Str => Some(self.get_str_type().into()),
-            // Boxed on the GC heap like a value struct, so that the host and the
-            // dispatch table pass one pointer (see `ir::body::strings`).
+            // Boxed on the GC heap like a value struct, so that the host and
+            // the dispatch table pass one pointer (see `ir::body::strings`).
             TyKind::String => Some(self.context.ptr_type(AddressSpace::default()).into()),
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -539,7 +545,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 Some(self.context.ptr_type(AddressSpace::default()).into())
             }
             _ => None,
@@ -578,7 +584,47 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
         }
     }
 
-    /// Returns a `TypeInfo` for the specified `ty`
+    /// The type ids of `function`'s parameters as its exported signature
+    /// has them, in the order its entry point takes them: a method's
+    /// receiver first, then the value parameters. One passed in place
+    /// (`inout`, `inout self`) is a mutable pointer to its type. The
+    /// runtime links a dispatch-table slot only to a function whose
+    /// prototype has these types, so a reload that changes a method's
+    /// receiver, or whether any parameter is in place, is refused as a
+    /// signature change instead of being called with the old convention.
+    pub fn param_type_ids(&self, function: codira_hir::Function) -> Vec<Arc<TypeId>> {
+        let sig = function.ty(self.db).callable_sig(self.db).unwrap();
+        let data = function.data(self.db);
+        let in_place = |id: Arc<TypeId>| {
+            Arc::new(TypeId {
+                name: format!("inout {}", id.name),
+                data: crate::type_info::TypeIdData::Pointer(crate::type_info::PointerTypeId {
+                    pointee: id,
+                    mutable: true,
+                }),
+            })
+        };
+        let receiver = function.self_param_ty(self.db).map(|ty| {
+            let id = self.type_id(&ty);
+            if data.inout_self() {
+                in_place(id)
+            } else {
+                id
+            }
+        });
+        receiver
+            .into_iter()
+            .chain(sig.params().iter().enumerate().map(|(i, ty)| {
+                let id = self.type_id(ty);
+                if data.inout_params().get(i).copied().unwrap_or(false) {
+                    in_place(id)
+                } else {
+                    id
+                }
+            }))
+            .collect()
+    }
+
     pub fn type_id(&self, ty: &Ty) -> Arc<TypeId> {
         match ty.interned() {
             &TyKind::Float(ty) => {
@@ -696,7 +742,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // guid string (`dyn mod::Show[..]`). To the runtime it is a
             // garbage-collected struct of one code cell per method, which
             // every object of it starts with (see `ir::dyn_objects`).
-            TyKind::Function(_) | TyKind::Dyn(..) => {
+            TyKind::Function(..) | TyKind::Dyn(..) => {
                 {
                     let read_only = self.tuple_ty_to_type_id.borrow();
                     if let Some(id) = read_only.get(ty.interned()) {

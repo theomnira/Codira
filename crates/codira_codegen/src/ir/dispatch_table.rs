@@ -163,8 +163,8 @@ impl<'ink> DispatchTable<'ink> {
         let table_ref = table_ref.expect("no dispatch table defined");
         let table_type = self.table_type.expect("no dispatch table type defined");
 
-        // Create an expression that finds the associated field in the table and returns
-        // this as a pointer access
+        // Create an expression that finds the associated field in the table and
+        // returns this as a pointer access
         let ptr_to_function_ptr = builder
             .build_struct_gep(
                 table_type,
@@ -365,8 +365,8 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
                     // and loading the assembly would then fail with
                     // "Missing dependencies for functions: [load_u32, ..]"
                     // for symbols that are not supposed to exist.
-                    // An `@asm` function is the same: its assembly is emitted at
-                    // the call site.
+                    // An `@asm` function is the same: its assembly is emitted
+                    // at the call site.
                     // A generic callee is instantiated in this group, and a
                     // local copy is too: both are called directly, so
                     // neither needs a slot.
@@ -564,11 +564,7 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
             let ir_type = self
                 .hir_types
                 .get_public_function_type(&codira_hir::mono::Instance::of(function));
-            let arg_types = sig
-                .params()
-                .iter()
-                .map(|arg| self.hir_types.type_id(arg))
-                .collect();
+            let arg_types = self.hir_types.param_type_ids(function);
             let ret_type = self.hir_types.ret_type_id(sig.ret());
 
             let prototype = FunctionPrototype {
@@ -643,8 +639,8 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
             })
             .collect();
 
-        // We can fill in the DispatchTable body, i.e: struct DispatchTable { <this
-        // part> };
+        // We can fill in the DispatchTable body, i.e: struct DispatchTable {
+        // <this part> };
         self.table_type.set_body(&table_body, false);
 
         // Create a default initializer for function that are already known
@@ -670,15 +666,18 @@ impl<'db, 'ink, 't> DispatchTableBuilder<'db, 'ink, 't> {
                                 .as_global_value()
                                 .as_pointer_value()
                         }
-                        // Case external function: Convert to typed null for the given function
+                        // Case external function: Convert to typed null for the
+                        // given function
                         None => function_type.const_null(),
-                        // Case external function, or function from another module
+                        // Case external function, or function from another
+                        // module
                         Some(f) => {
                             if f.is_extern(self.db)
                                 || !self.module_group.contains(f.module(self.db))
                             {
-                                // If the function is externally defined (i.e. it's an `extern`
-                                // function or it's defined in another module) don't initialize.
+                                // If the function is externally defined (i.e.
+                                // it's an `extern` function or it's defined in
+                                // another module) don't initialize.
                                 function_type.const_null()
                             } else {
                                 // Otherwise generate a function prototype

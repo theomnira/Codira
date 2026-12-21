@@ -1,0 +1,347 @@
+// =============================================================================
+// std/net/tls.code — TLS 1.2 and 1.3 over a TCP connection
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - A TLS client and server over the connections of std/net/socket.code, over
+//   the runtime's TLS services (codira_runtime::native_tls), all in one module:
+//   `tls_client_config` and `tls_server_config` make configurations; `tls_connect` and
+//   `tls_accept` run the handshake on a connection and return a `TlsStream`;
+//   `tls_read_bytes`, `tls_write_all_bytes`, `tls_shutdown` and `tls_close` use
+//   it. HTTPS is std/http/client.code and std/http/server.code over this.
+//
+//     let config = tls_client_config("".to_string())?          // the platform's roots
+//     let tcp = tcp_connect("example.org", 443)?
+//     let tls = tls_connect(tcp, config, "example.org")?   // verified or an error
+//     tls_write_all_bytes(tls, request)?
+//
+// No protocol or cryptography is written here or in the runtime: it is the
+// `rustls` crate (TLS 1.2 and 1.3, certificate checking by `rustls-webpki`) with
+// the `ring` provider. That provider has no post-quantum key exchange (that
+// would be the aws-lc-rs provider, which needs a C library), so the hybrid
+// "X25519MLKEM768" is not offered; X25519, P-256 and P-384 are.
+//
+// VERIFICATION IS ALWAYS ON. A client checks the server's certificate chain,
+// its validity period, and that it is for the name you connect to (a DNS name
+// or an IP address), against the trust anchors of the configuration: the
+// platform's certificate store, or the Mozilla roots bundled with the runtime
+// if the platform has none (a minimal container), plus the PEM certificates you
+// pass to `tls_client_config`. An internal certificate authority is trusted by
+// ADDING it (`tls_client_config(pem)`), or by trusting only it
+// (`tls_client_config_pinned(pem)`); there is no way to turn the checks off, here or
+// anywhere in std. A refused certificate is `TlsError.Certificate`, and
+// `last_error()` says why ("certificate not valid for name", "UnknownIssuer",
+// "certificate expired"..).
+//
+// A peer that closes the TCP connection without sending the TLS `close_notify` is
+// `TlsError.Truncated`, never a clean end: an attacker cannot cut a message short
+// without it showing. `tls_read_bytes` returns an empty array only after the
+// peer's `close_notify`.
+//
+// Use. A `TlsStream` is used by one task at a time (an HTTP exchange does).
+// Waits are bounded by the socket's timeouts (`set_stream_timeout`). Say goodbye
+// with `tls_shutdown`, then `tls_close`, which also closes the TCP connection.
+// A server configuration needs a certificate chain (the server's certificate
+// first) and a private key, both PEM, which you read from files with
+// std/fs/file.code; no client certificate is asked for.
+// =============================================================================
+
+import root.error.error.{Error};
+import root.result.result.{Result};
+import root.net.socket.{TcpStream, close_stream};
+
+extern "C" {
+    func codira_tls_client_config(mode: u32, extra_addr: usize, extra_len: usize,
+                                  alpn_addr: usize, alpn_len: usize) -> i64;
+    func codira_tls_server_config(cert_addr: usize, cert_len: usize, key_addr: usize, key_len: usize,
+                                  alpn_addr: usize, alpn_len: usize) -> i64;
+    func codira_tls_free_config(config: i64) -> i32;
+    func codira_tls_connect(socket: i64, config: i64, name_addr: usize, name_len: usize) -> i64;
+    func codira_tls_accept(socket: i64, config: i64) -> i64;
+    func codira_tls_read(session: i64, buf: usize, len: usize) -> i64;
+    func codira_tls_write(session: i64, buf: usize, len: usize) -> i64;
+    func codira_tls_shutdown(session: i64) -> i32;
+    func codira_tls_alpn(session: i64, buf: usize, cap: usize) -> i64;
+    func codira_tls_version(session: i64) -> i64;
+    func codira_tls_close(session: i64) -> i32;
+    func codira_tls_last_error(buf: usize, cap: usize) -> i64;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+    func string_data(s: String) -> usize;
+}
+
+// Why a TLS call failed.
+public enum TlsError {
+    InvalidArgument
+    // The configuration, certificate or key could not be used.
+    Config
+    // The peer's certificate was not acceptable; `last_error` says why.
+    Certificate
+    // The handshake failed for another reason (no common protocol, an alert).
+    Handshake
+    // The peer closed the connection without `close_notify`.
+    Truncated
+    TimedOut
+    // The network under the session failed.
+    Io
+    // The session was shut down for writing.
+    Closed
+    // A malformed record after the handshake.
+    Protocol
+    // A handle that is not a live configuration or session.
+    BadHandle
+    // A runtime table is full, or the socket is not a connection.
+    Limit
+    Other(i64)
+}
+
+extend TlsError: Error {
+    func message(self) -> String {
+        match self {
+            TlsError.InvalidArgument -> "invalid argument".to_string(),
+            TlsError.Config -> "unusable TLS configuration".to_string(),
+            TlsError.Certificate -> "the peer's certificate was refused".to_string(),
+            TlsError.Handshake -> "TLS handshake failed".to_string(),
+            TlsError.Truncated -> "connection closed without TLS close_notify".to_string(),
+            TlsError.TimedOut -> "timed out".to_string(),
+            TlsError.Io -> "network error under TLS".to_string(),
+            TlsError.Closed -> "TLS session closed".to_string(),
+            TlsError.Protocol -> "TLS protocol error".to_string(),
+            TlsError.BadHandle -> "not a TLS configuration or session".to_string(),
+            TlsError.Limit -> "too many TLS sessions, or not a connection".to_string(),
+            TlsError.Other(code) -> f"TLS error {code}",
+        }
+    }
+}
+
+// The `TlsError` for a negative TLS_ERR_* code.
+public func tls_error(code: i64) -> TlsError {
+    if code == -1 { TlsError.InvalidArgument }
+    else if code == -2 { TlsError.BadHandle }
+    else if code == -3 { TlsError.Config }
+    else if code == -4 { TlsError.Certificate }
+    else if code == -5 { TlsError.Handshake }
+    else if code == -6 { TlsError.Truncated }
+    else if code == -7 { TlsError.TimedOut }
+    else if code == -8 { TlsError.Io }
+    else if code == -9 { TlsError.Closed }
+    else if code == -10 { TlsError.Limit }
+    else if code == -11 { TlsError.Protocol }
+    else { TlsError.Other(code) }
+}
+
+// What went wrong in this thread's last failed TLS call, in words ("invalid
+// peer certificate: certificate not valid for name ..."), or "".
+public func last_error() -> String {
+    let cap: usize = 512
+    let buf = stack_alloc(cap, 8)
+    let n = codira_tls_last_error(buf, cap)
+    if n <= 0 {
+        return "".to_string()
+    }
+    let len = if n as usize > cap { cap } else { n as usize }
+    let bytes = array_filled(0 as u8, len)
+    var i: usize = 0
+    while i < len {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    if let text = string_from_utf8(bytes) {
+        text
+    } else {
+        "".to_string()
+    }
+}
+
+// A client or server configuration.
+public struct TlsConfig {
+    public id: i64,
+}
+
+// A TLS session over a TCP connection.
+public struct TlsStream {
+    public session: i64,
+    // The connection underneath, closed by `tls_close`.
+    public tcp: TcpStream,
+}
+
+func config_result(id: i64) -> Result[TlsConfig, TlsError] {
+    if id < 0 {
+        Result.Err(tls_error(id))
+    } else {
+        Result.Ok(TlsConfig { id: id })
+    }
+}
+
+// A client configuration that trusts the platform's certificate authorities
+// (the bundled Mozilla roots if the platform has none) and the PEM certificates
+// in `extra_pem` ("" for none), and offers "http/1.1" by ALPN.
+public func tls_client_config(extra_pem: String) -> Result[TlsConfig, TlsError] {
+    tls_client_config_alpn(extra_pem, "http/1.1".to_string())
+}
+
+// The same, offering the ALPN protocols `alpn` (comma separated, "" for none).
+public func tls_client_config_alpn(extra_pem: String, alpn: String) -> Result[TlsConfig, TlsError] {
+    config_result(codira_tls_client_config(0, string_data(extra_pem), extra_pem.len(),
+                                           string_data(alpn), alpn.len()))
+}
+
+// A client configuration that trusts ONLY the PEM certificates in `pem`: for a
+// service with its own certificate authority, whose name no public authority
+// could vouch for. An empty or unusable `pem` is `TlsError.Config`.
+public func tls_client_config_pinned(pem: String) -> Result[TlsConfig, TlsError] {
+    let alpn = "http/1.1"
+    config_result(codira_tls_client_config(1, string_data(pem), pem.len(),
+                                           string_data(alpn), alpn.len()))
+}
+
+// A server configuration: a PEM certificate chain (the server's certificate
+// first) and its PEM private key (PKCS#8, PKCS#1 or SEC1), accepting "http/1.1".
+public func tls_server_config(cert_pem: String, key_pem: String) -> Result[TlsConfig, TlsError] {
+    tls_server_config_alpn(cert_pem, key_pem, "http/1.1".to_string())
+}
+
+public func tls_server_config_alpn(cert_pem: String, key_pem: String, alpn: String) -> Result[TlsConfig, TlsError] {
+    config_result(codira_tls_server_config(string_data(cert_pem), cert_pem.len(),
+                                           string_data(key_pem), key_pem.len(),
+                                           string_data(alpn), alpn.len()))
+}
+
+// Releases a configuration; sessions made from it keep working.
+public func tls_free_config(config: TlsConfig) {
+    let rc = codira_tls_free_config(config.id)
+    if rc < 0 {
+        return
+    }
+}
+
+func stream_result(session: i64, tcp: TcpStream) -> Result[TlsStream, TlsError] {
+    if session < 0 {
+        Result.Err(tls_error(session))
+    } else {
+        Result.Ok(TlsStream { session: session, tcp: tcp })
+    }
+}
+
+// Runs the TLS handshake as a client on the connection `tcp`, for the server
+// called `server_name` (a DNS name or an IP address): its certificate must be
+// valid for exactly that. `TlsError.Certificate` if it is not; the TCP
+// connection is then still open, and the caller closes it.
+public func tls_connect(tcp: TcpStream, config: TlsConfig, server_name: String) -> Result[TlsStream, TlsError] {
+    stream_result(codira_tls_connect(tcp.fd, config.id, string_data(server_name), server_name.len()), tcp)
+}
+
+// Runs the TLS handshake as a server on an accepted connection.
+public func tls_accept(tcp: TcpStream, config: TlsConfig) -> Result[TlsStream, TlsError] {
+    stream_result(codira_tls_accept(tcp.fd, config.id), tcp)
+}
+
+// Reads up to `max` decrypted bytes. An EMPTY array means the peer sent
+// `close_notify`: a clean end. A connection cut without one is
+// `TlsError.Truncated`.
+//
+// `max` is at most 1 MiB (a larger value is 1 MiB: the buffer is on the stack,
+// and `max + 1` wrapped to 0 bytes for `usize::MAX`).
+public func tls_read_bytes(stream: TlsStream, max: usize) -> Result[[u8], TlsError] {
+    let room = if max > 1048576 { 1048576 } else { max }
+    let buf = stack_alloc(room + 1, 8)
+    let n = codira_tls_read(stream.session, buf, room)
+    if n < 0 {
+        return Result.Err(tls_error(n))
+    }
+    let got = if n as usize > room { room } else { n as usize }
+    let bytes = array_filled(0 as u8, got)
+    var i: usize = 0
+    while i < got {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    Result.Ok(bytes)
+}
+
+// Encrypts and sends all of `bytes`.
+public func tls_write_all_bytes(stream: TlsStream, bytes: [u8]) -> Result[i64, TlsError] {
+    let chunk: usize = 16384
+    let buf = stack_alloc(chunk, 8)
+    let size = bytes.len()
+    var done: usize = 0
+    while done < size {
+        let want = if size - done < chunk { size - done } else { chunk }
+        var i: usize = 0
+        while i < want {
+            store_u8(buf + i, bytes[done + i])
+            i += 1
+        }
+        var sent: usize = 0
+        while sent < want {
+            let n = codira_tls_write(stream.session, buf + sent, want - sent)
+            if n < 0 {
+                return Result.Err(tls_error(n))
+            }
+            if n == 0 {
+                return Result.Err(TlsError.Closed)
+            }
+            sent += n as usize
+        }
+        done += want
+    }
+    Result.Ok(size as i64)
+}
+
+// Tells the peer this side will write no more (`close_notify`); reading goes on.
+public func tls_shutdown(stream: TlsStream) -> Result[i64, TlsError] {
+    let rc = codira_tls_shutdown(stream.session)
+    if rc < 0 {
+        Result.Err(tls_error(rc as i64))
+    } else {
+        Result.Ok(0)
+    }
+}
+
+// The protocol agreed by ALPN ("http/1.1"), or "" if none.
+public func tls_alpn(stream: TlsStream) -> String {
+    let cap: usize = 32
+    let buf = stack_alloc(cap, 8)
+    let n = codira_tls_alpn(stream.session, buf, cap)
+    if n <= 0 {
+        return "".to_string()
+    }
+    let len = if n as usize > cap { cap } else { n as usize }
+    let bytes = array_filled(0 as u8, len)
+    var i: usize = 0
+    while i < len {
+        bytes[i] = load_u8(buf + i)
+        i += 1
+    }
+    if let text = string_from_utf8(bytes) {
+        text
+    } else {
+        "".to_string()
+    }
+}
+
+// The protocol version: 772 for TLS 1.3, 771 for TLS 1.2.
+public func tls_version(stream: TlsStream) -> i64 {
+    codira_tls_version(stream.session)
+}
+
+// Releases the session and closes the TCP connection under it. Call
+// `tls_shutdown` first to say goodbye.
+public func tls_close(stream: TlsStream) {
+    let rc = codira_tls_close(stream.session)
+    if rc < 0 {
+        return
+    }
+    match close_stream(stream.tcp) {
+        Result.Ok(_) -> {},
+        Result.Err(_) -> {},
+    }
+}

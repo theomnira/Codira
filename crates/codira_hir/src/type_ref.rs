@@ -39,8 +39,13 @@ pub enum TypeRef {
     Refinement(LocalTypeRefId),
     /// `dual S`: the other endpoint's view of session `S`.
     Dual(LocalTypeRefId),
-    /// `dyn Trait[A..]`: a trait object, by the trait's path and arguments.
-    Dyn(Path, Vec<LocalTypeRefId>),
+    /// `dyn Trait[A.., Item = T..]`: a trait object, by the trait's path,
+    /// its arguments, and the values of its associated types.
+    Dyn(
+        Path,
+        Vec<LocalTypeRefId>,
+        Vec<(crate::Name, LocalTypeRefId)>,
+    ),
     Never,
     Tuple(Vec<LocalTypeRefId>),
     /// `func(A, B) -> R` -- the type of a function value. A missing `-> R`
@@ -48,6 +53,8 @@ pub enum TypeRef {
     Function {
         params: Vec<LocalTypeRefId>,
         ret: LocalTypeRefId,
+        /// `send func(..)`: a function value that may cross to a task.
+        send: bool,
     },
     Error,
 }
@@ -133,9 +140,9 @@ impl TypeRefMapBuilder {
     /// `TypeRef`.
     pub fn alloc_from_node(&mut self, node: &ast::TypeRef) -> LocalTypeRefId {
         use codira_syntax::ast::TypeRefKind::{
-            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType, ParenType,
-            PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType, UnitType,
-            VariadicType,
+            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType,
+            ParenType, PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType,
+            UnitType, VariadicType,
         };
 
         let ptr = AstPtr::new(node);
@@ -190,7 +197,11 @@ impl TypeRefMapBuilder {
                     Some(ret) => self.alloc_from_node(&ret),
                     None => self.unit(),
                 };
-                TypeRef::Function { params, ret }
+                TypeRef::Function {
+                    params,
+                    ret,
+                    send: inner.is_send(),
+                }
             }
             // `...` parses but has nothing to lower to: there is no
             // argument-pack model. `Error` rather than a silent stand-in, so
@@ -217,9 +228,20 @@ impl TypeRefMapBuilder {
                         .generic_arg_list()
                         .map(|list| list.args().map(|arg| self.alloc_from_node(&arg)).collect())
                         .unwrap_or_default();
+                    let assoc: Vec<(crate::Name, LocalTypeRefId)> = path
+                        .generic_arg_list()
+                        .map(|list| {
+                            list.assoc_type_args()
+                                .filter_map(|arg| {
+                                    let name = crate::name::AsName::as_name(&arg.name_ref()?);
+                                    Some((name, self.alloc_from_node_opt(arg.type_ref().as_ref())))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     path.path()
                         .and_then(Path::from_ast)
-                        .map_or(TypeRef::Error, |p| TypeRef::Dyn(p, args))
+                        .map_or(TypeRef::Error, |p| TypeRef::Dyn(p, args, assoc))
                 }
                 _ => TypeRef::Error,
             },

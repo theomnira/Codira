@@ -21,8 +21,10 @@
 //!
 //! Against an optional, `nil` and `_` match the optional itself and every
 //! other pattern matches the payload of a present value (see
-//! `infer_match_pat`), so a name is a "present" constructor around a
-//! wildcard, not a wildcard.
+//! `infer_match_pat`), so a name at the top of an arm is a "present"
+//! constructor around a wildcard, not a wildcard. A name nested in a tuple
+//! or a payload binds the optional itself (`infer_nested_pat`), so it is a
+//! wildcard there.
 
 use super::InferenceResultBuilder;
 use crate::{
@@ -92,6 +94,16 @@ impl InferenceResultBuilder<'_> {
         if let TyKind::Optional(payload) = ty.interned() {
             return match pattern {
                 Pat::Wild | Pat::Missing => DPat::Wild,
+                // A name nested in a tuple or a payload binds the optional
+                // itself, `nil` included (`infer_nested_pat`).
+                Pat::Bind { .. }
+                    if self
+                        .type_of_pat
+                        .get(pat)
+                        .is_some_and(|t| matches!(t.interned(), TyKind::Optional(_))) =>
+                {
+                    DPat::Wild
+                }
                 Pat::Literal(Literal::Nil) => DPat::Ctor(Ctor::Nil, Vec::new()),
                 _ => {
                     let payload = payload.clone();
@@ -102,8 +114,14 @@ impl InferenceResultBuilder<'_> {
         match pattern {
             Pat::Wild | Pat::Missing | Pat::Bind { .. } => DPat::Wild,
             Pat::Literal(Literal::Bool(value)) => DPat::Ctor(Ctor::Bool(value), Vec::new()),
+            // `-4` and `4` are different values.
             Pat::Literal(Literal::Int(LiteralInt { value, .. })) => {
-                DPat::Ctor(Ctor::Literal(value.to_string()), Vec::new())
+                let sign = if self.body.is_negated_pat(pat) {
+                    "-"
+                } else {
+                    ""
+                };
+                DPat::Ctor(Ctor::Literal(format!("{sign}{value}")), Vec::new())
             }
             Pat::Literal(Literal::Float(LiteralFloat { value, .. })) => {
                 DPat::Ctor(Ctor::Literal(value.to_bits().to_string()), Vec::new())

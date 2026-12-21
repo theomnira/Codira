@@ -132,7 +132,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         match sym {
             Sym::Int(bv, _) | Sym::Ref(bv, _) => Some(Term::Bv(bv)),
             Sym::Bool(b) => Some(Term::Bool(b)),
-            Sym::Unit | Sym::Struct(_) | Sym::Opaque => None,
+            Sym::Unit | Sym::Struct(_) | Sym::Opaque | Sym::Text(_) => None,
         }
     }
 
@@ -160,7 +160,63 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.fresh_value_depth(ty, hint, 0)
     }
 
+    /// A fresh `str` or `String` value.
+    ///
+    /// Every such value is a run of bytes that its owner keeps alive for as
+    /// long as the value exists: its data address is readable for its length,
+    /// and that length is at most `isize::MAX` (no allocation is larger). This
+    /// is the representation invariant of `str` and `String`, which the
+    /// verifier trusts for the same reason it trusts the load and store
+    /// intrinsics: it is a statement about the runtime's own layout, not
+    /// something a program can break. `texts` holds the address and length
+    /// of each value; `covered` reads them as readable regions, and a call of
+    /// `str_data`, `string_data`, `str_len` or `len` on a value returns them
+    /// (see `text_part`), so `readable(str_data(s), str_len(s))` is provable
+    /// and `readable(str_data(s), str_len(s) + 1)` is not.
+    pub(super) fn new_text(&self, hint: &str) -> Sym<'ctx> {
+        let data = self
+            .ctx
+            .bv_var(&self.fresh_name(&format!("{hint}_data")), 64);
+        let len = self
+            .ctx
+            .bv_var(&self.fresh_name(&format!("{hint}_len")), 64);
+        // True in every state, so in every premise (a loop's included): the
+        // length is at most `isize::MAX` and the bytes do not wrap the
+        // address space.
+        let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+        self.defs.borrow_mut().push(len.ule(max));
+        self.defs.borrow_mut().push(data.ule(data.add(len)));
+        let mut texts = self.texts.borrow_mut();
+        texts.push((data, len));
+        Sym::Text(texts.len() as u32 - 1)
+    }
+
+    /// The address (`want_len` false) or byte count of the text value `idx`,
+    /// as a `usize` result.
+    pub(super) fn text_part(
+        &self,
+        _state: &mut State<'ctx>,
+        idx: u32,
+        want_len: bool,
+        ty: &Ty,
+    ) -> Option<Sym<'ctx>> {
+        let (data, len) = *self.texts.borrow().get(idx as usize)?;
+        let Kind::Int(int) = super::kind_of(self.db, ty) else {
+            return None;
+        };
+        if super::int_width(int) != 64 {
+            return None;
+        }
+        Some(Sym::Int(if want_len { len } else { data }, int))
+    }
+
     fn fresh_value_depth(&self, ty: &Ty, hint: &str, depth: u32) -> Sym<'ctx> {
+        if matches!(
+            super::unalias(self.db, ty).interned(),
+            TyKind::String | TyKind::Str
+        ) {
+            return self.new_text(hint);
+        }
         match self.shape(ty) {
             Shape::Int(int) => {
                 let name = self.fresh_name(hint);
@@ -448,10 +504,26 @@ impl<'ctx> Exec<'_, 'ctx> {
         arr: BvExpr<'ctx>,
         elem: &Ty,
     ) -> BvExpr<'ctx> {
-        match Self::select(self.read_loc(heap, &Loc::Len(elem.clone())), arr) {
+        let len = match Self::select(self.read_loc(heap, &Loc::Len(elem.clone())), arr) {
             Term::Bv(bv) => bv,
             _ => unreachable!("lengths are bit-vectors"),
+        };
+        // An array's elements live in one allocation, which the collector
+        // never makes larger than `isize::MAX` bytes: `array_payload_layout`
+        // (codira_memory's gc/heap.rs) multiplies the stride by the capacity
+        // with `checked_mul` and builds a `Layout`, which refuses more, and
+        // both allocating and growing an array go through it. With elements
+        // of a byte or more the length, at most the capacity, is at most
+        // `i64::MAX` -- in every state, so the fact holds everywhere.
+        let sized = matches!(
+            super::kind_of(self.db, elem),
+            Kind::Int(_) | Kind::Bool | Kind::Class | Kind::Array
+        );
+        if sized && len.width() == 64 {
+            let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+            self.defs.borrow_mut().push(len.ule(max));
         }
+        len
     }
 
     pub(super) fn write_len(
@@ -947,6 +1019,101 @@ impl<'ctx> Exec<'_, 'ctx> {
         });
     }
 
+    /// What the code a call passes for its callee to call (see
+    /// `heap::invoked_params`) may write, which happens during the call: for
+    /// a closure literal, a write into an object a local of this function
+    /// holds (a local the closure does not assign) is an item on that object,
+    /// and any other write its component; for a named function, everything
+    /// its write set covers. Checked against this function's frame, then
+    /// made unknown.
+    pub(super) fn havoc_passed_code(&mut self, state: &mut State<'ctx>, call: ExprId) {
+        use super::super::heap::{closure_writes, invoked_args, local_of, Write};
+        let body = std::sync::Arc::clone(&self.frame.body);
+        let infer = std::sync::Arc::clone(&self.frame.infer);
+        let owner = self.frame.owner;
+        for arg in invoked_args(self.db, &infer, &body, call) {
+            let (items, rest) = match &body[arg] {
+                Expr::Closure { body: inner, .. } => {
+                    // Locals the closure assigns: a write through one may
+                    // hit another object than the one it holds now.
+                    let mut assigned = rustc_hash::FxHashSet::default();
+                    let mut stack = vec![*inner];
+                    while let Some(expr) = stack.pop() {
+                        if let Expr::BinaryOp {
+                            lhs,
+                            op: Some(BinaryOp::Assignment { .. }),
+                            ..
+                        } = &body[expr]
+                        {
+                            if let Some(pat) = local_of(self.db, owner, &body, *lhs) {
+                                assigned.insert(pat);
+                            }
+                        }
+                        body[expr].walk_child_exprs(|child| stack.push(child));
+                    }
+                    let mut items = Vec::new();
+                    let vars = &state.vars;
+                    let mut take = |object: ExprId, write: &Write| -> bool {
+                        let Some(pat) = local_of(self.db, owner, &body, object) else {
+                            return false;
+                        };
+                        if assigned.contains(&pat) {
+                            return false;
+                        }
+                        let Some(Sym::Ref(obj, ty)) = vars.get(&pat).copied() else {
+                            return false;
+                        };
+                        let item = match write {
+                            Write::Field(strukt, idx) => self
+                                .class_of(ty)
+                                .filter(|class| class.strukt == *strukt)
+                                .map(|class| FrameItem::Field(obj, class, *idx)),
+                            Write::Elems(_) => {
+                                self.array_elem(ty).map(|elem| FrameItem::Elems(obj, elem))
+                            }
+                            Write::Len(_) => {
+                                self.array_elem(ty).map(|elem| FrameItem::Array(obj, elem))
+                            }
+                        };
+                        match item {
+                            Some(item) => {
+                                items.push(item);
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    let rest = closure_writes(
+                        self.db,
+                        self.frame.func,
+                        arg,
+                        &mut take,
+                        &mut self.write_sets.borrow_mut(),
+                    );
+                    (items, rest)
+                }
+                Expr::Path(path) => {
+                    let resolved = crate::resolve::resolver_for_expr(self.db, owner, arg)
+                        .resolve_path_as_value_fully(self.db, path)
+                        .map(|(ns, _)| ns);
+                    match resolved {
+                        Some(crate::resolve::ValueNs::FunctionId(f)) => {
+                            (Vec::new(), (*self.write_set_of(Function::from(f))).clone())
+                        }
+                        _ => (Vec::new(), WriteSet::everything()),
+                    }
+                }
+                _ => (Vec::new(), WriteSet::everything()),
+            };
+            self.oblige_items_in_frame(state, call, &items);
+            self.oblige_call_frame(state, call, "the code passed to be called", &rest);
+            for item in &items {
+                self.havoc_item(state, item);
+            }
+            self.havoc_heap(state, rest);
+        }
+    }
+
     /// The frame inferred for `func`, if inference does not refuse it.
     pub(super) fn inferred_frame_of(
         &self,
@@ -1323,7 +1490,7 @@ impl<'ctx> Exec<'_, 'ctx> {
             },
             Sym::Bool(b) => Value::Bool(model.eval_bool(b)?),
             Sym::Ref(bv, _) => Value::Ref(model.eval_bv_bits(bv)? as u64),
-            Sym::Unit | Sym::Opaque | Sym::Struct(_) => return None,
+            Sym::Unit | Sym::Opaque | Sym::Struct(_) | Sym::Text(_) => return None,
         })
     }
 

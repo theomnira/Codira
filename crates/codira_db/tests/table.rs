@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - Tests for the typed-table layer: schema validation, insert/get/
-//!   upsert/delete, primary-key order of scans (including negative
-//!   integers), durability across reopen, the add-column migration hook
-//!   (defaults for old rows, idempotence, refusal to downgrade, concurrent
-//!   writers on the old schema, conflicting migrations), and stale handles.
+//!   upsert/delete, primary-key order of scans (including negative integers),
+//!   durability across reopen, the add-column migration hook (defaults for old
+//!   rows, idempotence, refusal to downgrade, concurrent writers on the old
+//!   schema, conflicting migrations), and stale handles.
 
 use std::{ops::Bound, sync::Arc};
 
@@ -404,7 +404,11 @@ fn indexed_schema() -> Schema {
         "id",
     )
     .unwrap()
-    .with_indexes(&[("by_age", "age"), ("by_name", "name"), ("by_score", "score")])
+    .with_indexes(&[
+        ("by_age", "age"),
+        ("by_name", "name"),
+        ("by_score", "score"),
+    ])
     .unwrap()
 }
 
@@ -436,7 +440,9 @@ fn with_people(db: &Db) -> Table {
         (4, "a\0b", 41, -0.0),
         (5, "ann", 25, 9.0),
     ] {
-        people.insert(&mut t, &person(id, name, age, score)).unwrap();
+        people
+            .insert(&mut t, &person(id, name, age, score))
+            .unwrap();
     }
     t.commit().unwrap();
     people
@@ -479,23 +485,75 @@ fn index_lookup_and_range_scans_in_value_order() {
     };
     let age = |n: i64| Value::I64(n);
     // Equal values come back in primary-key order.
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &age(30)).unwrap()), vec![1, 3]);
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &age(99)).unwrap()), Vec::<i64>::new());
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &age(30)).unwrap()),
+        vec![1, 3]
+    );
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &age(99)).unwrap()),
+        Vec::<i64>::new()
+    );
     // The whole index, ordered by age (negative first), then key.
-    assert_eq!(by("by_age", Bound::Unbounded, Bound::Unbounded), vec![2, 5, 1, 3, 4]);
+    assert_eq!(
+        by("by_age", Bound::Unbounded, Bound::Unbounded),
+        vec![2, 5, 1, 3, 4]
+    );
     // Every combination of bounds.
-    assert_eq!(by("by_age", Bound::Included(&age(25)), Bound::Included(&age(30))), vec![5, 1, 3]);
-    assert_eq!(by("by_age", Bound::Excluded(&age(25)), Bound::Included(&age(30))), vec![1, 3]);
-    assert_eq!(by("by_age", Bound::Included(&age(25)), Bound::Excluded(&age(30))), vec![5]);
-    assert_eq!(by("by_age", Bound::Excluded(&age(25)), Bound::Excluded(&age(41))), vec![1, 3]);
-    assert_eq!(by("by_age", Bound::Included(&age(31)), Bound::Unbounded), vec![4]);
+    assert_eq!(
+        by(
+            "by_age",
+            Bound::Included(&age(25)),
+            Bound::Included(&age(30))
+        ),
+        vec![5, 1, 3]
+    );
+    assert_eq!(
+        by(
+            "by_age",
+            Bound::Excluded(&age(25)),
+            Bound::Included(&age(30))
+        ),
+        vec![1, 3]
+    );
+    assert_eq!(
+        by(
+            "by_age",
+            Bound::Included(&age(25)),
+            Bound::Excluded(&age(30))
+        ),
+        vec![5]
+    );
+    assert_eq!(
+        by(
+            "by_age",
+            Bound::Excluded(&age(25)),
+            Bound::Excluded(&age(41))
+        ),
+        vec![1, 3]
+    );
+    assert_eq!(
+        by("by_age", Bound::Included(&age(31)), Bound::Unbounded),
+        vec![4]
+    );
     // Text values, including one with a NUL byte, in byte order.
     let name = |s: &str| Value::Text(s.into());
-    assert_eq!(by("by_name", Bound::Unbounded, Bound::Unbounded), vec![4, 1, 5, 2, 3]);
-    assert_eq!(ids(&people.index_lookup(&t, "by_name", &name("ann")).unwrap()), vec![1, 5]);
-    assert_eq!(ids(&people.index_lookup(&t, "by_name", &name("a")).unwrap()), Vec::<i64>::new());
+    assert_eq!(
+        by("by_name", Bound::Unbounded, Bound::Unbounded),
+        vec![4, 1, 5, 2, 3]
+    );
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_name", &name("ann")).unwrap()),
+        vec![1, 5]
+    );
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_name", &name("a")).unwrap()),
+        Vec::<i64>::new()
+    );
     // Floats in total order: -2.5 < -0.0 < 0.0 < 1.5 < 9.0.
-    assert_eq!(by("by_score", Bound::Unbounded, Bound::Unbounded), vec![2, 4, 3, 1, 5]);
+    assert_eq!(
+        by("by_score", Bound::Unbounded, Bound::Unbounded),
+        vec![2, 4, 3, 1, 5]
+    );
 }
 
 #[test]
@@ -505,20 +563,39 @@ fn index_entries_follow_upserts_and_deletes() {
     let mut t = db.begin();
     // Moving a row changes what each index finds; nothing is left behind.
     people.upsert(&mut t, &person(1, "zed", 77, 1.5)).unwrap();
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), vec![3]);
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(77)).unwrap()), vec![1]);
-    assert_eq!(ids(&people.index_lookup(&t, "by_name", &Value::Text("ann".into())).unwrap()), vec![5]);
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()),
+        vec![3]
+    );
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &Value::I64(77)).unwrap()),
+        vec![1]
+    );
+    assert_eq!(
+        ids(&people
+            .index_lookup(&t, "by_name", &Value::Text("ann".into()))
+            .unwrap()),
+        vec![5]
+    );
     assert!(people.delete(&mut t, &Value::I64(3)).unwrap());
     assert!(!people.delete(&mut t, &Value::I64(3)).unwrap());
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), Vec::<i64>::new());
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()),
+        Vec::<i64>::new()
+    );
     // A duplicate insert changes nothing.
     assert!(people.insert(&mut t, &person(2, "dup", 1, 1.0)).is_err());
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(1)).unwrap()), Vec::<i64>::new());
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &Value::I64(1)).unwrap()),
+        Vec::<i64>::new()
+    );
     t.commit().unwrap();
     // Every index entry that remains points at a row, and the row says so.
     let t = db.begin();
     for index in ["by_age", "by_name", "by_score"] {
-        let rows = people.index_scan(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap();
+        let rows = people
+            .index_scan(&t, index, Bound::Unbounded, Bound::Unbounded)
+            .unwrap();
         assert_eq!(rows.len(), 4, "{index}");
     }
 }
@@ -551,7 +628,10 @@ fn indexes_survive_reopen_and_a_catalog_without_them_still_opens() {
     let t = db.begin();
     let people = Table::open(&t, "people").unwrap();
     assert_eq!(people.schema().indexes().len(), 3);
-    assert_eq!(ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()), vec![1, 3]);
+    assert_eq!(
+        ids(&people.index_lookup(&t, "by_age", &Value::I64(30)).unwrap()),
+        vec![1, 3]
+    );
     // A table made without indexes has the catalog entry it always had.
     let mut t = db.begin();
     let plain = Table::create(&mut t, users_schema()).unwrap();
@@ -566,18 +646,38 @@ fn indexes_stay_after_a_migration_and_cover_old_rows() {
     let migrated = Table::open_migrated(
         &mut t,
         "people",
-        &[Migration::AddColumn(Column::with_default("nick", ColumnType::Text, Value::Text("-".into())))],
+        &[Migration::AddColumn(Column::with_default(
+            "nick",
+            ColumnType::Text,
+            Value::Text("-".into()),
+        ))],
     )
     .unwrap();
     assert_eq!(migrated.schema().indexes().len(), 3);
-    migrated.upsert(&mut t, &[
-        Value::I64(1), Value::Text("ann".into()), Value::I64(31), Value::F64(1.5), Value::Text("a".into()),
-    ]).unwrap();
+    migrated
+        .upsert(
+            &mut t,
+            &[
+                Value::I64(1),
+                Value::Text("ann".into()),
+                Value::I64(31),
+                Value::F64(1.5),
+                Value::Text("a".into()),
+            ],
+        )
+        .unwrap();
     // The row written before the migration is found, and read with the default.
-    let rows = migrated.index_lookup(&t, "by_age", &Value::I64(30)).unwrap();
+    let rows = migrated
+        .index_lookup(&t, "by_age", &Value::I64(30))
+        .unwrap();
     assert_eq!(ids(&rows), vec![3]);
     assert_eq!(rows[0][4], Value::Text("-".into()));
-    assert_eq!(ids(&migrated.index_lookup(&t, "by_age", &Value::I64(31)).unwrap()), vec![1]);
+    assert_eq!(
+        ids(&migrated
+            .index_lookup(&t, "by_age", &Value::I64(31))
+            .unwrap()),
+        vec![1]
+    );
 }
 
 // ---- composite keys and NULL ---------------------------------------------
@@ -672,7 +772,10 @@ fn composite_keys_order_by_each_column_in_turn() {
     let key = [Value::I64(2), Value::Text("bob".into()), Value::I64(1)];
     assert!(events.get_key(&t, &key).unwrap().is_some());
     assert!(events
-        .get_key(&t, &[Value::I64(2), Value::Text("bob".into()), Value::I64(2)])
+        .get_key(
+            &t,
+            &[Value::I64(2), Value::Text("bob".into()), Value::I64(2)]
+        )
         .unwrap()
         .is_none());
 }
@@ -683,11 +786,42 @@ fn composite_key_misuse_and_validation() {
     let events = with_events(&db);
     let mut t = db.begin();
     for (result, needle) in [
-        (events.get(&t, &Value::I64(1)).map(|_| ()), "3 column(s), got 1"),
-        (events.get_key(&t, &[Value::I64(1), Value::I64(2), Value::I64(3)]).map(|_| ()), "is Text, got I64"),
-        (events.get_key(&t, &[Value::Null, Value::Text("a".into()), Value::I64(1)]).map(|_| ()), "got NULL"),
-        (events.scan_prefix(&t, &[Value::I64(1), Value::Text("a".into()), Value::I64(1), Value::I64(1)]).map(|_| ()), "got 4 value(s)"),
-        (events.scan(&t, Bound::Unbounded, Bound::Unbounded).map(|_| ()), "") ,
+        (
+            events.get(&t, &Value::I64(1)).map(|_| ()),
+            "3 column(s), got 1",
+        ),
+        (
+            events
+                .get_key(&t, &[Value::I64(1), Value::I64(2), Value::I64(3)])
+                .map(|_| ()),
+            "is Text, got I64",
+        ),
+        (
+            events
+                .get_key(&t, &[Value::Null, Value::Text("a".into()), Value::I64(1)])
+                .map(|_| ()),
+            "got NULL",
+        ),
+        (
+            events
+                .scan_prefix(
+                    &t,
+                    &[
+                        Value::I64(1),
+                        Value::Text("a".into()),
+                        Value::I64(1),
+                        Value::I64(1),
+                    ],
+                )
+                .map(|_| ()),
+            "got 4 value(s)",
+        ),
+        (
+            events
+                .scan(&t, Bound::Unbounded, Bound::Unbounded)
+                .map(|_| ()),
+            "",
+        ),
     ] {
         match result {
             Err(Error::Schema(m)) => assert!(m.contains(needle), "{m}"),
@@ -702,9 +836,14 @@ fn composite_key_misuse_and_validation() {
     ));
     // Deleting by full key removes the row and its index entries.
     assert!(events
-        .delete_key(&mut t, &[Value::I64(1), Value::Text("ann".into()), Value::I64(2)])
+        .delete_key(
+            &mut t,
+            &[Value::I64(1), Value::Text("ann".into()), Value::I64(2)]
+        )
         .unwrap());
-    let y = events.index_lookup(&t, "by_note", &Value::Text("y".into())).unwrap();
+    let y = events
+        .index_lookup(&t, "by_note", &Value::Text("y".into()))
+        .unwrap();
     assert!(y.is_empty());
 
     let base = || {
@@ -736,7 +875,11 @@ fn composite_key_misuse_and_validation() {
         Schema::new("t", vec![Column::nullable("a", ColumnType::I64)], "a"),
         Err(Error::Schema(m)) if m.contains("nullable")
     ));
-    assert!(base().with_indexes(&[("i", "c")]).unwrap().with_key(&["a", "c"]).is_err());
+    assert!(base()
+        .with_indexes(&[("i", "c")])
+        .unwrap()
+        .with_key(&["a", "c"])
+        .is_err());
 }
 
 #[test]
@@ -746,8 +889,13 @@ fn null_values_are_stored_indexed_and_typed() {
     let t = db.begin();
     let nulls = events.index_lookup(&t, "by_note", &Value::Null).unwrap();
     assert_eq!(nulls.len(), 3);
-    let xs = events.index_lookup(&t, "by_note", &Value::Text("x".into())).unwrap();
-    assert_eq!(keys(&xs), vec![(1, "an".to_string(), 5), (2, "bob".to_string(), 1)]);
+    let xs = events
+        .index_lookup(&t, "by_note", &Value::Text("x".into()))
+        .unwrap();
+    assert_eq!(
+        keys(&xs),
+        vec![(1, "an".to_string(), 5), (2, "bob".to_string(), 1)]
+    );
     // NULL sorts before every value.
     let ordered = events
         .index_scan(&t, "by_weight", Bound::Unbounded, Bound::Unbounded)
@@ -756,13 +904,22 @@ fn null_values_are_stored_indexed_and_typed() {
     assert_eq!(
         weights,
         vec![
-            &Value::Null, &Value::Null, &Value::Null, &Value::Null,
-            &Value::F64(-1.0), &Value::F64(1.5)
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &Value::F64(-1.0),
+            &Value::F64(1.5)
         ]
     );
     // A range of values does not include NULLs.
     let some = events
-        .index_scan(&t, "by_weight", Bound::Included(&Value::F64(-5.0)), Bound::Unbounded)
+        .index_scan(
+            &t,
+            "by_weight",
+            Bound::Included(&Value::F64(-5.0)),
+            Bound::Unbounded,
+        )
         .unwrap();
     assert_eq!(some.len(), 2);
     // A NULL in a column that is not nullable, a value of the wrong type in
@@ -773,14 +930,28 @@ fn null_values_are_stored_indexed_and_typed() {
     assert!(matches!(events.insert(&mut t, &bad), Err(Error::Schema(_))));
     let mut wrong = event(5, "q", 1, None, None);
     wrong[3] = Value::I64(1);
-    assert!(matches!(events.insert(&mut t, &wrong), Err(Error::Schema(m)) if m.contains("(nullable)")));
+    assert!(
+        matches!(events.insert(&mut t, &wrong), Err(Error::Schema(m)) if m.contains("(nullable)"))
+    );
     // Upserting NULL over a value moves the index entry.
-    events.upsert(&mut t, &event(2, "bob", 1, None, None)).unwrap();
+    events
+        .upsert(&mut t, &event(2, "bob", 1, None, None))
+        .unwrap();
     assert_eq!(
-        keys(&events.index_lookup(&t, "by_note", &Value::Text("x".into())).unwrap()),
+        keys(
+            &events
+                .index_lookup(&t, "by_note", &Value::Text("x".into()))
+                .unwrap()
+        ),
         vec![(1, "an".to_string(), 5)]
     );
-    assert_eq!(events.index_lookup(&t, "by_note", &Value::Null).unwrap().len(), 4);
+    assert_eq!(
+        events
+            .index_lookup(&t, "by_note", &Value::Null)
+            .unwrap()
+            .len(),
+        4
+    );
 }
 
 #[test]
@@ -798,7 +969,8 @@ fn composite_keys_and_nulls_survive_reopen_and_migration() {
     assert_eq!(events.schema().primary_keys(), &[0, 1, 2]);
     assert!(events.schema().columns()[3].nullable);
     assert_eq!(events.scan_prefix(&t, &[]).unwrap().len(), 6);
-    // A column added later may be nullable with a NULL default: old rows read NULL.
+    // A column added later may be nullable with a NULL default: old rows read
+    // NULL.
     let migrated = Table::open_migrated(
         &mut t,
         "events",
@@ -883,29 +1055,61 @@ fn composite_indexes_order_by_each_column_in_turn() {
             .unwrap())
     };
     // The exact pair, in primary-key order for equal pairs.
-    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("oslo"), age(30)]).unwrap()), vec![1, 5]);
+    assert_eq!(
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_city_age", &[city("oslo"), age(30)])
+            .unwrap()),
+        vec![1, 5]
+    );
     // A prefix: everything in `oslo`, by age ("os" is not a prefix match).
-    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("oslo")]).unwrap()), vec![2, 1, 5]);
-    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_city_age", &[city("os")]).unwrap()), vec![3]);
+    assert_eq!(
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_city_age", &[city("oslo")])
+            .unwrap()),
+        vec![2, 1, 5]
+    );
+    assert_eq!(
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_city_age", &[city("os")])
+            .unwrap()),
+        vec![3]
+    );
     // The whole index in order.
     assert_eq!(
-        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded).unwrap()),
+        ids(&pairs
+            .index_scan_prefix(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded)
+            .unwrap()),
         vec![3, 2, 1, 5, 4]
     );
     // A tuple range, and a prefix bound that covers the whole city.
-    assert_eq!(range(&[city("oslo"), age(26)], &[city("oslo"), age(30)]), vec![1, 5]);
+    assert_eq!(
+        range(&[city("oslo"), age(26)], &[city("oslo"), age(30)]),
+        vec![1, 5]
+    );
     assert_eq!(range(&[city("oslo")], &[city("rome")]), vec![2, 1, 5, 4]);
     // The one-value `index_scan` is a prefix of the first column.
     assert_eq!(
         ids(&pairs
-            .index_scan(&t, "by_city_age", Bound::Included(&city("oslo")), Bound::Included(&city("oslo")))
+            .index_scan(
+                &t,
+                "by_city_age",
+                Bound::Included(&city("oslo")),
+                Bound::Included(&city("oslo"))
+            )
             .unwrap()),
         vec![2, 1, 5]
     );
     // NULLs sort first in a nullable column of a composite index.
-    assert_eq!(ids(&pairs.index_lookup_prefix(&t, "by_tag_city", &[Value::Null]).unwrap()), vec![1, 4]);
     assert_eq!(
-        ids(&pairs.index_lookup_prefix(&t, "by_tag_city", &[Value::Text("a".into()), city("os")]).unwrap()),
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_tag_city", &[Value::Null])
+            .unwrap()),
+        vec![1, 4]
+    );
+    assert_eq!(
+        ids(&pairs
+            .index_lookup_prefix(&t, "by_tag_city", &[Value::Text("a".into()), city("os")])
+            .unwrap()),
         vec![3]
     );
 }
@@ -915,10 +1119,16 @@ fn composite_index_entries_follow_writes_and_misuse_is_an_error() {
     let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
     let pairs = with_pairs(&db);
     let mut t = db.begin();
-    pairs.upsert(&mut t, &pair(1, "rome", 1, Some("z"))).unwrap();
+    pairs
+        .upsert(&mut t, &pair(1, "rome", 1, Some("z")))
+        .unwrap();
     assert!(pairs.delete(&mut t, &Value::I64(5)).unwrap());
     let oslo = pairs
-        .index_lookup_prefix(&t, "by_city_age", &[Value::Text("oslo".into()), Value::I64(30)])
+        .index_lookup_prefix(
+            &t,
+            "by_city_age",
+            &[Value::Text("oslo".into()), Value::I64(30)],
+        )
         .unwrap();
     assert!(oslo.is_empty());
     let rome = pairs
@@ -927,7 +1137,10 @@ fn composite_index_entries_follow_writes_and_misuse_is_an_error() {
     assert_eq!(ids(&rome), vec![4, 1]);
     for (values, needle) in [
         (vec![], "got 0 value(s)"),
-        (vec![Value::Text("a".into()), Value::I64(1), Value::I64(2)], "got 3 value(s)"),
+        (
+            vec![Value::Text("a".into()), Value::I64(1), Value::I64(2)],
+            "got 3 value(s)",
+        ),
         (vec![Value::I64(1)], "is on a Text"),
     ] {
         match pairs.index_lookup_prefix(&t, "by_city_age", &values) {
@@ -988,12 +1201,20 @@ fn scans_can_run_in_reverse_and_stop_at_a_limit() {
     let city = |s: &str| Value::Text(s.into());
     let order = |reverse: bool, limit: usize| ScanOrder { reverse, limit };
     let index = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&[Value]>, hi: Bound<&[Value]>| {
-        ids(&pairs.index_scan_ordered(t, "by_city_age", lo, hi, o).unwrap())
+        ids(&pairs
+            .index_scan_ordered(t, "by_city_age", lo, hi, o)
+            .unwrap())
     };
     let all = (Bound::Unbounded, Bound::Unbounded);
     // Ascending is the default; descending is its exact reverse.
-    assert_eq!(index(&t, order(false, usize::MAX), all.0, all.1), vec![3, 2, 1, 5, 4]);
-    assert_eq!(index(&t, order(true, usize::MAX), all.0, all.1), vec![4, 5, 1, 2, 3]);
+    assert_eq!(
+        index(&t, order(false, usize::MAX), all.0, all.1),
+        vec![3, 2, 1, 5, 4]
+    );
+    assert_eq!(
+        index(&t, order(true, usize::MAX), all.0, all.1),
+        vec![4, 5, 1, 2, 3]
+    );
     // A limit takes the first (or last) rows; zero takes none.
     assert_eq!(index(&t, order(false, 2), all.0, all.1), vec![3, 2]);
     assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![4, 5]);
@@ -1002,29 +1223,65 @@ fn scans_can_run_in_reverse_and_stop_at_a_limit() {
     // Bounded ranges obey the order and the limit.
     let oslo = [city("oslo")];
     let range = (Bound::Included(&oslo[..]), Bound::Included(&oslo[..]));
-    assert_eq!(index(&t, order(true, usize::MAX), range.0, range.1), vec![5, 1, 2]);
+    assert_eq!(
+        index(&t, order(true, usize::MAX), range.0, range.1),
+        vec![5, 1, 2]
+    );
     assert_eq!(index(&t, order(true, 1), range.0, range.1), vec![5]);
     // The primary key, whole and by range.
     let key = |t: &codira_db::Txn<'_>, o: ScanOrder, lo: Bound<&Value>, hi: Bound<&Value>| {
         ids(&pairs.scan_ordered(t, lo, hi, o).unwrap())
     };
-    assert_eq!(key(&t, order(true, 3), Bound::Unbounded, Bound::Unbounded), vec![5, 4, 3]);
+    assert_eq!(
+        key(&t, order(true, 3), Bound::Unbounded, Bound::Unbounded),
+        vec![5, 4, 3]
+    );
     let (two, four) = (Value::I64(2), Value::I64(4));
-    assert_eq!(key(&t, order(true, usize::MAX), Bound::Included(&two), Bound::Excluded(&four)), vec![3, 2]);
+    assert_eq!(
+        key(
+            &t,
+            order(true, usize::MAX),
+            Bound::Included(&two),
+            Bound::Excluded(&four)
+        ),
+        vec![3, 2]
+    );
     // The transaction's own writes merge in at their place, a delete hides a
     // committed row, and an update moves a row to its new index position.
     pairs.upsert(&mut t, &pair(6, "oslo", 27, None)).unwrap();
     assert!(pairs.delete(&mut t, &Value::I64(1)).unwrap());
     pairs.upsert(&mut t, &pair(2, "zzz", 1, None)).unwrap();
-    let forward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(false, usize::MAX)).unwrap());
-    let mut backward = ids(&pairs.index_scan_ordered(&t, "by_city_age", Bound::Unbounded, Bound::Unbounded, order(true, usize::MAX)).unwrap());
+    let forward = ids(&pairs
+        .index_scan_ordered(
+            &t,
+            "by_city_age",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            order(false, usize::MAX),
+        )
+        .unwrap());
+    let mut backward = ids(&pairs
+        .index_scan_ordered(
+            &t,
+            "by_city_age",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            order(true, usize::MAX),
+        )
+        .unwrap());
     backward.reverse();
     assert_eq!(forward, backward);
     assert!(!forward.contains(&1));
     assert_eq!(*forward.last().unwrap(), 2);
     assert_eq!(index(&t, order(true, 2), all.0, all.1), vec![2, 4]);
-    assert_eq!(index(&t, order(false, 3), all.0, all.1), forward[..3].to_vec());
-    assert_eq!(key(&t, order(true, 2), Bound::Unbounded, Bound::Unbounded), vec![6, 5]);
+    assert_eq!(
+        index(&t, order(false, 3), all.0, all.1),
+        forward[..3].to_vec()
+    );
+    assert_eq!(
+        key(&t, order(true, 2), Bound::Unbounded, Bound::Unbounded),
+        vec![6, 5]
+    );
 }
 
 /// `pairs_schema` as a later program declares it: a new column with a
@@ -1032,7 +1289,11 @@ fn scans_can_run_in_reverse_and_stop_at_a_limit() {
 /// one, and `by_tag_city` dropped.
 fn evolved_pairs_schema() -> Schema {
     let mut columns = pairs_schema().columns().to_vec();
-    columns.push(Column::with_default("score", ColumnType::I64, Value::I64(7)));
+    columns.push(Column::with_default(
+        "score",
+        ColumnType::I64,
+        Value::I64(7),
+    ));
     Schema::new("pairs", columns, "id")
         .unwrap()
         .with_composite_indexes(&[
@@ -1051,7 +1312,10 @@ fn evolving_a_table_adds_columns_and_builds_and_drops_indexes() {
     let (pairs, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
     assert_eq!((change.from_version, change.to_version), (1, 2));
     assert_eq!(change.added_columns, vec!["score".to_string()]);
-    assert_eq!(change.added_indexes, vec!["by_age".to_string(), "by_score_city".to_string()]);
+    assert_eq!(
+        change.added_indexes,
+        vec!["by_age".to_string(), "by_score_city".to_string()]
+    );
     assert_eq!(change.dropped_indexes, vec!["by_tag_city".to_string()]);
     // Rows written before the column read its default.
     let row = pairs.get(&t, &Value::I64(2)).unwrap().unwrap();
@@ -1066,11 +1330,24 @@ fn evolving_a_table_adds_columns_and_builds_and_drops_indexes() {
     assert_eq!(all(&t, "by_score_city"), vec![3, 1, 2, 5, 4]);
     assert_eq!(all(&t, "by_city_age"), vec![3, 2, 1, 5, 4]);
     // The dropped index has no entries left and is no longer an index.
-    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
-    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+    assert!(pairs
+        .index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded)
+        .is_err());
+    assert!(t
+        .scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city")
+        .is_empty());
     // New writes use the new schema, and reopening shows it.
     pairs
-        .insert(&mut t, &[Value::I64(9), Value::Text("oslo".into()), Value::I64(1), Value::Null, Value::I64(3)])
+        .insert(
+            &mut t,
+            &[
+                Value::I64(9),
+                Value::Text("oslo".into()),
+                Value::I64(1),
+                Value::Null,
+                Value::I64(3),
+            ],
+        )
         .unwrap();
     assert_eq!(all(&t, "by_age"), vec![4, 9, 2, 1, 5, 3]);
     t.commit().unwrap();
@@ -1078,7 +1355,10 @@ fn evolving_a_table_adds_columns_and_builds_and_drops_indexes() {
     let reopened = Table::open(&t, "pairs").unwrap();
     assert_eq!(reopened.schema().version(), 2);
     assert_eq!(reopened.schema().columns().len(), 5);
-    assert_eq!(reopened.get(&t, &Value::I64(1)).unwrap().unwrap()[4], Value::I64(7));
+    assert_eq!(
+        reopened.get(&t, &Value::I64(1)).unwrap().unwrap()[4],
+        Value::I64(7)
+    );
     // Evolving to the same declaration again changes nothing.
     let mut t = db.begin();
     let (_, change) = Table::evolve(&mut t, &evolved_pairs_schema()).unwrap();
@@ -1104,7 +1384,11 @@ fn evolving_refuses_what_needs_a_migration_and_names_the_column() {
     let mut changed = base.clone();
     changed[2] = Column::new("age", ColumnType::Text);
     let message = refused(with(changed));
-    assert!(message.contains("column `age`") && message.contains("changing a column's type needs a migration"), "{message}");
+    assert!(
+        message.contains("column `age`")
+            && message.contains("changing a column's type needs a migration"),
+        "{message}"
+    );
     // Nullability counts as a type.
     let mut changed = base.clone();
     changed[3] = Column::new("tag", ColumnType::Text);
@@ -1113,17 +1397,29 @@ fn evolving_refuses_what_needs_a_migration_and_names_the_column() {
     let mut changed = base.clone();
     changed.remove(2);
     let message = refused(with(changed));
-    assert!(message.contains("column `age`") && message.contains("removing a column needs a migration"), "{message}");
+    assert!(
+        message.contains("column `age`") && message.contains("removing a column needs a migration"),
+        "{message}"
+    );
     // A column inserted before an old one (so the old ones moved).
     let mut changed = base.clone();
-    changed.insert(1, Column::with_default("extra", ColumnType::I64, Value::I64(0)));
+    changed.insert(
+        1,
+        Column::with_default("extra", ColumnType::I64, Value::I64(0)),
+    );
     let message = refused(with(changed));
-    assert!(message.contains("column `city`") && message.contains("original order"), "{message}");
+    assert!(
+        message.contains("column `city`") && message.contains("original order"),
+        "{message}"
+    );
     // A new column that is neither nullable nor defaulted.
     let mut changed = base.clone();
     changed.push(Column::new("score", ColumnType::I64));
     let message = refused(with(changed));
-    assert!(message.contains("new column `score` has no default"), "{message}");
+    assert!(
+        message.contains("new column `score` has no default"),
+        "{message}"
+    );
     // A different primary key.
     let message = refused(Schema::new("pairs", base.clone(), "city").unwrap());
     assert!(message.contains("primary key"), "{message}");
@@ -1183,7 +1479,9 @@ fn a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one() {
                     assert_eq!(pairs.schema().columns().len(), 4);
                     assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
                     assert_eq!(scan("by_tag_city").len(), 5);
-                    assert!(pairs.index_scan_prefix(&t, "by_age", Bound::Unbounded, Bound::Unbounded).is_err());
+                    assert!(pairs
+                        .index_scan_prefix(&t, "by_age", Bound::Unbounded, Bound::Unbounded)
+                        .is_err());
                 }
                 2 => {
                     new += 1;
@@ -1191,8 +1489,13 @@ fn a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one() {
                     assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
                     assert_eq!(scan("by_score_city"), vec![3, 1, 2, 5, 4]);
                     assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
-                    assert_eq!(pairs.get(&t, &Value::I64(3)).unwrap().unwrap()[4], Value::I64(7));
-                    assert!(pairs.index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded).is_err());
+                    assert_eq!(
+                        pairs.get(&t, &Value::I64(3)).unwrap().unwrap()[4],
+                        Value::I64(7)
+                    );
+                    assert!(pairs
+                        .index_scan_prefix(&t, "by_tag_city", Bound::Unbounded, Bound::Unbounded)
+                        .is_err());
                 }
                 v => panic!("schema version {v}"),
             }
@@ -1217,24 +1520,37 @@ fn migrated_pairs_schema() -> Schema {
         "id",
     )
     .unwrap()
-    .with_composite_indexes(&[("by_city_age", vec!["town", "age"]), ("by_age", vec!["age"])])
+    .with_composite_indexes(&[
+        ("by_city_age", vec!["town", "age"]),
+        ("by_age", vec!["age"]),
+    ])
     .unwrap()
 }
 
 fn pair_steps() -> Vec<Step> {
     vec![
-        Step::Rename { from: "city".into(), to: "town".into() },
-        Step::Retype { column: "age".into() },
-        Step::Drop { column: "tag".into() },
+        Step::Rename {
+            from: "city".into(),
+            to: "town".into(),
+        },
+        Step::Retype {
+            column: "age".into(),
+        },
+        Step::Drop {
+            column: "tag".into(),
+        },
     ]
 }
 
 /// Plans `migrated_pairs_schema`, converts `age` to text, applies it.
 fn migrate_pairs(t: &mut codira_db::Txn<'_>) -> Result<(), Error> {
-    let mut plan = Table::plan_rewrite(t, &migrated_pairs_schema(), &pair_steps())?.expect("a rewrite");
+    let mut plan =
+        Table::plan_rewrite(t, &migrated_pairs_schema(), &pair_steps())?.expect("a rewrite");
     assert!(plan.is_active(0) && !plan.is_active(1));
     for row in 0..plan.rows() {
-        let Some(Value::I64(age)) = plan.old_cell(row, 0).cloned() else { panic!("not an age") };
+        let Some(Value::I64(age)) = plan.old_cell(row, 0).cloned() else {
+            panic!("not an age")
+        };
         plan.set_cell(row, 0, Value::Text(format!("{age:03}")))?;
     }
     plan.commit(t).map(|_| ())
@@ -1250,30 +1566,74 @@ fn a_migration_renames_retypes_and_drops_and_rebuilds_every_index() {
     let t = db.begin();
     let pairs = Table::open(&t, "pairs").unwrap();
     assert_eq!(pairs.schema().version(), 2);
-    assert_eq!(pairs.schema().columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "town", "age", "score"]);
+    assert_eq!(
+        pairs
+            .schema()
+            .columns()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["id", "town", "age", "score"]
+    );
     // Values: renamed column as it was, retyped converted, added defaulted.
     let row = pairs.get(&t, &Value::I64(3)).unwrap().unwrap();
-    assert_eq!(row, vec![Value::I64(3), Value::Text("os".into()), Value::Text("099".into()), Value::I64(7)]);
+    assert_eq!(
+        row,
+        vec![
+            Value::I64(3),
+            Value::Text("os".into()),
+            Value::Text("099".into()),
+            Value::I64(7)
+        ]
+    );
     // The composite index on the renamed column was rebuilt (same name, the
     // new column) and the index on the retyped column orders as text.
-    let scan = |index: &str| ids(&pairs.index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap());
+    let scan = |index: &str| {
+        ids(&pairs
+            .index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded)
+            .unwrap())
+    };
     assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
     assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
     let oslo = [Value::Text("oslo".into())];
     assert_eq!(
-        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Included(&oslo), Bound::Included(&oslo)).unwrap()),
+        ids(&pairs
+            .index_scan_prefix(
+                &t,
+                "by_city_age",
+                Bound::Included(&oslo),
+                Bound::Included(&oslo)
+            )
+            .unwrap()),
         vec![2, 1, 5]
     );
     // No entry of the dropped index survives.
-    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+    assert!(t
+        .scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city")
+        .is_empty());
     // Writing uses the new layout.
     drop(t);
     let mut t = db.begin();
     pairs
-        .insert(&mut t, &[Value::I64(8), Value::Text("oslo".into()), Value::Text("010".into()), Value::I64(1)])
+        .insert(
+            &mut t,
+            &[
+                Value::I64(8),
+                Value::Text("oslo".into()),
+                Value::Text("010".into()),
+                Value::I64(1),
+            ],
+        )
         .unwrap();
     assert_eq!(
-        ids(&pairs.index_scan_prefix(&t, "by_city_age", Bound::Included(&oslo), Bound::Included(&oslo)).unwrap()),
+        ids(&pairs
+            .index_scan_prefix(
+                &t,
+                "by_city_age",
+                Bound::Included(&oslo),
+                Bound::Included(&oslo)
+            )
+            .unwrap()),
         vec![8, 2, 1, 5]
     );
     t.abort();
@@ -1281,7 +1641,11 @@ fn a_migration_renames_retypes_and_drops_and_rebuilds_every_index() {
     // Running it again changes nothing: the plan finds nothing to rewrite,
     // evolve finds nothing to do, and the version stays.
     let mut t = db.begin();
-    assert!(Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps()).unwrap().is_none());
+    assert!(
+        Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps())
+            .unwrap()
+            .is_none()
+    );
     let (_, change) = Table::evolve(&mut t, &migrated_pairs_schema()).unwrap();
     assert!(change.is_empty());
     assert_eq!(change.to_version, 2);
@@ -1301,27 +1665,93 @@ fn a_migration_refuses_what_it_does_not_say_and_writes_nothing_when_incomplete()
     };
     // A type change without a `retype`, a removal without a `drop`: the
     // message shows the syntax to write.
-    let message = plan_err(migrated_pairs_schema(), &[Step::Rename { from: "city".into(), to: "town".into() }, Step::Drop { column: "tag".into() }]);
-    assert!(message.contains("column `age` is i64 in the database and String") && message.contains("migrate { retype age: i64 via"), "{message}");
-    let message = plan_err(migrated_pairs_schema(), &[Step::Rename { from: "city".into(), to: "town".into() }, Step::Retype { column: "age".into() }]);
-    assert!(message.contains("column `tag`") && message.contains("migrate { drop tag }"), "{message}");
-    let message = plan_err(migrated_pairs_schema(), &[Step::Retype { column: "age".into() }, Step::Drop { column: "tag".into() }]);
-    assert!(message.contains("column `city`") && message.contains("migrate { rename city -> <new name> }"), "{message}");
+    let message = plan_err(
+        migrated_pairs_schema(),
+        &[
+            Step::Rename {
+                from: "city".into(),
+                to: "town".into(),
+            },
+            Step::Drop {
+                column: "tag".into(),
+            },
+        ],
+    );
+    assert!(
+        message.contains("column `age` is i64 in the database and String")
+            && message.contains("migrate { retype age: i64 via"),
+        "{message}"
+    );
+    let message = plan_err(
+        migrated_pairs_schema(),
+        &[
+            Step::Rename {
+                from: "city".into(),
+                to: "town".into(),
+            },
+            Step::Retype {
+                column: "age".into(),
+            },
+        ],
+    );
+    assert!(
+        message.contains("column `tag`") && message.contains("migrate { drop tag }"),
+        "{message}"
+    );
+    let message = plan_err(
+        migrated_pairs_schema(),
+        &[
+            Step::Retype {
+                column: "age".into(),
+            },
+            Step::Drop {
+                column: "tag".into(),
+            },
+        ],
+    );
+    assert!(
+        message.contains("column `city`")
+            && message.contains("migrate { rename city -> <new name> }"),
+        "{message}"
+    );
     // A retype of a column that is not declared, of a key column.
-    assert!(plan_err(migrated_pairs_schema(), &[Step::Retype { column: "nope".into() }]).contains("`retype nope`"));
+    assert!(plan_err(
+        migrated_pairs_schema(),
+        &[Step::Retype {
+            column: "nope".into()
+        }]
+    )
+    .contains("`retype nope`"));
     let mut keyed = pairs_schema().columns().to_vec();
     keyed[0] = Column::new("id", ColumnType::Text);
-    let message = plan_err(Schema::new("pairs", keyed, "id").unwrap(), &[Step::Retype { column: "id".into() }]);
-    assert!(message.contains("key column `id` cannot be retyped"), "{message}");
+    let message = plan_err(
+        Schema::new("pairs", keyed, "id").unwrap(),
+        &[Step::Retype {
+            column: "id".into(),
+        }],
+    );
+    assert!(
+        message.contains("key column `id` cannot be retyped"),
+        "{message}"
+    );
     // The plain evolution's refusal names the syntax too.
     let mut t = db.begin();
     let mut retyped = pairs_schema().columns().to_vec();
     retyped[2] = Column::new("age", ColumnType::Text);
-    let Err(Error::Schema(message)) = Table::evolve(&mut t, &Schema::new("pairs", retyped, "id").unwrap()) else { panic!() };
-    assert!(message.contains("migrate { retype age: i64 via <function> }"), "{message}");
+    let Err(Error::Schema(message)) =
+        Table::evolve(&mut t, &Schema::new("pairs", retyped, "id").unwrap())
+    else {
+        panic!()
+    };
+    assert!(
+        message.contains("migrate { retype age: i64 via <function> }"),
+        "{message}"
+    );
     // A conversion that was not given for every row writes nothing.
     let mut t = db.begin();
-    let mut plan = Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps()).unwrap().unwrap();
+    let mut plan = Table::plan_rewrite(&t, &migrated_pairs_schema(), &pair_steps())
+        .unwrap()
+        .unwrap();
     plan.set_cell(0, 0, Value::Text("x".into())).unwrap();
     // The wrong type of value is refused at the cell.
     assert!(plan.set_cell(1, 0, Value::I64(1)).is_err());
@@ -1363,22 +1793,32 @@ fn a_crash_during_a_migration_leaves_the_old_table_or_the_new_one() {
             let db = Db::open(Arc::new(storage.crash_image(seed)), opts()).unwrap();
             let t = db.begin();
             let pairs = Table::open(&t, "pairs").unwrap();
-            let scan = |index: &str| ids(&pairs.index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded).unwrap());
+            let scan = |index: &str| {
+                ids(&pairs
+                    .index_scan_prefix(&t, index, Bound::Unbounded, Bound::Unbounded)
+                    .unwrap())
+            };
             let all: Vec<Vec<Value>> = pairs.scan(&t, Bound::Unbounded, Bound::Unbounded).unwrap();
             assert_eq!(all.len(), 5);
             match pairs.schema().version() {
                 1 => {
                     old += 1;
-                    assert!(all.iter().all(|r| r.len() == 4 && matches!(r[2], Value::I64(_))));
+                    assert!(all
+                        .iter()
+                        .all(|r| r.len() == 4 && matches!(r[2], Value::I64(_))));
                     assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
                     assert_eq!(scan("by_tag_city").len(), 5);
                 }
                 2 => {
                     new += 1;
-                    assert!(all.iter().all(|r| r.len() == 4 && matches!(r[2], Value::Text(_)) && r[3] == Value::I64(7)));
+                    assert!(all.iter().all(|r| r.len() == 4
+                        && matches!(r[2], Value::Text(_))
+                        && r[3] == Value::I64(7)));
                     assert_eq!(scan("by_city_age"), vec![3, 2, 1, 5, 4]);
                     assert_eq!(scan("by_age"), vec![4, 2, 1, 5, 3]);
-                    assert!(t.scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city").is_empty());
+                    assert!(t
+                        .scan_prefix(b"\xFFcodira_db/idx/\x00\x05pairs\x00\x0bby_tag_city")
+                        .is_empty());
                 }
                 v => panic!("schema version {v}"),
             }
@@ -1404,7 +1844,12 @@ fn scores_schema() -> Schema {
 }
 
 fn score(id: i64, grp: &str, x: Option<f64>, n: i64) -> Vec<Value> {
-    vec![Value::I64(id), Value::Text(grp.into()), x.map_or(Value::Null, Value::F64), Value::I64(n)]
+    vec![
+        Value::I64(id),
+        Value::Text(grp.into()),
+        x.map_or(Value::Null, Value::F64),
+        Value::I64(n),
+    ]
 }
 
 #[test]
@@ -1424,7 +1869,11 @@ fn aggregates_fold_a_range_without_collecting_rows() {
     t.commit().unwrap();
     let mut t = db.begin();
     let (x, n) = (Some(2), Some(3));
-    let key_all = |t: &codira_db::Txn<'_>, agg, column| scores.aggregate_scan(t, Bound::Unbounded, Bound::Unbounded, agg, column).unwrap();
+    let key_all = |t: &codira_db::Txn<'_>, agg, column| {
+        scores
+            .aggregate_scan(t, Bound::Unbounded, Bound::Unbounded, agg, column)
+            .unwrap()
+    };
     // Over the whole table: counts rows, skips NULLs for sum, min and max.
     assert_eq!(key_all(&t, Agg::Count, None).value, Value::I64(5));
     assert_eq!(key_all(&t, Agg::Sum, x).value, Value::F64(3.5));
@@ -1436,48 +1885,115 @@ fn aggregates_fold_a_range_without_collecting_rows() {
     assert_eq!(key_all(&t, Agg::Sum, x).rows, 5);
     // A key range.
     let (two, four) = (Value::I64(2), Value::I64(4));
-    let range = scores.aggregate_scan(&t, Bound::Included(&two), Bound::Excluded(&four), Agg::Sum, n).unwrap();
+    let range = scores
+        .aggregate_scan(
+            &t,
+            Bound::Included(&two),
+            Bound::Excluded(&four),
+            Agg::Sum,
+            n,
+        )
+        .unwrap();
     assert_eq!((range.rows, range.value), (2, Value::I64(50)));
     // An index prefix, and a range of an index: no row is read for a count.
     let a = [Value::Text("a".into())];
     let by = |t: &codira_db::Txn<'_>, index: &str, lo: &[Value], hi: &[Value], agg, column| {
-        scores.aggregate_index(t, index, Bound::Included(lo), Bound::Included(hi), agg, column).unwrap()
+        scores
+            .aggregate_index(
+                t,
+                index,
+                Bound::Included(lo),
+                Bound::Included(hi),
+                agg,
+                column,
+            )
+            .unwrap()
     };
-    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Count, None).value, Value::I64(3));
+    assert_eq!(
+        by(&t, "by_grp", &a, &a, Agg::Count, None).value,
+        Value::I64(3)
+    );
     assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, n).value, Value::I64(25));
-    assert_eq!(by(&t, "by_grp_n", &a, &a, Agg::Min, n).value, Value::I64(-5));
+    assert_eq!(
+        by(&t, "by_grp_n", &a, &a, Agg::Min, n).value,
+        Value::I64(-5)
+    );
     assert_eq!(by(&t, "by_grp", &a, &a, Agg::Max, x).value, Value::F64(4.0));
-    let (lo, hi) = ([Value::Text("a".into()), Value::I64(10)], [Value::Text("b".into()), Value::I64(30)]);
-    assert_eq!(by(&t, "by_grp_n", &lo, &hi, Agg::Count, None).value, Value::I64(3));
+    let (lo, hi) = (
+        [Value::Text("a".into()), Value::I64(10)],
+        [Value::Text("b".into()), Value::I64(30)],
+    );
+    assert_eq!(
+        by(&t, "by_grp_n", &lo, &hi, Agg::Count, None).value,
+        Value::I64(3)
+    );
     // Nothing in the range: count 0, sum 0, min and max NULL.
     let none = [Value::Text("zzz".into())];
-    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Count, None).value, Value::I64(0));
-    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Sum, n).value, Value::I64(0));
-    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Sum, x).value, Value::F64(0.0));
-    assert_eq!(by(&t, "by_grp", &none, &none, Agg::Min, n).value, Value::Null);
+    assert_eq!(
+        by(&t, "by_grp", &none, &none, Agg::Count, None).value,
+        Value::I64(0)
+    );
+    assert_eq!(
+        by(&t, "by_grp", &none, &none, Agg::Sum, n).value,
+        Value::I64(0)
+    );
+    assert_eq!(
+        by(&t, "by_grp", &none, &none, Agg::Sum, x).value,
+        Value::F64(0.0)
+    );
+    assert_eq!(
+        by(&t, "by_grp", &none, &none, Agg::Min, n).value,
+        Value::Null
+    );
     // Only NULLs: sum 0, min NULL.
     let c = [Value::Text("c".into())];
     assert_eq!(by(&t, "by_grp", &c, &c, Agg::Sum, x).value, Value::F64(0.0));
     assert_eq!(by(&t, "by_grp", &c, &c, Agg::Max, x).value, Value::Null);
     // A composite key's prefix, and the whole table through it.
     // The transaction's own writes are in the aggregate.
-    scores.insert(&mut t, &score(6, "a", Some(10.0), 100)).unwrap();
+    scores
+        .insert(&mut t, &score(6, "a", Some(10.0), 100))
+        .unwrap();
     assert!(scores.delete(&mut t, &Value::I64(1)).unwrap());
     scores.upsert(&mut t, &score(4, "b", Some(0.5), 1)).unwrap();
-    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Count, None).value, Value::I64(2));
+    assert_eq!(
+        by(&t, "by_grp", &a, &a, Agg::Count, None).value,
+        Value::I64(2)
+    );
     assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, n).value, Value::I64(120));
-    assert_eq!(by(&t, "by_grp", &a, &a, Agg::Sum, x).value, Value::F64(10.0));
+    assert_eq!(
+        by(&t, "by_grp", &a, &a, Agg::Sum, x).value,
+        Value::F64(10.0)
+    );
     assert_eq!(key_all(&t, Agg::Count, None).value, Value::I64(5));
     // Every aggregate equals what the materialised rows give.
     let rows = scores.scan(&t, Bound::Unbounded, Bound::Unbounded).unwrap();
-    let total: i64 = rows.iter().map(|r| if let Value::I64(v) = r[3] { v } else { 0 }).sum();
+    let total: i64 = rows
+        .iter()
+        .map(|r| if let Value::I64(v) = r[3] { v } else { 0 })
+        .sum();
     assert_eq!(key_all(&t, Agg::Sum, n).value, Value::I64(total));
     // Misuse is an error: a text column, a column for count, none for sum.
     let g = Some(1);
-    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, g).is_err());
-    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Count, n).is_err());
-    assert!(scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, None).is_err());
-    assert!(scores.aggregate_index(&t, "nope", Bound::Unbounded, Bound::Unbounded, Agg::Count, None).is_err());
+    assert!(scores
+        .aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, g)
+        .is_err());
+    assert!(scores
+        .aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Count, n)
+        .is_err());
+    assert!(scores
+        .aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, None)
+        .is_err());
+    assert!(scores
+        .aggregate_index(
+            &t,
+            "nope",
+            Bound::Unbounded,
+            Bound::Unbounded,
+            Agg::Count,
+            None
+        )
+        .is_err());
 }
 
 #[test]
@@ -1485,11 +2001,15 @@ fn an_integer_sum_that_overflows_is_an_error_not_a_wrapped_number() {
     let db = Db::open(Arc::new(FaultStorage::new()), opts()).unwrap();
     let mut t = db.begin();
     let scores = Table::create(&mut t, scores_schema()).unwrap();
-    scores.insert(&mut t, &score(1, "a", None, i64::MAX)).unwrap();
+    scores
+        .insert(&mut t, &score(1, "a", None, i64::MAX))
+        .unwrap();
     scores.insert(&mut t, &score(2, "a", None, 1)).unwrap();
     let sum = scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Sum, Some(3));
     assert!(matches!(sum, Err(Error::TooLarge(_))), "{sum:?}");
     // Min and max do not overflow.
-    let max = scores.aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Max, Some(3)).unwrap();
+    let max = scores
+        .aggregate_scan(&t, Bound::Unbounded, Bound::Unbounded, Agg::Max, Some(3))
+        .unwrap();
     assert_eq!(max.value, Value::I64(i64::MAX));
 }

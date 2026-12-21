@@ -2,9 +2,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Traits with static dispatch: which traits a generic parameter is bound
-//!   by, which implementations exist, whether a type implements a trait, and
-//!   which function a trait-method call reaches once its `Self` is known.
+//! - Traits with static dispatch: which traits a generic parameter is bound by,
+//!   which implementations exist, whether a type implements a trait, and which
+//!   function a trait-method call reaches once its `Self` is known.
 //!
 //! # The model
 //!
@@ -67,10 +67,11 @@
 //! (`ty::infer::improve_call_from_impls`). Such a trait cannot yet be a trait
 //! object, a supertrait, or a bound on an `extend` block's parameters.
 //!
-//! Each reported where it is written: contracts on trait methods, bounds on a struct's or a trait's own parameters, and a
-//! `where` clause on a trait. Trait objects
-//! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
-//! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
+//! Each reported where it is written: contracts on trait methods, bounds on a
+//! struct's or a trait's own parameters, and a `where` clause on a trait. Trait
+//! objects (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which
+//! traits can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a
+//! type parameter go through a bound's `eq` and
 //! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
 //! through traits.
 use std::sync::Arc;
@@ -130,6 +131,34 @@ fn trait_ref_args(
             .map(|id| Ty::from_hir(db, resolver, &map, id).0)
             .collect(),
     )
+}
+
+/// The associated types a trait reference gives (`Item = i64` of
+/// `Source[Item = i64]`), lowered in `resolver`'s scope.
+fn written_assoc_args(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    type_ref: &ast::TypeRef,
+) -> Vec<(Name, Ty)> {
+    let ast::TypeRefKind::PathType(path) = type_ref.kind() else {
+        return Vec::new();
+    };
+    let Some(list) = path.generic_arg_list() else {
+        return Vec::new();
+    };
+    let mut builder = TypeRefMap::builder();
+    let written: Vec<(Name, _)> = list
+        .assoc_type_args()
+        .filter_map(|arg| {
+            let name = arg.name_ref()?.as_name();
+            Some((name, builder.alloc_from_node_opt(arg.type_ref().as_ref())))
+        })
+        .collect();
+    let (map, _) = builder.finish();
+    written
+        .into_iter()
+        .map(|(name, id)| (name, Ty::from_hir(db, resolver, &map, id).0))
+        .collect()
 }
 
 /// A trait at given arguments: `From[i64]`, or `Show` (no arguments). The
@@ -256,14 +285,29 @@ pub(crate) fn resolve_trait_ref(
             )
         }));
     }
-    // The associated types follow, as `Unknown` until the context fills
-    // them: an `extend` block's `type Item = ..`, or a generic function's
-    // parameter for `I.Item` (`fill_assoc_args`).
-    let assoc = trait_.data(db).assoc_types.len();
+    // The associated types follow: those written `Item = T`, the rest
+    // `Unknown` until the context fills them -- an `extend` block's `type
+    // Item = ..`, or a generic function's parameter for `I.Item`
+    // (`fill_assoc_args`).
+    let written = written_assoc_args(db, resolver, type_ref);
+    let assoc_names = trait_.data(db).assoc_types.clone();
+    for (name, _) in &written {
+        if !assoc_names.contains(name) {
+            return Some(Err(format!(
+                "`{name}` is not an associated type of `{}`",
+                trait_.name(db)
+            )));
+        }
+    }
     let args = args
         .iter()
         .cloned()
-        .chain(std::iter::repeat_n(TyKind::Unknown.intern(), assoc))
+        .chain(assoc_names.iter().map(|name| {
+            written
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or_else(|| TyKind::Unknown.intern(), |(_, ty)| ty.clone())
+        }))
         .collect();
     Some(Ok(TraitRef { trait_, args }))
 }
@@ -303,11 +347,7 @@ impl Bound {
     }
 
     fn param_ty(&self, db: &dyn HirDatabase) -> Ty {
-        TyKind::TypeParam(
-            self.param,
-            self.param.name(db).unwrap_or_else(|| name![Self]),
-        )
-        .intern()
+        TyKind::TypeParam(self.param, self.param.name(db).unwrap_or(name![Self])).intern()
     }
 }
 
@@ -524,6 +564,10 @@ fn fill_assoc_args(db: &dyn HirDatabase, function: FunctionId, bounds: &mut Gene
                 .iter()
                 .position(|p| p.param == bound.param.index && &p.assoc == assoc);
             if let (Some(j), Some(slot)) = (hidden, args.get_mut(own + k)) {
+                if !slot.is_unknown() {
+                    // Written in the bound (`I: Source[Item = i64]`).
+                    continue;
+                }
                 *slot = TyKind::TypeParam(
                     TypeParamId {
                         owner: GenericDefId::FunctionId(function),
@@ -739,7 +783,7 @@ pub(crate) fn match_ty(pattern: &Ty, ty: &Ty, map: &mut FxHashMap<TypeParamId, T
         (TyKind::Struct(a, xs), TyKind::Struct(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Enum(a, xs), TyKind::Enum(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Tuple(n, xs), TyKind::Tuple(m, ys)) if n == m => match_all(xs, ys, map),
-        (TyKind::Function(xs), TyKind::Function(ys)) => match_all(xs, ys, map),
+        (TyKind::Function(xs, sx), TyKind::Function(ys, sy)) if sx == sy => match_all(xs, ys, map),
         (TyKind::Dyn(a, xs), TyKind::Dyn(b, ys)) if a == b => match_all(xs, ys, map),
         (TyKind::Array(x), TyKind::Array(y))
         | (TyKind::Channel(x), TyKind::Channel(y))
@@ -949,7 +993,7 @@ pub fn resolve_method(
                 .generic_environment(db)
                 .iter()
                 .map(|p| {
-                    if p.owner == GenericDefId::FunctionId(f.id.into()) {
+                    if p.owner == GenericDefId::FunctionId(f.id) {
                         return own
                             .get(p.index as usize)
                             .cloned()
@@ -1085,15 +1129,19 @@ pub fn dyn_methods(db: &dyn HirDatabase, trait_ref: &TraitRef) -> Result<Vec<Dyn
                 ));
             }
             let sig = db.callable_sig(method.into());
-            let mentions_self = sig.params().iter().chain(std::iter::once(sig.ret())).any(|ty| {
-                let mut found = false;
-                crate::ty::TypeWalk::walk(ty, &mut |inner| {
-                    if let TyKind::TypeParam(p, _) = inner.interned() {
-                        found |= matches!(p.owner, GenericDefId::TraitId(_)) && p.index == 0;
-                    }
+            let mentions_self = sig
+                .params()
+                .iter()
+                .chain(std::iter::once(sig.ret()))
+                .any(|ty| {
+                    let mut found = false;
+                    crate::ty::TypeWalk::walk(ty, &mut |inner| {
+                        if let TyKind::TypeParam(p, _) = inner.interned() {
+                            found |= matches!(p.owner, GenericDefId::TraitId(_)) && p.index == 0;
+                        }
+                    });
+                    found
                 });
-                found
-            });
             if mentions_self {
                 return Err(format!(
                     "`{name}` of `{trait_name}` mentions `Self` in its parameters or result, which \
@@ -1342,7 +1390,11 @@ fn signature_mismatch(
         index: index as u32,
     };
     let mut environment = trait_.environment(db);
-    let mut args: Vec<Ty> = trait_ref.environment_args(self_ty).iter().cloned().collect();
+    let mut args: Vec<Ty> = trait_ref
+        .environment_args(self_ty)
+        .iter()
+        .cloned()
+        .collect();
     for (index, name) in implementation.data(db).generic_params().iter().enumerate() {
         environment.push(own_param(declaration, index));
         args.push(TyKind::TypeParam(own_param(implementation, index), name.clone()).intern());
@@ -1457,7 +1509,11 @@ fn assoc_type_diagnostics(
             continue;
         }
         if seen.contains(&name) {
-            error(sink, node, format!("the associated type `{name}` is given twice"));
+            error(
+                sink,
+                node,
+                format!("the associated type `{name}` is given twice"),
+            );
             continue;
         }
         seen.push(name.clone());
@@ -1465,19 +1521,30 @@ fn assoc_type_diagnostics(
             .iter()
             .any(|t| t.data(db).assoc_types.contains(&name))
         {
-            let list: Vec<String> = resolved.iter().map(|t| format!("`{}`", t.name(db))).collect();
+            let list: Vec<String> = resolved
+                .iter()
+                .map(|t| format!("`{}`", t.name(db)))
+                .collect();
             error(
                 sink,
                 node,
                 format!(
                     "`{name}` is not an associated type of {}",
-                    if list.is_empty() { "the trait".to_owned() } else { list.join(" or ") }
+                    if list.is_empty() {
+                        "the trait".to_owned()
+                    } else {
+                        list.join(" or ")
+                    }
                 ),
             );
             continue;
         }
         if item.type_ref().is_none() {
-            error(sink, node, format!("the associated type `{name}` needs a type: `type {name} = T`"));
+            error(
+                sink,
+                node,
+                format!("the associated type `{name}` needs a type: `type {name} = T`"),
+            );
         }
     }
     for (type_ref, trait_ref) in traits {

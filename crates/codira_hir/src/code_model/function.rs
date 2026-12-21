@@ -79,6 +79,8 @@ pub struct FunctionData {
     consuming_params: Vec<bool>,
     /// Which parameters are passed in place (`inout x: T` or `mut x: T`).
     inout_params: Vec<bool>,
+    /// Whether the receiver is passed in place (`inout self`).
+    inout_self: bool,
     /// Whether this function carries the `@strict` attribute, opting it
     /// into `expr::validator::move_check`'s use-after-consume checking.
     is_strict: bool,
@@ -180,7 +182,20 @@ fn assoc_params_of(
         let Some((trait_id, _)) = resolver.resolve_path_as_trait(db, &path) else {
             continue;
         };
+        // `I: Source[Item = i64]` gives `Item`: no parameter stands for it.
+        let written: Vec<Name> = match bound.kind() {
+            ast::TypeRefKind::PathType(p) => p
+                .generic_arg_list()
+                .into_iter()
+                .flat_map(|list| list.assoc_type_args())
+                .filter_map(|arg| arg.name_ref().map(|n| n.as_name()))
+                .collect(),
+            _ => Vec::new(),
+        };
         for assoc in &db.trait_data(trait_id).assoc_types {
+            if written.contains(assoc) {
+                continue;
+            }
             if params
                 .iter()
                 .any(|p| p.param as usize == index && &p.assoc == assoc)
@@ -190,7 +205,7 @@ fn assoc_params_of(
             params.push(AssocParam {
                 param: index as u32,
                 assoc: assoc.clone(),
-                name: Name::new(&format!("{}.{assoc}", declared[index])),
+                name: Name::new(format!("{}.{assoc}", declared[index])),
             });
         }
     }
@@ -210,12 +225,14 @@ impl FunctionData {
         let mut params = Vec::new();
         let mut consuming_params = Vec::new();
         let mut inout_params = Vec::new();
+        let mut inout_self = false;
         let mut self_param = None;
         if let Some(param_list) = src.param_list() {
             // The receiver is recorded on its own rather than pushed into
             // `params` -- see `FunctionData::self_param`'s doc comment for
             // why folding it in would break method-call arity checking.
             if let Some(self_param_src) = param_list.self_param() {
+                inout_self = self_param_src.is_inout();
                 self_param = Some(match self_param_src.ascribed_type().as_ref() {
                     Some(type_ref) => type_ref_builder.alloc_from_node(type_ref),
                     None => type_ref_builder.alloc_self(),
@@ -316,6 +333,7 @@ impl FunctionData {
             effects: func.effects.clone(),
             consuming_params,
             inout_params,
+            inout_self,
             is_strict,
             is_test,
             is_error_conversion,
@@ -443,9 +461,14 @@ impl FunctionData {
         &self.inout_params
     }
 
-    /// Whether any parameter is passed in place.
+    /// Whether the receiver is passed in place (`inout self`).
+    pub fn inout_self(&self) -> bool {
+        self.inout_self
+    }
+
+    /// Whether any parameter, the receiver included, is passed in place.
     pub fn has_inout_params(&self) -> bool {
-        self.inout_params.iter().any(|&b| b)
+        self.inout_self || self.inout_params.iter().any(|&b| b)
     }
 
     /// Whether this function opts into `expr::validator::move_check`'s
@@ -738,14 +761,43 @@ impl Function {
         // to reach the missing body and panic.
         let data = db.fn_data(self.id);
         // The initializer function of a lazily initialised `let` is written by
-        // the compiler from the `let`'s own initializer, whose errors the
-        // `let` reports where they are written: reporting them again here
-        // would show every one twice, at a place the programmer never wrote.
+        // the compiler from the `let`'s own initializer, and spliced onto the
+        // end of the file, past the text the programmer wrote. The `let`
+        // reports the initializer's type errors itself; what the checks of a
+        // function body find (contracts, effects, capabilities, literals,
+        // ...) is reported here, at the initializer as it is written.
         if data
             .name
             .to_string()
             .starts_with(crate::lazy_derive::INIT_PREFIX)
         {
+            let source = self.source(db);
+            let root = db.parse(source.file_id).syntax_node();
+            let mut found: Vec<(String, codira_syntax::SyntaxNodePtr)> = Vec::new();
+            {
+                let mut inner = DiagnosticSink::new(|d| {
+                    found.push((d.message(), d.source().value));
+                });
+                ExprValidator::new(self, db).validate_body(&mut inner);
+                crate::escape::region_diagnostics(db, self, &mut inner);
+            }
+            let generated = data.name.to_string();
+            let written = format!(
+                "the initializer of `{}`",
+                generated.trim_start_matches(crate::lazy_derive::INIT_PREFIX)
+            );
+            for (message, node) in found {
+                let message = message
+                    .replace(&format!("{generated}()"), &written)
+                    .replace(&generated, &written);
+                if let Some(node) = crate::lazy_derive::user_node(&root, &source.value, node) {
+                    sink.push(crate::diagnostics::ExprError {
+                        file: source.file_id,
+                        node,
+                        message,
+                    });
+                }
+            }
             return;
         }
         let in_trait = matches!(

@@ -227,6 +227,17 @@ impl ast::TupleFieldDef {
     }
 }
 
+impl ast::SelfParam {
+    /// Whether the receiver is passed in place (`inout self`): the method
+    /// changes the caller's variable. (`mut self` and `var self` are a
+    /// mutable copy.)
+    pub fn is_inout(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|it| it.kind() == T![inout])
+    }
+}
+
 impl ast::Param {
     /// Whether this parameter carries the `consuming` ownership-convention
     /// keyword (see `spec/LANGUAGE_SPEC.md` section 14 and
@@ -400,5 +411,15 @@ impl ast::GenericArgList {
     /// `Box[T: Show, U]`. See [`ast::GenericArgList::args_with_bounds`].
     pub fn args(&self) -> impl Iterator<Item = ast::TypeRef> {
         self.args_with_bounds().into_iter().map(|(arg, _)| arg)
+    }
+}
+
+impl ast::FunctionType {
+    /// Whether this is `send func(..)`: a function value that may cross to
+    /// a task.
+    pub fn is_send(&self) -> bool {
+        self.syntax()
+            .children_with_tokens()
+            .any(|t| t.kind() == crate::SyntaxKind::SEND_KW)
     }
 }

@@ -3,13 +3,12 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Database services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/db/db.code`), backed by the `codira_db`
-//!   storage engine (write-ahead log, snapshot-isolation MVCC, checkpoints;
-//!   see its README): open a database directory with an fsync
-//!   policy, begin a transaction, get, put, delete, commit, abort,
-//!   checkpoint and close. Every function is registered in each runtime's
-//!   dispatch table.
+//! - Database services the runtime provides to Codira programs through `extern
+//!   "C"` declarations (`std/db/db.code`), backed by the `codira_db` storage
+//!   engine (write-ahead log, snapshot-isolation MVCC, checkpoints; see its
+//!   README): open a database directory with an fsync policy, begin a
+//!   transaction, get, put, delete, commit, abort, checkpoint and close. Every
+//!   function is registered in each runtime's dispatch table.
 //!
 //! The conventions are those of `native_fs`: addresses and lengths cross the
 //! boundary as `usize`, every failure is a return value, never a panic, and
@@ -21,8 +20,8 @@
 //!   `DB_ERR_*` code otherwise.
 //! * Operations that only succeed or fail return an `i32`: `0`, or a negative
 //!   `DB_ERR_*` code.
-//! * [`codira_db_last_os_error`] returns the raw OS error number of the
-//!   calling thread's last [`DB_ERR_IO`], for messages.
+//! * [`codira_db_last_os_error`] returns the raw OS error number of the calling
+//!   thread's last [`DB_ERR_IO`], for messages.
 //!
 //! Database and transaction handles are generation-checked entries of two
 //! tables with distinct kind tags (`native_handles`), so a closed, stale or
@@ -123,6 +122,7 @@ thread_local! {
 }
 
 /// Where this thread's `transact` marks and open transactions stand.
+#[cfg(unix)]
 pub(crate) fn mark() -> (usize, usize) {
     (
         SCOPES.with(|s| s.borrow().len()),
@@ -135,6 +135,7 @@ pub(crate) fn mark() -> (usize, usize) {
 /// them was abandoned by a probation fault (see `probation`), so it never
 /// commits or aborts them, and an open transaction would keep its database
 /// from closing.
+#[cfg(unix)]
 pub(crate) fn abandon_since(mark: (usize, usize)) {
     let opened = OPEN_TXNS.with(|t| {
         let mut open = t.borrow_mut();
@@ -154,6 +155,18 @@ fn note_finished(txn: i64) {
             open.remove(at);
         }
     });
+}
+
+/// Exchanges the thread's `transact` scopes with `state`: a switch to or
+/// from a fiber (`tasks::fiber`), whose scopes are its own.
+pub(crate) fn swap_fiber_scopes(state: &mut Vec<i64>) {
+    SCOPES.with(|scopes| std::mem::swap(&mut *scopes.borrow_mut(), state));
+}
+
+/// Exchanges the thread's open transactions with `state`: a switch to or
+/// from a fiber (`tasks::fiber`), whose transactions are its own.
+pub(crate) fn swap_fiber_transactions(state: &mut Vec<i64>) {
+    OPEN_TXNS.with(|txns| std::mem::swap(&mut *txns.borrow_mut(), state));
 }
 
 /// Marks this thread as inside a `transact` of database `db`. Returns `0`, or
@@ -225,6 +238,12 @@ static OPEN_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Exchanges the thread's last OS error with `state`: a switch to or from a
+/// fiber (`tasks::fiber`), whose error is its own.
+pub(crate) fn swap_fiber_os_error(state: &mut i32) {
+    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
 }
 
 /// Maps an engine error to a `DB_ERR_*` code and records its OS error

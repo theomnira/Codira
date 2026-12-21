@@ -117,15 +117,9 @@ impl ModuleGroup {
     /// module group. This indicates that when queried the resulting
     /// assembly will expose this function.
     pub fn should_export_fn(&self, db: &dyn HirDatabase, function: codira_hir::Function) -> bool {
-        // If the function is not defined in the module group we should definitely not
-        // export it.
+        // If the function is not defined in the module group we should
+        // definitely not export it.
         if !self.modules.contains(&function.module(db)) {
-            return false;
-        }
-        // A function with an in-place parameter is called only from its own
-        // module (`codira_hir::ty::infer::inout`): the exported convention
-        // has no form for a place.
-        if function.data(db).has_inout_params() {
             return false;
         }
 
@@ -134,10 +128,11 @@ impl ModuleGroup {
             // If the function is publicly accessible it must always be exported
             codira_hir::Visibility::Public => true,
 
-            // The function is visible from the specified module and all child modules.
+            // The function is visible from the specified module and all child
+            // modules.
             codira_hir::Visibility::Module(visible_mod) => {
-                // If the modules is contained within `includes_entire_subtree` it is included
-                // in the module group.
+                // If the modules is contained within `includes_entire_subtree`
+                // it is included in the module group.
                 self.includes_entire_subtree
                     .get(&visible_mod.into())
                     // If all its children are also part of the module group we can keep the

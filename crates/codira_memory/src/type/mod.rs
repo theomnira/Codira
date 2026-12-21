@@ -126,10 +126,10 @@ impl TypeDataStore {
                 TypeDataKind::Primitive(_) | TypeDataKind::Uninitialized => {}
             }
 
-            // Iterate over the indirections. This is an interesting case safety wise,
-            // because at this very moment another thread might be accessing
-            // this as well. However this is safe because we use `allocate_into`
-            // to allocate the values.
+            // Iterate over the indirections. This is an interesting case safety
+            // wise, because at this very moment another thread might be
+            // accessing this as well. However this is safe because we use
+            // `allocate_into` to allocate the values.
             for indirection in [
                 &ty.mutable_pointer_type,
                 &ty.immutable_pointer_type,
@@ -146,7 +146,8 @@ impl TypeDataStore {
             }
         }
 
-        // Iterate over all objects and remove the ones that are no longer referenced
+        // Iterate over all objects and remove the ones that are no longer
+        // referenced
         let mut types_removed = 0;
         let mut index = 0;
         while index < lock.len() {
@@ -196,8 +197,9 @@ impl TypeDataStore {
 
         // Next, initialize the types.
         for (type_def, mut ty) in definition_and_type {
-            // Safety: we are modifying the inner data of the type here. At this point this
-            // is safe because the type cannot be used by anything else yet.
+            // Safety: we are modifying the inner data of the type here. At this
+            // point this is safe because the type cannot be used by anything
+            // else yet.
             let inner_ty = unsafe { ty.inner.as_mut() };
             let type_data = match &type_def.data {
                 abi::TypeDefinitionData::Struct(s) => {
@@ -206,14 +208,22 @@ impl TypeDataStore {
             };
             inner_ty.data = type_data;
 
-            // Mark the entry as used. This should be safe because the `type_table` also
-            // still holds a strong reference to the type. After that type is
-            // potentially dropped (after this function returns) all values has
-            // already been initialized.
-            inner_ty.mark = Mark::Used;
+            // Mark the entry as used. This should be safe because the
+            // `type_table` also still holds a strong reference to the type.
+            // After that type is potentially dropped (after this function
+            // returns) all values has already been initialized.
+            self.set_mark(inner_ty, Mark::Used);
         }
 
         Ok((type_table, types))
+    }
+
+    /// Sets `ty`'s mark under the store's lock:
+    /// [`TypeDataStore::collect_garbage`] reads and writes every mark while
+    /// holding it.
+    fn set_mark(&self, ty: &mut TypeData, mark: Mark) {
+        let _entries = self.types.lock();
+        ty.mark = mark;
     }
 
     fn allocate_inner(
@@ -235,17 +245,17 @@ impl TypeDataStore {
             ref_offsets: OnceLock::new(),
         }));
 
-        // Safety: get a TypeInner with a 'static lifetime. This is safe because of the
-        // nature of `Type`. The `Type` struct ensures that the pointed to value
-        // is never destructed as long as it lives.
+        // Safety: get a TypeInner with a 'static lifetime. This is safe because
+        // of the nature of `Type`. The `Type` struct ensures that the pointed
+        // to value is never destructed as long as it lives.
         let entry = unsafe {
             NonNull::new_unchecked(
                 &**entries.back().expect("didnt insert") as *const TypeData as *mut _
             )
         };
 
-        // Safety: this operation is safe, because we currently own the instance and the
-        // lock.
+        // Safety: this operation is safe, because we currently own the instance
+        // and the lock.
         unsafe { Type::new_unchecked(entry, self.clone()) }
     }
 
@@ -434,8 +444,8 @@ impl TypeData {
     /// Returns the element type data if this is an array type.
     pub(crate) fn array_element(&self) -> Option<&TypeData> {
         match &self.data {
-            // Safety: type data references other type data that is kept alive by
-            // the type store for as long as `self` is alive.
+            // Safety: type data references other type data that is kept alive
+            // by the type store for as long as `self` is alive.
             TypeDataKind::Array(a) => Some(unsafe { a.element_ty.as_ref() }),
             _ => None,
         }
@@ -492,7 +502,7 @@ impl TypeData {
 
 /// A borrowed [`Type`] constructed from a raw [`TypeData`] pointer without
 /// touching any reference count. Cloning it produces a normal, owned `Type`.
-pub(crate) struct TypeView(std::mem::ManuallyDrop<Type>);
+pub struct TypeView(std::mem::ManuallyDrop<Type>);
 
 impl Deref for TypeView {
     type Target = Type;
@@ -545,12 +555,12 @@ impl TypeData {
         {
             let read_lock = cache_key.read();
 
-            // Fast path, the type already exists, return it immediately.
+            // Fast path, the type already exists, return it immediately. The
+            // handle counts as a reference like any other: `Type::drop`
+            // releases one.
             if let Some(ty) = read_lock.deref().as_ref() {
-                return Type {
-                    inner: *ty,
-                    store: store.clone(),
-                };
+                // Safety: the cached type lives as long as this one does.
+                return unsafe { Type::new_unchecked(*ty, store.clone()) };
             }
         }
 
@@ -568,23 +578,30 @@ impl TypeData {
         // Acquire the write lock
         let mut write_lock = cache_key.write();
 
-        // Get the reference to the inner data, we need this to mark it properly.
+        // Get the reference to the inner data, we need this to mark it
+        // properly.
         let inner = unsafe { ty.inner.as_mut() };
 
         // Recheck if another thread acquired the write lock in the mean time
-        if let Some(element_ty) = &*write_lock {
-            inner.mark = Mark::Used;
-            return Type {
-                inner: *element_ty,
-                store: store.clone(),
-            };
+        if let Some(element_ty) = *write_lock {
+            // Safety: the cached type lives as long as this one does.
+            let cached = unsafe { Type::new_unchecked(element_ty, store.clone()) };
+            drop(write_lock);
+            // The type allocated above is unused: the collector may take it
+            // once `ty` drops. Marks are set under the store's lock, which
+            // the collector takes before the cache locks, so not while
+            // holding one.
+            store.set_mark(inner, Mark::Used);
+            return cached;
         }
 
-        // We store the reference to the array type in the current type. After which we
-        // mark the type as used. This ensures that the garbage collector never
-        // removes the type from under our noses.
+        // We store the reference to the array type in the current type. After
+        // which we mark the type as used. This ensures that the garbage
+        // collector never removes the type from under our noses (until then it
+        // is still `Initializing`, which the collector never frees).
         *write_lock = Some(ty.inner);
-        inner.mark = Mark::Used;
+        drop(write_lock);
+        store.set_mark(inner, Mark::Used);
 
         ty
     }
@@ -596,12 +613,12 @@ impl TypeData {
         {
             let read_lock = cache_key.read();
 
-            // Fast path, the type already exists, return it immediately.
+            // Fast path, the type already exists, return it immediately. The
+            // handle counts as a reference like any other: `Type::drop`
+            // releases one.
             if let Some(ty) = read_lock.deref().as_ref() {
-                return Type {
-                    inner: *ty,
-                    store: store.clone(),
-                };
+                // Safety: the cached type lives as long as this one does.
+                return unsafe { Type::new_unchecked(*ty, store.clone()) };
             }
         }
 
@@ -618,23 +635,30 @@ impl TypeData {
         // Acquire the write lock
         let mut write_lock = cache_key.write();
 
-        // Get the reference to the inner data, we need this to mark it properly.
+        // Get the reference to the inner data, we need this to mark it
+        // properly.
         let inner = unsafe { ty.inner.as_mut() };
 
         // Recheck if another thread acquired the write lock in the mean time
-        if let Some(element_ty) = &*write_lock {
-            inner.mark = Mark::Used;
-            return Type {
-                inner: *element_ty,
-                store: store.clone(),
-            };
+        if let Some(element_ty) = *write_lock {
+            // Safety: the cached type lives as long as this one does.
+            let cached = unsafe { Type::new_unchecked(element_ty, store.clone()) };
+            drop(write_lock);
+            // The type allocated above is unused: the collector may take it
+            // once `ty` drops. Marks are set under the store's lock, which
+            // the collector takes before the cache locks, so not while
+            // holding one.
+            store.set_mark(inner, Mark::Used);
+            return cached;
         }
 
-        // We store the reference to the array type in the current type. After which we
-        // mark the type as used. This ensures that the garbage collector never
-        // removes the type from under our noses.
+        // We store the reference to the array type in the current type. After
+        // which we mark the type as used. This ensures that the garbage
+        // collector never removes the type from under our noses (until then it
+        // is still `Initializing`, which the collector never frees).
         *write_lock = Some(ty.inner);
-        inner.mark = Mark::Used;
+        drop(write_lock);
+        store.set_mark(inner, Mark::Used);
 
         ty
     }
@@ -834,7 +858,8 @@ pub struct PointerType<'t> {
 impl PointerType<'_> {
     /// Returns the type to which this pointer points
     pub fn pointee(&self) -> Type {
-        // Safety: this operation is safe due to the lifetime constraints on this type
+        // Safety: this operation is safe due to the lifetime constraints on
+        // this type
         unsafe { Type::new_unchecked(self.inner.pointee, self.store.clone()) }
     }
 
@@ -888,7 +913,8 @@ pub struct ArrayType<'t> {
 impl ArrayType<'_> {
     /// Returns the type of elements this array stores
     pub fn element_type(&self) -> Type {
-        // Safety: this operation is safe due to the lifetime constraints on this type
+        // Safety: this operation is safe due to the lifetime constraints on
+        // this type
         unsafe { Type::new_unchecked(self.inner.element_ty, self.store.clone()) }
     }
 }
@@ -963,8 +989,9 @@ impl Type {
 
     /// Returns a reference to the [`TypeInner`]
     fn inner(&self) -> &TypeData {
-        // Safety: taking the reference is always ok because the garbage collector
-        // ensures that as long as self (Type) exists the inner stays alive.
+        // Safety: taking the reference is always ok because the garbage
+        // collector ensures that as long as self (Type) exists the inner stays
+        // alive.
         unsafe { self.inner.as_ref() }
     }
 
@@ -1067,10 +1094,14 @@ impl Type {
 
     /// Returns true if this type is a concrete type. This is the case for any
     /// type that doesn't refer to another type like a pointer.
+    #[inline]
     pub fn is_concrete(&self) -> bool {
-        match self.kind() {
-            TypeKind::Primitive(_) | TypeKind::Struct(_) => true,
-            TypeKind::Pointer(_) | TypeKind::Array(_) => false,
+        match &self.inner().data {
+            TypeDataKind::Primitive(_) | TypeDataKind::Struct(_) => true,
+            TypeDataKind::Pointer(_) | TypeDataKind::Array(_) => false,
+            TypeDataKind::Uninitialized => {
+                unreachable!("should never be able to query the kind of an uninitialized type")
+            }
         }
     }
 
@@ -1161,11 +1192,32 @@ impl Type {
     /// This function is unsafe because improper use may lead to memory
     /// problems. For example, a double-free may occur if the function is
     /// called twice on the same raw pointer.
+    ///
+    /// Use [`Type::view_raw`] where the result would only be borrowed: this
+    /// takes a strong count of the type store.
     pub unsafe fn from_raw(raw: *const std::ffi::c_void) -> Type {
         Type {
             inner: NonNull::new(raw as *mut _).expect("invalid raw pointer"),
             store: GLOBAL_TYPE_STORE.clone(),
         }
+    }
+}
+
+impl Type {
+    /// Borrows the type that `raw` (a pointer returned by [`Type::into_raw`])
+    /// stands for, without touching any reference count: the allocation
+    /// entry points call this on every allocation, and an atomic increment
+    /// of the type store's count from every thread is not free.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must have been returned by [`Type::into_raw`] for a type in the
+    /// global store, and some `Type` of it must stay alive (the runtime's
+    /// type table holds one for as long as compiled code can run) while the
+    /// view is used.
+    #[inline]
+    pub unsafe fn view_raw(raw: *const std::ffi::c_void) -> TypeView {
+        Type::view(NonNull::new(raw as *mut TypeData).expect("invalid raw pointer"))
     }
 }
 
@@ -1243,7 +1295,8 @@ impl<'t> Field<'t> {
 
     /// Returns the type of the field
     pub fn ty(&self) -> Type {
-        // Safety: this operation is safe due to the lifetime constraints on this type
+        // Safety: this operation is safe due to the lifetime constraints on
+        // this type
         unsafe { Type::new_unchecked(self.inner.type_info, self.store.clone()) }
     }
 

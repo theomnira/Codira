@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Stop-the-world coordination between the collector and every thread that
-//!   runs Codira code: mutator registration, safepoints, blocking regions,
-//!   and the conservative scan of parked threads' stacks.
+//!   runs Codira code: mutator registration, safepoints, blocking regions, and
+//!   the conservative scan of parked threads' stacks.
 //!
 //! # Why
 //!
@@ -46,16 +46,34 @@
 //! needs a release store. The allocation fast path costs a thread-local read
 //! and one relaxed load.
 //!
+//! # Fibers
+//!
+//! A runtime that runs tasks as fibers (stacks switched in user space, each
+//! pinned to the thread it started on) gives every fiber a mutator of its
+//! own: a [`FiberMutator`] is a [`Record`] like a thread's, registered with
+//! the collector, whose stack base is the fiber's and whose frame-record
+//! chain head is the fiber's. Switching to a fiber installs its record,
+//! mode, guard depth and chain head as the thread's
+//! ([`FiberMutator::switch_in`]), and switching back puts the thread's own back
+//! ([`FiberMutator::switch_out`]); everything above -- [`enter`],
+//! [`blocking`], [`poll`], preemption -- then works on the fiber as it
+//! does on a thread. A fiber suspends only inside a [`blocking`] region, so
+//! a suspended fiber is exactly a parked thread: its frozen stack range
+//! (from the frame of [`blocking`] up to its stack base) and chain are
+//! scanned, it is never waited for, and while its task holds a guard it
+//! counts as inside Codira code (for [`exclusive`], the drain gate and the
+//! reloads and updates built on them) until the task ends.
+//!
 //! # What this does not cover
 //!
 //! - Code that calls Codira functions through raw function pointers without
-//!   holding a [`MutatorGuard`]: the collector does not know about the
-//!   thread. The runtime's own entry points take the guard.
+//!   holding a [`MutatorGuard`]: the collector does not know about the thread.
+//!   The runtime's own entry points take the guard.
 //! - A running mutator that never reaches a safepoint (a loop that neither
 //!   allocates, nor blocks, nor returns) delays a collection until it does.
-//! - A host function called from Codira code runs as part of the mutator;
-//!   if it blocks on something only the collecting thread can release, the
-//!   two wait for each other. Such waits belong in [`blocking`].
+//! - A host function called from Codira code runs as part of the mutator; if it
+//!   blocks on something only the collecting thread can release, the two wait
+//!   for each other. Such waits belong in [`blocking`].
 use std::{
     cell::{Cell, RefCell},
     marker::PhantomData,
@@ -433,7 +451,10 @@ fn park() {
 /// code (see `preempt`): parks the thread if a stop is requested, its whole
 /// stack scanned conservatively.
 #[cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn park_preempted() {
@@ -523,10 +544,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
             self.record.low.store(self.previous, Ordering::Relaxed);
         }
     }
-    let resume = Resume {
-        record: &record,
-        previous,
-    };
+    let resume = Resume { record, previous };
     let result = f();
     drop(resume);
     std::hint::black_box(&registers);
@@ -562,7 +580,9 @@ pub fn enter_foreign(low: usize) {
     unsafe { *record.foreign_registers.get() = registers };
     let word = std::mem::size_of::<usize>();
     let previous = record.low.swap(low & !(word - 1), Ordering::Relaxed);
-    record.foreign_previous_low.store(previous, Ordering::Relaxed);
+    record
+        .foreign_previous_low
+        .store(previous, Ordering::Relaxed);
     record.in_foreign.store(true, Ordering::Relaxed);
     make_idle(record);
 }
@@ -578,9 +598,10 @@ pub fn leave_foreign() {
     }
     make_running(record);
     record.in_foreign.store(false, Ordering::Relaxed);
-    record
-        .low
-        .store(record.foreign_previous_low.load(Ordering::Relaxed), Ordering::Relaxed);
+    record.low.store(
+        record.foreign_previous_low.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
 }
 
 /// `codira.gc.foreign_enter`: see [`enter_foreign`].
@@ -648,13 +669,13 @@ impl World {
                             .extend_from_slice(unsafe { &*record.foreign_registers.get() });
                     }
                     world.stacks.push(ParkedStack {
-                    low,
-                    high: record.high,
-                    // Safety: `chain` is the address of the thread's chain
-                    // head, which lives as long as the thread, and the
-                    // thread is registered (so alive) and parked.
-                    head: unsafe { *(record.chain as *const *const frames::FrameRecord) },
-                    conservative: record.at_poll.load(Ordering::Relaxed),
+                        low,
+                        high: record.high,
+                        // Safety: `chain` is the address of the thread's chain
+                        // head, which lives as long as the thread, and the
+                        // thread is registered (so alive) and parked.
+                        head: unsafe { *(record.chain as *const *const frames::FrameRecord) },
+                        conservative: record.at_poll.load(Ordering::Relaxed),
                     })
                 }
             }
@@ -790,6 +811,136 @@ pub(crate) fn other_threads_in_codira() -> bool {
     registry.records.iter().any(|record| {
         !std::ptr::eq(current, Arc::as_ptr(record)) && record.active.load(Ordering::Relaxed)
     })
+}
+
+/// The mutator state of the code running on a thread, which a switch to or
+/// from a fiber exchanges (see "Fibers").
+#[derive(Clone, Copy, Debug)]
+pub struct MutatorState {
+    current: *const Record,
+    mode: u8,
+    depth: usize,
+    slot: *mut *const frames::FrameRecord,
+}
+
+impl MutatorState {
+    /// The state of the code running on this thread now.
+    fn save() -> MutatorState {
+        MutatorState {
+            current: CURRENT.with(Cell::get),
+            mode: MODE.with(Cell::get),
+            depth: DEPTH.with(Cell::get),
+            slot: frames::slot_override(),
+        }
+    }
+
+    /// Makes `self` the state of the code running on this thread.
+    fn install(self) {
+        CURRENT.with(|current| current.set(self.current));
+        MODE.with(|mode| mode.set(self.mode));
+        DEPTH.with(|depth| depth.set(self.depth));
+        frames::set_slot_override(self.slot);
+    }
+}
+
+/// The mutator of one fiber (see "Fibers"): registered with the collector
+/// from [`FiberMutator::new`] until dropped, which must happen on the
+/// fiber's thread once the fiber has finished.
+pub struct FiberMutator {
+    record: Arc<Record>,
+    /// The fiber's frame-record chain head; its address is the record's
+    /// `chain`. Boxed, so it does not move.
+    head: Box<std::cell::UnsafeCell<*const frames::FrameRecord>>,
+    /// The fiber's state while it is not running.
+    state: Cell<MutatorState>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl FiberMutator {
+    /// Registers a fiber whose stack's highest address is `stack_base`,
+    /// pinned to the current thread (which preemption interrupts while the
+    /// fiber runs).
+    pub fn new(stack_base: usize) -> FiberMutator {
+        let head = Box::new(std::cell::UnsafeCell::new(std::ptr::null()));
+        let record = Arc::new(Record {
+            running: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            low: AtomicUsize::new(0),
+            high: stack_base,
+            chain: head.get() as usize,
+            at_poll: AtomicBool::new(false),
+            foreign_registers: std::cell::UnsafeCell::new([0; 16]),
+            foreign_previous_low: AtomicUsize::new(0),
+            in_foreign: AtomicBool::new(false),
+            thread: super::preempt::current_thread(),
+        });
+        REGISTRY.lock().records.push(record.clone());
+        let state = MutatorState {
+            current: Arc::as_ptr(&record),
+            mode: IDLE,
+            depth: 0,
+            slot: head.get(),
+        };
+        FiberMutator {
+            record,
+            head,
+            state: Cell::new(state),
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Makes the fiber's state the current thread's, before the thread
+    /// switches to the fiber's stack; returns the thread's, for
+    /// [`switch_out`](Self::switch_out).
+    ///
+    /// # Safety
+    ///
+    /// The fiber runs next on this thread (the one it was created on), and
+    /// the thread is not running Codira code itself (it is in the fiber
+    /// scheduler, outside any guard).
+    pub unsafe fn switch_in(&self) -> MutatorState {
+        let thread = MutatorState::save();
+        debug_assert_ne!(
+            thread.mode, RUNNING,
+            "a thread running Codira code switched to a fiber"
+        );
+        self.state.get().install();
+        thread
+    }
+
+    /// Saves the fiber's state and puts the thread's back, after the fiber
+    /// suspended or finished.
+    ///
+    /// # Safety
+    ///
+    /// The fiber suspended inside a [`blocking`] region (it is parked) or
+    /// has finished, and `thread` is what [`switch_in`](Self::switch_in)
+    /// returned.
+    pub unsafe fn switch_out(&self, thread: MutatorState) {
+        let fiber = MutatorState::save();
+        debug_assert_ne!(fiber.mode, RUNNING, "a fiber suspended while running");
+        self.state.set(fiber);
+        thread.install();
+    }
+
+    /// Whether the fiber's task is inside Codira code (holds a guard).
+    pub fn in_codira(&self) -> bool {
+        self.record.active.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for FiberMutator {
+    fn drop(&mut self) {
+        let mut registry = REGISTRY.lock();
+        // A collection in progress may be reading the record.
+        wait_for_stop_to_end(&mut registry);
+        registry
+            .records
+            .retain(|record| !Arc::ptr_eq(record, &self.record));
+        drop(registry);
+        // Keep the head alive until the record is gone from the registry.
+        let _ = &self.head;
+    }
 }
 
 /// Returns true if the current thread holds the stop (it is collecting or
@@ -978,7 +1129,8 @@ mod tests {
                         let guard = enter();
                         // A call that takes a while, with a sliver of idle
                         // time between two of them.
-                        let until = std::time::Instant::now() + std::time::Duration::from_micros(300);
+                        let until =
+                            std::time::Instant::now() + std::time::Duration::from_micros(300);
                         while std::time::Instant::now() < until {
                             poll();
                             std::hint::spin_loop();
@@ -1004,7 +1156,10 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert!(ran, "no moment without a thread inside Codira code, gate closed");
+        assert!(
+            ran,
+            "no moment without a thread inside Codira code, gate closed"
+        );
     }
 
     #[test]
@@ -1020,7 +1175,10 @@ mod tests {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!entered.load(Ordering::SeqCst), "entered through a closed gate");
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "entered through a closed gate"
+        );
         drop(gate);
         thread.join().unwrap();
         assert!(entered.load(Ordering::SeqCst));

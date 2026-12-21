@@ -42,8 +42,8 @@
 //!    itself from those layouts and the intent ([`crate::layout`]), and Z3
 //!    decides it `unsat`; its premises become [`Report::heap_checks`];
 //! 10. a function declared `replaces` that the old program calls has a
-//!    `contract:<f>:callers` obligation (its callers' call-site obligations in
-//!    the new program).
+//!     `contract:<f>:callers` obligation (its callers' call-site obligations in
+//!     the new program).
 //!
 //! # What it does not establish
 //!
@@ -85,6 +85,9 @@ pub struct CheckOptions {
     /// generated (instances, glue) that no source function owns; they are
     /// reported as notes.
     pub strict_symbols: bool,
+    /// Fail a certificate written at a [`crate::PROVER_REVISION`] below
+    /// this. 0 (the default) admits every revision.
+    pub min_prover_revision: u32,
 }
 
 impl Default for CheckOptions {
@@ -92,6 +95,7 @@ impl Default for CheckOptions {
         CheckOptions {
             rlimit: codira_smt::DEFAULT_RLIMIT,
             strict_symbols: false,
+            min_prover_revision: 0,
         }
     }
 }
@@ -149,6 +153,8 @@ pub struct Report {
     pub identical: usize,
     /// Wall-clock time of the whole check.
     pub elapsed_ms: f64,
+    /// The prover revision the certificate was written at.
+    pub prover_revision: u32,
 }
 
 impl Report {
@@ -175,6 +181,12 @@ impl std::fmt::Display for Report {
         for note in &self.notes {
             writeln!(f, "  note: {note}")?;
         }
+        writeln!(
+            f,
+            "  prover revision {} (current {})",
+            self.prover_revision,
+            crate::PROVER_REVISION
+        )?;
         for check in &self.heap_checks {
             writeln!(
                 f,
@@ -371,6 +383,7 @@ pub fn check(
         level: certificate.level,
         affected: certificate.affected.clone(),
         migrations: certificate.migrations.clone(),
+        prover_revision: certificate.header.prover_revision,
         ..Report::default()
     };
     check_into(
@@ -399,6 +412,21 @@ fn check_into(
             crate::cert::FORMAT
         ));
         return;
+    }
+    let revision = certificate.header.prover_revision;
+    if revision < options.min_prover_revision {
+        report.failures.push(format!(
+            "the certificate was written at prover revision {revision}, below the required {}: \
+             re-prove the update",
+            options.min_prover_revision
+        ));
+    } else if revision < crate::PROVER_REVISION {
+        report.notes.push(format!(
+            "warning: the certificate was written at prover revision {revision}, below the \
+             current {}: its proofs rest on weaker premises (see `PROVER_REVISION`); re-prove \
+             the update to be sure",
+            crate::PROVER_REVISION
+        ));
     }
     if certificate.compute_body_hash() != certificate.body_sha256 {
         report.failures.push(

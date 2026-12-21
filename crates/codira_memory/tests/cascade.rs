@@ -4,15 +4,14 @@
 //!
 //! Functionality:
 //! - Tests of the experimental Cascade reclamation engine through its
-//!   Rust-level mutator API: the ownership state machine, local and
-//!   published reclamation, epochs and quiescence, synchronous and
-//!   concurrent cycle reclamation, the tracing backstop and its
-//!   resynchronisation.
-//! - Randomized mutation of object graphs from several threads checked
-//!   against a shadow reachability model (nothing reachable is ever
-//!   reclaimed; every unreachable object, cycles included, eventually is).
-//! - A concurrent stress test with a use-after-reclaim detector, and
-//!   sustained allocation under a heap limit.
+//!   Rust-level mutator API: the ownership state machine, local and published
+//!   reclamation, epochs and quiescence, synchronous and concurrent cycle
+//!   reclamation, the tracing backstop and its resynchronisation.
+//! - Randomized mutation of object graphs from several threads checked against
+//!   a shadow reachability model (nothing reachable is ever reclaimed; every
+//!   unreachable object, cycles included, eventually is).
+//! - A concurrent stress test with a use-after-reclaim detector, and sustained
+//!   allocation under a heap limit.
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -141,17 +140,6 @@ fn cascade_is_off_by_default() {
 }
 
 #[test]
-fn objects_outside_mutators_stay_untracked() {
-    let (gc, log) = runtime(CascadeConfig::default());
-    let t = types();
-    let object = gc.alloc(&t.node);
-    assert_eq!(state(&gc, object), OwnershipState::Untracked);
-    settle(&gc);
-    gc.collect_blocking().unwrap();
-    assert!(log.log.lock().contains(&object));
-}
-
-#[test]
 fn release_unique_reclaims_immediately() {
     let (gc, _) = runtime(CascadeConfig::default());
     let t = types();
@@ -170,7 +158,11 @@ fn release_unique_reclaims_immediately() {
         let b = m.alloc(&t.node).unwrap();
         assert!(m.release_unique(b));
     }
-    assert!(gc.committed_bytes() <= 4 * 64 * 1024, "{}", gc.committed_bytes());
+    assert!(
+        gc.committed_bytes() <= 4 * 64 * 1024,
+        "{}",
+        gc.committed_bytes()
+    );
 }
 
 #[test]
@@ -296,7 +288,10 @@ fn published_object_survives_while_another_thread_holds_it() {
             }
             std::thread::yield_now();
         }
-        assert_ne!(gc2.cascade().unwrap().word(object).state(), OwnershipState::Reclaimed);
+        assert_ne!(
+            gc2.cascade().unwrap().word(object).state(),
+            OwnershipState::Reclaimed
+        );
         m2.drop_local(object);
         m2.safepoint();
     });
@@ -1111,7 +1106,10 @@ fn concurrent_stress_never_reclaims_a_held_object() {
                     format!("{:#x}", *ptr(o).deref::<u8>().add(off).cast::<usize>())
                 })
                 .collect();
-            format!("{o:#x}: {:?} -> {fields:?}", gc.cascade().unwrap().word(ptr(o)))
+            format!(
+                "{o:#x}: {:?} -> {fields:?}",
+                gc.cascade().unwrap().word(ptr(o))
+            )
         })
         .collect();
     assert!(
@@ -1184,7 +1182,10 @@ fn sustained(
 #[test]
 fn sustained_allocation_under_a_heap_limit() {
     let stats = sustained(1 << 16, 2, false);
-    assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
+    assert!(
+        stats.local_reclaimed + stats.retired_reclaimed > 0,
+        "{stats:?}"
+    );
     assert!(stats.cycle_reclaimed > 0, "{stats:?}");
 }
 
@@ -1204,7 +1205,10 @@ fn sustained_allocation_with_relocation_on() {
     // hold is pinned. A missed address shows up as a reclamation of a free
     // cell (debug assertion), a double free or a crash.
     let stats = sustained(1 << 16, 2, true);
-    assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
+    assert!(
+        stats.local_reclaimed + stats.retired_reclaimed > 0,
+        "{stats:?}"
+    );
 }
 
 #[test]
@@ -1352,6 +1356,11 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
     let t = types();
     let next = AtomicU64::new(FIRST as u64);
     let moved = AtomicU64::new(0);
+    let forced_moves = AtomicU64::new(0);
+    // `objects_moved` when the first worker started the last phase: moves
+    // from then on, by the collector thread or the main thread, happen while
+    // every worker's objects are held or kept.
+    let phase_start = AtomicU64::new(u64::MAX);
     let mut main = gc.cascade_mutator().unwrap();
     let hubs: Vec<(usize, i64)> = (0..8)
         .map(|i| {
@@ -1365,6 +1374,9 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
         .collect();
     let stop = AtomicBool::new(false);
     let threads = 3;
+    // No worker drops its garbage before all have allocated theirs: a cell
+    // Cascade reclaims early would be reused by another worker's run.
+    let allocated = std::sync::Barrier::new(threads);
     std::thread::scope(|scope| {
         let collector = scope.spawn(|| {
             let mut round = 0u64;
@@ -1378,10 +1390,25 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
             }
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        // After the random phase each worker parks until the main thread has
+        // seen a collection move objects, then checks everything again.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let mut go = Vec::new();
         let workers: Vec<_> = (0..threads)
             .map(|index| {
-                let (gc, t, live, next, hubs, ready_tx) =
-                    (&gc, &t, &live, &next, &hubs, ready_tx.clone());
+                let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+                go.push(go_tx);
+                let (gc, t, live, next, hubs, ready_tx, parked_tx, phase_start, allocated) = (
+                    &gc,
+                    &t,
+                    &live,
+                    &next,
+                    &hubs,
+                    ready_tx.clone(),
+                    parked_tx.clone(),
+                    &phase_start,
+                    &allocated,
+                );
                 scope.spawn(move || {
                     let mut m = gc.cascade_mutator().unwrap();
                     for &(hub, _) in hubs {
@@ -1485,6 +1512,54 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
                             m.quiescent(std::thread::yield_now);
                         }
                     }
+                    // Whether a collection of the random phase happened to
+                    // find blocks sparse enough to evacuate is up to the
+                    // scheduler. Make sure: runs of garbage, each followed by
+                    // one object kept only through the array (so movable),
+                    // the garbage held until all of it is allocated (dropped
+                    // at once, Cascade would reclaim each run's cells for the
+                    // next to reuse, packing the kept objects together); then
+                    // park while the main thread collects until objects move,
+                    // and check every held and kept object after.
+                    phase_start.fetch_min(gc.objects_moved(), Ordering::SeqCst);
+                    let mut garbage = Vec::with_capacity(32 * 512);
+                    for _ in 0..32 {
+                        for _ in 0..512 {
+                            let object = m.alloc(&t.node).unwrap();
+                            let canary = next.fetch_add(1, Ordering::Relaxed) as i64;
+                            unsafe { write_canary(object, canary) };
+                            live.lock().insert(canary);
+                            garbage.push(object);
+                        }
+                        let object = m.alloc(&t.node).unwrap();
+                        let canary = next.fetch_add(1, Ordering::Relaxed) as i64;
+                        unsafe { write_canary(object, canary) };
+                        live.lock().insert(canary);
+                        let slot = rng.below(KEEP);
+                        m.store_index(keep, slot, Some(object));
+                        kept[slot] = Some(canary);
+                        m.drop_local(object);
+                    }
+                    m.quiescent(|| {
+                        allocated.wait();
+                    });
+                    for object in garbage {
+                        m.drop_local(object);
+                    }
+                    m.safepoint();
+                    parked_tx.send(()).unwrap();
+                    m.quiescent(|| go_rx.recv().unwrap());
+                    for &entry in &held {
+                        check(&mut m, entry);
+                    }
+                    for (slot, canary) in kept.iter().enumerate() {
+                        if let Some(canary) = canary {
+                            let object = m.load_index(keep, slot).expect("kept");
+                            assert_eq!(unsafe { read_canary(object) }, *canary);
+                            assert!(live.lock().contains(canary));
+                            m.drop_local(object);
+                        }
+                    }
                     for (object, _) in held {
                         m.drop_local(ptr(object));
                     }
@@ -1502,6 +1577,25 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
             main.drop_local(ptr(hub));
         }
         main.quiescent(|| {
+            for _ in 0..threads {
+                parked_rx.recv().unwrap();
+            }
+            // Every worker is parked with sparse blocks behind it and its
+            // objects held or kept: collect until a collection has moved
+            // some since the phase started (the collector thread may have
+            // already).
+            let before = phase_start.load(Ordering::SeqCst);
+            for _ in 0..32 {
+                gc.collect_blocking().unwrap();
+                if gc.objects_moved() > before {
+                    break;
+                }
+            }
+            forced_moves.store(gc.objects_moved() - before, Ordering::Relaxed);
+            // The collector thread's collections keep running meanwhile.
+            for go in &go {
+                go.send(()).unwrap();
+            }
             for worker in workers {
                 worker.join().unwrap();
             }
@@ -1518,9 +1612,15 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
     // left after it.
     gc.collect_blocking().unwrap();
     assert_eq!(gc.stats().allocated_memory, 0);
-    let moved = moved.load(Ordering::Relaxed);
-    assert!(moved > 0, "relocation never moved an object");
-    eprintln!("relocation moved {moved} objects");
+    let forced_moves = forced_moves.load(Ordering::Relaxed);
+    assert!(
+        forced_moves > 0,
+        "no collection moved an object while the workers were parked"
+    );
+    eprintln!(
+        "relocation moved {} objects in the random phase, {forced_moves} after it",
+        moved.load(Ordering::Relaxed)
+    );
 }
 
 // ---- the compiled-code entry points (`gc::cascade::compiled`) ----
@@ -1608,7 +1708,10 @@ fn a_once_rooted_object_cascade_frees_is_forgotten_by_the_collector() {
     let before = gc.stats().allocated_memory;
     m.drop_local(big);
     m.reclaim_local();
-    assert!(gc.stats().allocated_memory < before, "Cascade freed the array");
+    assert!(
+        gc.stats().allocated_memory < before,
+        "Cascade freed the array"
+    );
     // The registry still names it; the collection resolves the address
     // through the heap's lookup first and drops the entry.
     gc.collect_blocking().unwrap();

@@ -7,11 +7,14 @@ Functionality: Codira Programming Language
 -->
 
 # Codira Programming Language
-### Stable Version: 26.11
-### Build: November 5, 2026.
+### Stable Version: 26.12
+### Build: December 15, 2026.
 
-Release notes: [RELEASE_NOTES_26.11.md](RELEASE_NOTES_26.11.md)
-(previous: [26.10](RELEASE_NOTES_26.10.md))
+Release notes: [RELEASE_NOTES_26.12.md](RELEASE_NOTES_26.12.md)
+(previous: [26.11](RELEASE_NOTES_26.11.md))
+
+Specifications of the language and runtime features added in 26.12:
+[`docs/specs/`](docs/specs/README.md)
 
 _Codira_ is an ahead-of-time compiled, statically typed language for high
 performance systems, built around three ideas: the compiler proves what it
@@ -101,40 +104,52 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
 
 What runs end to end today, and what is parsed but not yet compiled, is
 listed precisely in [`agents/USING_CODIRA.md`](agents/USING_CODIRA.md)
-("End-to-end status today"). Traits with static dispatch, standard-library
-imports, semantic envelopes, `select`, session types and the native database
-and tensor services are on `main`. Generic traits and trait objects, most
-standard-library modules (still failing to check), proof-carrying
-executables, and experimental hardware memory safety (ARM MTE is built but
-never run on MTE hardware; CHERI targets are refused) are in progress.
+("End-to-end status today"). Traits with static dispatch, generic traits,
+trait objects, in-place parameters, lazily initialised module-level `let`s,
+standard-library imports, semantic envelopes, `select`, session types and
+the native database and tensor services are on `main`. The standard-library
+modules that cannot be imported yet (34 of 120; see
+[`std/STATUS.md`](std/STATUS.md)), proof-carrying executables, and
+experimental hardware memory safety (ARM MTE is built but never run on MTE
+hardware; CHERI targets are refused) are in progress.
 
 ## Compiler architecture
 
 Each stage is a group of crates in `crates/`. Arrows into `codira_smt` (Z3)
 and `codira_tv` are proofs the compiler asks for before it trusts a
 contract, a transformation, a rewrite rule or a replacement instruction
-sequence. This is the compiler as of 6 November 2026, after release 26.11:
-amber outlines mark what was added or changed since 26.11 (the AURORA memory
-and runtime work and the standard-library foundations), dashed outlines mark
-parts that are on `main` but unfinished, experimental or opt-in, and the grey
-box lists unfinished work that is not on `main`. Stage 8 works on
-machine code: it reads the instructions the back ends produce.
+sequence. This is the compiler as of 15 December 2026, at release 26.12.
+Plain outlines mark what was already in 26.11; amber outlines mark what was
+added or changed in 26.12 (from the AURORA memory and runtime work to
+in-place parameters, lazily initialised `let`s, the tensor-shape, budget,
+table, domain and capability checks, proof-gated updates and the network
+and cryptography services); dashed outlines mark parts that are
+experimental, opt-in, off by default or unfinished (amber and dashed: added
+in 26.12 and opt-in). Grey dashed nodes are roadmap items that are not on
+`main`, and sections 9 to 16 (violet) are a proposed architecture, not
+code. Stage 8 works on machine code: it reads the instructions the back
+ends produce.
 
 ```mermaid
 flowchart TD
     %% ---------------------------------------------------------------- legend
     subgraph LEGEND [" Legend "]
         direction LR
-        L1["on main at 26.11<br/>(plain outline)"]
-        L2["added since 26.11<br/>(amber outline)"]
-        L3["on main but unfinished,<br/>experimental or opt-in (dashed)"]
+        L1["in 26.11<br/>(plain outline)"]
+        L2["added or changed in 26.12<br/>(amber outline)"]
+        L3["experimental, opt-in<br/>or unfinished (dashed)"]
+        L5["added in 26.12, opt-in or<br/>off by default (amber dashed)"]
         L4["roadmap: not on main yet<br/>(grey dashed node + links)"]
+        L6["proposal: sections 9-16<br/>(violet dashed)"]
     end
 
     %% ---------------------------------------------------------------- 5
     subgraph TOOLS [" 5. Tooling and interop "]
         direction LR
-        CLI["codira CLI<br/>new, build, check, run, start,<br/>test, query, synth, quantum"]
+        CLI["codira CLI<br/>new, build, check, run, start,<br/>test, query, synth, quantum,<br/>infer, update"]
+        InferCLI["codira infer, check --infer<br/>loop invariants from Horn clauses<br/>(Spacer) and Houdini, re-proved;<br/>--suggest-requires, --suggest-ensures;<br/>refuses code whose imports do not resolve"]
+        ProofOps["proof cache and stability sweep<br/>(codira check), --portfolio (cvc5,<br/>Bitwuzla), certify --independent<br/>(cvc5 proofs checked by Carcara)"]
+        UpdateCLI["codira update prove, check<br/>update certificates with<br/>prover_revision"]
         DevTools["codira fmt, doc, lint,<br/>bench (Mann-Whitney regression check),<br/>audit (licences, hashes, externs)"]
         RunFlags["run / start / test flags<br/>--heap-limit, --gc-growth,<br/>--runtime-stats, --explain-alloc"]
         Daemon["codira_compiler_daemon<br/>warm salsa + LLVM, token-authenticated"]
@@ -159,6 +174,11 @@ flowchart TD
     ApiDiff --> CERT
     Attest --> Circuits
     CLI -.-> Ueval
+    CLI --> InferCLI
+    CLI --> UpdateCLI
+    InferCLI --> Contracts
+    ProofOps --> SMT
+    UpdateCLI --> N6
     Ueval -.-> TestGen
     Ueval -.-> Bench
 
@@ -166,18 +186,20 @@ flowchart TD
     subgraph FRONTEND [" 1. Front end: codira_syntax, codira_hir (salsa) "]
         direction TB
         Src["Codira source<br/>*.code, codira.toml"] --> Parse["codira_syntax<br/>lexer, parser, lossless CST<br/>contextual keywords, f-strings"]
-        StdLib["std package: 36 of 96 modules importable<br/>std.result, std.error (AnyError, context),<br/>std.json (strict parser, printer, stream, typed),<br/>std.collections.map/set/deque/binary_heap/counter,<br/>std.cmp, std.format, std.fs.file, std.text.ascii,<br/>std.crypto.hash, std.random.rng, std.time, ...;<br/>ratchet tests record which modules check clean"]
+        StdLib["std package: 86 of 120 modules importable<br/>std.core.prelude, std.json, std.collections (map, set,<br/>frozen, ...), std.net (TCP, UDP, TLS), std.http<br/>(HTTP/1.1, HTTPS), std.process, std.env, std.time.date,<br/>std.crypto (AEAD, HMAC, HKDF, Ed25519, X25519;<br/>ML-KEM and ML-DSA unaudited), std.atomic,<br/>std.hashlib.hasher, std.memory pointers, std.ai, ...;<br/>ratchet tests record which modules check clean"]
         StdLib --> Parse
         Parse --> ItemTree["Item tree and name resolution<br/>modules, visibility, imports,<br/>names across packages"]
         ItemTree --> Infer["Type inference<br/>generics, optionals, generic enums,<br/>closures, effect rows"]
         Infer --> Mono["codira_hir::mono<br/>one instance per type argument"]
-        Traits["Traits and bounds<br/>trait, extend T: Trait, T: A + B,<br/>defaults, supertraits;<br/>static dispatch per instance"]
+        Traits["Traits and bounds<br/>trait, extend T: Trait, T: A + B,<br/>defaults, supertraits; generic traits;<br/>dyn Trait through vtables of code cells;<br/>associated types: dyn Source[Item = i64]"]
         Traits --> Mono
         Infer --- Traits
         Comptime["codira_comptime<br/>compile-time interpreter<br/>fuel + depth limits"] <-->|folds comptime blocks| Infer
 
-        Enums["enum, match, optionals<br/>exhaustiveness checker"]
-        Closures["function values and closures<br/>capture by value, hot-reload safe"]
+        Enums["enum, match, optionals<br/>exhaustiveness checker; a nested name<br/>binds an optional whole, nil included"]
+        Closures["function values and closures<br/>capture by value, hot-reload safe;<br/>send func crosses to tasks"]
+        InPlace["In-place parameters<br/>inout x: T (mut x: T), inout self;<br/>aliasing rule at every call site,<br/>across modules and on public functions"]
+        ModLets["Module-level let<br/>constants folded at compile time;<br/>other initializers run once, at first read;<br/>FrozenArray and FrozenMap"]
         Loops["for loops, ranges, continue<br/>bounds-checked indexing"]
         Results["Result and ?<br/>wraps into the one variant that holds<br/>the error; @error_conversion into AnyError;<br/>main may return a Result"]
         Strings["String and [T]<br/>built-in UTF-8 String, growable arrays<br/>with builtin methods; f-string format specs<br/>checked at compile time; {x:?} for every type"]
@@ -188,25 +210,28 @@ flowchart TD
         Infer --- Results
         Infer --- Strings
         Infer --- Pipelines
+        Infer --- InPlace
+        Infer --- ModLets
 
         subgraph CHECKS [" Static checks, every one a diagnostic, never a crash "]
             direction LR
             Effects["Effect obligations<br/>uses / handle"]
-            Tasks["Structured concurrency<br/>scope, group (results in spawn order),<br/>spawn, cancelled(), channels,<br/>select, session types"]
+            Tasks["Structured concurrency<br/>scope, group (results in spawn order),<br/>spawn, cancelled(), channels, select,<br/>session types (deadlock freedom checked);<br/>what crosses: Send, Share, moves,<br/>frozen classes, pointer rules"]
             Flow["Information flow<br/>secret, oblivious, ct_select"]
             Units["Units of measure<br/>f64 unit(m / s)"]
             Realtime["@noalloc @nopanic<br/>@noblock @realtime<br/>call-graph fixpoint over 8 effects;<br/>runtime calls read from the catalogue"]
             Envelope["Semantic envelopes<br/>@envelope(allocation: none, ...)<br/>package envelope in codira.toml;<br/>unchecked keys rejected"]
             Codegen_ok["Codegen support<br/>honest refusals"]
-            Bindings["Binding rules<br/>assigning to a let, in-place parameters<br/>and module-level let/var are errors"]
+            Bindings["Binding rules<br/>assigning to a let is an error; module-level<br/>var refused by design; transfer x^;<br/>a record literal needs every field visible;<br/>lost writes to a value receiver,<br/>mut self and var self are errors"]
+            RawMem["Raw-memory intrinsics<br/>__intrinsic_load, store, zeroed at T<br/>only for plain data, checked<br/>at every instance"]
             Escape["Escape analysis (ALI)<br/>per-allocation placement, escape summaries;<br/>@region: an escape is a compile error;<br/>string_escape sizes kept format results"]
 
-            %% Roadmap: language-level contracts and type-system extensions.
-            N8Budget["@budget<br/>resource budgets as checked obligations"]
-            N8Table["Table declarations<br/>typed declarations connected to std.db"]
-            N8Shape["Tensor shape checking<br/>compile-time shape constraints"]
-            N8Domain["Memory domains<br/>explicit allocation-domain model"]
-            N8Cap["Capability types<br/>typed authority at resource and FFI boundaries"]
+            %% Landed in 26.12 (they were roadmap nodes at 26.11).
+            N8Budget["@budget(alloc, fuel, stack)<br/>proved from a static cost bound<br/>through the call graph; check: runtime<br/>with --enforce-budgets"]
+            N8Table["table declarations<br/>typed tables over codira_db: indexes,<br/>composite keys, joins, migrate blocks,<br/>transact"]
+            N8Shape["Tensor shapes: T shape(..)<br/>dimension variables, @shape_op rules;<br/>unknown is not a mismatch;<br/>[shapes] strict = true"]
+            N8Domain["Memory domains: T domain(..)<br/>host, device, region, secret;<br/>explicit moves"]
+            N8Cap["Capability types<br/>@capability, @gated, @mints;<br/>opt-in package mode gates file, clock,<br/>process, env, network, foreign code"]
 
             Realtime --> Envelope
         end
@@ -214,13 +239,15 @@ flowchart TD
 
         subgraph VERIFY [" Contract verification: codira_hir::verify "]
             direction LR
-            Contracts["requires / ensures<br/>invariant / decreases / ghost<br/>refinement types, bit-exact,<br/>for and continue modelled"]
+            Contracts["requires / ensures<br/>invariant / decreases / ghost<br/>refinement types, bit-exact;<br/>heap: fields, arrays, old, modifies,<br/>quantifiers, inferred frames;<br/>for-loop invariants; memory regions;<br/>struct @invariant"]
             Synth["?? holes and choose x where p"]
             TestGen["Counterexample to test<br/>codira test, codira query"]
+            InferEngine["Invariant inference<br/>Horn clauses over Spacer, Houdini;<br/>quantified candidates, two binders;<br/>certificates mark inferred invariants"]
 
-            %% Roadmap: advanced effects and proof-carrying runtime evolution.
+            %% Roadmap: advanced effects.
             N3["Multi-shot continuations<br/>sample / observe; posterior checks<br/>currently fail"]
-            N6["Proof-gated live updates<br/>codira update prove|check, runtime gate<br/>relational prover over integers, bools and the heap<br/>(fields, arrays); rollback"]
+            %% On main (early): proof-gated live updates.
+            N6["Proof-gated live updates (early)<br/>codira_hir::update + codira_update:<br/>relational prover over integers, bools<br/>and the heap; heap requires, frame axiom;<br/>prover_revision, host-set minimum"]
         end
         Infer --> VERIFY
     end
@@ -232,23 +259,24 @@ flowchart TD
     Envelope --> CERT
     CERT <--> SMT
 
-    %% Roadmap type-system wiring: these are target integrations, not claims
-    %% that the features are implemented on main.
-    Infer -.-> N8Budget
-    Envelope -.-> N8Budget
-    N8Budget -.->|resource-bound proof obligations| SMT
-    ItemTree -.-> N8Table
-    Infer -.-> N8Table
-    N8Table -.->|typed schema declarations| DbSvc
-    Infer -.-> N8Shape
-    N8Shape -.->|shape-aware tensor API| AiSvc
-    Escape -.-> N8Domain
-    N8Domain -.-> Arenas
-    N8Domain -.->|domain-aware reachability| GC
-    Bindings -.-> N8Cap
-    Flow -.-> N8Cap
-    N8Cap -.->|checked native boundary| Native
-    N8Cap -.-> FsSvc
+    %% Type-system checks that landed in 26.12.
+    Infer --> N8Budget
+    Realtime --- N8Budget
+    N8Budget -.->|"check: runtime"| Fuel
+    ItemTree --> N8Table
+    N8Table -->|expanded to Codira, served by the runtime| DbSvc
+    Infer --> N8Shape
+    N8Shape -->|"@shape_op rules"| AiSvc
+    Infer --> N8Domain
+    Flow --- N8Domain
+    Infer --> N8Cap
+    Envelope --- N8Cap
+    N8Cap -.->|"gated services (opt-in mode)"| FsSvc
+    N8Cap -.-> NetSvc
+    InPlace --> Bindings
+    ModLets --> LazyCells
+    RawMem -.->|plain data only| Regions
+    Contracts --> InferEngine
 
     %% ---------------------------------------------------------------- 2
     subgraph EIDOS [" 2. Eidos mid-end: codira_mir, codira_egraph, codira_tv "]
@@ -260,10 +288,10 @@ flowchart TD
         EGraph --> Fold["eidos_fold<br/>whole-function constant result,<br/>only for effect-free functions"]
         TV["codira_tv<br/>translation validation<br/>counterexamples re-executed"]
 
-        %% Roadmap: make aliasing and scheduling decisions proof-aware.
-        N5["Class-field alias information<br/>a field updated in a loop stays in memory;<br/>reported store_field case: 2.5x Rust"]
+        %% Roadmap: make scheduling decisions proof-aware.
         N2["Loop schedules (LLVM hints)<br/>currently blocked by a dependence-safety test"]
-        N1["Cascade compiler lowering<br/>retain / release insertion from<br/>uniqueness analysis"]
+        %% Landed in 26.12 behind a flag.
+        N1["Cascade in the compiler (--cascade)<br/>uniqueness analysis; a unique object<br/>is released after its binding's last mention;<br/>every other object is traced"]
 
         Passes <==>|each transform checked| TV
         Rewrite <==>|proof before use| TV
@@ -275,35 +303,29 @@ flowchart TD
     N3 -.->|posterior obligations| SMT
     N3 -.->|multi-shot continuation frames| EffRT
     Contracts --> N6
-    N6 -.->|relational proof against old/new code| CERT
-    N6 -.->|runtime update protocol| Reload
-    N6 -.->|dispatch compatibility| Loader
+    N6 <==>|relational queries| SMT
+    N6 -->|"certificate re-checked, then swap"| Reload
+    N6 -->|"prototype check per slot"| Loader
 
-    %% Roadmap integration: each unfinished optimizer feature is anchored
-    %% to the pass, proof gate and backend it is intended to extend.
-    MIR --> N1
-    Escape -.->|escape / lifetime facts| N1
-    N1 -.->|planned retain-release lowering| LLVMGen
+    %% Cascade lowering (opt-in) and the unfinished loop schedules.
+    Infer --> N1
+    N1 -.->|"cascade.new, release_unique"| LLVMGen
     N1 -.->|runtime protocol| Cascade
 
     Loops --> N2
     N2 -.->|dependence proof before scheduling| TV
     N2 -.->|emit only validated loop hints| LLVMGen
 
-    MIR --> N5
-    N5 -.->|alias facts constrain promotion| Passes
-    N5 -.->|validate memory transformations| TV
-    N5 -.->|preserve field memory semantics| LLVMGen
 
     %% ---------------------------------------------------------------- 3
     subgraph BACKENDS [" 3. Back ends: codira_codegen and friends "]
         direction TB
-        LLVMGen["codira_codegen<br/>HIR instance to LLVM IR via inkwell<br/>bounds checks, effects, tasks, fuel,<br/>checked integer division, masked shifts,<br/>saturating float casts, value-struct host wrappers,<br/>ct_select stays a cmov at every -O level;<br/>methods link as module::Type::method, @inline"]
+        LLVMGen["codira_codegen<br/>HIR instance to LLVM IR via inkwell<br/>bounds checks, effects, tasks, fuel,<br/>checked integer division, masked shifts,<br/>saturating float casts, value-struct host wrappers,<br/>ct_select stays a cmov at every -O level;<br/>methods link as module::Type::method, @inline;<br/>in-place arguments by address, lazy-let cells,<br/>trait-object vtables"]
         Fabric["String Fabric<br/>inline append into a buffer the thread owns;<br/>compile-time format plans, digits written in place;<br/>kept results sized to what they hold"]
-        Roots["Precise stack roots<br/>frame records only where a reference is live<br/>across a call; one-load back-edge polls;<br/>a frame without a record is scanned conservatively"]
+        Roots["Precise stack roots<br/>frame records only where a reference is live<br/>across a call; one-load back-edge polls;<br/>calls of a function with a record are notail;<br/>a frame without a record is scanned conservatively"]
         FrameAlloc["--frame-alloc (experimental)<br/>non-escaping objects in the stack frame;<br/>@region functions allocate in an arena"]
         Catalogue["codira_abi runtime catalogue<br/>every runtime function: signature, alloc,<br/>panic, block, safepoint, shared state;<br/>read by LLVM, Cranelift and the effects"]
-        ArrayAlias["array alias classes<br/>TBAA tags for array lengths, elements, handles;<br/>opt-in, CODIRA_ARRAY_TBAA=1"]
+        ArrayAlias["alias classes<br/>TBAA tags for array lengths, elements,<br/>handles, class fields; on by default<br/>(CODIRA_ARRAY_TBAA=0 turns them off)"]
         Targets["codira_target<br/>14 targets held to LLVM data layouts<br/>--target-cpu"]
         Native["[native] C, C++, asm in a package<br/>bitcode linked before optimization;<br/>C++ static constructors and destructors run<br/>(.init_array / .fini_array on ELF)"]
         Image["codira_image<br/>direct PE writer (default on Windows),<br/>ELF opt-in, declines what it cannot model"]
@@ -312,7 +334,7 @@ flowchart TD
         Exe["codira build --exe<br/>standalone executable"]
         Wasm["wasm32-unknown-unknown<br/>module that imports nothing"]
         PTX["@target(gpu)<br/>NVPTX, launched by codira_gpu"]
-        CL["codira_cranelift<br/>codira run --jit, no LLVM, no linker<br/>scalar core and arrays (literals, indexing,<br/>push, for); String, regions, groups and<br/>pipelines refused by name, run on LLVM"]
+        CL["codira_cranelift<br/>codira run --jit, no LLVM, no linker<br/>scalar core and arrays (literals, indexing,<br/>push, for); String, regions, groups, pipelines,<br/>in-place parameters, constants and trait objects<br/>refused by name, run on LLVM"]
         Quantum["codira_quantum<br/>@target(qpu): circuit IR, simulator,<br/>QIR, OpenQASM 2/3"]
         Circuits["codira_circuits<br/>oblivious function to R1CS, Circom,<br/>Groth16 (attest); Verilog (@target(fpga))"]
         Asm["@asm inline assembly<br/>machine memory intrinsics"]
@@ -327,7 +349,7 @@ flowchart TD
         Catalogue --- LLVMGen
         Catalogue --- CL
         LLVMGen --> Targets
-        ArrayAlias -.-> LLVMGen
+        ArrayAlias --> LLVMGen
         Native --> LLVMGen
         Asm --> LLVMGen
         Targets --> Image
@@ -357,18 +379,20 @@ flowchart TD
     subgraph RUNTIME [" 4. Runtime: codira_runtime, codira_memory, codira_healing "]
         direction TB
         Loader["codira_libloader + codira_abi<br/>type info, GUIDs, dispatch table"]
-        Reload["Hot reload<br/>relink dispatch table, migrate heap<br/>@renamed, saturating retypes;<br/>world stopped, only with no thread in Codira code"]
+        Reload["Hot reload<br/>relink dispatch table, migrate heap<br/>@renamed, saturating retypes;<br/>world stopped, only with no thread in Codira code;<br/>rollback until commit, probation window;<br/>a method's prototype includes its receiver"]
         Snap["Heap snapshots<br/>save and restore the whole GC heap"]
         Cells["Function-value code cells<br/>repointed on every reload"]
-        GC["codira_memory GC<br/>mark-sweep, size-class blocks, stop-the-world;<br/>precise frame roots, conservative elsewhere;<br/>SIGURG preemption of a thread that never polls<br/>(Linux x86-64 and AArch64)"]
+        GC["codira_memory GC<br/>mark-sweep, size-class blocks, stop-the-world;<br/>precise frame roots, conservative elsewhere;<br/>SIGURG preemption of a thread that never polls<br/>(Linux x86-64 and AArch64); reference-free objects<br/>not traced, large heaps marked in parallel"]
+        Minor["Minor collections<br/>(off by default, CODIRA_GC_MINOR=1)<br/>no write barrier; the sweep records<br/>old objects that hold references"]
         Policy["Heap policy<br/>finite default limit (50% of available memory),<br/>GOGC-style pacing from Codira allocations,<br/>collect_blocking / request_collection with a<br/>fairness window; controlled OOM exit (102);<br/>Runtime::stats(): heap, pauses p50/p99/max"]
-        Relocate["Relocation (opt-in, CODIRA_GC_COMPACT=1)<br/>evacuates sparse blocks; anything a stack,<br/>root, pin or root region refers to stays;<br/>off while Cascade is attached"]
-        Cascade["Cascade (opt-in, runtime only)<br/>deferred reference counting, epochs,<br/>bounded cycle collection; the compiler<br/>emits no retains or releases yet"]
-        N4["Self-financing relocation<br/>cheap sparse-block selection;<br/>make relocation coexist with Cascade"]
+        Relocate["Relocation (opt-in, CODIRA_GC_COMPACT=1)<br/>evacuates sparse blocks chosen from the<br/>sweep's live counts, only when it pays;<br/>anything a stack, root, pin or root region<br/>refers to stays; runs while Cascade is attached"]
+        Cascade["Cascade (opt-in)<br/>deferred reference counting, epochs,<br/>bounded cycle collection; compiled code<br/>releases unique objects with --cascade"]
         Arenas["@region arenas<br/>per-thread chunk cache, released at once;<br/>registered as root spans; close-time check<br/>in debug builds"]
         RootRegion["root_region<br/>conservatively scanned words: task-group<br/>results, region chunks"]
         StringRT["String runtime<br/>owner word per buffer (thread pointer);<br/>views, Rust str algorithms, ryu floats"]
-        Sched["Fabric scheduler<br/>per-worker deques, work stealing,<br/>blocking-I/O pool, task tree with<br/>cooperative cancellation, group results"]
+        Sched["Fabric scheduler<br/>per-worker deques, work stealing,<br/>blocking-I/O pool, task tree with<br/>cooperative cancellation, group results;<br/>lock-free bounded channel rings"]
+        Fibers["Tasks as fibers<br/>(off by default, CODIRA_TASK_FIBERS=1;<br/>Linux x86-64 and AArch64): pinned to<br/>their worker, run-next slot; no migration"]
+        LazyCells["Lazy let cells<br/>one initializer run per process; readers wait<br/>(fibers suspend); cycles are panics;<br/>kept across a reload by hash"]
         Regions["Region arenas with quotas<br/>W^X OS pages (std.memory)"]
         EffRT["Effect handlers<br/>resume, abort across frames"]
         Fuel["Fuel metering<br/>--fuel"]
@@ -379,8 +403,11 @@ flowchart TD
             FsSvc["codira_fs_*<br/>open, read, write, seek,<br/>fsync, rename, sync_dir<br/>(std.fs.fs)"]
             HashSvc["codira_hash_*<br/>SHA-256, SHA-512, BLAKE3<br/>via sha2 / blake3 crates<br/>(std.crypto.hash)"]
             RandSvc["codira_random_*<br/>OS entropy (getrandom),<br/>per-process hash-table key<br/>(std.random.rng, Map's SipHash-1-3)"]
-            DbSvc["codira_db_*<br/>open, begin, get, put, delete,<br/>commit (conflict code), checkpoint<br/>(std/db/db.code)"]
-            AiSvc["codira_ai_*<br/>f32 tensors, matmul, add, relu,<br/>softmax, Linear + MSE + SGD step<br/>(std/ai/runtime.code)"]
+            DbSvc["codira_db_*<br/>open, begin, get, put, delete,<br/>commit (conflict code), checkpoint;<br/>the tables of table declarations<br/>(std/db/db.code)"]
+            AiSvc["codira_ai_*<br/>f32 tensors, matmul, add, sub, mul, div,<br/>neg, exp, relu, softmax, transpose, reshape,<br/>sum, mean, max, min, concat, slice,<br/>Linear + MSE + SGD step (std/ai/runtime.code)"]
+            NetSvc["codira_net_*, codira_tls_*<br/>TCP, UDP; TLS 1.2 and 1.3 via rustls<br/>(ring), verification always on<br/>(std.net, std.http)"]
+            CryptoSvc["codira_aead_*, codira_ed25519_*,<br/>codira_x25519_*, codira_mlkem_*,<br/>codira_mldsa_* (ML-KEM, ML-DSA<br/>unaudited) (std.crypto)"]
+            OsSvc["codira_env_*, process, time zones<br/>(std.env, std.process, std.time.date)"]
         end
 
         Loader --> Reload
@@ -389,10 +416,11 @@ flowchart TD
         Reload --> Cells
         Policy --> GC
         Relocate -.-> GC
+        Minor -.-> GC
         Cascade -.-> GC
-        Cascade -.-> N4
-        N4 -.->|cost model + sparse-block selection| Relocate
-        N4 -.->|coexistence protocol| GC
+        Cascade -.- Relocate
+        Fibers -.-> Sched
+        LazyCells --> GC
         RootRegion --> GC
         Arenas --> RootRegion
         Sched --> RootRegion
@@ -403,6 +431,7 @@ flowchart TD
     Fabric ==> StringRT
     FrameAlloc ==> Arenas
     Tasks ==> Sched
+    LLVMGen ==>|lazy-let slots| LazyCells
     Roots ==>|frame records| GC
 
     %% ---------------------------------------------------------------- engines
@@ -419,8 +448,8 @@ flowchart TD
         direction LR
         Diff["Differential testing<br/>seeded random programs on LLVM -O2,<br/>LLVM -O0 and Cranelift, arrays included;<br/>frame-alloc and @region differentials"]
         Bench["AURORA benchmark suite (benches/aurora)<br/>Codira vs Rust and C/C++, bootstrap intervals,<br/>heap floor tracked per commit; regression gate<br/>refuses a baseline from another machine"]
-        Gates["AURORA gates (TESTING.md)<br/>GC stress with shadow models, fault injection<br/>at every allocation, loom models of the safepoint<br/>protocol, ASan / TSan, fuzzers, gc-modes, soak"]
-        CI["CI on Linux, Windows and macOS<br/>plus opt-in aurora-gates and aurora-bench<br/>workflows; last per-OS results at 26.11:<br/>macOS Funis Mach-O failures, nightly fmt"]
+        Gates["AURORA gates (TESTING.md)<br/>GC stress with shadow models, fault injection<br/>at every allocation, loom models of the safepoint<br/>protocol, ASan / TSan, fuzzers, soak; gc-modes<br/>with minor collections; cascade; proofs"]
+        CI["CI on Linux, Windows and macOS<br/>plus opt-in aurora-gates and aurora-bench<br/>workflows; no per-OS results for 26.12<br/>are recorded in the repository"]
         Supply["Supply chain<br/>cargo audit: 1 open advisory<br/>(tracing-subscriber 0.2 via arkworks)"]
     end
     Diff -.->|checks| LLVMGen
@@ -456,7 +485,7 @@ flowchart TD
 
     %% ========================================================================
     %% 9. PIETÀ ARCHITECTURE EXTENSION — every node below is a proposal unless
-    %% its label explicitly says it extends an existing 26.11 component.
+    %% its label explicitly says it extends an existing 26.12 component.
     %% ========================================================================
     subgraph PIETA_SPINE [" 9. Pietà semantic spine: one meaning, many compiler views "]
         direction TB
@@ -589,7 +618,7 @@ flowchart TD
     CI -.->|reproducible profile and benchmark manifests| Aurora
     Aurora -.->|target-aware extraction cost| EGraph
     Aurora -.->|bounded candidate ranking| Superopt
-    Aurora -.->|compaction only when net benefit is positive| N4
+    Aurora -.->|compaction only when net benefit is positive| Relocate
     LoopIntel -.->|dependence-proven loop transformations| TV
     LoopIntel -.->|validated loop lowering| LLVMGen
     GuardedSpec -.->|guarded machine versions| LLVMGen
@@ -606,7 +635,7 @@ flowchart TD
     N8Cap -.-> PinnedPath
     Roots -.->|precise-root metadata| TracePath
     RootRegion -.->|registered conservative boundary| TracePath
-    N4 -.-> CompactPolicy
+    Relocate -.-> CompactPolicy
 
     %% Fabric routes existing back ends without pretending transfers are free.
     Loom -.-> PietaFabric
@@ -695,10 +724,13 @@ flowchart TD
     class L2 added;
     class L3 wip;
     class L4 next;
-    class N1,N2,N3,N4,N5,N6,N7,N8Budget,N8Table,N8Shape,N8Domain,N8Cap next;
-    class MTE,Funis,Ueval,ArrayAlias,Superopt,Profiles,CI wip;
-    class FrameAlloc,Relocate,Cascade addedwip;
+    class L5 addedwip;
+    class L6 pieta;
+    class N2,N3,N7 next;
+    class MTE,Funis,Ueval,Superopt,Profiles,CI wip;
+    class FrameAlloc,Relocate,Cascade,N1,N6,N8Cap,Minor,Fibers,ProofOps addedwip;
     class DevTools,RunFlags,StdLib,Parse,Infer,Results,Strings,Pipelines,Tasks,Realtime,Escape,LLVMGen,Fabric,Roots,Catalogue,CL,GC,Policy,Arenas,RootRegion,StringRT,Sched,RandSvc,Diff,Bench,Gates added;
+    class CLI,InferCLI,UpdateCLI,Traits,Enums,Closures,InPlace,ModLets,Bindings,RawMem,N8Budget,N8Table,N8Shape,N8Domain,Contracts,InferEngine,ArrayAlias,Reload,LazyCells,AiSvc,NetSvc,CryptoSvc,OsSvc,DbSvc added;
     classDef pieta fill:#241b3c,stroke:#bd9bff,color:#f6f0ff,stroke-width:2px,stroke-dasharray:6 4;
     class Atlas,AtlasFacts,Loom,LoomVerifier,ProofBroker,ProofKernel,ProofCache,OptReceipt,Aurora,LoopIntel,GuardedSpec,PassContracts,Aegis,Ownership,Allocate,FramePath,RegionPath,CascadePath,TracePath,PinnedPath,CompactPolicy,PietaFabric,Placement,Transfer,CpuExec,GpuExec,QpuExec,FpgaExec,WasmExec,Lens,Explain,Forge,Chronicle,Phoenix,Rollback,Property,FuzzIR,ModelCheck,ShadowHeap,Deterministic,Telemetry pieta;
     linkStyle default stroke:#94a3b8,stroke-width:1.5px;

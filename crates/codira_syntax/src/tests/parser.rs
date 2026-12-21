@@ -1757,7 +1757,10 @@ fn dyn_is_a_contextual_type_qualifier() {
         .filter(|n| n.kind() == SyntaxKind::DYN_TYPE)
         .map(|n| n.text().to_string())
         .collect();
-    assert_eq!(dyn_types, ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]);
+    assert_eq!(
+        dyn_types,
+        ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]
+    );
 }
 
 /// `for x in a..b { .. }`, `a..=b`, `for (i, v) in xs`, and `continue`.
@@ -1984,11 +1987,18 @@ fn a_match_arm_with_a_fat_arrow_is_reported_not_a_hang() {
 /// parser seems stuck"). Found by the compiler fuzzer.
 #[test]
 fn a_brace_where_a_match_arm_should_start_is_an_error() {
-    for text in ["{match s{{", "func f() { match x { { } } }", "func g() { match a { {{{ 1 -> 2 } }"] {
+    for text in [
+        "{match s{{",
+        "func f() { match x { { } } }",
+        "func g() { match a { {{{ 1 -> 2 } }",
+    ] {
         let parse = SourceFile::parse(text);
         assert!(!parse.errors().is_empty(), "{text}");
         assert!(
-            parse.errors().iter().any(|e| e.to_string().contains("expected pattern")),
+            parse
+                .errors()
+                .iter()
+                .any(|e| e.to_string().contains("expected pattern")),
             "{text}: {:?}",
             parse.errors()
         );
@@ -2165,7 +2175,11 @@ fn a_for_loop_takes_invariant_clauses() {
         .expect("a for loop");
     let clauses: Vec<String> = for_expr
         .invariant_clauses()
-        .map(|c| c.expr().map(|e| e.syntax().text().to_string()).unwrap_or_default())
+        .map(|c| {
+            c.expr()
+                .map(|e| e.syntax().text().to_string())
+                .unwrap_or_default()
+        })
         .collect();
     assert_eq!(clauses, ["s >= 0", "s <= 100"]);
     assert_eq!(
@@ -2175,4 +2189,176 @@ fn a_for_loop_takes_invariant_clauses() {
     // `decreases` has no meaning on a `for` loop: it is not a clause there.
     let parse = SourceFile::parse("func g() { for i in 0..3 decreases 3 - i { } }");
     assert!(!parse.errors().is_empty());
+}
+
+/// The texts of every node of `kind` in `source`, which must parse cleanly.
+fn nodes_of(source: &str, kind: SyntaxKind) -> Vec<String> {
+    let parse = SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{source}\n{:?}", parse.errors());
+    parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == kind)
+        .map(|n| n.text().to_string())
+        .collect()
+}
+
+/// `^` is binary xor when an operand follows on the same line -- an
+/// identifier, a literal, `(`, or a receive `<-c` (two tokens, which the
+/// lookahead missed: `check = check ^ <-c` parsed as `check^` then a send)
+/// -- and a postfix transfer when nothing that can start an operand
+/// follows, or the next token begins a new line.
+#[test]
+fn postfix_transfer_and_xor_are_told_apart() {
+    for (source, xor, transfer) in [
+        (
+            "func f(a: i64, b: i64) -> i64 { a ^ b }",
+            vec!["a ^ b"],
+            vec![],
+        ),
+        (
+            "func f(a: i64, c: i64) -> i64 { a ^ <-c }",
+            vec!["a ^ <-c"],
+            vec![],
+        ),
+        (
+            "func f(a: i64, b: i64) -> i64 { a ^ (b) }",
+            vec!["a ^ (b)"],
+            vec![],
+        ),
+        ("func f(a: i64) -> i64 { a ^ 1 }", vec!["a ^ 1"], vec![]),
+        (
+            "func f(x: [i64]) { let y = x^\n    g(y) }",
+            vec![],
+            vec!["x^"],
+        ),
+        ("func f(x: [i64]) { g(x^) }", vec![], vec!["x^"]),
+        ("func f(x: [i64]) { g(x^, 1) }", vec![], vec!["x^"]),
+        (
+            "func f(c: i64) { var check: i64 = 0\n    check = check ^ <-c }",
+            vec!["check ^ <-c"],
+            vec![],
+        ),
+    ] {
+        let xors: Vec<String> = nodes_of(source, SyntaxKind::BIN_EXPR)
+            .into_iter()
+            .filter(|t| t.contains('^') && !t.contains('='))
+            .collect();
+        assert_eq!(xors, xor, "{source}");
+        assert_eq!(
+            nodes_of(source, SyntaxKind::TRANSFER_EXPR),
+            transfer,
+            "{source}"
+        );
+    }
+}
+
+/// A `<-` that begins a line is a receive starting a new statement, never a
+/// send continuing the line before: `spawn f(a, n)` then `<-a` parsed as
+/// `spawn f(a, n) <- a`. Within a line `ch <- x` is still a send.
+#[test]
+fn a_receive_at_the_start_of_a_line_is_a_new_statement() {
+    for source in [
+        "func f(a: i64, n: i64) {\n    spawn g(a, n)\n    <-a\n}",
+        "func f(a: i64, n: i64) {\n    <-a\n    spawn g(a, n)\n}",
+        "func f(a: i64, n: i64) {\n    let x = n + 1\n    <-a\n}",
+    ] {
+        assert!(
+            nodes_of(source, SyntaxKind::CHANNEL_SEND_EXPR).is_empty(),
+            "{source}"
+        );
+        assert_eq!(
+            nodes_of(source, SyntaxKind::CHANNEL_RECV_EXPR),
+            ["<-a"],
+            "{source}"
+        );
+    }
+    assert_eq!(
+        nodes_of(
+            "func f(ch: i64, x: i64) { ch <- x + 1 }",
+            SyntaxKind::CHANNEL_SEND_EXPR
+        ),
+        ["ch <- x + 1"]
+    );
+}
+
+/// `Item = i64` in a type's arguments gives an associated type its value
+/// (`dyn Source[Item = i64]`, `[S: Source[Item = i64]]`), next to ordinary
+/// arguments, which stay type references.
+#[test]
+fn associated_type_arguments_parse() {
+    let source = "func f(s: dyn Source[Item = i64], c: dyn Convert[i64, Output = String]) {}\nfunc g[S: Source[Item = [i64]]](s: S) {}\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::ASSOC_TYPE_ARG),
+        ["Item = i64", "Output = String", "Item = [i64]"]
+    );
+    assert_eq!(
+        nodes_of("func h(b: Box[i64, str]) {}", SyntaxKind::ASSOC_TYPE_ARG).len(),
+        0
+    );
+}
+
+/// `send func(A) -> R` is a function type that may cross to a task; `send`
+/// is contextual, so a binding named `send` still parses.
+#[test]
+fn send_function_types_parse() {
+    let source = "func f(h: send func(i64) -> i64, g: func(i64), xs: [send func()]) {}\nfunc g(send: i64) -> i64 { send + 1 }\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::FUNCTION_TYPE),
+        ["send func(i64) -> i64", "func(i64)", "send func()"]
+    );
+}
+
+#[test]
+fn convention_words_name_parameters() {
+    use crate::ast::AstNode;
+    let source = "func f(inout: i64, read: bool, out: i64, mut: i64, consuming: i64, borrowing: i64) -> i64 { inout + out }\nfunc g(inout x: i64, mut y: i64, read z: i64) {}\n";
+    let parse = crate::SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let params: Vec<(String, bool)> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(crate::ast::Param::cast)
+        .map(|p| (p.pat().unwrap().syntax().text().to_string(), p.is_inout()))
+        .collect();
+    let expected = [
+        ("inout", false),
+        ("read", false),
+        ("out", false),
+        ("mut", false),
+        ("consuming", false),
+        ("borrowing", false),
+        ("x", true),
+        ("y", true),
+        ("z", false),
+    ];
+    assert_eq!(
+        params,
+        expected
+            .iter()
+            .map(|(n, i)| ((*n).to_owned(), *i))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn in_place_receivers_parse() {
+    use crate::ast::AstNode;
+    let source = "extend S {\n    func a(inout self, k: i64) {}\n    func b(mut self) {}\n    func c(self) {}\n}\n";
+    assert_eq!(
+        nodes_of(source, SyntaxKind::SELF_PARAM),
+        ["inout self", "mut self", "self"]
+    );
+    let parse = crate::SourceFile::parse(source);
+    assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+    let inout: Vec<bool> = parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(crate::ast::SelfParam::cast)
+        .map(|p| p.is_inout())
+        .collect();
+    assert_eq!(inout, [true, false, false]);
 }

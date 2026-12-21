@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 83 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 2 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 35 | The module's own file has diagnostics. |
+| importable | 94 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 1 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 25 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 83 importable modules, 77 are run end to end by a program against
+Of the 94 importable modules, 88 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -147,7 +147,7 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
+| `std.sys.assert_compare` | importable | `assert_eq`, `assert_ne`, `assert_lt`, `assert_le` over any `EqualityComparable` / `Comparable` + `Stringable` type, printing both sides when they fail (`std_builtin_core.rs`: `comparing_assertions_pass_silently_and_print_both_sides_when_they_fail`) | — | Aborts with `panic: assertion failed: .. (left: .., right: ..)`. | CI |
 | `std.ai.quantize` | importable | symmetric and asymmetric `i8` quantization, `dequantize`, `quantized_dot`, `quantization_error` (`std_ai_kernels.rs`: `quantization_round_trips_within_half_a_step`) | — | — | CI |
 | `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
 | `std.builtin.string_literal` | importable | `StringLiteral` (address and length of static bytes): `string_literal_from_raw`, `_len`, `_byte`, `_eq`, `_cmp` (`std_builtin_modules.rs`: `string_literal_describes_static_bytes_by_address_and_length`) | — | The compiler does not yet produce one from a `"..."` token; superseded by the planned `std.string`. | CI |
@@ -163,16 +163,16 @@ path is given.
 | `std.ai.nn.activation` | importable | `relu`, `sigmoid`, `tanh`, `gelu`, `softmax`, `softmax_rows`, .. on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
 | `std.ai.nn.layer` | importable | `linear`, `layer_norm`, `rms_norm`, attention scores on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
 | `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
-| `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
+| `std.builtin.bool` | importable | `Bool`: `true_value`, `false_value`, `from_u8`, `and`, `or`, `not`, `xor`, `nand`, `eq`, `ne`, `to_bool`, `to_int`, `to_string`, `repr`, `hash_value`, `select` (`std_builtin_core.rs`: `bool_values_combine_compare_convert_and_hash`) | — | A wrapper struct, distinct from the `bool` primitive. | CI |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
-| `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
+| `std.builtin.error` | importable | `Error` (message and code): `new`, `with_code`, `unknown`, `out_of_bounds`, `invalid_argument`, `not_found`, `already_exists`, `permission_denied`, `not_implemented`, `overflow`, `timeout`, accessors, `to_string`, `repr`, `eq`, `hash_value`, `panic`, `panic_with_context` (`std_builtin_core.rs`: `errors_carry_a_message_and_a_code_and_can_end_the_program`) | — | `panic` writes to standard error and aborts (a `String` message, which `std.sys.terminate.panic` does not take). | CI |
 | `std.builtin.int` | fails | — | undefined `__panic` (a prelude name not imported) | Duplicates the primitive integers. | — |
-| `std.builtin.range` | fails | — | mismatched types: `&` where `&&` is meant (see Defects) | — | — |
+| `std.builtin.range` | importable | `Range`, `RangeInclusive`, `SteppedRange` (`len`, `contains`, `next`, `next_back`, `to_array`, `eq`, `to_string`), `range`, `range_to`, `stepped_range` (`std_builtin_core.rs`: `ranges_count_contain_step_and_collect`) | — | `next` takes `inout self` and returns a `RangeStep`; `for` loops over `0..n` are the language's own. | CI |
 | `std.builtin.simd` | fails | — | undefined `__simd_storage[T, N]` (const generics, SIMD storage) | — | — |
 | `std.builtin.slice` | fails | — | `Pointer[T]` and `&T` references | Unchecked views. | — |
 | `std.builtin.sort` | fails | — | undefined `__intrinsic_ilog2` | Several algorithm defects (see Defects). | — |
 | `std.builtin.swap` | fails | — | undefined type `Pointer[T]` | — | — |
-| `std.builtin.traits` | fails | — | undefined type `Hasher`; *needs: `String` and a `Hasher` type; its generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) now check (8 diagnostics left, down from 16)* | Its `Hashable` and `Representable` conflict with `std.hashlib.hash` and `std.format.repr`. | — |
+| `std.builtin.traits` | importable | `Copyable`, `Movable`, `Sized`, `Defaultable`, `Destructible`, `EqualityComparable`, `Comparable` (with `ne`, `le`, `gt`, `ge`, `cmp` defaults), `Stringable`, `Representable`, `Identifiable`, `Indexable`, `Lengthable`, `Arithmetic`; `EqualityComparable`, `Comparable` and `Stringable` are implemented for the integer and float types, `bool`, `str` and `String` (`std_builtin_core.rs`: `the_core_traits_bound_generic_code_and_supply_their_defaults`, `the_primitive_types_implement_the_comparison_and_formatting_traits`) | — | `Hashable` is `std.hashlib.hash`'s; `Writable`, `Formattable` and `Iterable` were removed (they took trait-object parameters; iteration is `std.iter.iter`'s `Iterator[T]`). | CI |
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |
@@ -192,19 +192,19 @@ path is given.
 | `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
 | `std.math.polynomial` | importable | Horner (`polynomial_evaluate`, `_f32`, `_fma`, `_ascending`, `_with_derivative`, `_compensated`), Estrin, `polynomial_from_roots`, on `[f64]` / `[f32]` (`std_builtin_modules.rs`: `polynomials_are_evaluated_by_every_scheme_and_built_from_roots`) | — | Estrin gave wrong results for odd coefficient counts before this module could be run; it pairs from the low-degree end now. | CI |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
-| `std.memory.arc_pointer` | fails | — | undefined `__intrinsic_sizeof` | Counts change only on explicit `clone`/`destroy`; copies are uncounted. | — |
+| `std.memory.arc_pointer` | importable | shared plain data with an atomic strong count: `new`, `read`, `clone`, `destroy`, `strong_count`, `is_unique`, `ptr_eq`; crosses between tasks when its pointee may be shared (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `an_arc_pointer_crosses_when_its_pointee_can_be_shared`) | — | Plain data only (the compiler refuses any other `T`). Counts change only on explicit `clone`/`destroy`; copies are uncounted, and a copy used after the last `destroy` dangles. The pointee is read-only after `new`. | L+CI |
 | `std.memory.memory` | fails | — | undefined `__intrinsic_memcpy` | `constant_time_eq` is not checked to be constant time. | — |
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
-| `std.memory.pointer` | fails | — | undefined `__panic`; *needs: std.builtin.traits and std.builtin.types, `String`, and intrinsics the compiler does not have (`__intrinsic_to_hex`, `__intrinsic_type_name`)* | Not memory safe: no lifetime or liveness checking. | — |
-| `std.memory.unsafe_pointer` | fails | — | undefined type `Pointer[T]` | Unsafe by design. | — |
-| `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
+| `std.memory.pointer` | importable | checked typed addresses of plain data in raw memory: `alloc`, `free`, `read`, `write` (null-checked), arithmetic, comparison, `to_string`; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`, `a_pointer_to_a_string_is_refused_through_a_generic_wrapper`; `crates/codira/tests/raw_memory.rs`) | — | Plain data only (the compiler refuses any other `T`). Not memory safe: no lifetime, liveness or alignment checking. | L+CI |
+| `std.memory.unsafe_pointer` | importable | unchecked typed addresses of plain data: `alloc` (zeroed), `free`, `load`, `store`, element access, bulk copy and zeroing, arithmetic; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`) | — | Unsafe by design; plain data only (the compiler refuses any other `T`). | L+CI |
+| `std.os.os` | importable | `listdir` (`DirEntry`: name, directory / file / symlink), `mkdir`, `mkdir_exist_ok`, `makedirs`, `rmdir`, `remove`, `rename`, `getcwd`, `chdir`; each returns `Result[_, OsError]` carrying the runtime's `FS_ERR_*` code (`std_paths.rs`: `os_lists_creates_renames_and_removes_and_reports_what_failed`) | — | `chdir` changes the whole process's directory (see `std.env.env`). Superseded by the planned `std.fs`. | CI |
 | `std.os.path` | importable | `join`, `join3`, `split`, `splitext`, `basename`, `dirname`, `normpath`, `abspath`, and the queries `isdir`, `isfile`, `islink`, `exists` through the runtime's `codira_fs_stat` (`std_paths.rs`: `os_path_splits_joins_normalises_and_asks_the_file_system`) | — | `/` only: wrong on Windows. | CI |
-| `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
+| `std.pathlib.path` | importable | `Path` (a class over the path text): name, stem, suffix, suffixes, parent, join, `with_suffix`, `with_name`, `absolute`, `cwd`, `home`; `exists`, `is_dir`, `is_file`, `is_symlink`, `stat` (`FileStat?`), `read_text` / `read_bytes` (`String?`, `[u8]?`), `write_text` / `write_bytes`, `mkdir`, `rmdir`, `unlink`, `rename`, `iterdir` (`std_paths.rs`: `a_pathlib_path_names_reads_writes_lists_and_removes_files`) | — | Reaches the runtime's file services directly (they take `str`, a `Path` holds a `String`). No `resolve`: there is no canonical-path service. | CI |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
 | `std.testing.suite` | importable | `TestSuite`: `test_suite_new`, `_add_test`, `_run` (results in order, timed with `std.time.time`), `_run_and_print`, `_run_and_exit`; `SuiteResults` with `suite_results_all_passed`, `_failures`, `_report` (`std_testing.rs`: `a_suite_runs_its_tests_in_order_and_reports_each_outcome`) | — | A test returns `nil` (pass) or a message (fail); a panic is not caught, because the language cannot recover from one. | CI |
-| `std.testing.testing` | fails | — | undefined type `String` | — | — |
+| `std.testing.testing` | importable | Aborting assertions with a message you give (`assert_true`, `assert_false`, `assert_equal`, `assert_not_equal`, `assert_almost_equal`, `assert_is_none`, `assert_is_some`, `assert_greater`, `assert_greater_equal`, `assert_less`, `assert_contains`) and the `expect_*` forms with a default message (`std_testing.rs`: `assertions_pass_silently_and_a_failed_one_prints_what_differed_and_aborts`) | — | A failed assertion prints `panic: ..` to standard error and aborts: panics cannot be caught, so there is no `assert_raises`; `std.testing.suite` tests return their failure instead. | CI |
 
 ## Planned
 
@@ -308,7 +308,7 @@ Line numbers are as of this page's commit.
 | `std/builtin/sort.code:288` | Insertion sort's loop condition `j >= 0 & cmp(data.get(j as usize), key) > 0` uses non-short-circuit `&`: at `j == -1` it reads index `usize::MAX`. |
 | `std/builtin/sort.code:210,241,329` | The same `&`/`|` for `&&`/`||` in `_merge`, `partial_sort` and `_sift_down` (`_sift_down` reads `child + 1` past the end). |
 | `std/builtin/sort.code:374` | `nth_element` calls `_partition` on ranges of one or two elements, where `last - 1` and `j - 1` underflow (now documented). |
-| `std/builtin/error.code:140`, `std/builtin/tuple.code:86,139,189,246,312` (every `eq` there), `std/builtin/range.code:87,126,170,248,251`, `std/memory/alloc.code:128` | `&` where `&&` is meant, in equality and range tests. A systematic substitution; every `&` between comparisons in `std/` should be reviewed. |
+| `std/builtin/tuple.code:86,139,189,246,312` (every `eq` there), `std/memory/alloc.code:128` | `&` where `&&` is meant, in equality and range tests. A systematic substitution; every `&` between comparisons in `std/` should be reviewed. |
 | `std/collections/dict.code:145` | `set` inserts at the first tombstone without looking further along the probe sequence, so a key removed and re-set while another copy sits later in the chain is stored twice. |
 | `std/collections/dict.code:164` | Tombstones are not counted toward the load factor, so after enough insert/remove cycles no empty bucket remains and `get` of a missing key loops forever. Same in `get_or_default`, `get_optional`, `remove`, `contains_key`. |
 | `std/random/random.code:130` | `randint(I64_MIN, I64_MAX)`: the range count wraps to 0 and the modulo by 0 panics. `std.random.rng.rng_range_i64` handles this. |
@@ -316,7 +316,7 @@ Line numbers are as of this page's commit.
 | `std/random/random.code:251` | `_platform_random_seed` is provided by nothing; the runtime's entropy service is `codira_random_fill` (used by `std.random.rng.os_random_u64`), which this module does not call. |
 | `std/hashlib/hasher.code:74` | `ahasher_mix` is one multiply and one xor-shift per word: weak mixing; `buffer` is unused; `ahasher_reset` leaves `pad`. |
 | `std/hashlib/hasher.code:225` | `hash_with(hasher: mut Hasher, value: Hashable)` uses traits as types (trait objects), which the language does not have. |
-| `std/os/*.code`, `std/pathlib/path.code`, `std/sys/arg.code`, `std/format/*.code` | Declare `extern func _platform_*` (and `char_from_byte`) returning `String` or `Array`: no runtime provides these symbols, and a C-ABI extern cannot return a GC object. |
+| `std/sys/arg.code`, `std/format/*.code` | Declare `extern func _platform_*` (and `char_from_byte`) returning `String` or `Array`: no runtime provides these symbols, and a C-ABI extern cannot return a GC object. |
 | `std/os/path.code:9` | `PATH_SEP` is `/` on every platform. |
 | `std/memory/owned_pointer.code`, `std/memory/arc_pointer.code` | Designs that need destructors and move-only types, which the language does not have (now documented). |
 | `std/ffi/unsafe_union.code:14` | `UnsafeUnion` stores a GC byte array, so its layout is not a C union's and it cannot be passed to C. |

@@ -8,9 +8,9 @@
 //!   calls something, or its type needs storage), source text for an ordinary
 //!   function `func __lazy_init_NAME() -> T { expr }` is spliced onto the file
 //!   before it is parsed, the way `table_derive` splices a table's methods.
-//!   That function is what runs, once, at the first read of `NAME`; the
-//!   effect analysis, the type checker and both code generators treat it as
-//!   the hand-written function it looks like.
+//!   That function is what runs, once, at the first read of `NAME`; the effect
+//!   analysis, the type checker and both code generators treat it as the
+//!   hand-written function it looks like.
 //! - A `let` that is surely a compile-time constant (a primitive type, an
 //!   initializer with no call) gets no function: it costs nothing.
 //!
@@ -60,7 +60,10 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
         };
         let ty = ty.syntax().text().to_string().trim().to_string();
         let calls = init.syntax().descendants().any(|n| {
-            matches!(n.kind(), SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR)
+            matches!(
+                n.kind(),
+                SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR
+            )
         });
         // The names the initializer reads (the first segment of each path).
         let names = init
@@ -75,7 +78,8 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
             lazy: calls || !PRIMITIVES.contains(&ty.as_str()),
             ty,
             init,
-            // Readers in other modules call it, so it is as visible as the `let`.
+            // Readers in other modules call it, so it is as visible as the
+            // `let`.
             visibility: c
                 .visibility()
                 .map_or(String::new(), |v| format!("{} ", v.syntax().text())),
@@ -88,12 +92,13 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
         let known: Vec<(String, bool)> = items.iter().map(|i| (i.name.clone(), i.lazy)).collect();
         let mut changed = false;
         for item in items.iter_mut().filter(|i| !i.lazy) {
-            let reads_lazy = item.names.iter().any(|read| {
-                match known.iter().find(|(name, _)| name == read) {
-                    Some((_, lazy)) => *lazy,
-                    None => true,
-                }
-            });
+            let reads_lazy =
+                item.names
+                    .iter()
+                    .any(|read| match known.iter().find(|(name, _)| name == read) {
+                        Some((_, lazy)) => *lazy,
+                        None => true,
+                    });
             if reads_lazy {
                 item.lazy = true;
                 changed = true;
@@ -116,6 +121,44 @@ pub(crate) fn synthesize(text: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Where in the programmer's own text a node of an initializer function
+/// lies: its body is an exact copy of the `let`'s initializer, so a node in
+/// the copy is the node of the same kind at the same place in the
+/// initializer; anything else of the function (its name, its signature)
+/// is the initializer as a whole. `None` when `function` is not one, or its
+/// `let` cannot be found.
+///
+/// The function's own text is spliced onto the end of the file (see
+/// `synthesize`), past the text the programmer wrote and sees: a diagnostic
+/// must never point there.
+pub(crate) fn user_node(
+    root: &codira_syntax::SyntaxNode,
+    function: &ast::FunctionDef,
+    node: codira_syntax::SyntaxNodePtr,
+) -> Option<codira_syntax::SyntaxNodePtr> {
+    let name = function.name()?.text().to_string();
+    let name = name.strip_prefix(INIT_PREFIX)?;
+    let file = SourceFile::cast(root.clone())?;
+    let init = file.items().find_map(|item| match item.kind() {
+        ast::ModuleItemKind::ConstDef(c) if c.name().is_some_and(|n| n.text() == name) => {
+            c.initializer()
+        }
+        _ => None,
+    })?;
+    let copy = function.body()?.expr()?;
+    let (init, copy) = (init.syntax().clone(), copy.syntax().clone());
+    let whole = codira_syntax::SyntaxNodePtr::new(&init);
+    if init.text() != copy.text() || !copy.text_range().contains_range(node.range()) {
+        return Some(whole);
+    }
+    let start = node.range().start() - copy.text_range().start() + init.text_range().start();
+    let range = codira_syntax::TextRange::at(start, node.range().len());
+    let found = init
+        .descendants()
+        .find(|n| n.text_range() == range && n.kind() == node.kind());
+    Some(found.map_or(whole, |n| codira_syntax::SyntaxNodePtr::new(&n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,9 +174,18 @@ let POINT: Pair = Pair { a: 1, b: 2 }
 public let GREETING: str = \"hi\"
 ";
         let out = synthesize(text).unwrap();
-        assert!(out.contains("func __lazy_init_TABLE() -> i64 { build() }"), "{out}");
-        assert!(out.contains("func __lazy_init_NAME() -> String { \"x\" }"), "{out}");
-        assert!(out.contains("func __lazy_init_POINT() -> Pair { Pair { a: 1, b: 2 } }"), "{out}");
+        assert!(
+            out.contains("func __lazy_init_TABLE() -> i64 { build() }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("func __lazy_init_NAME() -> String { \"x\" }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("func __lazy_init_POINT() -> Pair { Pair { a: 1, b: 2 } }"),
+            "{out}"
+        );
         for constant in ["KB", "HALF", "GREETING"] {
             assert!(!out.contains(&format!("__lazy_init_{constant}")), "{out}");
         }
@@ -170,35 +222,54 @@ public let GREETING: str = \"hi\"
     #[test]
     fn a_lazy_let_is_refused_for_what_it_cannot_promise() {
         // An array is not shareable.
-        let d = diagnostics(&format!("{PRELUDE}\nfunc arr() -> [i64] {{ [1, 2] }}\nlet XS: [i64] = arr()"));
-        assert!(d.contains("`XS` is lazily initialised") && d.contains("a shareable type"), "{d}");
+        let d = diagnostics(&format!(
+            "{PRELUDE}\nfunc arr() -> [i64] {{ [1, 2] }}\nlet XS: [i64] = arr()"
+        ));
+        assert!(
+            d.contains("`XS` is lazily initialised") && d.contains("a shareable type"),
+            "{d}"
+        );
         // It may only compute: a runtime service is refused, naming it.
         let d = diagnostics(&format!(
             "{PRELUDE}\nextern \"C\" {{ func getpid() -> i32; }}\nfunc pid() -> i64 {{ getpid() as i64 }}\nlet PID: i64 = pid()"
         ));
-        assert!(d.contains("`PID` is lazily initialised") && d.contains("only computes"), "{d}");
+        assert!(
+            d.contains("`PID` is lazily initialised") && d.contains("only computes"),
+            "{d}"
+        );
         // A cycle: a `let` that reads itself through a function, and two that
         // read each other.
-        let d = diagnostics(&format!("{PRELUDE}\nfunc again() -> i64 {{ LOOPY + 1 }}\nlet LOOPY: i64 = again()"));
+        let d = diagnostics(&format!(
+            "{PRELUDE}\nfunc again() -> i64 {{ LOOPY + 1 }}\nlet LOOPY: i64 = again()"
+        ));
         assert!(d.contains("initialization cycle"), "{d}");
         let d = diagnostics(&format!("{PRELUDE}\nfunc fa() -> i64 {{ B + 1 }}\nfunc fb() -> i64 {{ A + 1 }}\nlet A: i64 = fa()\nlet B: i64 = fb()"));
         assert!(d.contains("initialization cycle"), "{d}");
-        // Two `let`s that read each other directly are the existing cycle error.
-        let d = diagnostics(&format!("{PRELUDE}\nlet C: i64 = D + 1\nlet D: i64 = C + 1"));
+        // Two `let`s that read each other directly are the existing cycle
+        // error.
+        let d = diagnostics(&format!(
+            "{PRELUDE}\nlet C: i64 = D + 1\nlet D: i64 = C + 1"
+        ));
         assert!(d.contains("dependency cycle"), "{d}");
         // Reading another lazy `let` from an initializer is fine.
-        let d = diagnostics(&format!("{PRELUDE}\nlet BASE: i64 = make()\nlet TOP: i64 = BASE + make()"));
+        let d = diagnostics(&format!(
+            "{PRELUDE}\nlet BASE: i64 = make()\nlet TOP: i64 = BASE + make()"
+        ));
         assert_eq!(d, "");
     }
 
     /// The hash of the lazily initialised `let` called `name`, as the
     /// runtime's cell sees it.
     fn hash_of(text: &str, name: &str) -> u64 {
-        use crate::{code_model::ModuleDef, mock::MockDatabase, HirDatabase, Package};
         use codira_hir_input::WithFixture;
+
+        use crate::{code_model::ModuleDef, mock::MockDatabase, HirDatabase, Package};
         let (db, _file) = MockDatabase::with_single_file(text);
         let db: &dyn HirDatabase = &db;
-        for module in Package::all(db).iter().flat_map(|package| package.modules(db)) {
+        for module in Package::all(db)
+            .iter()
+            .flat_map(|package| package.modules(db))
+        {
             for def in module.declarations(db) {
                 if let ModuleDef::Const(c) = def {
                     if c.name(db).to_string() == name {
@@ -228,9 +299,21 @@ public let GREETING: str = \"hi\"
         assert_eq!(before, hash_of(&CHAIN.replace("{ 1 }", "{ 2 }"), "VALUE"));
         // Changes when the initializer, a callee, or a callee two levels down
         // changes.
-        assert_ne!(before, hash_of(&CHAIN.replace("let VALUE: i64 = top()", "let VALUE: i64 = top() + 1"), "VALUE"));
-        assert_ne!(before, hash_of(&CHAIN.replace("{ middle() }", "{ middle() + 0 }"), "VALUE"));
-        assert_ne!(before, hash_of(&CHAIN.replace("{ base() + 2 }", "{ base() + 3 }"), "VALUE"));
+        assert_ne!(
+            before,
+            hash_of(
+                &CHAIN.replace("let VALUE: i64 = top()", "let VALUE: i64 = top() + 1"),
+                "VALUE"
+            )
+        );
+        assert_ne!(
+            before,
+            hash_of(&CHAIN.replace("{ middle() }", "{ middle() + 0 }"), "VALUE")
+        );
+        assert_ne!(
+            before,
+            hash_of(&CHAIN.replace("{ base() + 2 }", "{ base() + 3 }"), "VALUE")
+        );
         assert_ne!(before, hash_of(&CHAIN.replace("{ 40 }", "{ 41 }"), "VALUE"));
         // And with the type.
         assert_ne!(

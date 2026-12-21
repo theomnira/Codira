@@ -370,8 +370,9 @@ public func read_to_end(fd: i64) -> Result[[u8], ProcessError] {
         } else if got == 0 {
             going = false
         } else {
+            let have = if got as usize > chunk { chunk } else { got as usize }
             var i: usize = 0
-            while i < got as usize {
+            while i < have {
                 out.push(load_u8(buf + i))
                 i += 1
             }

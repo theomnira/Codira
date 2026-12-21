@@ -126,7 +126,11 @@ pub fn query(db: &dyn HirDatabase, predicate: &str) -> Result<QueryOutcome, Stri
                                 width: bv.width(),
                             }),
                             Sym::Bool(b) => model.eval_bool(b).map(Value::Bool),
-                            Sym::Unit | Sym::Opaque | Sym::Ref(..) | Sym::Struct(_) => None,
+                            Sym::Unit
+                            | Sym::Opaque
+                            | Sym::Ref(..)
+                            | Sym::Struct(_)
+                            | Sym::Text(_) => None,
                         };
                         let inputs = paths
                             .inputs

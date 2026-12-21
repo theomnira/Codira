@@ -182,18 +182,20 @@ fn append_struct_mapping(
                 .filter_map(|(deletion_idx, old_idx, old_ty, old_fields)| {
                     let length = myers::diff_length(old_fields, new_fields);
 
-                    // Given N old fields and M new fields, the smallest set capable of
-                    // completely changing a struct is N + M.
+                    // Given N old fields and M new fields, the smallest set
+                    // capable of completely changing a struct is N + M.
                     // E.g.
                     // old: [("a", Foo)]
                     // new: [("b", Bar), "c", Baz]
-                    // `old` can be converted to `new` in 3 steps: 1 deletion + 2 insertions
-                    // let min = new_fields.len() + old_fields.len();
+                    // `old` can be converted to `new` in 3 steps: 1 deletion +
+                    // 2 insertions let min = new_fields.len() +
+                    // old_fields.len();
 
                     // If the type's name is equal
                     if old_ty.name() == new_ty.name() || length == 0 {
-                        // TODO: Potentially we want to retain an X% for types with equal names,
-                        // whilst allowing types with different names to be modified for up to Y%.
+                        // TODO: Potentially we want to retain an X% for types
+                        // with equal names, whilst allowing types with
+                        // different names to be modified for up to Y%.
                         Some(LengthDescription {
                             deletion_idx: *deletion_idx,
                             insertion_idx: *insertion_idx,
@@ -206,7 +208,8 @@ fn append_struct_mapping(
                             length,
                         })
                     } else {
-                        // Indicate that the respective two fields are too different.
+                        // Indicate that the respective two fields are too
+                        // different.
                         None
                     }
                 })
@@ -251,8 +254,8 @@ fn append_struct_mapping(
                 new_ty,
             }
         } else {
-            // ASSUMPTION: Don't use recursion, because all types are individually checked
-            // for differences.
+            // ASSUMPTION: Don't use recursion, because all types are
+            // individually checked for differences.
             // TODO: Support value struct vs heap struct?
             let new_fields = alias_renamed_fields(old_fields, new_fields, &new_ty);
             let diff = field_diff(old_fields, &new_fields);
@@ -373,7 +376,8 @@ fn field_diff(old: &[UniqueFieldInfo<'_>], new: &[UniqueFieldInfo<'_>]) -> Vec<F
                 }
             }
         }
-        // Else, is there an insertion with the same field name but different type `T`?
+        // Else, is there an insertion with the same field name but different
+        // type `T`?
         for insertion in insertions.iter_mut() {
             if let Some(Change {
                 index: new_index,
@@ -402,8 +406,8 @@ fn field_diff(old: &[UniqueFieldInfo<'_>], new: &[UniqueFieldInfo<'_>]) -> Vec<F
             }
         }
         // Else, is there an insertion with a different name but same type?
-        // As there can be multiple fields with the same type, we want to find the
-        // closest one.
+        // As there can be multiple fields with the same type, we want to find
+        // the closest one.
         let mut closest = None;
         for (insert_index, insertion) in insertions.iter_mut().enumerate() {
             if let Some(Change {
@@ -427,8 +431,8 @@ fn field_diff(old: &[UniqueFieldInfo<'_>], new: &[UniqueFieldInfo<'_>]) -> Vec<F
                         closest = Some((insert_index, *new_index, new_field.ty.clone(), diff));
                     }
 
-                    // Terminate early if we managed to find the optimal solution (i.e. the field's
-                    // position did not change).
+                    // Terminate early if we managed to find the optimal
+                    // solution (i.e. the field's position did not change).
                     if diff == 0 {
                         break;
                     }

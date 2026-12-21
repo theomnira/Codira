@@ -166,16 +166,16 @@ impl ObjectFile {
 /// So, as `crtbegin.o` and `.init_array` emission would:
 ///
 /// * the constructors, ordered by priority (ascending, stable for equal
-///   priorities, since the loader runs the array in address order), become
-///   one pointer array in `.init_array`, and the destructors one in
-///   `.fini_array` (which the loader runs in reverse);
+///   priorities, since the loader runs the array in address order), become one
+///   pointer array in `.init_array`, and the destructors one in `.fini_array`
+///   (which the loader runs in reverse);
 /// * a module that refers to `__dso_handle` -- C++ registers each static
-///   object's destructor with `__cxa_atexit(dtor, obj, &__dso_handle)` --
-///   gets a hidden definition of it, and a `.fini_array` entry that calls
-///   `__cxa_finalize(&__dso_handle)`, so those destructors run when the
-///   library is unloaded, while its code is still mapped. Without it they
-///   ran at process exit, after the library was gone, and the process
-///   crashed in `exit`.
+///   object's destructor with `__cxa_atexit(dtor, obj, &__dso_handle)` -- gets
+///   a hidden definition of it, and a `.fini_array` entry that calls
+///   `__cxa_finalize(&__dso_handle)`, so those destructors run when the library
+///   is unloaded, while its code is still mapped. Without it they ran at
+///   process exit, after the library was gone, and the process crashed in
+///   `exit`.
 ///
 /// LLVM's ELF writer gives the two sections their `SHT_INIT_ARRAY` and
 /// `SHT_FINI_ARRAY` types from their names. The entries' associated-data

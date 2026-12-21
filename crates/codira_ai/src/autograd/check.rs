@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - [`check_gradients`]: compares the gradients [`Graph::backward`]
-//!   computes with central differences `(f(x + h e_i) - f(x - h e_i)) / 2h`,
-//!   one input element at a time, in `f64`.
+//! - [`check_gradients`]: compares the gradients [`Graph::backward`] computes
+//!   with central differences `(f(x + h e_i) - f(x - h e_i)) / 2h`, one input
+//!   element at a time, in `f64`.
 //!
 //! This is the oracle every gradient rule in the crate is tested against,
 //! and it is public so that a user of [`Graph::custom`] can check a

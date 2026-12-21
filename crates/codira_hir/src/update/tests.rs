@@ -338,9 +338,9 @@ fn contract_refinement_checks_both_directions() {
 }
 
 #[test]
-fn a_heap_writer_is_not_admitted_by_its_contract() {
+fn a_heap_writer_with_a_declared_frame_is_not_admitted_by_its_contract() {
     // Callers rely on a callee's frame as much as on its `ensures`, and
-    // frames are not compared across versions.
+    // declared frames (`modifies`) are not compared across versions.
     let source = "class Counter { n: i64 }
         pub func set(c: Counter, v: i64) -> i64
             modifies c
@@ -357,6 +357,152 @@ fn a_heap_writer_is_not_admitted_by_its_contract() {
     );
     assert!(matches!(pre, ContractQuery::Undecided(_)), "{pre:?}");
     assert!(matches!(post, ContractQuery::Undecided(_)), "{post:?}");
+}
+
+fn refine(old: &str, new: &str, name: &str) -> (ContractQuery, ContractQuery) {
+    let (old_db, _) = MockDatabase::with_single_file(old);
+    let (new_db, _) = MockDatabase::with_single_file(new);
+    contract_refinement(
+        &old_db,
+        function(&old_db, name),
+        &new_db,
+        function(&new_db, name),
+        RLIMIT,
+    )
+}
+
+const STEP: &str = "class Counter { n: i64, m: i64 }
+    pub func step(c: Counter, d: Counter) -> i64
+        requires c.n >= 0
+        ensures c.n == old(c.n) + 1
+        ensures result >= 1
+    BODY";
+
+fn step(body: &str) -> String {
+    STEP.replace("BODY", body)
+}
+
+fn step_with(clauses: &str, body: &str) -> String {
+    format!(
+        "class Counter {{ n: i64, m: i64 }}
+        pub func step(c: Counter, d: Counter) -> i64 {clauses} {body}"
+    )
+}
+
+#[test]
+fn a_heap_writer_refines_through_its_inferred_frame_and_heap_clauses() {
+    let old = step("{ c.n = c.n + 1; c.n }");
+    // The same frame, another body.
+    let new = step("{ let k = c.n; c.n = k + 1; k + 1 }");
+    let (pre, post) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+    // A smaller frame: it writes nothing (and promises a different heap,
+    // which the post query refutes).
+    let new = step_with(
+        "requires c.n >= 0 ensures c.n == old(c.n) ensures result >= 1",
+        "{ c.n + 1 }",
+    );
+    let (pre, post) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    // A weaker heap promise is refuted; a stronger requires too.
+    let new = step_with(
+        "requires c.n >= 0 ensures c.n > old(c.n) ensures result >= 1",
+        "{ c.n = c.n + 2; c.n }",
+    );
+    let (_, post) = refine(&old, &new, "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    let new = step_with(
+        "requires c.n >= 1 ensures c.n == old(c.n) + 1 ensures result >= 1",
+        "{ c.n = c.n + 1; c.n }",
+    );
+    let (pre, _) = refine(&old, &new, "step");
+    assert!(matches!(pre, ContractQuery::Fails(_)), "{pre:?}");
+}
+
+#[test]
+fn a_heap_writer_whose_frame_grows_is_refused_with_the_extra_write() {
+    let old = step("{ c.n = c.n + 1; c.n }");
+    for (body, named) in [
+        // Another field of the same object.
+        ("{ c.n = c.n + 1; c.m = 0; c.n }", "`Counter.m` of `c`"),
+        // The same field of another object.
+        ("{ c.n = c.n + 1; d.n = 0; c.n }", "`Counter.n` of `d`"),
+    ] {
+        let (pre, post) = refine(&old, &step(body), "step");
+        for query in [pre, post] {
+            let ContractQuery::Undecided(why) = query else {
+                panic!("{body}: {query:?}")
+            };
+            assert!(why.contains(named), "{body}: {why}");
+        }
+    }
+    // A write the old frame covers only as a whole component is within it.
+    let old = step("{ let cs = [c, d]; cs[0].n = cs[0].n + 1; c.n = c.n; cs[0].n }");
+    let (pre, post) = refine(&old, &step("{ c.n = c.n + 1; d.n = d.n; c.n }"), "step");
+    assert!(matches!(pre, ContractQuery::Holds(_)), "{pre:?}");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+}
+
+#[test]
+fn what_the_new_frame_leaves_alone_keeps_its_value_in_post() {
+    // The old version promised more than the new one states: that it
+    // leaves `o.m` and `c.m` alone. The new frame (`c.n` of `c`) says so.
+    let source = |clauses: &str, body: &str| {
+        format!(
+            "class Counter {{ n: i64, m: i64 }}
+            class Other {{ m: i64 }}
+            pub func step(c: Counter, d: Counter, o: Other) {clauses} {body}"
+        )
+    };
+    let body = "{ c.n = c.n + 1 }";
+    let new = source("ensures c.n == old(c.n) + 1", body);
+    for kept in ["o.m == old(o.m)", "c.m == old(c.m)"] {
+        let old = source(&format!("ensures c.n == old(c.n) + 1 ensures {kept}"), body);
+        let (_, post) = refine(&old, &new, "step");
+        assert!(matches!(post, ContractQuery::Holds(_)), "{kept}: {post:?}");
+    }
+    // `d` may be `c`: its `n` is not known to be kept.
+    let old = source("ensures c.n == old(c.n) + 1 ensures d.n == old(d.n)", body);
+    let (_, post) = refine(&old, &new, "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+    // Nor is anything of a component the frame writes at any object.
+    let wide = "{ let cs = [c]; cs[0].n = cs[0].n + 1 }";
+    let old = source("ensures o.m == old(o.m) ensures d.m == old(d.m)", wide);
+    let (_, post) = refine(&old, &source("ensures o.m == old(o.m)", wide), "step");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+    let old = source("ensures d.n == old(d.n) ensures o.m == old(o.m)", wide);
+    let (_, post) = refine(&old, &source("", wide), "step");
+    assert!(matches!(post, ContractQuery::Fails(_)), "{post:?}");
+
+    // An object the frame names through a field: the rest of it is kept.
+    let source = |clauses: &str| {
+        format!(
+            "class Inner {{ n: i64, m: i64 }}
+            class Outer {{ inner: Inner }}
+            pub func bump(a: Outer) {clauses} {{ let i = a.inner; i.n = i.n + 1 }}"
+        )
+    };
+    let old = source("ensures a.inner.n == old(a.inner.n) + 1 ensures a.inner.m == old(a.inner.m)");
+    let new = source("ensures a.inner.n == old(a.inner.n) + 1");
+    let (_, post) = refine(&old, &new, "bump");
+    assert!(matches!(post, ContractQuery::Holds(_)), "{post:?}");
+}
+
+#[test]
+fn heap_contracts_are_not_compared_across_a_layout_change() {
+    // `n` may mean something else in the new layout (a migration relates
+    // the two), so the old clause cannot be read in the new heap.
+    let old = step("{ c.n = c.n + 1; c.n }");
+    let new = step("{ c.n = c.n + 1; c.n }").replace("m: i64 }", "m: i64, k: i64 }");
+    let (pre, post) = refine(&old, &new, "step");
+    for query in [pre, post] {
+        let ContractQuery::Undecided(why) = query else {
+            panic!("{query:?}")
+        };
+        assert!(why.contains("`Counter` changed its layout"), "{why}");
+    }
 }
 
 #[test]
@@ -635,20 +781,193 @@ fn a_heap_call_sees_the_writes_before_it() {
     assert!(prove(&old, &new, "f").is_proven());
 }
 
-#[test]
-fn heap_calls_to_changed_callees_are_unsupported() {
-    let source = with_bump("pub func f(c: Counter) { bump(c) }");
-    let (old_db, _) = MockDatabase::with_single_file(&source);
+/// `f` calls `step`, which the update declares changed: each side havocs
+/// its own `step`'s frame and assumes its own `step`'s `ensures`.
+fn prove_changed_step(old_step: &str, new_step: &str) -> Equivalence {
+    let caller = "pub func f(c: Counter, o: Other) -> i64 { step(c); o.m = 1; c.n }";
+    let old = heap(&format!("{old_step}\n{caller}"));
+    let new = heap(&format!("{new_step}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
     let mut env = env_for(&old_db, "f");
     env.callees.insert(
-        function(&old_db, "bump").full_name(&old_db),
+        function(&old_db, "step").full_name(&old_db),
         CalleeModel::Contract,
     );
-    let outcome = prove_with(&source, &source, "f", Some(env), None);
-    assert!(
-        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("declared changed")),
-        "{outcome:?}"
+    prove_with(&old, &new, "f", Some(env), None)
+}
+
+#[test]
+fn a_heap_call_to_a_changed_callee_rests_on_each_sides_ensures() {
+    // Two implementations of one contract: the caller is equal.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { let n = c.n; c.n = n + 1 }";
+    let outcome = prove_changed_step(old_step, new_step);
+    let Equivalence::Proven { queries, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(queries[0].assumes.contains("contract:step:body"));
+    redecided(&outcome);
+
+    // Without an `ensures`, the two writes are unknown and unrelated.
+    let old_step = "func step(c: Counter) { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) { c.n = c.n + 1 }";
+    assert!(!prove_changed_step(old_step, new_step).is_proven());
+
+    // Contracts that disagree.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let new_step = "func step(c: Counter) ensures c.n == old(c.n) + 2 { c.n = c.n + 2 }";
+    assert!(!prove_changed_step(old_step, new_step).is_proven());
+}
+
+/// `name` is called by `caller` (proven as `entry`), which is unchanged;
+/// the callee changes and is declared changed.
+fn prove_changed(
+    old_callee: &str,
+    new_callee: &str,
+    name: &str,
+    caller: &str,
+    entry: &str,
+) -> Equivalence {
+    let old = heap(&format!("{old_callee}\n{caller}"));
+    let new = heap(&format!("{new_callee}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, entry);
+    env.callees.insert(
+        function(&old_db, name).full_name(&old_db),
+        CalleeModel::Contract,
     );
+    prove_with(&old, &new, entry, Some(env), None)
+}
+
+#[test]
+fn an_ensures_with_a_division_or_an_index_is_assumed_where_it_is_defined() {
+    // The clause divides: it is assumed, and `k` is proven not to make it
+    // trap at the call.
+    let old_split = "func split(c: Counter, k: i64) requires k > 0 ensures c.n == old(c.n) / k { c.n = c.n / k }";
+    let new_split =
+        "func split(c: Counter, k: i64) requires k > 0 ensures c.n == old(c.n) / k { let q = c.n / k; c.n = q }";
+    let caller = "pub func f(c: Counter, k: i64) -> i64 requires k > 0 { split(c, k); c.n }";
+    let outcome = prove_changed(old_split, new_split, "split", caller, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Where `k` may be 0 (or -1 with `i64::MIN`), the clause is not known
+    // to be defined at the call: not proven.
+    let caller = "pub func f(c: Counter, k: i64) -> i64 { split(c, k); c.n }";
+    let outcome = prove_changed(old_split, new_split, "split", caller, "f");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+
+    // The clause indexes: the index is proven in bounds at the call, here
+    // from the branch the call is on (a `requires` that reads the heap is
+    // not assumed by the product).
+    let old_take =
+        "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { c.n = a[0] }";
+    let new_take = "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { let x = a[0]; c.n = x }";
+    let caller =
+        "pub func g(c: Counter, a: [i64]) -> i64 { if a.len() > 0 { take(c, a); c.n } else { 0 } }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let caller = "pub func g(c: Counter, a: [i64]) -> i64 { take(c, a); c.n }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+}
+
+#[test]
+fn a_requires_that_reads_the_heap_bounds_the_inputs() {
+    // The versions differ only where `c.n <= 0`, which `requires` excludes.
+    let old =
+        heap("pub func f(c: Counter) -> i64 requires c.n > 0 { if c.n > 0 { 1 } else { 2 } }");
+    let new = heap("pub func f(c: Counter) -> i64 requires c.n > 0 { 1 }");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Without it, they differ.
+    let old = heap("pub func f(c: Counter) -> i64 { if c.n > 0 { 1 } else { 2 } }");
+    let new = heap("pub func f(c: Counter) -> i64 { 1 }");
+    assert!(!prove(&old, &new, "f").is_proven());
+
+    // A heap `requires` of the caller establishes what a changed callee's
+    // `ensures` needs at the call.
+    let old_take =
+        "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { c.n = a[0] }";
+    let new_take = "func take(c: Counter, a: [i64]) requires a.len() > 0 ensures c.n == a[0] { let x = a[0]; c.n = x }";
+    let caller = "pub func g(c: Counter, a: [i64]) -> i64 requires a.len() > 0 { take(c, a); c.n }";
+    let outcome = prove_changed(old_take, new_take, "take", caller, "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+}
+
+#[test]
+fn an_ill_defined_requires_does_not_rule_out_where_it_is_undefined() {
+    // `a[0] > 0` says nothing of an empty array, where the versions differ.
+    let old = "pub func f(a: [i64]) -> i64 requires a[0] > 0 { if a.len() > 0 { 1 } else { 2 } }";
+    let new = "pub func f(a: [i64]) -> i64 requires a[0] > 0 { 1 }";
+    assert!(!prove(old, new, "f").is_proven());
+    let old = "pub func f(a: [i64]) -> i64 requires a.len() > 0 && a[0] > 0 { if a.len() > 0 { 1 } else { 2 } }";
+    let new = "pub func f(a: [i64]) -> i64 requires a.len() > 0 && a[0] > 0 { 1 }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // In the encoding `10 / 0` is -1, so `10 / c.n == 5` is false at
+    // `c.n == 0`; assumed there, it would hide the inputs where the
+    // versions differ.
+    let old = heap(
+        "pub func f(c: Counter) -> i64 requires 10 / c.n == 5 { if c.n == 0 { 1 } else { 2 } }",
+    );
+    let new = heap("pub func f(c: Counter) -> i64 requires 10 / c.n == 5 { 2 }");
+    assert!(!prove(&old, &new, "f").is_proven());
+}
+
+#[test]
+fn a_scalar_requires_that_divides_is_assumed_where_it_is_defined() {
+    // `10 / k == 5` is false at `k == 0` in the encoding; an unverified
+    // caller may still pass 0, so it must not rule that input out.
+    let old = "pub func f(k: i64) -> i64 requires 10 / k == 5 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires 10 / k == 5 { 2 }";
+    assert!(!prove(old, new, "f").is_proven());
+    let old =
+        "pub func f(k: i64) -> i64 requires k != 0 && 10 / k == 5 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires k != 0 && 10 / k == 5 { 2 }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A literal divisor has no side condition: the clause stays on the
+    // interface.
+    let old = "pub func f(k: i64) -> i64 requires k / 2 == 1 { if k == 0 { 1 } else { 2 } }";
+    let new = "pub func f(k: i64) -> i64 requires k / 2 == 1 { 2 }";
+    assert!(prove(old, new, "f").is_proven());
+}
+
+#[test]
+fn an_ill_defined_ensures_does_not_hide_its_own_side_condition() {
+    // At `k == 0`, `k / k == 1` is false in the encoding. Assumed there, it
+    // would rule those inputs out and the goal that `k` is not 0 with them.
+    let old_mark = "func mark(c: Counter, k: i64) requires k != 0 ensures c.n == 1 ensures k / k == 1 { c.n = 1 }";
+    let new_mark =
+        "func mark(c: Counter, k: i64) requires k != 0 ensures c.n == 1 ensures k / k == 1 { let one = 1; c.n = one }";
+    let caller = "pub func h(c: Counter, k: i64) -> i64 { mark(c, k); c.n }";
+    let outcome = prove_changed(old_mark, new_mark, "mark", caller, "h");
+    assert!(!outcome.is_proven(), "{outcome:?}");
+    let caller = "pub func h(c: Counter, k: i64) -> i64 requires k > 0 { mark(c, k); c.n }";
+    let outcome = prove_changed(old_mark, new_mark, "mark", caller, "h");
+    assert!(outcome.is_proven(), "{outcome:?}");
+}
+
+#[test]
+fn a_changed_callees_inferred_frame_spares_other_objects() {
+    // `step` writes only its argument's `n` (its inferred frame): a write
+    // the caller makes to another class, and the other objects of
+    // `Counter`, keep their values on both sides.
+    let old_step = "func step(c: Counter) ensures c.n == old(c.n) + 1 { c.n = c.n + 1 }";
+    let caller = "pub func g(c: Counter, d: Counter) -> i64 { step(c); d.n }";
+    let old = heap(&format!("{old_step}\n{caller}"));
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, "g");
+    env.callees.insert(
+        function(&old_db, "step").full_name(&old_db),
+        CalleeModel::Contract,
+    );
+    let outcome = prove_with(&old, &old, "g", Some(env), None);
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- loops over the heap
@@ -813,4 +1132,28 @@ fn a_renamed_field_is_related_through_the_declared_relation() {
     let old = "pub func add(a: A, x: i32) { a.balance = a.balance + x }";
     let new = "pub func add(a: A, x: i32) { a.cents = a.cents + x as i64 }";
     assert!(!prove_related(old, new, "add", true).is_proven());
+}
+
+#[test]
+fn an_object_a_call_returns_is_not_assumed_related() {
+    // `first` is unchanged and shared, so its result is one term on both
+    // sides; a callee like it may return an object it created, which the
+    // migration never related. The relation is assumed only of objects
+    // reached before any call that may allocate, so the reads of `balance`
+    // and `cents` through the result stay unrelated. (Conservative: this
+    // `first` returns its argument, so the update is in fact equal.)
+    let old = "func first(x: A, y: A) -> A { x }
+        pub func h(x: A) -> i64 { let a = first(x, x); a.balance as i64 }";
+    let new = "func first(x: A, y: A) -> A { x }
+        pub func h(x: A) -> i64 { let a = first(x, x); a.cents }";
+    let old = format!("class A {{ balance: i32, id: i64 }}\n{old}");
+    let new = format!("class A {{ cents: i64, id: i64, frozen: bool }}\n{new}");
+    let (old_db, _) = MockDatabase::with_single_file(&old);
+    let mut env = env_for(&old_db, "h");
+    env.relations.insert("A".to_string(), ledger_relation());
+    let outcome = prove_with(&old, &new, "h", Some(env), None);
+    assert!(
+        matches!(outcome, Equivalence::NotProven { .. }),
+        "{outcome:?}"
+    );
 }

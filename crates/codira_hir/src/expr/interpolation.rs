@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Interpolated string literals: `f"x = {x}, p.y = {p.y:>8.3}"` is a
-//!   `String`, lowered here to `"x = ".to_string() + x.to_string() + ", p.y
-//!   = " + <p.y written as `>8.3` says>`.
+//!   `String`, lowered here to `"x = ".to_string() + x.to_string() + ", p.y = "
+//!   + <p.y written as `>8.3` says>`.
 //!
 //! A hole names a local or a parameter, optionally followed by fields
 //! (`{p.pos.x}`, `{self.name}`), as Rust's `format!("{x}")` names a variable:
@@ -40,9 +40,9 @@ enum Piece {
     Hole(Vec<String>, Option<String>),
 }
 
-/// Splits the inside of `f"..."` into pieces, or `None` when a brace is
-/// unbalanced or a hole is not a dotted name.
-fn pieces(inner: &str) -> Option<Vec<Piece>> {
+/// Splits the inside of `f"..."` into pieces, or says why it cannot: a
+/// brace is unbalanced or a hole is not a dotted name.
+fn pieces(inner: &str) -> Result<Vec<Piece>, String> {
     let mut pieces = Vec::new();
     let mut text = String::new();
     let mut chars = inner.chars().peekable();
@@ -70,7 +70,13 @@ fn pieces(inner: &str) -> Option<Vec<Piece>> {
                 let mut hole = String::new();
                 let mut depth = 0usize;
                 loop {
-                    match chars.next()? {
+                    let Some(next) = chars.next() else {
+                        return Err(format!(
+                            "unclosed hole `{{{hole}` in an interpolated string: end it with `}}`, \
+                             or write `{{{{` for a literal brace"
+                        ));
+                    };
+                    match next {
                         '}' if depth == 0 => break,
                         c => {
                             match c {
@@ -86,16 +92,34 @@ fn pieces(inner: &str) -> Option<Vec<Piece>> {
                     Some((name, spec)) => (name, Some(spec.to_owned())),
                     None => (hole.as_str(), None),
                 };
-                let parts = dotted_name(name)?;
+                let Some(parts) = dotted_name(name) else {
+                    let name = name.trim();
+                    return Err(if name.is_empty() {
+                        "an empty hole `{}` in an interpolated string: name a variable in it, \
+                         or write `{{}}` for literal braces"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "a hole of an interpolated string names a variable, optionally \
+                             followed by fields (`{{p.x}}`), not an expression like `{{{name}}}`: \
+                             bind it to a `let` first (`let v = {name}`, then `{{v}}`)"
+                        )
+                    });
+                };
                 pieces.push(Piece::Text(std::mem::take(&mut text)));
                 pieces.push(Piece::Hole(parts, spec.filter(|spec| !spec.is_empty())));
             }
-            '}' => return None,
+            '}' => {
+                return Err(
+                    "unmatched `}` in an interpolated string: write `}}` for a literal brace"
+                        .to_owned(),
+                )
+            }
             c => text.push(c),
         }
     }
     pieces.push(Piece::Text(text));
-    Some(pieces)
+    Ok(pieces)
 }
 
 impl ExprCollector<'_> {
@@ -165,13 +189,16 @@ impl ExprCollector<'_> {
             .strip_prefix("f\"")
             .map(|rest| rest.strip_suffix('"').unwrap_or(rest))
             .unwrap_or(text);
-        let Some(pieces) = pieces(inner) else {
-            let expr = self.alloc_expr(Expr::Literal(Literal::String(String::new())), ptr);
-            self.diagnostics.push(super::ExprDiagnostic::LiteralError {
-                expr,
-                err: LiteralError::InvalidInterpolation,
-            });
-            return expr;
+        let pieces = match pieces(inner) {
+            Ok(pieces) => pieces,
+            Err(reason) => {
+                let expr = self.alloc_expr(Expr::Literal(Literal::String(String::new())), ptr);
+                self.diagnostics.push(super::ExprDiagnostic::LiteralError {
+                    expr,
+                    err: LiteralError::InvalidInterpolation(reason),
+                });
+                return expr;
+            }
         };
 
         let to_string = |this: &mut Self, receiver: ExprId| {

@@ -17,17 +17,17 @@
 //!
 //! * a number or `bool` is one scalar; a `bool` is a byte holding 0 or 1;
 //! * a reference -- a class instance, an array, a function value -- is one
-//!   pointer to the object's handle; a channel or session endpoint is a
-//!   `usize` runtime handle;
+//!   pointer to the object's handle; a channel or session endpoint is a `usize`
+//!   runtime handle;
 //! * a value struct is its fields in declaration order (read through its
-//!   generic arguments), a tuple its elements, an optional `{ bool present,
-//!   T payload }`, an enum `{ u32 tag, slot0, slot1, .. }` over its
-//!   `EnumLayout` slots, a `str` `{ ptr, usize }` and a `String` `{ ptr buf,
-//!   usize start, usize len }`;
-//! * an aggregate is C-like: each member at the next offset that is a
-//!   multiple of its alignment, the aggregate aligned to its most aligned
-//!   member (and at least the target's aggregate alignment), its size
-//!   rounded up to that alignment.
+//!   generic arguments), a tuple its elements, an optional `{ bool present, T
+//!   payload }`, an enum `{ u32 tag, slot0, slot1, .. }` over its `EnumLayout`
+//!   slots, a `str` `{ ptr, usize }` and a `String` `{ ptr buf, usize start,
+//!   usize len }`;
+//! * an aggregate is C-like: each member at the next offset that is a multiple
+//!   of its alignment, the aggregate aligned to its most aligned member (and at
+//!   least the target's aggregate alignment), its size rounded up to that
+//!   alignment.
 //!
 //! Alignments come from the target's data layout, so an `i128` is aligned as
 //! LLVM aligns it on that target.
@@ -171,7 +171,7 @@ pub fn value_layout(db: &dyn HirDatabase, ty: &Ty) -> Option<ValueLayout> {
             FloatBitness::X32 => Scalar::F32,
             FloatBitness::X64 => Scalar::F64,
         }),
-        TyKind::Array(_) | TyKind::Function(_) | TyKind::Dyn(..) => scalar(gc_ptr),
+        TyKind::Array(_) | TyKind::Function(..) | TyKind::Dyn(..) => scalar(gc_ptr),
         TyKind::Channel(_) | TyKind::Session(..) => scalar(usize),
         TyKind::Struct(s, _) => match s.data(db).memory_kind {
             StructMemoryKind::Gc => scalar(gc_ptr),

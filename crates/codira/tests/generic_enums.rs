@@ -2,15 +2,15 @@
 //! Date: November 5, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of generic enums and error propagation: the real
-//!   `codira` binary builds and runs programs that construct and match
-//!   instantiated generic enums, give them methods (with bounds), keep them
-//!   in fields, arrays and class-linked lists, pass them across modules, use
-//!   `?` on `Result`s and optionals (wrapping errors into the caller's error
-//!   enum), and use `std.result.result`, `std.fs.file` and `std.text.ascii`;
-//!   the `examples/results` package runs; an enum reaching itself through a
-//!   generic class compiles; programs that break the rules are
-//!   rejected with the rule's message.
+//! - End-to-end tests of generic enums and error propagation: the real `codira`
+//!   binary builds and runs programs that construct and match instantiated
+//!   generic enums, give them methods (with bounds), keep them in fields,
+//!   arrays and class-linked lists, pass them across modules, use `?` on
+//!   `Result`s and optionals (wrapping errors into the caller's error enum),
+//!   and use `std.result.result`, `std.fs.file` and `std.text.ascii`; the
+//!   `examples/results` package runs; an enum reaching itself through a generic
+//!   class compiles; programs that break the rules are rejected with the rule's
+//!   message.
 
 use std::{path::Path, process::Command};
 
@@ -192,8 +192,8 @@ public func checked_div(a: i64, b: i64) -> Outcome[i64, str] {
 
 // A recursive generic enum, through a class.
 public class Node[T] {
-    value: T,
-    next: Link[T]
+    public value: T,
+    public next: Link[T]
 }
 
 public enum Link[T] { End, More(Node[T]) }

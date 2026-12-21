@@ -217,6 +217,7 @@ pub(super) extern "C" fn group_free(group: usize) {
 
 /// Cancels, joins and frees a group its owner abandoned (see
 /// `tasks::abandon_since`).
+#[cfg(unix)]
 pub(super) fn abandon(group: usize) {
     // SAFETY: `group` is open on this thread: begun, not yet ended.
     let state = unsafe { group_ref(group) };

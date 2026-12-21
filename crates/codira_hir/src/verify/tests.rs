@@ -22,6 +22,18 @@ fn report(source: &str, name: &str) -> VerificationReport {
             ModuleDef::Function(f) if f.name(&db).to_string() == name => Some(f),
             _ => None,
         })
+        .or_else(|| {
+            // A method of an `extend` block.
+            Package::all(&db)
+                .iter()
+                .flat_map(|pkg| pkg.modules(&db))
+                .flat_map(|module| module.impls(&db))
+                .flat_map(|imp| imp.items(&db))
+                .map(|item| match item {
+                    crate::code_model::AssocItem::Function(f) => f,
+                })
+                .find(|f| f.name(&db).to_string() == name)
+        })
         .unwrap_or_else(|| panic!("no function `{name}` in fixture"));
     (*db.verify_function(func)).clone()
 }
@@ -974,7 +986,9 @@ fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
     );
     assert_eq!(
         diags
-            .matches("a store through a class field or an array element under a condition on a secret")
+            .matches(
+                "a store through a class field or an array element under a condition on a secret"
+            )
             .count(),
         3,
         "{diags}"
@@ -983,8 +997,14 @@ fn implicit_flows_into_the_heap_and_through_callees_are_refused() {
         diags.contains("a call of `deeper` (`record` stores through a field or an element) under a condition on a secret"),
         "{diags}"
     );
-    assert!(diags.contains("changing an array in place (`push`) under a condition on a secret"), "{diags}");
-    assert!(diags.contains("printing under a condition on a secret"), "{diags}");
+    assert!(
+        diags.contains("changing an array in place (`push`) under a condition on a secret"),
+        "{diags}"
+    );
+    assert!(
+        diags.contains("printing under a condition on a secret"),
+        "{diags}"
+    );
     assert!(
         diags.contains("leaving early under a condition on a secret makes the result depend on it"),
         "{diags}"
@@ -1013,7 +1033,9 @@ fn implicit_flows_into_locals_are_tracked_not_refused() {
     "#,
     );
     assert_eq!(
-        diags.matches("secret value returned from a function whose result is not `secret`").count(),
+        diags
+            .matches("secret value returned from a function whose result is not `secret`")
+            .count(),
         1,
         "{diags}"
     );
@@ -1936,7 +1958,10 @@ fn a_store_needs_a_writable_region() {
     "#,
         "put",
     );
-    assert!(refuted(&ro, &ObligationKind::MemoryAccess).is_some(), "{ro:#?}");
+    assert!(
+        refuted(&ro, &ObligationKind::MemoryAccess).is_some(),
+        "{ro:#?}"
+    );
     let rw = memory_report(
         r#"
     func put(buf: usize, n: usize)
@@ -2001,7 +2026,10 @@ fn a_for_loop_invariant_is_lowered_and_type_checked() {
         s
     }",
     );
-    assert!(diags.contains("mismatched") || diags.contains("expected"), "{diags}");
+    assert!(
+        diags.contains("mismatched") || diags.contains("expected"),
+        "{diags}"
+    );
 }
 
 // ---- `for` loops with invariants --------------------------------------------
@@ -2087,7 +2115,10 @@ fn a_wrong_for_loop_invariant_is_refuted() {
     }",
         "f",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantOnEntry).is_some(),
+        "{r:#?}"
+    );
     // Not preserved.
     let r = report(
         "
@@ -2102,7 +2133,10 @@ fn a_wrong_for_loop_invariant_is_refuted() {
     }",
         "g",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2124,7 +2158,10 @@ fn a_for_loop_with_a_break_does_not_get_its_invariant_after_the_loop() {
         "early",
     );
     assert!(!all_proven(&r), "{r:#?}");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2194,7 +2231,11 @@ fn the_ghost_index_is_bounded_by_the_array_length() {
     }",
         "g",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some() || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some()
+            || refuted(&r, &ObligationKind::InvariantOnEntry).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2258,7 +2299,10 @@ fn a_for_loop_with_continue_proves_its_invariant_at_every_back_edge() {
     }",
         "skips",
     );
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2278,7 +2322,10 @@ fn a_break_leaves_no_fact_about_the_index_after_an_array_loop() {
         "early",
     );
     assert!(!all_proven(&r), "{r:#?}");
-    assert!(refuted(&r, &ObligationKind::Postcondition).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::Postcondition).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2314,7 +2361,10 @@ fn an_iterator_for_loop_has_an_index_but_no_known_length() {
     assert!(!d.contains("rename the local"), "{d}");
     // The claim `c == index` cannot hold: `c` stops growing at 100 while the
     // index does not, so it is not preserved.
-    assert!(refuted(&r, &ObligationKind::InvariantPreserved).is_some(), "{r:#?}");
+    assert!(
+        refuted(&r, &ObligationKind::InvariantPreserved).is_some(),
+        "{r:#?}"
+    );
 }
 
 #[test]
@@ -2351,4 +2401,376 @@ fn the_loop_variable_is_the_element_at_the_index_when_nothing_is_written() {
         "scribble",
     );
     assert!(!all_proven(&r), "{r:#?}");
+}
+
+// ---- the regions of `str` and `String` values -------------------------------
+
+const TEXT_PRELUDE: &str = r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func readable(base: usize, len: usize) -> bool;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+    func string_data(s: String) -> usize;
+}
+
+func first_byte(data: usize, len: usize) -> u8
+    requires readable(data, len)
+    requires len <= 0x7FFFFFFFFFFFFFFF
+{
+    if len == 0 { return 0; }
+    load_u8(data)
+}
+"#;
+
+fn text_report(body: &str, name: &str) -> VerificationReport {
+    report(&format!("{TEXT_PRELUDE}\n{body}"), name)
+}
+
+#[test]
+fn a_text_value_owns_the_bytes_between_its_address_and_its_length() {
+    let r = text_report(
+        "func head(s: str) -> u8 { first_byte(str_data(s), str_len(s)) }",
+        "head",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // `String` has the same layout, and its `len()` is the same count.
+    let r = text_report(
+        "func head_owned(s: String) -> u8 { first_byte(string_data(s), s.len()) }",
+        "head_owned",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+}
+
+#[test]
+fn a_text_region_is_not_longer_than_the_text_or_another_texts() {
+    // One byte more than the text has.
+    let past = text_report(
+        "func head(s: str) -> u8 { first_byte(str_data(s), str_len(s) + 1) }",
+        "head",
+    );
+    assert!(
+        refuted(
+            &past,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
+        "{past:#?}"
+    );
+    // The bytes of one text with the length of another.
+    let mixed = text_report(
+        "func head(s: str, t: str) -> u8 { first_byte(str_data(s), str_len(t)) }",
+        "head",
+    );
+    assert!(
+        refuted(
+            &mixed,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
+        "{mixed:#?}"
+    );
+}
+
+#[test]
+fn a_text_that_is_reassigned_is_a_different_text() {
+    let r = text_report(
+        "func head(s: str, t: str) -> u8 {
+            var u = s
+            let n = str_len(u)
+            u = t
+            first_byte(str_data(u), n)
+        }",
+        "head",
+    );
+    assert!(
+        refuted(
+            &r,
+            &ObligationKind::Precondition {
+                callee: "first_byte".to_string(),
+            }
+        )
+        .is_some(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_loop_over_the_shorter_of_two_texts_stays_inside_both() {
+    // The loop reads `str_data(a) + i` and `str_data(b) + i` for `i` below
+    // the smaller length: inside both regions, with no invariant written.
+    let r = report(
+        r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+func differ(a: str, b: str) -> bool {
+    let n = if str_len(a) < str_len(b) { str_len(a) } else { str_len(b) }
+    let pa = str_data(a)
+    let pb = str_data(b)
+    var i: usize = 0
+    while i < n {
+        if load_u8(pa + i) != load_u8(pb + i) {
+            return true
+        }
+        i += 1
+    }
+    false
+}"#,
+        "differ",
+    );
+    assert!(all_proven(&r), "{r:#?}");
+    // Reading up to the larger length is not inside the shorter text.
+    let r = report(
+        r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func str_data(s: str) -> usize;
+    func str_len(s: str) -> usize;
+}
+func overrun(a: str, b: str) -> bool {
+    let n = if str_len(a) < str_len(b) { str_len(b) } else { str_len(a) }
+    let pa = str_data(a)
+    var i: usize = 0
+    while i < n {
+        if load_u8(pa + i) != 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}"#,
+        "overrun",
+    );
+    assert!(
+        refuted(&r, &ObligationKind::MemoryAccess).is_some() || !all_proven(&r),
+        "{r:#?}"
+    );
+}
+
+const BYTES_PRELUDE: &str = r#"
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+}
+"#;
+
+fn memory_verdicts(body: &str, name: &str) -> Vec<Verdict> {
+    let r = report(&format!("{BYTES_PRELUDE}\n{body}"), name);
+    r.obligations
+        .iter()
+        .filter(|o| o.kind == ObligationKind::MemoryAccess)
+        .map(|o| o.verdict.clone())
+        .collect()
+}
+
+/// An array's length is at most `i64::MAX` (its elements are one
+/// allocation of at most `isize::MAX` bytes), so a frame buffer one byte
+/// longer than an array does not wrap to nothing. A length that is only a
+/// parameter could.
+#[test]
+fn a_buffer_sized_from_an_array_length_holds_it() {
+    let copy = |size: &str, param: &str| {
+        format!(
+            r#"
+    func copy({param}) -> u8 {{
+        let size = {size}
+        let buf = stack_alloc(size + 1, 8)
+        var i: usize = 0
+        while i < size {{ store_u8(buf + i, 0); i += 1 }}
+        0
+    }}"#
+        )
+    };
+    let from_array = memory_verdicts(&copy("bytes.len()", "bytes: [u8]"), "copy");
+    assert!(
+        !from_array.is_empty() && from_array.iter().all(|v| *v == Verdict::Proven),
+        "{from_array:?}"
+    );
+    let from_param = memory_verdicts(&copy("n", "n: usize"), "copy");
+    assert!(
+        from_param.iter().any(|v| matches!(v, Verdict::Refuted(_))),
+        "{from_param:?}"
+    );
+}
+
+/// A byte view whose fields only its module sees, with the invariant that
+/// it owns its bytes.
+const VIEW: &str = r#"
+extern "codira-intrinsic" {
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
+}
+
+public struct View {
+    data: usize,
+    n: usize,
+}
+
+extend View {
+    @invariant
+    func holds(self)
+        requires writable(self.data, self.n)
+    {}
+
+    public func len(self) -> usize { self.n }
+
+    public func get(self, i: usize) -> u8
+        requires i < self.n
+    {
+        load_u8(self.data + i)
+    }
+}
+"#;
+
+fn view_report(body: &str, name: &str) -> VerificationReport {
+    report(&format!("{VIEW}\n{body}"), name)
+}
+
+fn kind_verdicts(r: &VerificationReport, kind: &ObligationKind) -> Vec<Verdict> {
+    r.obligations
+        .iter()
+        .filter(|o| &o.kind == kind)
+        .map(|o| o.verdict.clone())
+        .collect()
+}
+
+/// A method of a struct with an invariant may use it: `get` reads inside
+/// the region the invariant promises, its index bounded by its `requires`.
+#[test]
+fn an_invariant_is_assumed_of_self() {
+    let r = view_report("", "get");
+    let access = kind_verdicts(&r, &ObligationKind::MemoryAccess);
+    assert_eq!(access, vec![Verdict::Proven], "{:#?}", r.obligations);
+}
+
+/// Every literal of the struct proves the invariant: from a region the
+/// builder owns, and not from nothing.
+#[test]
+fn a_literal_proves_the_invariant() {
+    let owned = view_report(
+        r#"
+    public func view(data: usize, n: usize) -> View
+        requires writable(data, n)
+    {
+        View { data: data, n: n }
+    }"#,
+        "view",
+    );
+    let inv = ObligationKind::StructInvariant {
+        strukt: "View".to_string(),
+    };
+    assert_eq!(kind_verdicts(&owned, &inv), vec![Verdict::Proven]);
+
+    let forged = view_report(
+        r#"
+    public func view(data: usize, n: usize) -> View {
+        View { data: data, n: n + 1 }
+    }"#,
+        "view",
+    );
+    let verdicts = kind_verdicts(&forged, &inv);
+    assert_eq!(verdicts.len(), 1);
+    assert!(
+        matches!(verdicts[0], Verdict::Refuted(_)),
+        "{:#?}",
+        forged.obligations
+    );
+}
+
+/// A field write changes the value, so it proves the invariant again:
+/// shrinking a view keeps it, growing it does not.
+#[test]
+fn a_field_write_proves_the_invariant() {
+    let inv = ObligationKind::StructInvariant {
+        strukt: "View".to_string(),
+    };
+    let write = |rhs: &str| {
+        view_report(
+            &format!(
+                r#"
+    public func resize(v: View, k: usize) -> View {{
+        var w = v
+        w.n = {rhs}
+        w
+    }}"#
+            ),
+            "resize",
+        )
+    };
+    let shrink = write("if k < v.n { k } else { v.n }");
+    assert_eq!(kind_verdicts(&shrink, &inv), vec![Verdict::Proven]);
+    let grow = write("v.n + k");
+    assert!(matches!(
+        kind_verdicts(&grow, &inv).as_slice(),
+        [Verdict::Refuted(_)]
+    ));
+}
+
+/// A value from a call carries the invariant, and a call of a function
+/// whose body is one expression has that expression's value: the bound a
+/// caller tests with `len()` (`{ self.n }`) is the one `get` requires.
+#[test]
+fn a_call_result_carries_the_invariant_and_unfolds() {
+    let r = view_report(
+        r#"
+    func make() -> View;
+
+    public func first() -> u8 {
+        let v = make()
+        if 0 < v.len() { v.get(0) } else { 0 }
+    }"#,
+        "first",
+    );
+    let pre = kind_verdicts(
+        &r,
+        &ObligationKind::Precondition {
+            callee: "get".to_string(),
+        },
+    );
+    assert_eq!(pre, vec![Verdict::Proven], "{:#?}", r.obligations);
+}
+
+/// A struct with a public field has no invariant: anyone could have
+/// written it, so `@invariant` promises nothing.
+#[test]
+fn a_struct_with_a_public_field_has_no_invariant() {
+    let open = VIEW.replace("    n: usize,", "    public n: usize,");
+    let r = report(&open, "get");
+    let access = kind_verdicts(&r, &ObligationKind::MemoryAccess);
+    assert_eq!(access.len(), 1);
+    assert_ne!(access[0], Verdict::Proven);
+}
+
+/// A field write into a value with an invariant that lives in an array is
+/// not read back, so its invariant cannot be proven there: the write is
+/// reported, never passed.
+#[test]
+fn a_field_write_into_an_invariant_struct_in_an_array_is_unproven() {
+    let r = view_report(
+        r#"
+    public func shrink(vs: [View], k: usize) {
+        if k < vs.len() {
+            vs[k].n = 0
+        }
+    }"#,
+        "shrink",
+    );
+    let verdicts = kind_verdicts(
+        &r,
+        &ObligationKind::StructInvariant {
+            strukt: "View".to_string(),
+        },
+    );
+    assert_eq!(verdicts.len(), 1, "{:#?}", r.obligations);
+    assert_ne!(verdicts[0], Verdict::Proven);
 }

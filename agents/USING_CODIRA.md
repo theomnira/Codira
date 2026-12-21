@@ -165,10 +165,22 @@ secret, directly or through a branch; the escape analysis counts what is
 written into one as escaping. Code generation passes the address of the
 caller's storage.
 
-A function with an in-place parameter is, for now, called directly and
-only from its own module: it cannot be `public`, a trait method,
-`extern`, `@asm`, used as a function value, or `spawn`ed, and `codira run
---jit` falls back to LLVM for it ("an in-place parameter"). `out`
+A method of a value struct can take its receiver in place, `inout self`
+(`c.bump()` changes the caller's `var c`): the receiver is then an
+argument passed in place like any other, under the same rules, and no
+other operand of the call may mention its variable (`c.add(c.n)` is
+rejected). A class's methods do not need it (plain `self` is the shared
+instance, and `inout self` is refused there); `mut self` and `var self`
+are rejected.
+
+A function with an in-place parameter can be `public` and called from
+other modules: the aliasing rule is checked at each call site, in the
+caller's module, and the exported signature (and the dispatch-table slot a
+hot reload checks) gives the parameter as a pointer to its type, so
+adding or removing `inout` changes the function's signature. It is called directly: it
+cannot be a trait method, `extern`, `@asm`, used as a function value, or
+`spawn`ed, and `codira run --jit` falls back to LLVM for it ("an in-place
+parameter"). `out`
 parameters and the mutable reference types `mut T` and `&mut T` are
 rejected: return the new value or use `inout`.
 
@@ -251,6 +263,13 @@ read of `x` in the `else` of an `if` whose `then` transfers it, or after
 `x = ..` reassigned it: make the transfer the binding's last mention. The
 operand must be a binding: `xs[0]^` and `f()^` are errors. Both back ends
 compile it.
+
+`^` is a transfer only when no operand follows it on the same line:
+`a ^ b`, `a ^ (b)`, `a ^ 1` and `a ^ <-ch` are xor, while `f(x^)`,
+`(x^, y)` and `let y = x^` at the end of a line are transfers. So an xor
+spanning lines puts its right operand on the `^`'s line. Likewise a line
+that begins with `<-` is a receive starting a new statement, never a send
+continuing the line before.
 
 #### Module-level `let`: constants
 
@@ -2299,6 +2318,13 @@ A field declared `let` is set only when the value is built
 (`Label { text: t, size: 1 }`); assigning it, or a part of it, later is an
 error. `var` and unmarked fields are assignable.
 
+A field without `public` is private to its module: another module can
+neither read nor write it, nor build the value with a literal
+(`Point { x: 0.0, y: 0.0 }` names every field, so it needs every field to be
+visible). Outside the module, a struct with a private field is made only by
+calling a function of its module that returns one -- which is what lets the
+module keep a promise about its fields.
+
 ### Methods via `extend` (was `impl`)
 
 The type body holds **fields only**; methods and `init` live in an `extend` block:
@@ -2308,11 +2334,33 @@ extend Actor {
     init(position: Point) {
         self.position = position
     }
-    func take_damage(var self, amount: f64) {
+    func take_damage(self, amount: f64) {
         self.health -= amount
     }
 }
 ```
+
+`Actor` is a class, so `self` is the caller's instance and the change is
+seen. The receiver of a method on a value type (a struct that is not a
+class, a tuple, a number, an enum) is a **copy** of the caller's value:
+assigning it, or a field of it, changes the copy only. An assignment to such a receiver that nothing
+reads afterwards is an error ("this assignment is lost"). To change the
+caller's variable, take the receiver **in place**, `inout self` (a value
+struct's own methods; see in-place parameters); otherwise return the
+changed value (`func bumped(self) -> Counter { self.n += 1; self }`, or
+`var c = self` for a copy to change). `var self` and `mut self` are
+rejected: `mut` means in place, and on the receiver they meant a copy.
+
+```codira
+struct Counter { n: i64 }
+extend Counter {
+    func bump(inout self) { self.n += 1 }
+}
+var c = Counter { n: 0 }
+c.bump()                 // c.n == 1; `let c` would be an error
+```
+ A field of a class or an element of an array reached from the
+receiver is shared storage, and writing it is seen by the caller.
 
 ### Enums & pattern matching
 
@@ -2589,11 +2637,13 @@ func fresh[T: Shape + Make](x: T) -> i64 { T.make().area() + x.area() }
   instantiation is static. A trait may have parameters and associated
   types both (`trait Convert[T] { type Output; .. }`). Each implementation
   gives every associated type exactly once; there are no defaults (`type
-  Item = T` in the trait). Not yet: a trait with associated types as a
-  trait object, as a supertrait, or bounding an `extend` block's
-  parameters (bound a function's own parameter instead), and naming one
-  by its value (`[S: Source[Item = i64]]`: write `where` bounds on
-  `S.Item`, or a generic trait `Source[T]`, instead).
+  Item = T` in the trait). A bound may give one by value, `[S:
+  Source[Item = i64]]` (then `S.Item` is `i64`), and a trait object gives
+  each of them, `dyn Source[Item = i64]`: values of any types implementing
+  `Source` with that `Item` share one object type (`[dyn Source[Item =
+  i64]]`). Not yet: a trait with associated types as a supertrait or
+  bounding an `extend` block's parameters (bound a function's own
+  parameter instead).
 - Not supported, each a clear error: bounds
   on a trait's own parameters (`trait From[T: Show]`: bound `T` where the
   trait is used); `requires`/`ensures` on a trait method (put them on the
@@ -2796,6 +2846,12 @@ presence test like `if let x = maybe`, and `if let (_, y) = pair` or `if
 let Shape.Circle(_) = s` needs a value too. In a `match` arm, `nil` and `_`
 match the optional itself (`match maybe { nil -> .., _ -> .. }`), and any
 other pattern its payload.
+
+Inside a tuple or a variant's payload a name binds the value whole, an
+optional included: `Result.Ok(found)` over a `Result[String?, E]` covers
+`Ok(nil)` too, and `found` is a `String?`. After an arm with `nil` at the
+same position, the name binds the present value instead (`Maybe(nil) ->
+.., Maybe(v) -> v + 1`).
 
 `T?` is a value -- a present flag plus the payload, no allocation. A `T` is
 accepted wherever a `T?` is expected. `nil` needs an optional type from
@@ -3164,6 +3220,29 @@ public func main() -> i32 {
   program with a message instead.
 - `codira run --jit` (Cranelift) does not compile function values; such a
   program runs on the LLVM backend.
+- **`send func(A) -> R`** is a function value that may cross to a task --
+  a task's argument, or a value sent on a channel:
+
+  ```codira
+  func serve(h: send func(Conn) -> i64, c: Conn, results: Channel[i64]) {
+      results <- h(c)
+  }
+  let limit: i64 = 100
+  let handler: send func(Conn) -> i64 = func(c: Conn) -> i64 { c.id % limit }
+  scope { spawn serve(handler, conn, results) }
+  ```
+
+  A closure gets the type where it is created, when everything it captures
+  crosses without a copy (scalars, `str`, `String`, frozen objects, values
+  of those): it is then shared like a frozen object, since a closure never
+  writes its captures. Capturing an array or a class with a `var` field is
+  an error naming the capture and why. A named function converts to `send
+  func` as it is (it captures nothing); a `send func` converts to the plain
+  `func` of its signature, but a plain `func` value never becomes a `send
+  func` (its captures were not checked). `spawn` still runs a named
+  function: hand the value to it as an argument. A reload repoints the
+  value's code cell as for any function value, so a task calls the new
+  code.
 
 ### Algebraic effects: `effect`, `uses`, `perform`, `handle`, `resume`
 
@@ -3352,7 +3431,8 @@ checker (`codira_hir::send`) decides, per type, how:
 | a *frozen* class: every field `let`, of shareable types | shared | 8 bytes |
 | a class with a `var` (or unmarked) field | **moved** -- to a spawned task or along a channel -- when the object is fresh and the crossing is its last use (below); otherwise rejected | 8 bytes |
 | channels, endpoints | only as a task's parameter | -- |
-| function values, `Iter`, generic `T` | rejected | -- |
+| `send func(A) -> R` (below) | shared | 8 bytes |
+| plain `func` values, `Iter`, generic `T` | rejected | -- |
 
 *Shareable* means "crosses without a copy": scalars, `str`, `String`, frozen
 classes, and records, tuples, optionals and enums of those. A frozen class
@@ -3702,6 +3782,65 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   microseconds before it sleeps (before that change the queue took 534 ms
   and 400,000 futex calls; then 68).
 
+#### Tasks as fibers (`CODIRA_TASK_FIBERS=1`, experimental)
+
+Off by default. With `CODIRA_TASK_FIBERS=1` in the environment (read once
+per process, Linux on x86-64 and AArch64), a task runs on a stack of its
+own (8 MiB reserved, committed as used, pooled per worker) switched in
+user space on the worker that started it, and stays on that worker:
+
+- A task that waits -- a channel operation, `select`, a join -- suspends
+  and its worker runs another task, instead of parking an OS thread. A
+  send or receive that readies a task waiting on the same worker runs it
+  next (a *run-next* slot, as Go's): a producer and its consumer on one
+  worker hand over in cache. The slot is bounded (64 picks in a row or
+  1 ms), and every 61st pick starts a new task, so a ping-pong pair
+  cannot keep its worker from other tasks.
+- A suspended task is, for the collector, a parked mutator of its own: its
+  stack and frame records are scanned, it is never waited for, and it
+  counts as inside Codira code (a reload, an update or the drain gate
+  waits for it, as for a parked thread). `codira_runtime/tests/fibers.rs`
+  moves objects through fiber stages while collections relocate them, and
+  refuses a reload while fibers are suspended mid-pipeline.
+- A blocking call (`blocking_io`: file and network operations, sleeps,
+  child processes) runs on an I/O thread while the task is suspended.
+  Foreign code that blocks without going through it still blocks the
+  worker -- and every task pinned to it.
+- A task that overflows its stack stops the process with the standard
+  library's stack-overflow error, as on a thread (the fiber's guard page).
+- A task that polls (`select` with `default`, `cancelled()`) lets the
+  other tasks of its worker run between looks.
+
+**Measured** against the default (threads), same machine, the
+`examples/fabric_bench` host with `CODIRA_TASK_FIBERS=0` and `=1`
+alternately, 7 runs each, median, milliseconds, 1 / 4 workers; peak RSS
+of the process running the one workload:
+
+| workload | threads | fibers | peak RSS threads / fibers (MiB) |
+|---|---:|---:|---:|
+| `object_pipeline_200k` (the host thread is the last stage) | 94.3 / 110.0 | 57.7 / 96.4 | 15 / 14 (1 worker), 23 / 22 (4) |
+| the same with the last stage a task too (median of 5, separately) | 145.2 / 92.4 | 22.8 / 72.5 | |
+| `pipeline_1m` | 27.7 / 27.1 | 27.7 / 22.9 | 14 / 14 |
+| `strings_pipeline_1m` | 104.7 / 92.5 | 78.1 / 82.8 | 14 / 14 |
+| `par_map_objects_1m_x10` | 207.7 / 137.4 | 193.1 / 138.7 | 136 / 136, 141 / 141 |
+| `spawn_join_100k` | 90.3 / 92.5 | 97.1 / 108.1 | 14 / 14 |
+
+Losses first:
+
+- **Spawn/join is 1.08-1.17x slower**: every task gets a stack from the
+  pool and two switches, even one that never waits.
+- **With four workers, a pipeline spreads out.** Tasks spawned by the host
+  go to the shared queue and idle workers take them, so the stages of one
+  pipeline start on different workers and stay there: 72.5 ms with every
+  stage a task, against 22.8 ms on one worker (Go: 26-41 ms). Keeping a
+  scope's tasks together, or moving a suspended task to its waker's
+  worker, is not done.
+- The object pipeline as benchmarked ends in the host thread, which is
+  not a fiber: every element still crosses to it (57.7 ms, against 22.8 ms
+  when the last stage is a task).
+- Memory: the same peak RSS in these runs; `service_soak` (which spawns no
+  tasks) commits the same 1.98-2.05 MB in both modes.
+
 #### `select`: wait on several channel operations
 
 ```codira
@@ -3968,12 +4107,25 @@ func sum_to(n: i64) -> i64
   constrained Horn clause problem over the symbolic executor's own
   obligations (array lengths, scalar fields, `old(field)` and the element
   stores of arrays are columns too; a `forall` in the contract becomes a
-  candidate over a prefix, `forall k in 0..i: ..`), and solves it by filtering mined candidate clauses and with Z3's
+  candidate over a prefix, `forall k in 0..i: ..`; a contract `forall` with two binders is tried with a prefix of either or both, and with the outer binder fixed to a counter), and solves it by filtering mined candidate clauses and with Z3's
   Spacer. Nothing it says is trusted: every proposal is spliced into an
   in-memory copy of the source and checked by the ordinary checker, and is
   shown only if it proves every inferred clause and strictly fewer
   obligations fail. Nothing is written without `--apply` (which asks first;
-  `--yes` skips the question). A loop with a `break` is left alone.
+  `--yes` skips the question). A loop with a `break` is left alone, and
+  supporting it converts nothing today: std has 16 `break`s, the examples and
+  `eval/workloads` none, and no loop with one has an unproved obligation, so
+  do not build that analysis without a new case. For a package of several
+  files give `--manifest-path`; `--path` loads a directory without its
+  module graph, and `codira infer` stops with the checker's `unresolved
+  import` instead of reporting on code it could not read.
+  `codira infer --suggest-ensures` lists, for public functions with an integer
+  result and no `ensures`, the postconditions the checker proves (not
+  negative, ordered against a parameter, bounded by an array's length), and
+  counts what they would discharge in the package; it prints only. On std it
+  finds 12 trivial ones (the `*_MAX` constants and error codes) and
+  discharges no obligation; over `eval/workloads` it finds a few and
+  discharges none.
   `codira check --infer` checks the source as if those clauses were written
   and lists them as inferred; `codira build --certify --infer` marks them as
   inferred in the certificate. `--oracle "<command>"` also asks an external
@@ -4029,6 +4181,74 @@ func sum_to(n: i64) -> i64
   verification error in a function that has a contract, and in any function
   makes `panic` unproven. Nothing else about the access changes: no
   allocation, no foreign call, no blocking.
+  A `str` or `String` value is a region too: its bytes are readable from
+  `str_data(s)` / `string_data(s)` for `str_len(s)` / `s.len()` bytes, and
+  that count is at most `isize::MAX`. The verifier trusts this (it is how the
+  runtime lays the values out, the same trust as the load and store
+  intrinsics), so `first_byte(str_data(s), str_len(s))` proves against a
+  callee that `requires readable(data, len)`, and `str_len(s) + 1` or the
+  length of another text does not. A text that is assigned again is a
+  different text.
+
+  Besides its `requires`, a function has the regions it makes:
+  `stack_alloc(size, align)` returns `size` writable bytes of its own frame,
+  aligned to `align` and not wrapping the address space. An array's length
+  is at most `i64::MAX` when its elements take a byte or more (its storage
+  is one allocation, never larger than `isize::MAX` bytes), so
+  `stack_alloc(bytes.len() + 1, 8)` is not a zero-byte buffer. A count an
+  `extern` function returns is not known to fit any buffer: bound it before
+  reading that many bytes (`let got = if n > cap { cap } else { n }`).
+- **Struct invariants.** A value struct whose fields are all private to its
+  module may mark one method `@invariant`; it takes `self` alone, and its
+  `requires` clauses are the invariant:
+
+  ```codira
+  public struct View { data: usize, n: usize }
+
+  extend View {
+      @invariant
+      func holds(self)
+          requires writable(self.data, self.n)
+      {}
+
+      public func len(self) -> usize { self.n }
+
+      public func get(self, i: usize) -> u8
+          requires i < self.n
+      {
+          load_u8(self.data + i)                // proven from the invariant
+      }
+  }
+
+  public func view(data: usize, n: usize) -> View
+      requires writable(data, n)              // the builder's promise
+  {
+      View { data: data, n: n }               // proves the invariant
+  }
+  ```
+
+  The verifier proves the invariant at every record literal of the struct and
+  after every write to one of its fields in a local (`w.n = k`), in every
+  function, with a contract or without; a field write into such a struct held
+  in an object or an array is reported unproven. It assumes the invariant of
+  every parameter, `self` and call result of the struct (and of every struct
+  value among their fields). Only the struct's module (and its sub-modules)
+  can build or change a value -- a record literal needs every field visible
+  -- so that is where every value comes from. A struct with a public field
+  has no invariant: `@invariant` on it is ignored. A region clause in an
+  invariant is the promise of whoever built the value (above, `view`'s
+  caller); the verifier trusts it for as long as the value exists and does
+  **not** check that the memory stays allocated: freeing it while a value
+  still points into it is not caught.
+- **Calls of one-expression functions.** A call, in code, of a function
+  whose whole body is one expression (`self.n`, an `if`/`else` expression, a
+  record literal; not generic, not `extern`) has that expression's value, so
+  `if i < v.len() { v.get(i) }` proves `get`'s `requires i < self.n` when
+  `len` is `{ self.n }`. Contract clauses themselves still may not call
+  functions (they are erased before code generation, so the front end
+  rejects any call in one); write the field instead. A read of a lazily
+  initialised `let` is not unfolded: it has its initializer's postconditions
+  and nothing more.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
@@ -4103,10 +4323,18 @@ func zero(a: [i64])
   handled (the frame is a least fixpoint). An array's length is in the
   frame only if something may change it (`push`, `pop`, `clear`, ...), not
   for `a[i] = ..`. A call the verifier cannot follow -- through a function
-  value or a trait object, to an `extern` function, into code with a
-  closure or an effect -- gets no inferred frame: every field, element
-  array and length of the types it may write becomes unknown, or the whole
-  heap. `spawn f(args)` counts as the call `f(args)`: the task ends before
+  value or a trait object, to an `extern` function, into code with an
+  effect or a closure that may be called by anything it is passed to --
+  gets no inferred frame: every field, element array and length of the
+  types it may write becomes unknown, or the whole heap. A function
+  parameter that the function only ever calls (`f(x)`), and never passes
+  on, stores or captures, is no unknown code: its code is the caller's, who
+  must pass a closure literal or a named function there. The closure runs
+  during the call, so the call also makes unknown what it writes -- per
+  object through a local of the caller it captured (one it does not
+  assign), per type through its own parameters -- and a named function
+  counts with everything its write set covers. A closure stored in a local
+  or a field, or a function value passed on, stays unknown code. `spawn f(args)` counts as the call `f(args)`: the task ends before
   its `scope` does, and nothing mutable the caller can reach crosses into
   it except through a raw address, whose every use is an `extern`
   intrinsic (see "What crosses between tasks"). Every call may allocate.
@@ -4817,7 +5045,7 @@ Every call of a service must be in a function that holds, as a parameter, a
 | `codira_time_*` | `Clock` |
 | `codira_process_*`, `codira_exit`, `codira_abort` | `Process` |
 | `codira_env_*` | `Env` |
-| `codira_net_*` | `Net` |
+| `codira_net_*`, `codira_tls_*` | `Net` |
 | any other `extern` function that is not a `codira_*` runtime service (C, libm, ..) | `Ffi` |
 
 The runtime's computation, memory, hashing, tensor and in-memory database
@@ -4865,9 +5093,13 @@ standard-library function as a value (`let f = tcp_connect`, or passing it on)
 needs what it reaches, at the function that names it, as a call would; and
 making a value into a `dyn Trait` whose vtable runs a standard-library method
 that reaches a service needs it at the function that makes the object. The
-check follows these and direct and method calls. It does not follow a call
-through a generic parameter's trait method (the implementation is not known at
-the call), and it enforces nothing at run time.
+check follows these and direct and method calls, and a trait method called
+through a generic parameter: `func run[T: Reader](r: T) { r.read() }` is checked
+where it is instantiated, so a function that calls `run(sock)` with a
+standard-library `Sock` whose `read` reaches the network needs `Net` (through
+nested generic functions too). A call through a function value or a trait object
+that the program receives from elsewhere is not followed (the callee is not
+known there), and the check enforces nothing at run time.
 `@gated(C)` on a standard-library function is honoured the same way, in enforce
 mode only; outside it the standard library's gates are not checked, where a
 program's own `@gated` functions are always checked.
@@ -5068,95 +5300,7 @@ turns a `DB_ERR_*` code (`< 0`) into `Err(code)` so a write can be followed by
 database on the same thread runs nothing and returns `Err(TxError.Nested)`
 (`DB_ERR_NESTED`, `-18`, from `db_scope_enter`): call it once and pass `txn`
 down. There is no compile-time check of this. Isolation is snapshot isolation, as for any transaction;
-`transact` does not retry on `Conflict`; `transact_retry` does.
-
-**Schema evolution.** `Users.create_table(txn)` also brings a table that is
-already stored to the declaration, in the transaction you pass it, so a
-program that declares more than the database has just reopens it:
-
-- **A new column** declared after every stored one: `qty: i64 default 5`,
-  `note: String?` (a nullable column defaults to NULL). Rows already stored
-  are not rewritten; they read the default. The default is an integer, float,
-  `true`/`false` or plain string literal of the column's type (`default -1`,
-  `default "none"`), never on a key column. A new non-null column with no
-  default is refused.
-- **A new index**, simple or composite: built from the rows already stored,
-  in the same transaction. **A dropped index**: its entries are deleted. An
-  index with the same name on other columns is dropped and rebuilt.
-- Each change bumps the table's **schema version** (stored with the table, and
-  in every row); a declaration equal to the stored table changes nothing.
-- **Refused**, with `DB_ERR_SCHEMA` (`-16`) and a message on standard error
-  that names the column, nothing written: a column removed from the
-  declaration, one whose type or optionality changed, one moved before
-  another (declare new columns last), a new column with no default, a
-  different primary key. Rewriting rows is a migration the program must say:
-  see `migrate` below (a primary key cannot be changed).
-- All of it happens in the caller's transaction, so it commits or aborts as a
-  whole: a crash during the commit leaves the old schema with its old indexes,
-  or the new one with indexes that agree with the rows, never a mixture
-  (`a_crash_during_an_evolution_leaves_the_old_schema_or_the_new_one` crashes
-  at every storage operation). Another transaction that evolves the same
-  table first makes this one's commit a conflict (`-3`); evolve in a
-  `transact_retry`. Handles and cached schemas of other transactions go stale
-  at the version change, as for any schema change.
-
-A name that is a column but not an index gets a pointed error instead of
-"method does not exist": `Users.age(txn, 3)` or `Users.age_ordered(..)` says
-"field `age` is not indexed; add `index by_age(age)` to `table Users` to look
-rows up or order them by it" (a key column points at `get`, `all` and
-`between`; a column an index covers names that index).
-
-**Migrations: `migrate`.** What evolution refuses, a `migrate` block in the
-declaration says how to do, rewriting every stored row:
-
-```codira
-table People {
-    key id: i64,
-    name: String,                       // was `fullname`
-    age: String,                        // was an `i64`
-    score: i64 default 7,               // new
-    index by_city_name(city, name),
-    migrate {
-        rename fullname -> name,        // the old column's values become `name`
-        retype age: i64 via age_text,   // `age_text(old: i64) -> String`, per row
-        drop nick,                      // the values are discarded
-    }
-}
-func age_text(v: i64) -> String { f"{v}y" }
-```
-
-- **Steps**: `rename old -> new`, `retype column: OldType via function` (the
-  function takes the stored value, of the old type written, `T?` allowed, and
-  returns the declared type; it is an ordinary function, type-checked as one,
-  and runs once per row), and `drop column`. A key column can be renamed but
-  not dropped or retyped (keys are stored in their type's order).
-- **Atomic.** The plan is built in memory; nothing is written until every row
-  is converted, then every row is rewritten in the new layout, every old
-  index entry is deleted, every declared index is rebuilt and the schema
-  version rises, in your transaction, so it commits or aborts whole. A
-  conversion that panics ends the process before any write (the old table is
-  as it was); a crash during the commit leaves the old table or the new
-  one (the engine test crashes at every storage operation).
-- **Idempotent.** Steps with nothing to do are skipped: a rename whose old
-  name is gone, a drop of a column that is gone, a retype of a column that
-  already has the declared type. A stored table that already is the declared
-  one is not rewritten and its version does not change, so the block can stay
-  in the source for as long as old databases may exist.
-- **Everything else stays an error**: a removed, retyped or moved column the
-  block does not mention is refused with the step to write
-  (`migrate { retype age: i64 via <function> }`). A rename and an index on the
-  renamed column work together: declare the index on the new name; it is
-  rebuilt with the rest. Each step is checked at the declaration: a rename to
-  a column that is not declared, a `drop` of a declared column, a retype of
-  a key column, two steps for one column, two `migrate` blocks.
-- `T.schema_version(txn) -> i64` is the stored table's version (reserved
-  name).
-
-**Retrying a conflict.** `transact_retry(db, attempts, body)` is `transact`
-run again, with a new transaction and snapshot, while it ends in
-`TxError.Conflict`, up to `attempts` runs (at least one); any other outcome is
-returned at once, an `Err` from the body included. `body` runs once per
-attempt, so it must only read and write the database, or be safe to repeat.
+`transact` does not retry on `Conflict`.
 
 **Schema evolution.** `Users.create_table(txn)` also brings a table that is
 already stored to the declaration, in the transaction you pass it, so a
@@ -6221,9 +6365,29 @@ anyway: its rejections record why, and no checker admits it.
     proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
     `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, and a heap call to a callee declared
-    `refines`/`replaces` or `equal` only under `when`. These are reported as
-    unsupported and the update is refused.
+    allocation inside a `while` loop, a heap call to a callee `equal` only
+    under `when`, and a heap call to a changed callee that may write
+    anything. These are reported as unsupported and the update is refused.
+  - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
+    its own version's frame, using `verify::frame_infer`'s inferred frame
+    (fields of objects named from the arguments, whole components
+    elsewhere) or the type-level write set. Each side then assumes its own
+    version's `ensures`, evaluated after the call with `old(e)` read before
+    it. Two implementations of `ensures c.n == old(c.n) + 1` make their
+    callers equal. A clause with an index or a division (`c.n == old(c.n) /
+    k`) is assumed where its side conditions hold (in bounds, no trap), and
+    those are proven at the call: the caller must show `k != 0` there, from
+    its path or its `requires`.
+  - A `requires` that reads the heap (`c.n > 0`, `a.len() > 0`) bounds the
+    inputs too: each side evaluates it over the shared entry heap. It, and
+    a scalar `requires` that divides by anything but a non-zero literal, is
+    assumed where its own index and division side conditions hold, so
+    `requires a[0] > 0` says nothing of an empty array and `requires 10 / k
+    == 5` nothing of `k == 0`; write `a.len() > 0 && a[0] > 0`, `k != 0 &&
+    10 / k == 5`.
+  - Declared relations are assumed only at objects that certainly existed
+    on entry: parameters, and objects reached before any call or loop
+    summary that may allocate.
   - A counterexample is printed when the query used no call or loop
     abstraction, read no array length and allocated nothing. It is then a real input on which
     the versions differ, and it names the heap components they leave
@@ -6234,9 +6398,22 @@ anyway: its rejections record why, and no checker admits it.
 - **Per named function:**
   - `refines`: `pre` (old requires => new), `post` (old requires && new ensures
     => old ensures) and `body` (the new body's own verification queries).
-    A new version that may write the heap is not admitted by its contract,
-    because frames (`modifies`) are not compared across versions. Declare it
-    `equal`, or `replaces` with the callers' obligations.
+    A new version that may write the heap must keep within the old one's
+    frame (inferred by `verify::frame_infer`, else the type-level write set;
+    compared by parameter, field path, class and field). An extra write is
+    refused and named: `the new version may write `Account.id` of `a`, which
+    the old version's frame does not include`. A version with `modifies` is
+    not compared (refused). Clauses that read the heap (`a.balance`,
+    `old(a.balance)`) are compared over one heap before and one after the
+    call, shared by both versions. `post` assumes the new frame between
+    them: a component it cannot write keeps its value, and one it writes at
+    named objects keeps it everywhere else, so an old `ensures o.m ==
+    old(o.m)` follows when the new version writes only `c.n`. Where the
+    frame may write a component at any object, or an object may alias one
+    it writes, nothing is assumed. This
+    needs every class to keep its layout; with a layout change, declare the
+    function `replaces`. Example: `examples/updates/ledger/v6_audited` to
+    `v7_audited_wider` (admitted) and `v8_audited_leak` (refused).
   - `replaces`: `body`, plus `callers` (the call-site obligations of every call
     to it in the new program).
   - A function declared `refines`/`replaces` with no contract is recorded as
@@ -6268,6 +6445,17 @@ anyway: its rejections record why, and no checker admits it.
     says why, and `Runtime::update_decisions()` counts decisions.
   - The admitted bytes become the base of the next update. A gated update may
     not bring a new dependency library.
+  - **Prover revision:** a certificate records the revision of the prover's
+    premises it was written at (`header.prover_revision`,
+    `codira_update::PROVER_REVISION`, whose docs list what each revision
+    added). The number goes up whenever what the prover assumes gets
+    stronger or more sound. `codira update check` prints it, and warns when
+    it is below the current one. A host refuses lower ones with
+    `RuntimeBuilder::update_min_prover_revision(n)` /
+    `Runtime::set_update_min_prover_revision(n)` (C:
+    `codira_runtime_set_update_min_prover_revision`); the default, 0, admits
+    every certificate. A certificate older than the field reads as
+    revision 0. The format (`codira-update-certificate/1`) is unchanged.
   - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
     after `codira_runtime_create`; the runtime keeps the bytes of every
     library it loads), `codira_runtime_update_decisions`,

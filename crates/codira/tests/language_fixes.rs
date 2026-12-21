@@ -2,40 +2,38 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests, through the real `codira` binary, of language
-//!   constructs the compiler used to accept without compiling them as
-//!   written:
+//! - End-to-end tests, through the real `codira` binary, of language constructs
+//!   the compiler used to accept without compiling them as written:
 //!   - functions returning `never`: built and run, locally, as `extern "C"`
 //!     declarations and across modules, on the LLVM backend and on the
 //!     Cranelift `--jit` backend;
-//!   - in-place parameters (`inout`, `mut`), which compiled to a copy and
-//!     now change the caller's variable under an aliasing rule, while
-//!     `out`, `mut T` and `&mut T` are rejected;
+//!   - in-place parameters (`inout`, `mut`), which compiled to a copy and now
+//!     change the caller's variable under an aliasing rule, while `out`, `mut
+//!     T` and `&mut T` are rejected;
 //!   - module-level `let` and `var`, which were dropped and are rejected;
 //!   - assignment to a `let` binding, which is rejected, while what a `let`
 //!     refers to but does not hold (a class field, an array element) stays
 //!     assignable;
-//!   - a call of a method or an associated function of another module's
-//!     type, which stopped code generation with "unknown function": method
-//!     calls never reached the dispatch table, and the receiver was left out
-//!     of the boxing on both sides of a call through it;
-//!   - a `()` field or enum payload (`Result[(), E]`), whose type the
-//!     runtime could not load: it was given a structural type id that no
-//!     module exports, instead of the runtime's own `()`.
+//!   - a call of a method or an associated function of another module's type,
+//!     which stopped code generation with "unknown function": method calls
+//!     never reached the dispatch table, and the receiver was left out of the
+//!     boxing on both sides of a call through it;
+//!   - a `()` field or enum payload (`Result[(), E]`), whose type the runtime
+//!     could not load: it was given a structural type id that no module
+//!     exports, instead of the runtime's own `()`.
 //!   - an `if` chain whose last `else if` leaves on both branches, which
 //!     crashed the code generator;
-//!   - non-generic methods of another module's types (value structs,
-//!     classes, enums), which could not be called from outside it;
-//!   - a private function named like a C library function (`error`),
-//!     which the dynamic linker bound to the C library's;
-//!   - an assignment to an element or a field of a number or `bool`
-//!     (`xs[f()] += 1`, `xs[f()] = v`), which evaluated the place's
-//!     operands twice -- once to read the old value, once for the store --
-//!     and crashed the code generator when the instance was a call result
-//!     (`make().n += 1`);
-//!   - a record literal naming its fields in another order than the
-//!     declaration (`P { y: 2.5, x: 1 }`), whose values were stored by
-//!     position, not by name.
+//!   - non-generic methods of another module's types (value structs, classes,
+//!     enums), which could not be called from outside it;
+//!   - a private function named like a C library function (`error`), which the
+//!     dynamic linker bound to the C library's;
+//!   - an assignment to an element or a field of a number or `bool` (`xs[f()]
+//!     += 1`, `xs[f()] = v`), which evaluated the place's operands twice --
+//!     once to read the old value, once for the store -- and crashed the code
+//!     generator when the instance was a call result (`make().n += 1`);
+//!   - a record literal naming its fields in another order than the declaration
+//!     (`P { y: 2.5, x: 1 }`), whose values were stored by position, not by
+//!     name.
 
 use std::{
     path::Path,
@@ -310,13 +308,31 @@ public func main() {
 fn in_place_arguments_must_be_exclusive_mutable_places() {
     let prelude = "struct P { x: i64 }\nclass C { v: i64 }\nfunc bump(inout n: i64) { n += 1 }\nfunc add(inout n: i64, m: i64) { n += m }\nfunc grow(inout s: String) { s = f\"{s}!\" }\n";
     for (body, what) in [
-        ("let n: i64 = 1\n bump(n)", "bound with `let`; declare it with `var n`"),
-        ("bump(1)", "must be a local variable or a field of a value struct"),
-        ("var c = C { v: 1 }\n bump(c.v)", "must be a local variable or a field of a value struct"),
-        ("var xs: [i64] = [1]\n bump(xs[0])", "must be a local variable or a field of a value struct"),
+        (
+            "let n: i64 = 1\n bump(n)",
+            "bound with `let`; declare it with `var n`",
+        ),
+        (
+            "bump(1)",
+            "must be a local variable or a field of a value struct",
+        ),
+        (
+            "var c = C { v: 1 }\n bump(c.v)",
+            "must be a local variable or a field of a value struct",
+        ),
+        (
+            "var xs: [i64] = [1]\n bump(xs[0])",
+            "must be a local variable or a field of a value struct",
+        ),
         ("var n: i64 = 1\n add(n, n)", "`n` is passed in place"),
-        ("var s = \"text\"\n grow(s)", "its type must be exactly the parameter's"),
-        ("var n: i64 = 1\n let f = bump", "cannot be used as a function value"),
+        (
+            "var s = \"text\"\n grow(s)",
+            "its type must be exactly the parameter's",
+        ),
+        (
+            "var n: i64 = 1\n let f = bump",
+            "cannot be used as a function value",
+        ),
         ("var n: i64 = 1\n let g = func() { bump(n) }", "captured"),
     ] {
         let program = format!("{prelude}public func main() {{\n {body}\n}}\n");
@@ -327,24 +343,336 @@ fn in_place_arguments_must_be_exclusive_mutable_places() {
 
     let (ok, stderr) = check(&[(
         "mod.code",
-        "public func bump(inout n: i64) { n += 1 }\npublic func main() {}\n",
-    )]);
-    assert!(!ok);
-    assert!(stderr.contains("cannot be `public` yet"), "{stderr}");
-
-    let (ok, stderr) = check(&[(
-        "mod.code",
         "extern \"C\" { func fill(mut x: i64); }\npublic func main() {}\n",
     )]);
     assert!(!ok);
     assert!(stderr.contains("cannot be `extern` or `@asm`"), "{stderr}");
 
+    // The aliasing rule holds across modules too.
     let (ok, stderr) = check(&[
-        ("mod.code", "import helper.{bump}\npublic func main() {\n var n: i64 = 1\n bump(n)\n}\n"),
-        ("helper.code", "internal func bump(inout n: i64) { n += 1 }\n"),
+        (
+            "mod.code",
+            "import helper.{add}\npublic func main() {\n var n: i64 = 1\n add(n, n)\n}\n",
+        ),
+        (
+            "helper.code",
+            "public func add(inout n: i64, m: i64) { n += m }\n",
+        ),
     ]);
     assert!(!ok);
-    assert!(stderr.contains("can be called only from its own module"), "{stderr}");
+    assert!(stderr.contains("`n` is passed in place"), "{stderr}");
+}
+
+/// A `public` function may take a parameter in place, and another module
+/// may call it: the exported convention passes the address of the caller's
+/// storage, with the signature recording the parameter as a mutable
+/// pointer to its type. A number, a value struct, two in-place arguments,
+/// and a `String` the other module writes into the caller's variable
+/// (kept alive across collections).
+#[test]
+fn in_place_parameters_cross_modules() {
+    let helper = r#"
+public struct Point { public x: i64, public y: i64 }
+public func bump(inout n: i64) { n += 1 }
+public func shift(mut p: Point, by: i64) { p.x += by; p.y += by }
+public func swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t }
+public func label(inout s: String, n: i64) { s = f"{s}-{n}" }
+"#;
+    let main = r#"
+import helper.{bump, Point, shift, swap, label}
+public func main() {
+    var n: i64 = 1
+    bump(n)
+    bump(n)
+    println(n)
+    var p = Point { x: 1, y: 2 }
+    shift(p, 10)
+    println(p.x + p.y)
+    var a: i64 = 3
+    var b: i64 = 4
+    swap(a, b)
+    println(a * 10 + b)
+    var s: String = "a"
+    for i in 0..2000 {
+        label(s, i % 3)
+        if s.len() > 40 { s = "a" }
+        let garbage: [i64] = [i, i]
+    }
+    println(s.len() > 0)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("helper.code", helper)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "3\n23\n43\ntrue\n");
+}
+
+/// `std.hashlib.hasher` changes a program's hasher in place across the
+/// module boundary: its FNV-1a agrees with `String`'s own `hash_value`
+/// (FNV-1a of the bytes), the by-value `Hasher` trait agrees with the
+/// in-place functions, and `reset` starts over.
+#[test]
+fn the_std_hasher_takes_the_hasher_in_place() {
+    let main = r#"
+import std.hashlib.hasher.{Hasher, AHasher, Fnv1aHasher, ahasher_new, ahasher_write_u64,
+    ahasher_write_string, ahasher_finish, ahasher_reset, fnv1a_hasher_new,
+    fnv1a_write_string, fnv1a_write_u64, fnv1a_finish, hash_with}
+import std.hashlib.hash.{Hashable}
+public func main() {
+    let k = 42
+    let text: String = f"hello {k}"
+    var f = fnv1a_hasher_new()
+    fnv1a_write_string(f, text)
+    println(fnv1a_finish(f) == text.hash_value())
+    var a = ahasher_new()
+    ahasher_write_u64(a, 7)
+    ahasher_write_string(a, text)
+    let by_value = ahasher_new().write_u64(7).write_string(text).finish()
+    println(ahasher_finish(a) == by_value)
+    ahasher_reset(a)
+    println(ahasher_finish(a) == ahasher_new().finish())
+    var g = fnv1a_hasher_new()
+    fnv1a_write_u64(g, (9 as u64).hash_value())
+    println(hash_with(fnv1a_hasher_new(), 9 as u64) == fnv1a_finish(g))
+    println(hash_with(ahasher_new(), 5 as u64) == ahasher_new().write_u64((5 as u64).hash_value()).finish())
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "true\ntrue\ntrue\ntrue\ntrue\n");
+}
+
+/// `std.atomic.atomic`: an atomic is a handle to a cell of a region, so
+/// the copies spawned tasks receive share it: eight tasks adding 1000 each
+/// leave 8000, and compare-exchange stores only on the expected value.
+#[test]
+fn std_atomics_are_shared_by_tasks() {
+    let main = r#"
+import std.atomic.atomic.{AtomicU64, AtomicI64, AtomicBool, MemoryOrder, atomic_fence, memory_order_name}
+import std.memory.region.{region_new, region_free}
+func add_many(counter: AtomicU64, n: i64) {
+    for i in 0..n { let _ = counter.fetch_add(1, MemoryOrder.Relaxed) }
+}
+public func main() {
+    let region = region_new()
+    let counter = AtomicU64.new_in(region, 0)
+    scope {
+        for t in 0..8 { spawn add_many(counter, 1000) }
+    }
+    atomic_fence(MemoryOrder.SeqCst)
+    println(counter.load(MemoryOrder.SeqCst))
+    let signed = AtomicI64.new_in(region, -5)
+    let missed = signed.compare_exchange(3, 9, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+    let won = signed.compare_exchange(-5, 9, MemoryOrder.AcqRel, MemoryOrder.Acquire)
+    println(f"{missed.success} {won.success} {won.old_value}")
+    println(signed.fetch_sub(10, MemoryOrder.SeqCst) + signed.load(MemoryOrder.SeqCst))
+    let flag = AtomicBool.new_in(region, false)
+    println(flag.exchange(true, MemoryOrder.SeqCst))
+    println(flag.load(MemoryOrder.SeqCst))
+    println(memory_order_name(MemoryOrder.AcqRel))
+    let _ = region_free(region)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "8000\nfalse true -5\n8\nfalse\ntrue\nAcqRel\n");
+}
+
+/// A method's receiver on a value type is a copy of the caller's value, so
+/// an assignment to it (or to a field of it) that nothing reads afterwards
+/// is lost: an error naming both fixes. Assignments whose value is read
+/// (returned, passed on, a loop's condition) and writes into shared
+/// storage (a class's field, an array element) are not.
+#[test]
+fn lost_writes_to_a_receiver_are_errors() {
+    let lost = r#"
+struct S { x: i64, xs: [i64] }
+extend S {
+    func reset(self) { self.x = 0 }
+    func bump(self) { self.x = self.x + 1 }
+    func replace(self) { self = S { x: 0, xs: [] } }
+    func next(self) -> i64 {
+        let v = self.x
+        self.x += 1
+        v
+    }
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", lost)]);
+    assert!(!ok);
+    assert_eq!(
+        stderr
+            .matches("error: this assignment is lost: the receiver of `")
+            .count(),
+        4,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "declare the receiver `inout self` to change the caller's variable, or return the \
+             changed value (`-> S`, ending with `self`)"
+        ),
+        "{stderr}"
+    );
+
+    let kept = r#"
+struct S { x: i64, xs: [i64] }
+class C { n: i64 }
+struct H { c: C }
+extend S {
+    func bumped(self) -> S { self.x += 1; self }
+    func scaled_sum(self, k: i64) -> i64 { self.x = self.x * k; self.x + 1 }
+    func set_first(self) { self.xs[0] = 7 }
+    func drain(self) -> i64 {
+        var total = 0
+        while self.x > 0 { total += self.x; self.x -= 1 }
+        total
+    }
+}
+extend H {
+    func touch(self) { self.c.n = 1 }
+}
+extend C {
+    func reset(self) { self.n = 0 }
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", kept)]);
+    assert!(ok, "{stderr}");
+}
+
+/// `inout self`: a value struct's method that changes the caller's
+/// variable -- a counter, an iterator, a field of a struct held in a
+/// variable, and from another module -- checked at the call like any
+/// in-place argument, and refused on a class, a trait method or a receiver
+/// that is not a mutable variable of the caller's.
+#[test]
+fn in_place_receivers() {
+    let helper = r#"
+public struct Counter { public n: i64 }
+extend Counter {
+    public func bump(inout self) { self.n += 1 }
+    public func add(inout self, k: i64) -> i64 { self.n += k; self.n }
+}
+"#;
+    let main = r#"
+import helper.{Counter}
+struct Pair { a: Counter, b: Counter }
+struct Span { lo: i64, hi: i64 }
+extend Span {
+    func next(inout self) -> i64? {
+        if self.lo >= self.hi { return nil }
+        let v = self.lo
+        self.lo += 1
+        v
+    }
+}
+extend Pair {
+    func bump_both(inout self) { self.a.bump(); let _ = self.b.add(10) }
+}
+public func main() {
+    var c = Counter { n: 1 }
+    c.bump()
+    c.bump()
+    println(c.n)
+    println(c.add(5))
+    var p = Pair { a: Counter { n: 0 }, b: Counter { n: 0 } }
+    p.bump_both()
+    p.a.bump()
+    println(p.a.n * 100 + p.b.n)
+    var r = Span { lo: 3, hi: 6 }
+    var total = 0
+    while true {
+        if let v = r.next() { total += v } else { break }
+    }
+    println(total)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main), ("helper.code", helper)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "3\n8\n210\n12\n");
+
+    let wrong = r#"
+struct Counter { n: i64 }
+class Box { n: i64 }
+trait Bumps { func bump(inout self); }
+extend Counter {
+    func add(inout self, k: i64) -> i64 { self.n += k; self.n }
+}
+extend Box {
+    func clear(inout self) { self.n = 0 }
+}
+public func main() {
+    let c = Counter { n: 1 }
+    let _ = c.add(1)
+    var d = Counter { n: 1 }
+    let _ = d.add(d.n)
+    let xs = [Counter { n: 1 }]
+    let _ = xs[0].add(1)
+}
+"#;
+    let (ok, stderr) = check(&[("mod.code", wrong)]);
+    assert!(!ok);
+    for message in [
+        "`bump` takes a parameter in place, so it cannot be a trait method yet",
+        "`clear` takes its receiver in place (`inout self`), which only a method of a value \
+         struct can",
+        "`c` is passed in place to `add`, which may change it, but it is bound with `let`",
+        "`d` is passed in place to `add`, so no other operand of the call may use it",
+        "the receiver of `add` is passed in place, so it must be a local variable or a field \
+         of a value struct held in one",
+    ] {
+        assert!(stderr.contains(message), "{message}\n{stderr}");
+    }
+
+    // The verifier knows nothing of the receiver's new value; the
+    // information-flow checker refuses a secret left in it.
+    let analyses = r#"
+struct Counter { n: i64 }
+extend Counter {
+    func bump(inout self) { self.n += 1 }
+    func leak(inout self, key: secret i64) { self.n = key }
+}
+func unknown_after() -> i64
+    ensures result == 1
+{
+    var c = Counter { n: 0 }
+    c.bump()
+    c.n
+}
+public func main() {}
+"#;
+    let (ok, stderr) = check(&[("mod.code", analyses)]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("postcondition might not hold: `result == 1`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the receiver is passed in place (`inout self`), but what it holds"),
+        "{stderr}"
+    );
+}
+
+/// The parameter conventions are contextual words: one followed by `:` is
+/// the parameter's name (`func f(inout: i64)`), and stays usable as a name
+/// in the body.
+#[test]
+fn convention_words_can_name_parameters() {
+    let main = r#"
+func f(inout: i64, read: bool, out: i64) -> i64 {
+    if read { inout + out } else { 0 }
+}
+func g(inout n: i64) { n += 1 }
+public func main() {
+    var m: i64 = 1
+    g(m)
+    println(f(m, true, 40))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "42\n");
 }
 
 /// Every analysis sees a call with in-place arguments as changing exactly
@@ -426,17 +754,20 @@ public func main() { println(caller()) }
         ),
         "{stdout}"
     );
-    assert!(stdout.contains("in `caller`: class `Box`: moved to the stack"), "{stdout}");
+    assert!(
+        stdout.contains("in `caller`: class `Box`: moved to the stack"),
+        "{stdout}"
+    );
 }
 
-/// What a copy implements is still accepted: a mutable receiver is a
-/// mutable local copy, and returning the new value is how to update one.
+/// What a copy implements is still accepted: a receiver is a local copy,
+/// and returning the new value is how to update one by copy.
 #[test]
 fn by_copy_updates_still_work() {
     let program = r"
 struct S { v: i64 }
 extend S {
-    func bumped(var self) -> S { self.v = self.v + 1; self }
+    func bumped(self) -> S { self.v = self.v + 1; self }
 }
 func bump(s: S) -> S { S { v: s.v + 1 } }
 public func main() {
@@ -920,7 +1251,10 @@ public func main() {
         "func total(xs: [i64]) -> i64 { xs.sum() }\npublic func main() {\n let a: [i64] = [1]\n println(total(a^) + total(a))\n}\n",
     )]);
     assert!(!ok);
-    assert!(stderr.contains("`a` is used after `a^` transferred it"), "{stderr}");
+    assert!(
+        stderr.contains("`a` is used after `a^` transferred it"),
+        "{stderr}"
+    );
 }
 
 /// A number literal fits its type wherever it is written. Under `as` it is
@@ -992,14 +1326,26 @@ fn literal_range_checks_reach_every_position() {
     let positions: [(&str, &str); 10] = [
         ("argument", "take(LIT)"),
         ("cast", "let v = LIT as T\n    take(v)"),
-        ("if branch", "let v: T = if flag { LIT } else { 0 }\n    take(v)"),
-        ("match arm", "let v: T = match flag { true -> LIT, false -> 0 }\n    take(v)"),
+        (
+            "if branch",
+            "let v: T = if flag { LIT } else { 0 }\n    take(v)",
+        ),
+        (
+            "match arm",
+            "let v: T = match flag { true -> LIT, false -> 0 }\n    take(v)",
+        ),
         ("closure body", "let f = func() -> T { LIT }\n    take(f())"),
         ("array element", "let xs: [T] = [0, LIT]\n    take(xs[0])"),
         ("struct field", "let h = Holder { v: LIT }\n    take(h.v)"),
-        ("nested block", "let v: T = { let w: T = LIT; w }\n    take(v)"),
+        (
+            "nested block",
+            "let v: T = { let w: T = LIT; w }\n    take(v)",
+        ),
         ("return", "take(give())"),
-        ("compound assignment", "var v: T = 0\n    v += LIT\n    take(v)"),
+        (
+            "compound assignment",
+            "var v: T = 0\n    v += LIT\n    take(v)",
+        ),
     ];
     for (ty, max) in widths {
         for (position, code) in positions {
@@ -1013,7 +1359,10 @@ fn literal_range_checks_reach_every_position() {
                 let (ok, stderr) = check(&[("mod.code", &program)]);
                 let reported = stderr.contains(&format!("literal out of range for `{ty}`"));
                 if fits {
-                    assert!(ok, "{ty} {value} rejected as {position}:\n{program}\n{stderr}");
+                    assert!(
+                        ok,
+                        "{ty} {value} rejected as {position}:\n{program}\n{stderr}"
+                    );
                 } else {
                     assert!(
                         !ok && reported,
@@ -1103,5 +1452,226 @@ public func main() {
         let (code, stdout, stderr) = run(&[("mod.code", program)], args);
         assert_eq!(code, Some(0), "{args:?}: {stderr}");
         assert_eq!(stdout, expected, "{args:?}");
+    }
+}
+
+/// `check = check ^ <-c` is xor with a received value (it parsed as the
+/// transfer `check^` and a send), and a `<-a` that begins the line after a
+/// `spawn f(a, n)` is its own receive (it parsed as a send continuing the
+/// `spawn`).
+#[test]
+fn xor_with_a_receive_and_a_receive_on_its_own_line() {
+    let program = r#"
+func produce(ch: Channel[i64], n: i64) { for i in 0..n { ch <- i + 1 } }
+public func main() {
+    scope {
+        let c = channel(4)
+        spawn produce(c, 3)
+        var check: i64 = 0
+        check = check ^ <-c
+        check = check ^ <-c
+        check = check ^ <-c
+        println(check)
+    }
+    scope {
+        let a = channel(1)
+        spawn produce(a, 1)
+        <-a
+    }
+    println("done")
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "0\ndone\n");
+}
+
+/// A negative literal pattern matches the negative value: the unary minus
+/// was dropped, so `-4 -> ..` matched `4` (and `E.Net(-4)` matched
+/// `Net(4)`). Every integer width including `MIN`, `i128`, floats, enum
+/// payloads and optionals; `-4` and `4` are different values to
+/// exhaustiveness; a negative pattern on an unsigned type, `-` on a
+/// non-number and an out-of-range pattern are errors; and a verified
+/// function with such patterns checks. `--jit` runs a `match` on LLVM.
+#[test]
+fn negative_literal_patterns_match_negative_values() {
+    let program = r"
+enum E { Net(i64), Other }
+func plain(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2, _ -> 0 } }
+func i32s(x: i32) -> i64 { match x { -1 -> 10, _ -> 0 } }
+func i8s(x: i8) -> i64 { match x { -128 -> 1, 127 -> 2, _ -> 0 } }
+func floats(x: f64) -> i64 { match x { -1.5 -> 1, 1.5 -> 2, _ -> 0 } }
+func payload(e: E) -> i64 { match e { E.Net(-4) -> 1, E.Net(4) -> 2, E.Net(_) -> 3, E.Other -> 4 } }
+func opt(o: i64?) -> i64 { match o { nil -> 0, -7 -> 1, _ -> 2 } }
+func wide(x: i128) -> i64 { match x { -1 -> 1, _ -> 0 } }
+func sign(x: i64) -> i64
+    ensures result >= 0 && result <= 2
+{
+    match x { -1 -> 0, 0 -> 1, _ -> 2 }
+}
+public func main() {
+    println(plain(-4)) println(plain(4)) println(plain(0)) println(i32s(-1)) println(i32s(1))
+    println(i8s(-128)) println(i8s(127)) println(i8s(0))
+    println(floats(-1.5)) println(floats(1.5)) println(floats(0.0))
+    println(payload(E.Net(-4))) println(payload(E.Net(4))) println(payload(E.Net(5))) println(payload(E.Other))
+    println(opt(nil)) println(opt(-7)) println(opt(7))
+    println(wide(-1)) println(wide(1))
+    println(sign(-1)) println(sign(1))
+}
+";
+    let expected = "1\n2\n0\n10\n0\n1\n2\n0\n1\n2\n0\n1\n2\n3\n4\n0\n1\n2\n1\n0\n0\n2\n";
+    for args in [&[][..], &["--jit"][..]] {
+        let (code, stdout, stderr) = run(&[("mod.code", program)], args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+    }
+
+    for (function, message) in [
+        (
+            "func a(x: u8) -> i64 { match x { -1 -> 1, _ -> 0 } }",
+            "a negative pattern cannot match an unsigned `u8`",
+        ),
+        (
+            "func b(x: i8) -> i64 { match x { -129 -> 1, _ -> 0 } }",
+            "literal out of range for `i8`",
+        ),
+        (
+            "func c(x: u8) -> i64 { match x { 300 -> 1, _ -> 0 } }",
+            "literal out of range for `u8`",
+        ),
+        (
+            "func d(x: bool) -> i64 { match x { -true -> 1, _ -> 0 } }",
+            "`-` in a pattern applies only to a number literal",
+        ),
+        (
+            "func e(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2 } }",
+            "`match` is not exhaustive",
+        ),
+    ] {
+        let program = format!("{function}\npublic func main() {{}}\n");
+        let (ok, stderr) = check(&[("mod.code", &program)]);
+        assert!(!ok, "accepted: {function}");
+        assert!(stderr.contains(message), "{function}\n{stderr}");
+    }
+}
+
+/// A name nested in a pattern binds an optional payload whole, `nil`
+/// included, so `Result.Ok(found)` over a `Result[String?, E]` covers
+/// `Ok(nil)` (the match used to be reported not exhaustive); after an arm
+/// with `nil` at the same position (`Maybe(nil)`, then `Maybe(v)`) the name
+/// binds the present value, as before; at the top of an arm or an `if let`
+/// a name binds the payload, as before. Code that used such a name as the
+/// payload is told how to fix it.
+#[test]
+fn a_nested_name_binds_an_optional_whole() {
+    let program = r#"
+enum E { Bad }
+enum Token { Maybe(i64?), Other }
+func get(c: i64) -> Result[String?, E] {
+    if c == 0 { return Result.Err(E.Bad) }
+    if c == 1 { return Result.Ok(nil) }
+    let s: String = "found"
+    Result.Ok(s)
+}
+func a(c: i64) -> String {
+    match get(c) {
+        Result.Ok(found) -> if let s = found { s } else { "absent" },
+        Result.Err(e) -> "error",
+    }
+}
+func pair(p: (i64?, i64)) -> i64 { match p { (x, y) -> if x == nil { y } else { x! + y } } }
+func after_nil(t: Token) -> i64 { match t { Token.Maybe(nil) -> -1, Token.Maybe(v) -> v + 1000, Token.Other -> 0 } }
+func top(o: i64?) -> i64 { match o { nil -> 0, x -> x + 1 } }
+public func main() {
+    println(a(0)) println(a(1)) println(a(2))
+    println(pair((nil, 3))) println(pair((4, 3)))
+    println(after_nil(Token.Maybe(nil))) println(after_nil(Token.Maybe(5))) println(after_nil(Token.Other))
+    println(top(nil)) println(top(4))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "error\nabsent\nfound\n3\n7\n-1\n1005\n0\n0\n5\n");
+
+    let (ok, stderr) = check(&[(
+        "mod.code",
+        "enum E { Bad }\nfunc g(r: Result[i64?, E]) -> i64 { match r { Result.Ok(v) -> v + 1, Result.Err(_) -> 0 } }\npublic func main() {}\n",
+    )]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("`v` is a `i64?` here: a name inside a pattern binds an optional whole"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("or unwrap it with `if let`"), "{stderr}");
+}
+
+/// `send func(A) -> R`: a function value that may cross to a task. A
+/// closure gets the type where it is created, when everything it captures
+/// crosses without a copy; a named function converts as it is; a `send
+/// func` converts to the plain `func` of its signature. Handed to a task as
+/// an argument and sent on a channel; refused, each with the reason: a
+/// closure capturing an array or a class with a `var` field, a plain `func`
+/// value where a `send func` is expected, and a plain `func` given to a
+/// task.
+#[test]
+fn send_functions_cross_to_tasks() {
+    let program = r#"
+func double(x: i64) -> i64 { x * 2 }
+func serve(h: send func(i64) -> i64, x: i64, results: Channel[i64]) { results <- h(x) }
+func worker(jobs: Channel[send func(i64) -> i64], results: Channel[i64]) {
+    let f = <-jobs
+    results <- f(10)
+}
+public func main() {
+    let base: i64 = 100
+    let label: String = "x"
+    let add_base: send func(i64) -> i64 = func(x: i64) -> i64 { x + base + label.len() as i64 }
+    scope {
+        let results = channel(4)
+        spawn serve(add_base, 1, results)
+        spawn serve(double, 21, results)
+        let a = <-results
+        let b = <-results
+        println(a + b)
+    }
+    scope {
+        let jobs = channel(1)
+        let results = channel(1)
+        spawn worker(jobs, results)
+        jobs <- add_base
+        println(<-results)
+    }
+    let plain: func(i64) -> i64 = add_base
+    println(plain(0))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", program)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "144\n111\n101\n");
+
+    let errors = r#"
+class Counter { var n: i64 }
+func serve_plain(h: func(i64) -> i64, x: i64) {}
+public func main() {
+    let xs: [i64] = [1, 2]
+    let c = Counter { n: 0 }
+    let a: send func(i64) -> i64 = func(x: i64) -> i64 { x + xs[0] }
+    let b: send func(i64) -> i64 = func(x: i64) -> i64 { c.n + x }
+    let p: func(i64) -> i64 = func(x: i64) -> i64 { x }
+    let q: send func(i64) -> i64 = p
+    scope {
+        spawn serve_plain(p, 1)
+    }
+}
+"#;
+    let (ok, stderr) = check(&[("mod.code", errors)]);
+    assert!(!ok);
+    for expected in [
+        "this closure is a `send func`, so it may run in another task, but it captures `xs`, a `[i64]`, which cannot cross to a task",
+        "it captures `c`, a `Counter`, which cannot cross to a task",
+        "a `send func` is expected, and this is a `func(i64) -> i64`",
+        "a task cannot be given a `func(i64) -> i64`",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
 }

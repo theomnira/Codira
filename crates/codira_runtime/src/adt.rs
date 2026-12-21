@@ -234,8 +234,8 @@ impl<'s> Marshal<'s> for StructRef<'s> {
     {
         let struct_info = type_info.as_struct().unwrap();
 
-        // Copy the contents of the struct based on what kind of pointer we are dealing
-        // with
+        // Copy the contents of the struct based on what kind of pointer we are
+        // dealing with
         let gc_handle = if struct_info.is_value_struct() {
             // For a value struct, `ptr` points to a struct value.
 

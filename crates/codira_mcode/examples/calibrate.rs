@@ -3,12 +3,15 @@
 //! format). Port sets cannot be measured without hardware counters; they
 //! are taken from the table below and the profile says so.
 //!
-//! Usage: cargo run --release -p `codira_mcode` --example calibrate -- <profile-id> [ports-source]
+//! Usage: cargo run --release -p `codira_mcode` --example calibrate --
+//! <profile-id> [ports-source]
 
-use codira_mcode::measure::{Harness, Mode};
-use codira_mcode::profile::{FormCost, Profile};
-use codira_mcode::x86::{Reg, X86_64};
-use codira_mcode::{Block, Isa};
+use codira_mcode::{
+    measure::{Harness, Mode},
+    profile::{FormCost, Profile},
+    x86::{Reg, X86_64},
+    Block, Isa,
+};
 
 /// (form, representative instruction, live-ins, has a data input, uops, ports).
 type Row = (

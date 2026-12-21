@@ -75,8 +75,13 @@ const VALUE_PARAMETER_FIRST: TokenSet = patterns::PATTERN_FIRST.union(TokenSet::
 /// `Parser::at` compares the *already-lexed* token kind (`IDENT`) against
 /// the target kind and always fails. See grammar.ron's `contextual_keywords`
 /// doc comment.
+///
+/// A convention word followed by `:` (or by the end of the parameter) is the
+/// parameter's own name, not a convention: `func f(inout: i64)`,
+/// `func f(read: bool)`.
 fn eat_contextual_kw(p: &mut Parser<'_>, kw: &str, kind: crate::SyntaxKind) -> bool {
-    if p.at_contextual_kw(kw) {
+    let names_the_parameter = matches!(p.nth(1), T![:] | T![,] | T![')'] | T![=]);
+    if p.at_contextual_kw(kw) && !names_the_parameter {
         p.bump_remap(kind);
         true
     } else {
@@ -110,26 +115,30 @@ fn param(p: &mut Parser<'_>, optional_types: bool) {
 
 /// Parses the receiver, if this parameter list opens with one.
 ///
-/// Three spellings, all producing the same `SELF_PARAM`:
+/// Four spellings, all producing the same `SELF_PARAM`:
 ///
 /// * `self` -- the ordinary receiver.
-/// * `var self` -- a mutable receiver (`spec/LANGUAGE_SPEC.md` section 3's
-///   `func scale(var self)`).
-/// * `mut self` -- the Rust-style spelling of `var self`, accepted for the same
-///   reason `let mut x` is accepted as `var x` (see `expressions::let_stmt`):
-///   it is what idiomatic pre-redesign code writes, and mutability carries no
-///   semantics HIR tracks today under the shared mutability model of section 8.
+/// * `inout self` -- the receiver passed in place: the method changes the
+///   caller's variable (a value struct's inherent methods only; see
+///   `codira_hir::ty::infer::inout`).
+/// * `var self` and `mut self` -- parsed so that
+///   `codira_hir::unsupported_syntax` can reject them with a message: `mut`
+///   means in place elsewhere, and on the receiver either word would be a copy
+///   whose changes the caller never sees.
 ///
 /// `mut` is a *contextual* keyword, so it arrives as an `IDENT` and has to
 /// be promoted with `bump_remap`; `p.eat(T![mut])` never matches.
 fn opt_self_param(p: &mut Parser<'_>) {
     let at_var_self = p.at(T![var]) && p.nth(1) == T![self];
     let at_mut_self = p.at_contextual_kw("mut") && p.nth(1) == T![self];
+    let at_inout_self = p.at_contextual_kw("inout") && p.nth(1) == T![self];
 
-    if p.at(T![self]) || at_var_self || at_mut_self {
+    if p.at(T![self]) || at_var_self || at_mut_self || at_inout_self {
         let m = p.start();
         if at_mut_self {
             p.bump_remap(T![mut]);
+        } else if at_inout_self {
+            p.bump_remap(T![inout]);
         } else {
             p.eat(T![var]);
         }

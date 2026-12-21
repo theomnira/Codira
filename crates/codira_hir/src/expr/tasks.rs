@@ -15,9 +15,12 @@
 //! it. Nothing outlives the scope that started it, so no task can observe a
 //! frame that is gone.
 //!
-//! Tasks share nothing but channels: a spawned function takes only scalars
-//! (integers, floats, `bool`) and `Channel[T]` handles, and a channel carries
-//! only scalars. A channel, created by `channel(capacity)`, belongs to the
+//! Tasks share nothing mutable: a spawned function takes values that may
+//! cross between tasks (`crate::send`: scalars, `String`s, arrays -- copied
+//! at the crossing unless moved -- records, tuples, optionals, enums, frozen
+//! classes, and objects moved to the task) and `Channel[T]` or session
+//! handles, and a channel carries the same values. A channel, created by
+//! `channel(capacity)`, belongs to the
 //! scope it is created in and is freed when that scope ends, after its tasks
 //! have been joined. See `expr::validator::tasks` for the rules that make
 //! those lifetimes sound and `codira_runtime::tasks` for the runtime.
@@ -42,9 +45,10 @@
 //! `Result[[T], E]`: `Ok` of every task's `Ok` payload, or the `Err` of the
 //! *lowest-index* task that failed. A failure cancels the tasks spawned
 //! after it, never the ones before (see `codira_runtime::tasks::group` for
-//! why that makes the value deterministic). A group's tasks take only
-//! scalars -- no channels, so a task the group never starts cannot leave a
-//! sibling waiting -- and may return any type (`ty::infer::tasks` and
+//! why that makes the value deterministic). A group's tasks take the same
+//! values as a scope's but no channel or session endpoint, so a task the
+//! group never starts cannot leave a sibling waiting, and may return any
+//! type (`ty::infer::tasks` and
 //! `expr::validator::tasks` have the rules).
 use codira_syntax::{ast, AstNode, AstPtr};
 

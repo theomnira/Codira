@@ -54,12 +54,13 @@ fn gen_prototype_from_function<'ink>(
         .map_or_else(|| fn_sig.ret().clone(), |report| report.ok_ty);
     let return_type = ir_type_builder.construct_from_type_id(&hir_types.ret_type_id(&host_ret));
 
-    // Construct an array of pointers to `ir::TypeInfo`s for the arguments of the
-    // prototype
-    let arg_types = fn_sig
-        .params()
+    // Construct an array of pointers to `ir::TypeInfo`s for the arguments of
+    // the prototype
+    let arg_type_ids = hir_types.param_type_ids(function);
+    let num_arg_types = arg_type_ids.len() as u16;
+    let arg_types = arg_type_ids
         .iter()
-        .map(|ty| ir_type_builder.construct_from_type_id(&hir_types.type_id(ty)))
+        .map(|id| ir_type_builder.construct_from_type_id(id))
         .into_const_private_pointer_or_null(format!("fn_sig::<{name}>::arg_types"), context);
 
     ir::FunctionPrototype {
@@ -67,7 +68,7 @@ fn gen_prototype_from_function<'ink>(
         signature: ir::FunctionSignature {
             arg_types,
             return_type,
-            num_arg_types: fn_sig.params().len() as u16,
+            num_arg_types,
         },
     }
 }
@@ -90,8 +91,8 @@ fn gen_prototype_from_dispatch_entry<'ink>(
     // Get the `ir::TypeInfo` pointer for the return type of the function
     let return_type = ir_type_builder.construct_from_type_id(&function.prototype.ret_type);
 
-    // Construct an array of pointers to `ir::TypeInfo`s for the arguments of the
-    // prototype
+    // Construct an array of pointers to `ir::TypeInfo`s for the arguments of
+    // the prototype
     let arg_types = function
         .prototype
         .arg_types
@@ -585,10 +586,11 @@ fn gen_dispatch_table<'ink>(
     let fn_ptrs = dispatch_table.global_value().map_or_else(
         || Value::null(context),
         |_g| {
-            // TODO: This is a hack, the passed module here is a clone of the module with
-            // which the dispatch table was created. Because of this we have to
-            // lookup the dispatch table global again. There is however not a
-            // `GlobalValue::get_name` method so I just hardcoded the name here.
+            // TODO: This is a hack, the passed module here is a clone of the
+            // module with which the dispatch table was created. Because of this
+            // we have to lookup the dispatch table global again. There is
+            // however not a `GlobalValue::get_name` method so I just hardcoded
+            // the name here.
             Value::<*mut *const fn()>::with_cast(
                 module
                     .get_global("dispatchTable")
@@ -690,9 +692,9 @@ fn gen_get_info_fn<'ink>(
 ) {
     let target = db.target();
 
-    // Construct the return type of the `get_info` method. Depending on the C ABI
-    // this is either the `CodiraAssemblyInfo` struct or void. On windows the
-    // return argument is passed back to the caller through a pointer to the
+    // Construct the return type of the `get_info` method. Depending on the C
+    // ABI this is either the `CodiraAssemblyInfo` struct or void. On windows
+    // the return argument is passed back to the caller through a pointer to the
     // return type as the first argument. e.g.: On Windows:
     // ```c
     // void get_info(CodiraModuleInfo* result) {...}

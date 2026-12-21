@@ -55,8 +55,8 @@ impl log::Log for RelinkFailureLogger {
 fn update_until(runtime: &mut Runtime, what: &str, mut is_done: impl FnMut(bool) -> bool) {
     let start_time = Instant::now();
 
-    // Safety: We compiled the library ourselves, therefor updating the runtime is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor updating the runtime
+    // is safe.
     while !is_done(unsafe { runtime.update() }) {
         if start_time.elapsed() > Duration::from_secs(10) {
             panic!("runtime did not {what} after recompilation within 10 seconds");
@@ -201,7 +201,7 @@ fn reloadable_struct_decl_multi_file() {
 
     //- /src/foo.code
     public class Bar {
-        m: i64,
+        public m: i64,
     }
     "#,
         |builder| builder,
@@ -279,7 +279,7 @@ fn failed_reload_does_not_migrate_memory() {
     }
 
     public class Bar {
-        m: i32,
+        public m: i32,
     }
 
     public func args() -> Args {
@@ -292,8 +292,8 @@ fn failed_reload_does_not_migrate_memory() {
     "#,
     );
 
-    // Safety: We compiled the library ourselves, therefor loading the codiralib is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor loading the codiralib
+    // is safe.
     let mut runtime =
         unsafe { Runtime::builder(compiler.lib_path()).finish() }.expect("Failed to build runtime");
 
@@ -320,7 +320,7 @@ fn failed_reload_does_not_migrate_memory() {
     }
 
     public class Bar {
-        m: i64,
+        public m: i64,
     }
 
     public func args() -> Args {
@@ -421,8 +421,8 @@ fn a_module_the_runtime_never_loaded_is_ignored_on_update() {
     public func other() -> i32 { 2 }
     "#,
     );
-    // Safety: We compiled the library ourselves, therefor loading the codiralib is
-    // safe.
+    // Safety: We compiled the library ourselves, therefor loading the codiralib
+    // is safe.
     let mut runtime =
         unsafe { Runtime::builder(compiler.lib_path()).finish() }.expect("Failed to build runtime");
     assert_eq!(runtime.invoke::<i32, _>("main", ()).unwrap(), 1);
@@ -478,4 +478,116 @@ fn a_reload_through_nested_modules_terminates() {
         "import root.a.b.deep\npublic func main() -> i32 { deep() + 1 }",
     );
     assert_invoke_eq!(i32, 7, driver, "main");
+}
+
+/// A function of another module taking a parameter in place is called
+/// through the dispatch table with the address of the caller's variable,
+/// and a reload of that module changes what it does to the variable.
+#[test]
+fn in_place_parameters_across_a_reloaded_module() {
+    let mut driver = CompileAndRunTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    import root.foo.{bump, Pair, grow}
+    public func main() -> i64 {
+        var n: i64 = 1
+        bump(n)
+        var p = Pair { a: 1, b: 2 }
+        grow(p)
+        n * 100 + p.a + p.b
+    }
+
+    //- /src/foo.code
+    public struct Pair { public a: i64, public b: i64 }
+    public func bump(inout n: i64) { n += 1 }
+    public func grow(mut p: Pair) { p.a += 1 }
+    "#,
+        |builder| builder,
+    )
+    .expect("Failed to build test driver");
+    assert_invoke_eq!(i64, 204, driver, "main");
+
+    driver.update_file(
+        "foo.code",
+        r#"
+    public struct Pair { public a: i64, public b: i64 }
+    public func bump(inout n: i64) { n += 10 }
+    public func grow(mut p: Pair) { p.a += 5; p.b += 5 }
+    "#,
+    );
+    assert_invoke_eq!(i64, 1113, driver, "main");
+}
+
+/// A method's exported prototype names its receiver, and whether it is
+/// passed in place: the runtime links a dispatch-table slot only to a
+/// function with the same prototype, so a reload that toggles `inout self`
+/// is a signature change, never a call with the old convention.
+#[test]
+fn in_place_receiver_is_part_of_the_signature() {
+    let mut driver = CompileAndRunTestDriver::from_fixture(
+        r#"
+    //- /codira.toml
+    [package]
+    name="foo"
+    version="0.0.0"
+
+    //- /src/mod.code
+    import root.foo.{Counter}
+    public func main() -> i64 {
+        var c = Counter { n: 1 }
+        c.bump()
+        c.n
+    }
+
+    //- /src/foo.code
+    public struct Counter { public n: i64 }
+    extend Counter {
+        public func bump(inout self) { self.n += 1 }
+    }
+    "#,
+        |builder| builder,
+    )
+    .expect("Failed to build test driver");
+    assert_invoke_eq!(i64, 2, driver, "main");
+    let arg_types = |driver: &CompileAndRunTestDriver| {
+        let names: Vec<String> = driver
+            .runtime
+            .get_function_definition("foo::Counter::bump")
+            .expect("the method is exported")
+            .prototype
+            .signature
+            .arg_types
+            .iter()
+            .map(|ty| ty.name().to_owned())
+            .collect();
+        names
+    };
+    assert_eq!(arg_types(&driver), ["*mut foo::Counter"]);
+
+    driver.update_file(
+        "foo.code",
+        r#"
+    public struct Counter { public n: i64 }
+    extend Counter {
+        public func bump(self) -> Counter { Counter { n: self.n + 10 } }
+    }
+    "#,
+    );
+    driver.update_file(
+        "mod.code",
+        r#"
+    import root.foo.{Counter}
+    public func main() -> i64 {
+        let c = Counter { n: 1 }
+        c.bump().n
+    }
+    "#,
+    );
+    assert_invoke_eq!(i64, 11, driver, "main");
+    assert_eq!(arg_types(&driver), ["foo::Counter"]);
 }

@@ -120,7 +120,9 @@ func read_open(fd: i64) -> Result[[u8], FileError] {
     var done: usize = 0
     while done < size {
         let want = if size - done < chunk { size - done } else { chunk }
-        let got = fs_result(fs_read(fd, buf, want))? as usize
+        let read = fs_result(fs_read(fd, buf, want))? as usize
+        // What the runtime says it read never exceeds what was asked.
+        let got = if read > want { want } else { read }
         // The file shrank while it was read: what is there is the file.
         if got == 0 {
             return Result.Ok(copy_prefix(bytes, done))
@@ -279,9 +281,10 @@ public func list_dir(path: str) -> Result[[String], FileError] {
         if n == 0 {
             going = false
         } else if n > 0 {
-            let bytes = array_filled(0 as u8, n as usize)
+            let len = if n as usize > cap { cap } else { n as usize }
+            let bytes = array_filled(0 as u8, len)
             var i: usize = 0
-            while i < n as usize {
+            while i < len {
                 bytes[i] = load_u8(buf + i)
                 i += 1
             }

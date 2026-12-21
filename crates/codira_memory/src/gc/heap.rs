@@ -41,7 +41,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    gc::{array::ArrayHeader, GcPtr, RawGcPtr},
+    gc::{array::ArrayHeader, mark_sweep::may_hold_references, GcPtr, RawGcPtr},
     r#type::{Type, TypeData, TypeView},
 };
 
@@ -123,6 +123,14 @@ pub(crate) const COLOR_BLACK: u8 = 1;
 /// separate allocation (set by hot-reload migration when the new layout no
 /// longer fits the cell).
 pub(crate) const FLAG_OUT_OF_LINE: u8 = 1;
+
+/// Header flag: the object survived a collection (it is *old*). A minor
+/// collection keeps every old object without marking it, traces none of
+/// them, and scans those that may hold references for references to young
+/// objects (see `mark_sweep`'s minor collections). Allocation clears it
+/// (`init_header`), so a reused cell, whether a sweep, a relocation or a
+/// Cascade release freed it, is never born old.
+pub(crate) const FLAG_OLD: u8 = 2;
 
 /// The header that precedes every GC object.
 ///
@@ -352,6 +360,15 @@ pub(crate) struct HeapInner {
     retired_released: (u64, u64),
     /// Live payload bytes the last sweep found.
     live_after_sweep: usize,
+    /// The small objects the last sweep kept (all old from then on) whose
+    /// types may hold references: what a minor collection scans for
+    /// references to young objects. Blocks are released only by a sweep or
+    /// an evacuation, so every entry stays a cell; one freed since is no
+    /// longer allocated, or was allocated again and so is not old.
+    old_referrers: Vec<usize>,
+    /// The same for large objects, whose memory a free returns: an entry is
+    /// read only while `large` still holds its address.
+    old_large_referrers: Vec<usize>,
     /// Pacing (see [`crate::gc::GcPolicy`]): grow by this percentage over
     /// `live_after_sweep` before collecting; `None` collects only at the
     /// limit.
@@ -449,6 +466,8 @@ impl HeapInner {
             retired_objects_total: 0,
             retired_released: (0, 0),
             live_after_sweep: 0,
+            old_referrers: Vec::new(),
+            old_large_referrers: Vec::new(),
             growth_percent: None,
             min_heap: 0,
             trigger: usize::MAX,
@@ -497,12 +516,14 @@ impl HeapInner {
     /// Objects and payload bytes released into the threads' own runs
     /// without the lock ([`Heap::release_last_cell`]), ever.
     pub(crate) fn released_into_runs(&self) -> (u64, u64) {
-        self.thread_counters.iter().fold(self.retired_released, |(o, b), c| {
-            (
-                o + c.released_objects.load(Ordering::Relaxed) as u64,
-                b + c.released.load(Ordering::Relaxed) as u64,
-            )
-        })
+        self.thread_counters
+            .iter()
+            .fold(self.retired_released, |(o, b), c| {
+                (
+                    o + c.released_objects.load(Ordering::Relaxed) as u64,
+                    b + c.released.load(Ordering::Relaxed) as u64,
+                )
+            })
     }
 
     /// Returns the heap's counters.
@@ -982,10 +1003,10 @@ impl HeapInner {
     /// freed with `to`, or when `to` grows), and every handle to `from` sees
     /// an empty array, which may grow again as any array does. A buffer with
     /// more than an eighth of its room unused beyond `room` more elements is
-    /// shrunk to its length plus `room` on the way (the heap's committed and live byte counts go down by the
-    /// difference); otherwise the accounting does not change: the buffer is
-    /// still committed, and the payload sizes of the two objects are
-    /// exchanged.
+    /// shrunk to its length plus `room` on the way (the heap's committed and
+    /// live byte counts go down by the difference); otherwise the accounting
+    /// does not change: the buffer is still committed, and the payload sizes of
+    /// the two objects are exchanged.
     ///
     /// # Safety
     ///
@@ -1136,8 +1157,12 @@ impl HeapInner {
     /// the free runs, and releases empty blocks. `on_free` is called with the
     /// handle of every freed object. Returns what was freed, and sets when
     /// pacing asks for the next collection.
-    pub(crate) fn sweep(&mut self, mut on_free: impl FnMut(GcPtr)) -> SweepOutcome {
+    /// `minor`: keep every old object (see [`FLAG_OLD`]) whatever its color,
+    /// and free only unmarked young ones. Every survivor is old afterwards.
+    pub(crate) fn sweep(&mut self, minor: bool, mut on_free: impl FnMut(GcPtr)) -> SweepOutcome {
         let before = self.allocated_bytes();
+        self.old_referrers.clear();
+        self.old_large_referrers.clear();
         let mut freed = 0usize;
         let mut live_bytes = 0usize;
 
@@ -1178,8 +1203,14 @@ impl HeapInner {
                 let mut is_free = true;
                 unsafe {
                     if (*header).state.load(Ordering::Acquire) == STATE_ALLOCATED {
-                        if (*header).color == COLOR_BLACK {
+                        let kept = (*header).color == COLOR_BLACK
+                            || (minor && (*header).flags & FLAG_OLD != 0);
+                        if kept {
                             (*header).color = COLOR_WHITE;
+                            (*header).flags |= FLAG_OLD;
+                            if may_hold_references(&*header) {
+                                self.old_referrers.push(header as usize);
+                            }
                             live_cells += 1;
                             live_bytes += (*header).payload_size();
                             is_free = false;
@@ -1219,8 +1250,12 @@ impl HeapInner {
         for address in large {
             let header = address as *mut ObjectHeader;
             unsafe {
-                if (*header).color == COLOR_BLACK {
+                if (*header).color == COLOR_BLACK || (minor && (*header).flags & FLAG_OLD != 0) {
                     (*header).color = COLOR_WHITE;
+                    (*header).flags |= FLAG_OLD;
+                    if may_hold_references(&*header) {
+                        self.old_large_referrers.push(header as usize);
+                    }
                     live_bytes += (*header).payload_size();
                 } else {
                     self.free_object(NonNull::new_unchecked(header));
@@ -1353,17 +1388,31 @@ impl HeapInner {
         }
         let ranges: Vec<(usize, usize)> = candidates
             .iter()
-            .map(|&index| (self.blocks[index].base.as_ptr() as usize, self.blocks[index].end()))
+            .map(|&index| {
+                (
+                    self.blocks[index].base.as_ptr() as usize,
+                    self.blocks[index].end(),
+                )
+            })
             .collect();
         for runs in &mut self.free_runs {
-            runs.retain(|run| !ranges.iter().any(|&(lo, hi)| run.start >= lo && run.start < hi));
+            runs.retain(|run| {
+                !ranges
+                    .iter()
+                    .any(|&(lo, hi)| run.start >= lo && run.start < hi)
+            });
         }
 
         let mut emptied = vec![true; candidates.len()];
         for (slot, &index) in candidates.iter().enumerate() {
             let (base, end, class, cell_size) = {
                 let block = &self.blocks[index];
-                (block.base.as_ptr() as usize, block.end(), block.class, block.cell_size)
+                (
+                    block.base.as_ptr() as usize,
+                    block.end(),
+                    block.class,
+                    block.cell_size,
+                )
             };
             let mut cell = base;
             while cell < end {
@@ -1402,7 +1451,9 @@ impl HeapInner {
             let mut run_start = None;
             let mut cell = block.base.as_ptr() as usize;
             while cell < end {
-                let free = (*(cell as *const ObjectHeader)).state.load(Ordering::Acquire)
+                let free = (*(cell as *const ObjectHeader))
+                    .state
+                    .load(Ordering::Acquire)
                     == STATE_FREE;
                 if free {
                     run_start.get_or_insert(cell);
@@ -1419,6 +1470,11 @@ impl HeapInner {
         for index in released.into_iter().rev() {
             let block = self.blocks.swap_remove(index);
             self.release_block(block);
+        }
+        for address in &mut self.old_referrers {
+            if let Some(&to) = forwarded.get(address) {
+                *address = to;
+            }
         }
         forwarded
     }
@@ -1531,6 +1587,33 @@ impl HeapInner {
         } else {
             unsafe { std::alloc::dealloc(block.base.as_ptr(), block_layout()) };
             self.committed -= BLOCK_SIZE;
+        }
+    }
+
+    /// Payload bytes the last sweep left live.
+    pub(crate) fn live_after_sweep(&self) -> usize {
+        self.live_after_sweep
+    }
+
+    /// Calls `f` with every old object that may hold references: those the
+    /// last sweep kept and recorded, less any freed since (a cell freed and
+    /// allocated again is young: allocation clears [`FLAG_OLD`]).
+    ///
+    /// # Safety
+    ///
+    /// The world must be stopped (no thread allocates or frees).
+    pub(crate) unsafe fn for_each_old_referrer(&self, mut f: impl FnMut(NonNull<ObjectHeader>)) {
+        let large = self
+            .old_large_referrers
+            .iter()
+            .filter(|address| self.large.contains_key(address));
+        for &address in self.old_referrers.iter().chain(large) {
+            let header = address as *mut ObjectHeader;
+            if (*header).state.load(Ordering::Acquire) == STATE_ALLOCATED
+                && (*header).flags & FLAG_OLD != 0
+            {
+                f(NonNull::new_unchecked(header));
+            }
         }
     }
 
@@ -1704,7 +1787,11 @@ impl Heap {
     /// never misses a root it could have seen in the object's header.
     pub(crate) fn add_roots(&self, header: NonNull<ObjectHeader>, n: u32) {
         let mut rooted = self.rooted.lock();
-        if unsafe { header.as_ref() }.roots.fetch_add(n, Ordering::AcqRel) == 0 {
+        if unsafe { header.as_ref() }
+            .roots
+            .fetch_add(n, Ordering::AcqRel)
+            == 0
+        {
             rooted.push(header.as_ptr() as usize);
         }
     }
@@ -1754,7 +1841,10 @@ impl Heap {
     ///
     /// `header` must be an allocated object of this heap that no thread can
     /// still legally access, and the caller must not free it again.
-    pub(crate) unsafe fn release_last_cell(self: &Arc<Self>, header: NonNull<ObjectHeader>) -> Option<usize> {
+    pub(crate) unsafe fn release_last_cell(
+        self: &Arc<Self>,
+        header: NonNull<ObjectHeader>,
+    ) -> Option<usize> {
         let hdr = header.as_ptr();
         let class = (*hdr).class;
         if class == LARGE_CLASS || (*hdr).flags & FLAG_OUT_OF_LINE != 0 {
@@ -1840,6 +1930,31 @@ struct ThreadHeapCache {
     runs: [LocalRun; NUM_CLASSES],
 }
 
+/// Zeroes the first `size` bytes of a fresh cell's payload. A small payload
+/// is cleared with word stores (a call to `memset` costs more than the
+/// stores for a few words); the stores cover the payload rounded up to a
+/// word, which stays inside the cell: its payload area is a multiple of
+/// the size class's granule, at least 16 bytes, and word aligned.
+///
+/// # Safety
+///
+/// `payload` must be word aligned and `size` bytes (rounded up to a word)
+/// must be writable.
+#[inline(always)]
+unsafe fn zero_payload(payload: *mut u8, size: usize) {
+    if size <= 64 {
+        let words = size.div_ceil(8);
+        let base = payload.cast::<u64>();
+        for i in 0..words {
+            // Volatile so that the loop stays word stores, not a `memset`
+            // call.
+            base.add(i).write_volatile(0);
+        }
+    } else {
+        std::ptr::write_bytes(payload, 0, size);
+    }
+}
+
 impl ThreadHeapCache {
     fn new(heap: &Arc<Heap>) -> Self {
         let counter = Arc::new(ThreadCounters::default());
@@ -1896,7 +2011,7 @@ impl ThreadHeapCache {
         let header = unsafe { NonNull::new_unchecked(cell as *mut ObjectHeader) };
         unsafe {
             let payload = (cell + HEADER_SIZE) as *mut u8;
-            std::ptr::write_bytes(payload, 0, payload_size);
+            zero_payload(payload, payload_size);
             let hdr = header.as_ptr();
             (*hdr).data = payload;
             (*hdr).inline_extent = (cell_size - HEADER_SIZE) as u32;

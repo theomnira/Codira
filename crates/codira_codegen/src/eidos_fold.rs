@@ -131,9 +131,10 @@ pub(crate) fn fold_to_constant<'ink>(
     // first time each callee is lowered.
     let store = module_generator_store(db, function);
 
-    // 1. Structural optimization: inline callees, unroll counted loops, propagate
-    //    constants, canonicalize, CSE, then drop the corpses. Run to fixpoint so a
-    //    constant exposed by inlining can feed the next round's unrolling.
+    // 1. Structural optimization: inline callees, unroll counted loops,
+    //    propagate constants, canonicalize, CSE, then drop the corpses. Run to
+    //    fixpoint so a constant exposed by inlining can feed the next round's
+    //    unrolling.
     let pipeline = codira_mir::pass::full_pipeline();
     let ctx = codira_mir::pass::PassContext {
         generators: Some(&store),
@@ -145,9 +146,9 @@ pub(crate) fn fold_to_constant<'ink>(
         return None;
     }
 
-    // 2. Equality saturation: explore every rewrite simultaneously and extract the
-    //    cheapest form. Catches reassociations the ordered pipeline above cannot
-    //    reach.
+    // 2. Equality saturation: explore every rewrite simultaneously and extract
+    //    the cheapest form. Catches reassociations the ordered pipeline above
+    //    cannot reach.
     let (body, _report) = eidos.optimizer.optimize_body_with_rules(
         &body,
         &codira_egraph::TypeEnv::unknown(),
@@ -158,8 +159,8 @@ pub(crate) fn fold_to_constant<'ink>(
     //    interpreter's fuel, declines here.
     let value = codira_comptime::eval_body(&body, &codira_comptime::Env::new()).ok()?;
 
-    // 4. Materialize in the *declared* return type -- see the module doc on why the
-    //    type must come from HIR and not from MIR.
+    // 4. Materialize in the *declared* return type -- see the module doc on why
+    //    the type must come from HIR and not from MIR.
     materialize(value, fn_value)
 }
 

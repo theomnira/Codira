@@ -3,10 +3,10 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Parallel marking for the stop-the-world collector: the transitive
-//!   closure of the roots computed by several threads at once while the
-//!   world is stopped, for heaps large enough that a collection is spent
-//!   re-marking a big live set.
+//! - Parallel marking for the stop-the-world collector: the transitive closure
+//!   of the roots computed by several threads at once while the world is
+//!   stopped, for heaps large enough that a collection is spent re-marking a
+//!   big live set.
 //!
 //! # Why it is sound
 //!
@@ -43,7 +43,7 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    heap::{ObjectHeader, COLOR_BLACK, COLOR_WHITE},
+    heap::{ObjectHeader, COLOR_BLACK, COLOR_WHITE, FLAG_OLD},
     mark_sweep::{
         for_each_reference, for_each_reference_in, may_hold_references, reference_array_length,
     },
@@ -101,6 +101,8 @@ impl Task {
 
 /// Work shared between markers.
 struct Pool {
+    /// A minor collection: old objects are neither claimed nor traced.
+    minor: bool,
     chunks: Mutex<Vec<Vec<Task>>>,
     /// Markers waiting for work.
     idle: AtomicUsize,
@@ -118,6 +120,7 @@ struct Pool {
 pub(crate) unsafe fn mark_parallel(
     roots: Vec<NonNull<ObjectHeader>>,
     markers: usize,
+    minor: bool,
     check: &(dyn Fn(usize) + Sync),
 ) {
     let roots: Vec<Task> = roots
@@ -125,6 +128,7 @@ pub(crate) unsafe fn mark_parallel(
         .map(|r| Task::whole(r.as_ptr() as usize))
         .collect();
     let pool = Pool {
+        minor,
         chunks: Mutex::new(roots.chunks(CHUNK).map(<[Task]>::to_vec).collect()),
         idle: AtomicUsize::new(0),
         markers,
@@ -148,6 +152,10 @@ unsafe fn trace(task: Task, stack: &mut Vec<Task>, pool: &Pool, check: &(dyn Fn(
     let mut visit = |child: NonNull<ObjectHeader>| {
         let child = child.as_ptr();
         check(child as usize);
+        // A minor collection keeps old objects without marking them.
+        if pool.minor && (*child).flags & FLAG_OLD != 0 {
+            return;
+        }
         if claim(child) && may_hold_references(&*child) {
             stack.push(Task::whole(child as usize));
         }

@@ -54,8 +54,8 @@ impl RawVisibility {
     }
 
     pub fn resolve(&self, db: &dyn DefDatabase, resolver: &Resolver) -> Visibility {
-        // we fall back to public visibility (i.e. fail open) if the path can't be
-        // resolved
+        // we fall back to public visibility (i.e. fail open) if the path can't
+        // be resolved
         resolver
             .resolve_visibility(db, self)
             .unwrap_or(Visibility::Public)

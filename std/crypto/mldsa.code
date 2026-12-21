@@ -1,0 +1,91 @@
+// =============================================================================
+// std/crypto/mldsa.code — ML-DSA signatures (FIPS 204)
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 15, 2026
+//
+// Functionality:
+// - ML-DSA-65 and ML-DSA-87 (FIPS 204): verifying keys, signing and
+//   verification over the runtime's services (codira_runtime::native_pq).
+//
+// UNAUDITED. Nothing here, and nothing in the runtime, implements the scheme.
+// The runtime calls the RustCrypto `ml-dsa` crate, pinned to one version.
+// Neither this project nor (by the crate's own statement) its authors have
+// audited it: do not use it where an audited post-quantum implementation is
+// required. It is checked here against NIST ACVP known-answer vectors (key
+// generation) and against the independent `fips204` crate, which produces
+// byte-identical signatures from the same seed and `rnd`
+// (crates/codira_runtime/src/native_pq.rs), and run end to end by a Codira
+// program (crates/codira/tests/crypto_services.rs).
+//
+// A signing key is its 32-byte *seed* `xi`; `mldsa_public_key` writes the
+// verifying key from it. Seeds and the 32 bytes `rnd` of a signature are NOT
+// made here: draw them from the operating system with
+// `std.random.rng.os_random_bytes`. `rnd` is what makes a signature hedged;
+// 32 zero bytes give the deterministic variant of FIPS 204, but fresh bytes
+// also protect against fault attacks on the signer, so prefer them. The signature is the pure ML-DSA.Sign
+// of FIPS 204 over the message and a context string of at most 255 bytes
+// (an application name or protocol label that separates uses of one key;
+// pass a zero length for none): `mldsa_verify` must be given the same context.
+//
+// `mldsa_verify` returns 0 for a valid signature, MLDSA_ERR_BAD_SIGNATURE (-7)
+// for any other well-formed input (and for a signature that does not decode),
+// and MLDSA_ERR_INVALID_ARGUMENT (-1) for a null pointer, an unknown level or
+// a context over 255 bytes. Both outcomes are public, so results are plain
+// integers.
+//
+// Capabilities: a pure computation over memory the caller owns, as the other
+// std.crypto modules; it needs no capability. Secrets: the seed is raw
+// memory, not `secret`-typed, and the runtime does not wipe its copies (the
+// crate zeroizes its own keys when dropped); clearing the caller's buffers is
+// the caller's job.
+// =============================================================================
+
+
+extern "C" {
+    func codira_mldsa_keygen(level: i32, seed_addr: usize, pk_addr: usize) -> i32;
+    func codira_mldsa_sign(level: i32, seed_addr: usize, msg_addr: usize, msg_len: usize, ctx_addr: usize, ctx_len: usize, rnd_addr: usize, sig_addr: usize) -> i32;
+    func codira_mldsa_verify(level: i32, pk_addr: usize, msg_addr: usize, msg_len: usize, ctx_addr: usize, ctx_len: usize, sig_addr: usize) -> i32;
+}
+
+public func MLDSA_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+public func MLDSA_ERR_BAD_SIGNATURE() -> i32 { return -7; }
+
+// The signing key (seed) and the `rnd` of a signature, in bytes.
+public func MLDSA_SEED_LEN() -> usize { return 32; }
+public func MLDSA_RND_LEN() -> usize { return 32; }
+
+// The verifying key and the signature at `level` (65 or 87), in bytes; 0 for
+// another level.
+public func mldsa_public_key_len(level: i32) -> usize {
+    if level == 65 { return 1952; }
+    if level == 87 { return 2592; }
+    return 0;
+}
+
+public func mldsa_signature_len(level: i32) -> usize {
+    if level == 65 { return 3309; }
+    if level == 87 { return 4627; }
+    return 0;
+}
+
+// Writes the verifying key of the 32-byte seed at `seed` to `pk`
+// (`mldsa_public_key_len(level)` bytes).
+public func mldsa_public_key(level: i32, seed: usize, pk: usize) -> i32 {
+    return codira_mldsa_keygen(level, seed, pk);
+}
+
+// Signs [msg, msg + msg_len) under the context [ctx, ctx + ctx_len) with the
+// key of the seed and the 32 bytes at `rnd`; writes the signature to `sig`
+// (`mldsa_signature_len(level)` bytes).
+public func mldsa_sign(level: i32, seed: usize, msg: usize, msg_len: usize, ctx: usize, ctx_len: usize, rnd: usize, sig: usize) -> i32 {
+    return codira_mldsa_sign(level, seed, msg, msg_len, ctx, ctx_len, rnd, sig);
+}
+
+// Checks the signature at `sig` of [msg, msg + msg_len) under the context
+// [ctx, ctx + ctx_len) and the verifying key at `pk`.
+public func mldsa_verify(level: i32, pk: usize, msg: usize, msg_len: usize, ctx: usize, ctx_len: usize, sig: usize) -> i32 {
+    return codira_mldsa_verify(level, pk, msg, msg_len, ctx, ctx_len, sig);
+}

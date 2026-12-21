@@ -733,6 +733,21 @@ struct CodiraErrorHandle codira_runtime_set_update_policy(struct CodiraRuntime r
                                                           bool require_certificate);
 
 /**
+ * Sets the lowest prover revision an update certificate may have been
+ * written at: a certificate below it is refused like one that does not
+ * re-check (`codira update check` prints a certificate's revision). 0, the
+ * default, admits every revision.
+ *
+ * # Safety
+ *
+ * This function receives raw pointers as parameters. If any of the arguments
+ * is a null pointer, an error will be returned. Passing pointers to invalid
+ * data, will lead to undefined behavior.
+ */
+struct CodiraErrorHandle codira_runtime_set_update_min_prover_revision(struct CodiraRuntime runtime,
+                                                                       uint32_t revision);
+
+/**
  * How many updates the runtime has decided, admitted or refused, while it
  * requires update certificates. A host that deployed a library calls
  * [`codira_runtime_update`] until this grows, then reads

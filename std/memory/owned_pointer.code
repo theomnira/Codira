@@ -116,7 +116,7 @@ extend OwnedPointer[T] {
 // Move the pointee out of the OwnedPointer and free the allocation.
 // After this call, the OwnedPointer is consumed and must not be used.
 extend OwnedPointer[T] {
-    public func into_inner(self) -> T {
+    public func into_inner(inout self) -> T {
         let val = self._inner.take_pointee();
         self._inner.free_one();
         // Mark self as consumed (compiler enforces no further use).
@@ -136,7 +136,7 @@ extend OwnedPointer[T] {
 
 // Swap the contents of two OwnedPointers without reallocating.
 extend OwnedPointer[T] {
-    public func swap_with(self, other: &OwnedPointer[T]) {
+    public func swap_with(inout self, inout other: OwnedPointer[T]) {
         let tmp = self._inner;
         self._inner = other._inner;
         other._inner = tmp;
@@ -191,7 +191,7 @@ extend OwnedPointer[T] {
 // Destroy the pointee and free the heap allocation.
 // Called automatically when the OwnedPointer goes out of scope.
 extend OwnedPointer[T] {
-    public func destroy(self) {
+    public func destroy(inout self) {
         if !self._inner.is_null() {
             self._inner.destroy_pointee();
             self._inner.free_one();
@@ -206,7 +206,7 @@ extend OwnedPointer[T] {
 
 // OwnedPointer is Movable but NOT Copyable.
 extend OwnedPointer[T] {
-    public func move(self) -> OwnedPointer[T] {
+    public func move(inout self) -> OwnedPointer[T] {
         let moved = OwnedPointer[T] { _inner: self._inner };
         // Null out source to prevent double-free.
         self._inner = UnsafePointer.null();
@@ -256,7 +256,7 @@ extend OwnedPointer[T: Hashable] {
 // Consume the OwnedPointer without freeing.  Returns a raw Pointer[T].
 // The caller is responsible for eventually freeing the memory.
 extend OwnedPointer[T] {
-    public func leak(self) -> Pointer[T] {
+    public func leak(inout self) -> Pointer[T] {
         let ptr = self._inner.to_safe();
         self._inner = UnsafePointer.null();
         return ptr;

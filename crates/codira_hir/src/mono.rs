@@ -179,10 +179,14 @@ impl Instance {
 /// Whether a body calls a method declared by a trait that a concrete
 /// implementation will answer.
 fn calls_trait_declaration(db: &dyn HirDatabase, infer: &InferenceResult) -> bool {
-    infer.method_resolutions.values().chain(infer.iterator_nexts.values()).any(|f| {
-        let f = Function::from(*f);
-        f.trait_container(db).is_some_and(|t| t.is_generic(db))
-    })
+    infer
+        .method_resolutions
+        .values()
+        .chain(infer.iterator_nexts.values())
+        .any(|f| {
+            let f = Function::from(*f);
+            f.trait_container(db).is_some_and(|t| t.is_generic(db))
+        })
 }
 
 /// Replaces every call of a trait method whose `Self` is now concrete with a
@@ -372,7 +376,7 @@ fn type_depth(ty: &Ty) -> usize {
         | TyKind::Enum(_, args)
         | TyKind::Tuple(_, args)
         | TyKind::FnDef(_, args)
-        | TyKind::Function(args)
+        | TyKind::Function(args, _)
         | TyKind::Dyn(_, args) => args.iter().map(type_depth).max().unwrap_or(0),
         _ => 0,
     };
@@ -416,12 +420,21 @@ pub struct InstantiationOverflow {
 pub fn collect_instances(
     db: &dyn HirDatabase,
     roots: impl IntoIterator<Item = Function>,
+    follow: impl FnMut(Function) -> bool,
+) -> Result<Vec<(Instance, Arc<InferenceResult>)>, InstantiationOverflow> {
+    collect_instances_from(db, roots.into_iter().map(Instance::of), follow)
+}
+
+/// [`collect_instances`] from instances (a generic function at given
+/// arguments) rather than functions.
+pub fn collect_instances_from(
+    db: &dyn HirDatabase,
+    roots: impl IntoIterator<Item = Instance>,
     mut follow: impl FnMut(Function) -> bool,
 ) -> Result<Vec<(Instance, Arc<InferenceResult>)>, InstantiationOverflow> {
     let mut seen: FxHashSet<Instance> = FxHashSet::default();
     let mut queue: VecDeque<Instance> = VecDeque::new();
-    for root in roots {
-        let instance = Instance::of(root);
+    for instance in roots {
         if seen.insert(instance.clone()) {
             queue.push_back(instance);
         }
@@ -518,7 +531,11 @@ pub fn collect_instances(
 /// trait's default body, at its arguments. `None` for a slot nothing
 /// implements (which type checking rules out), and an empty list when
 /// `object_ty` is not a trait object or `value_ty` is one itself.
-pub fn dyn_method_instances(db: &dyn HirDatabase, value_ty: &Ty, object_ty: &Ty) -> Vec<Option<Instance>> {
+pub fn dyn_method_instances(
+    db: &dyn HirDatabase,
+    value_ty: &Ty,
+    object_ty: &Ty,
+) -> Vec<Option<Instance>> {
     let TyKind::Dyn(trait_, args) = object_ty.interned() else {
         return Vec::new();
     };

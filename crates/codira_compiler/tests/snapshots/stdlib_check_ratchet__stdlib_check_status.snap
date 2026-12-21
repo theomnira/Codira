@@ -3,21 +3,21 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-70 of 117 std files check clean
-0 syntax, 1738 semantic
+88 of 120 std files check clean
+0 syntax, 1449 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
-   0 syntax     8 semantic  ai/algorithm/reduction.code
-   0 syntax    16 semantic  ai/linalg/matmul.code
+   0 syntax     0 semantic  ai/algorithm/reduction.code
+   0 syntax     0 semantic  ai/linalg/matmul.code
    0 syntax     0 semantic  ai/linalg/vector.code
-   0 syntax     2 semantic  ai/nn/activation.code
-   0 syntax    12 semantic  ai/nn/layer.code
+   0 syntax     0 semantic  ai/nn/activation.code
+   0 syntax     0 semantic  ai/nn/layer.code
    0 syntax     0 semantic  ai/quantize.code
    0 syntax     0 semantic  ai/runtime.code
    0 syntax     0 semantic  ai/tensor/buffer.code
    0 syntax     0 semantic  ai/tensor/raw.code
    0 syntax     0 semantic  ai/tensor/shape.code
-   0 syntax    17 semantic  atomic/atomic.code
+   0 syntax     0 semantic  atomic/atomic.code
    0 syntax     0 semantic  base64/base64.code
    0 syntax     0 semantic  base64/base64_string.code
    0 syntax     0 semantic  bit/bit.code
@@ -61,14 +61,16 @@ snapshot_kind: text
    0 syntax     0 semantic  crypto/hash.code
    0 syntax     0 semantic  crypto/kdf.code
    0 syntax     0 semantic  crypto/mac.code
+   0 syntax     0 semantic  crypto/mldsa.code
+   0 syntax     0 semantic  crypto/mlkem.code
    0 syntax     0 semantic  crypto/stream.code
    0 syntax     0 semantic  crypto/x25519.code
    0 syntax     0 semantic  db/db.code
    0 syntax     0 semantic  db/transaction.code
    0 syntax     0 semantic  env/env.code
    0 syntax     0 semantic  error/error.code
-   0 syntax    44 semantic  ffi/cstring.code
-   0 syntax    34 semantic  ffi/unsafe_union.code
+   0 syntax     0 semantic  ffi/cstring.code
+   0 syntax     0 semantic  ffi/unsafe_union.code
    0 syntax     0 semantic  format/format.code
    0 syntax     0 semantic  format/repr.code
    0 syntax     0 semantic  fs/dir.code
@@ -78,10 +80,10 @@ snapshot_kind: text
    0 syntax    12 semantic  gpu/host_info.code
    0 syntax   145 semantic  gpu/id.code
    0 syntax   151 semantic  gpu/intrinsics.code
-   0 syntax     9 semantic  gpu/profiler.code
+   0 syntax     0 semantic  gpu/profiler.code
    0 syntax    76 semantic  gpu/warp.code
    0 syntax     0 semantic  hashlib/hash.code
-   0 syntax    33 semantic  hashlib/hasher.code
+   0 syntax     0 semantic  hashlib/hasher.code
    0 syntax     0 semantic  hashlib/string_hash.code
    0 syntax     0 semantic  http/client.code
    0 syntax     0 semantic  http/message.code
@@ -92,20 +94,21 @@ snapshot_kind: text
    0 syntax     0 semantic  math/constants.code
    0 syntax     0 semantic  math/fast.code
    0 syntax     0 semantic  math/math.code
-   0 syntax    18 semantic  math/polynomial.code
+   0 syntax     0 semantic  math/polynomial.code
    0 syntax     0 semantic  math/sequence.code
    0 syntax    16 semantic  memory/alloc.code
-   0 syntax    29 semantic  memory/arc_pointer.code
+   0 syntax     0 semantic  memory/arc_pointer.code
    0 syntax    22 semantic  memory/memory.code
    0 syntax     5 semantic  memory/owned_pointer.code
    0 syntax     0 semantic  memory/page.code
-   0 syntax     7 semantic  memory/pointer.code
+   0 syntax     0 semantic  memory/pointer.code
    0 syntax     0 semantic  memory/region.code
-   0 syntax    19 semantic  memory/unsafe_pointer.code
+   0 syntax     0 semantic  memory/unsafe_pointer.code
    0 syntax     0 semantic  net/net.code
    0 syntax     0 semantic  net/socket.code
+   0 syntax     0 semantic  net/tls.code
    0 syntax     9 semantic  os/os.code
-   0 syntax    18 semantic  os/path.code
+   0 syntax     0 semantic  os/path.code
    0 syntax    31 semantic  pathlib/path.code
    0 syntax     0 semantic  prelude.code
    0 syntax     0 semantic  process/process.code
@@ -118,7 +121,7 @@ snapshot_kind: text
    0 syntax    67 semantic  sys/intrinsics.code
    0 syntax     0 semantic  sys/terminate.code
    0 syntax     0 semantic  task/send.code
-   0 syntax    23 semantic  testing/suite.code
+   0 syntax     0 semantic  testing/suite.code
    0 syntax    34 semantic  testing/testing.code
    0 syntax     0 semantic  text/ascii.code
    0 syntax     0 semantic  time/date.code
