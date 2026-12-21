@@ -56,6 +56,24 @@
 //! `noinline`: its frame is scanned conservatively, and no precise record
 //! may claim it.
 //!
+//! A function given a record makes no tail calls: every call in it is
+//! marked `notail`. An earlier optimization may have marked a call `tail`
+//! (no alloca of the caller reached the callee then), but the record
+//! escapes to every callee through the chain head, and with the marker the
+//! final optimization let dead store elimination drop the record's `prev`
+//! store before such a call (spill stores were exposed the same way). None
+//! of these calls could become a machine tail call anyway: the unlink
+//! follows each. Measured (x86-64 Linux, release compiler, `-O 3`, each
+//! binary run interleaved with the other): the marker comes off 43 calls
+//! in 15 functions of `examples/fabric_bench` and 606 calls in 128
+//! functions of the JSON workload; their libraries grow by 32 and 48
+//! bytes. The 13 JSON kernels moved by -4.1% to +5.3%, each within its own
+//! interquartile range. Of the fabric workloads, `compute_64x4m` and
+//! `par_map_objects_1m_x10` moved by -4.8% to +3.8%; `object_pipeline_200k`
+//! with four workers by +12.6% (the same library against itself: -3.5%),
+//! not resolved here; the short ones within what the same library shows
+//! against itself on this four-core machine (up to 30%).
+//!
 //! # Polls
 //!
 //! After the final optimization (so they never stand in the way of
