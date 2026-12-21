@@ -464,8 +464,8 @@ fn assert_same_bytes(a: &Path, b: &Path) {
         return;
     }
     let shown = |bytes: &[u8], at: usize| {
-        let end = (at + 32).min(bytes.len());
-        bytes[at.saturating_sub(16)..end]
+        let end = (at + 64).min(bytes.len());
+        bytes[at.saturating_sub(128)..end]
             .iter()
             .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
             .collect::<String>()
