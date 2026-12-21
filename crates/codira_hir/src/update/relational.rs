@@ -18,8 +18,16 @@
 //! loops without `break`/`continue`/`return` inside, calls to named
 //! functions, and -- the heap level -- reads and writes of class fields and
 //! array elements, `a.len()`, and class and array literals (allocation).
-//! Anything else -- a value-struct literal, a spread, a string, a `match`, a
-//! closure, a method call, another builtin, a function value, a heap call to
+//! Value structs (non-generic, of integers, `bool`s, strings and such
+//! structs) and strings are values too: a value struct is its fields, read,
+//! built by a literal and assigned field by field on a local, and compared
+//! field by field; a string is the address of its bytes and their count, one
+//! constant per literal content, and only passed on and compared as that
+//! pair (no string operation is in the fragment, so nothing changes its
+//! bytes). A call to a shared callee takes and returns their parts. A value
+//! struct or string loop local is not paired.
+//! Anything else -- a spread, a string operation, a `match`, a closure, a
+//! method call, another builtin, a function value, a heap call to
 //! a callee `equal` only under `when` or one that may write anything -- is
 //! *unsupported*, with the construct
 //! named, and the update is refused.
@@ -203,7 +211,9 @@
 //! result is "not proven", never "refuted".
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -353,7 +363,26 @@ fn heap_ref(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
 /// A value the product encodes: an integer, a `bool`, or (at the heap level)
 /// a modelled reference.
 fn modelled(db: &dyn HirDatabase, ty: &crate::Ty, heap: bool) -> bool {
-    scalar(db, ty) || (heap && heap_ref(db, ty))
+    scalar(db, ty) || (heap && heap_ref(db, ty)) || value_like(db, ty)
+}
+
+/// Whether `lhs` is `p.a.b` with `p` a local and every base on the way a
+/// value struct (see `Side::value_place`).
+fn is_value_place(db: &dyn HirDatabase, frame: &Frame, lhs: ExprId) -> bool {
+    let mut at = lhs;
+    let mut fields = 0;
+    loop {
+        match &frame.body[at] {
+            Expr::Field { expr: base, .. }
+                if matches!(kind_of(db, &frame.infer[*base]), Kind::Value(_)) =>
+            {
+                fields += 1;
+                at = *base;
+            }
+            Expr::Path(path) => return fields > 0 && frame.resolve_local(db, at, path).is_some(),
+            _ => return false,
+        }
+    }
 }
 
 /// Whether `[root]` allocates (a class or array literal) directly.
@@ -397,7 +426,10 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             ));
         }
     }
-    if !scalar_or_unit(db, &func.ret_type(db)) && !(heap && heap_ref(db, &func.ret_type(db))) {
+    if !scalar_or_unit(db, &func.ret_type(db))
+        && !(heap && heap_ref(db, &func.ret_type(db)))
+        && !value_like(db, &func.ret_type(db))
+    {
         return Some(format!(
             "a result of type `{}`",
             crate::HirDisplay::display(&func.ret_type(db), db)
@@ -422,6 +454,7 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
                 ..
             } => match &frame.body[*lhs] {
                 Expr::Path(path) if frame.resolve_local(db, *lhs, path).is_some() => None,
+                Expr::Field { .. } if is_value_place(db, &frame, *lhs) => None,
                 Expr::Field { .. } | Expr::Index { .. } if heap => None,
                 _ => Some("an assignment to something other than a local".to_string()),
             },
@@ -448,6 +481,7 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
                     None
                 }
             }
+            Expr::Literal(Literal::String(_)) => None,
             Expr::Literal(_) => Some("a literal that is not an integer or `bool`".to_string()),
             Expr::MethodCall { .. }
                 if heap && frame.infer.builtin_call(id) == Some(crate::BuiltinFn::ArrayLen) =>
@@ -460,6 +494,13 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
                 if heap
                     && heap_ref(db, &frame.infer[*base])
                     && matches!(kind_of(db, &frame.infer[*base]), Kind::Class) =>
+            {
+                None
+            }
+            // A field of a value struct: the value's own part.
+            Expr::Field { expr: base, .. }
+                if matches!(kind_of(db, &frame.infer[*base]), Kind::Value(_))
+                    && value_like(db, &frame.infer[*base]) =>
             {
                 None
             }
@@ -479,8 +520,9 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             Expr::RecordLit {
                 spread: Some(_), ..
             } => Some("a struct literal with `..` (a spread)".to_string()),
+            Expr::RecordLit { .. } if value_like(db, &frame.infer[id]) => None,
             Expr::RecordLit { .. } => {
-                Some("a value-struct literal (value structs are not modelled)".to_string())
+                Some("a literal of a value struct with a field that is not modelled".to_string())
             }
             Expr::Array(_) => {
                 Some("an array literal of elements that are not integers or `bool`s".to_string())
@@ -498,6 +540,7 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
         if !matches!(expr, Expr::Path(_))
             && !scalar_or_unit(db, &frame.infer[id])
             && !(heap && heap_ref(db, &frame.infer[id]))
+            && !value_like(db, &frame.infer[id])
             && !matches!(frame.infer[id].interned(), TyKind::Never)
         {
             return Some(format!(
@@ -701,6 +744,212 @@ impl<'ctx> St<'ctx> {
     }
 }
 
+/// A value struct or a string, which a `Sym::Struct` or `Sym::Text` of
+/// the product indexes in its [`Values`].
+#[derive(Clone)]
+enum Value<'ctx> {
+    /// A value struct: its type (by [`ty_key`]) and its fields, in
+    /// declaration order, by name.
+    Struct(String, Vec<(String, Sym<'ctx>)>),
+    /// A string: the address of its bytes and their count. Nothing in the
+    /// fragment changes a string's bytes (no string operation is in it), so
+    /// two equal pairs are two equal strings.
+    Text(BvExpr<'ctx>, BvExpr<'ctx>),
+}
+
+/// The value structs and strings of one query, shared by both sides so
+/// that their values compare.
+#[derive(Clone, Default)]
+struct Values<'ctx>(Rc<RefCell<Vec<Value<'ctx>>>>);
+
+impl<'ctx> Values<'ctx> {
+    fn push(&self, value: Value<'ctx>) -> u32 {
+        let mut table = self.0.borrow_mut();
+        table.push(value);
+        u32::try_from(table.len() - 1).expect("fewer than 2^32 values")
+    }
+
+    fn get(&self, idx: u32) -> Value<'ctx> {
+        self.0.borrow()[idx as usize].clone()
+    }
+
+    fn structure(&self, key: String, fields: Vec<(String, Sym<'ctx>)>) -> Sym<'ctx> {
+        Sym::Struct(self.push(Value::Struct(key, fields)))
+    }
+
+    fn text(&self, data: BvExpr<'ctx>, len: BvExpr<'ctx>) -> Sym<'ctx> {
+        Sym::Text(self.push(Value::Text(data, len)))
+    }
+
+    /// The scalars a value is made of, in order: itself for an integer,
+    /// `bool` or reference, the fields of a value struct in turn, and a
+    /// string's address and count. `None` for anything else.
+    fn leaves(&self, value: Sym<'ctx>, out: &mut Vec<Term<'ctx>>) -> Option<()> {
+        match value {
+            Sym::Int(bv, _) | Sym::Ref(bv, _) => out.push(Term::Bv(bv)),
+            Sym::Bool(b) => out.push(Term::Bool(b)),
+            Sym::Unit => {}
+            Sym::Struct(idx) | Sym::Text(idx) => match self.get(idx) {
+                Value::Struct(_, fields) => {
+                    for (_, field) in fields {
+                        self.leaves(field, out)?;
+                    }
+                }
+                Value::Text(data, len) => {
+                    out.push(Term::Bv(data));
+                    out.push(Term::Bv(len));
+                }
+            },
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// A value shaped like `like`, its scalars taken from `terms` in the
+    /// order of [`Values::leaves`].
+    fn rebuild(&self, like: Sym<'ctx>, terms: &mut dyn Iterator<Item = Term<'ctx>>) -> Sym<'ctx> {
+        match like {
+            Sym::Int(..) | Sym::Bool(_) | Sym::Ref(..) => match terms.next() {
+                Some(term) => loop_like(term, like),
+                None => Sym::Opaque,
+            },
+            Sym::Struct(idx) | Sym::Text(idx) => match self.get(idx) {
+                Value::Struct(key, fields) => {
+                    let fields = fields
+                        .into_iter()
+                        .map(|(name, field)| (name, self.rebuild(field, terms)))
+                        .collect();
+                    self.structure(key, fields)
+                }
+                Value::Text(..) => match (terms.next(), terms.next()) {
+                    (Some(Term::Bv(data)), Some(Term::Bv(len))) => self.text(data, len),
+                    _ => Sym::Opaque,
+                },
+            },
+            other => other,
+        }
+    }
+
+    /// Whether two values are equal, scalar by scalar (see
+    /// [`Values::leaves`]); `None` when they are not of one shape.
+    fn equal(&self, a: Sym<'ctx>, b: Sym<'ctx>) -> Option<BoolExpr<'ctx>> {
+        if !matches!(a, Sym::Struct(_) | Sym::Text(_)) {
+            return sym_eq(a, b);
+        }
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        self.leaves(a, &mut xs)?;
+        self.leaves(b, &mut ys)?;
+        if xs.len() != ys.len() {
+            return None;
+        }
+        let mut eqs = Vec::new();
+        for (x, y) in xs.into_iter().zip(ys) {
+            eqs.push(match (x, y) {
+                (Term::Bv(x), Term::Bv(y)) if x.width() == y.width() => x.eq(y),
+                (Term::Bool(x), Term::Bool(y)) => x.iff(y),
+                _ => return None,
+            });
+        }
+        eqs.into_iter().reduce(|a, b| a.and(b))
+    }
+
+    /// `sel ? a : b`, field by field for value structs and strings.
+    fn merge(&self, sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
+        match (a, b) {
+            (Sym::Struct(i), Sym::Struct(j)) | (Sym::Text(i), Sym::Text(j)) if i == j => a,
+            (Sym::Struct(i), Sym::Struct(j)) => match (self.get(i), self.get(j)) {
+                (Value::Struct(key, xs), Value::Struct(_, ys)) if xs.len() == ys.len() => {
+                    let fields = xs
+                        .into_iter()
+                        .zip(ys)
+                        .map(|((name, x), (_, y))| (name, self.merge(sel, x, y)))
+                        .collect();
+                    self.structure(key, fields)
+                }
+                _ => Sym::Opaque,
+            },
+            (Sym::Text(i), Sym::Text(j)) => match (self.get(i), self.get(j)) {
+                (Value::Text(da, la), Value::Text(db, lb)) => {
+                    self.text(sel.ite_bv(da, db), sel.ite_bv(la, lb))
+                }
+                _ => Sym::Opaque,
+            },
+            _ => merge_value(sel, a, b),
+        }
+    }
+
+    /// The field `name` of a value struct.
+    fn field(&self, value: Sym<'ctx>, name: &str) -> Option<Sym<'ctx>> {
+        let Sym::Struct(idx) = value else {
+            return None;
+        };
+        let Value::Struct(_, fields) = self.get(idx) else {
+            return None;
+        };
+        fields.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// The value struct `value` with its field at `path` replaced.
+    fn with_field(&self, value: Sym<'ctx>, path: &[String], new: Sym<'ctx>) -> Option<Sym<'ctx>> {
+        let Some((first, rest)) = path.split_first() else {
+            return Some(new);
+        };
+        let Sym::Struct(idx) = value else {
+            return None;
+        };
+        let Value::Struct(key, mut fields) = self.get(idx) else {
+            return None;
+        };
+        let slot = fields.iter_mut().find(|(n, _)| n == first)?;
+        slot.1 = self.with_field(slot.1, rest, new)?;
+        Some(self.structure(key, fields))
+    }
+}
+
+/// Whether `ty` is a string (`str` or `String`).
+fn is_text(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
+    match ty.interned() {
+        TyKind::Str | TyKind::String => true,
+        TyKind::TypeAlias(alias) => is_text(db, &alias.target_type(db)),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a value the product models by its parts: a string, or a
+/// non-generic value struct whose fields are all integers, `bool`s,
+/// strings or such structs (no references: a value struct is copied, a
+/// reference in it would be shared).
+fn value_like(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
+    fn go(db: &dyn HirDatabase, ty: &crate::Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if is_text(db, ty) || scalar(db, ty) {
+            return true;
+        }
+        match kind_of(db, ty) {
+            Kind::Value(strukt) => crate::code_model::Struct::from(strukt)
+                .fields(db)
+                .into_iter()
+                .all(|f| go(db, &f.ty(db), depth + 1)),
+            _ => false,
+        }
+    }
+    !scalar(db, ty) && go(db, ty, 0)
+}
+
+/// The fields of a value struct type in declaration order: name and type.
+fn value_fields(db: &dyn HirDatabase, ty: &crate::Ty) -> Vec<(String, crate::Ty)> {
+    match kind_of(db, ty) {
+        Kind::Value(strukt) => crate::code_model::Struct::from(strukt)
+            .fields(db)
+            .into_iter()
+            .map(|f| (f.name(db).to_string(), f.ty(db)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `sel ? a : b` for two values of one type; references included, which
 /// `exec::merge_sym` leaves opaque.
 fn merge_value<'ctx>(sel: BoolExpr<'ctx>, a: Sym<'ctx>, b: Sym<'ctx>) -> Sym<'ctx> {
@@ -836,6 +1085,8 @@ fn loop_like<'ctx>(term: Term<'ctx>, like: Sym<'ctx>) -> Sym<'ctx> {
 struct Side<'a, 'ctx> {
     db: &'a dyn HirDatabase,
     ctx: &'ctx Context,
+    /// The value structs and strings, shared with the other side.
+    values: Values<'ctx>,
     frame: Frame,
     tag: &'static str,
     func_name: String,
@@ -892,6 +1143,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
     fn new(
         db: &'a dyn HirDatabase,
         ctx: &'ctx Context,
+        values: &Values<'ctx>,
         func: Function,
         tag: &'static str,
         env: &'a CallEnv,
@@ -899,6 +1151,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         Side {
             db,
             ctx,
+            values: values.clone(),
             frame: Frame::new(db, func),
             tag,
             func_name: func.full_name(db),
@@ -1322,12 +1575,77 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         Ok(Some(Sym::Unit))
     }
 
+    /// `p.a.b`, where `p` is a local and every base on the way a value
+    /// struct: the local and the field path. `None` for anything else.
+    fn value_place(&self, lhs: ExprId) -> Option<(PatId, Vec<String>)> {
+        let mut path = Vec::new();
+        let mut at = lhs;
+        loop {
+            match &self.frame.body[at] {
+                Expr::Field { expr: base, name } => {
+                    if !matches!(kind_of(self.db, &self.frame.infer[*base]), Kind::Value(_)) {
+                        return None;
+                    }
+                    path.push(name.to_string());
+                    at = *base;
+                }
+                Expr::Path(local) if !path.is_empty() => {
+                    let pat = self.frame.resolve_local(self.db, at, local)?;
+                    path.reverse();
+                    return Some((pat, path));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// An assignment to a field of a local value struct: the local is
+    /// rebound to a copy with that field replaced.
+    fn assign_value_field(
+        &mut self,
+        st: &mut St<'ctx>,
+        lhs: ExprId,
+        rhs: ExprId,
+        compound: Option<ArithOp>,
+    ) -> Ev<'ctx> {
+        let (pat, path) = self
+            .value_place(lhs)
+            .ok_or("an assignment to a value struct")?;
+        let Some(value) = self.eval(st, rhs)? else {
+            return Ok(None);
+        };
+        let whole = st
+            .vars
+            .get(&pat)
+            .copied()
+            .ok_or("a local read before it is bound")?;
+        let value = match compound {
+            None => value,
+            Some(op) => {
+                let mut old = whole;
+                for name in &path {
+                    old = self
+                        .values
+                        .field(old, name)
+                        .ok_or("a field the value struct does not have")?;
+                }
+                self.arith(st, op, old, value)?
+            }
+        };
+        let updated = self
+            .values
+            .with_field(whole, &path, value)
+            .ok_or("a field the value struct does not have")?;
+        st.vars.insert(pat, updated);
+        Ok(Some(Sym::Unit))
+    }
+
     /// Two states reached on disjoint paths, `sel` holding on `a`'s.
     fn join(&self, a: St<'ctx>, b: St<'ctx>, sel: BoolExpr<'ctx>) -> St<'ctx> {
         let mut vars = FxHashMap::default();
         for (pat, va) in &a.vars {
             if let Some(vb) = b.vars.get(pat) {
-                vars.insert(*pat, merge_value(sel, *va, *vb));
+                vars.insert(*pat, self.values.merge(sel, *va, *vb));
             }
         }
         let describe = |loc: &Loc| {
@@ -1362,7 +1680,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             (comp.name.clone(), comp.sort.clone())
         };
         for (pc, v, h) in init.iter().rev() {
-            value = merge_value(*pc, *v, value);
+            value = self.values.merge(*pc, *v, value);
             heap = self.heap.merge(*pc, h.clone(), heap, &describe);
         }
         Some((value, heap))
@@ -1383,6 +1701,24 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 let name = self.fresh_name(hint);
                 Sym::Bool(self.ctx.bool_var(&name))
             }
+            Sym::Struct(_) | Sym::Text(_) => {
+                let mut leaves = Vec::new();
+                if self.values.leaves(like, &mut leaves).is_none() {
+                    return Sym::Opaque;
+                }
+                let fresh: Vec<Term<'ctx>> = leaves
+                    .into_iter()
+                    .map(|leaf| {
+                        let name = self.fresh_name(hint);
+                        match leaf {
+                            Term::Bool(_) => Term::Bool(self.ctx.bool_var(&name)),
+                            Term::Bv(bv) => Term::Bv(self.ctx.bv_var(&name, bv.width())),
+                            other => other,
+                        }
+                    })
+                    .collect();
+                self.values.rebuild(like, &mut fresh.into_iter())
+            }
             other => other,
         }
     }
@@ -1398,6 +1734,25 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 Sym::Bool(self.ctx.bool_var(&name))
             }
             Kind::Unit => Sym::Unit,
+            _ if is_text(self.db, ty) => {
+                // Any string: its address and count are unknown (so a model
+                // is not a real input).
+                self.abstracted = true;
+                let data = self.fresh_name(&format!("{hint}!data"));
+                let len = self.fresh_name(&format!("{hint}!len"));
+                self.values
+                    .text(self.ctx.bv_var(&data, 64), self.ctx.bv_var(&len, 64))
+            }
+            Kind::Value(_) if value_like(self.db, ty) => {
+                let fields = value_fields(self.db, ty)
+                    .into_iter()
+                    .map(|(name, fty)| {
+                        let value = self.fresh_of_ty(&fty, &format!("{hint}.{name}"));
+                        (name, value)
+                    })
+                    .collect();
+                self.values.structure(ty_key(self.db, ty), fields)
+            }
             Kind::Class | Kind::Array | Kind::Value(_) | Kind::Other => Sym::Opaque,
         }
     }
@@ -1424,6 +1779,16 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 ))),
                 _ => Err("an integer literal of a type that is not an integer".to_string()),
             },
+            Expr::Literal(Literal::String(text)) => {
+                // One constant per content, shared by both sides: two equal
+                // literals are one string, and different ones may still be
+                // the same in a model (only more behaviours).
+                self.abstracted = true;
+                let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+                let data = self.ctx.bv_var(&format!("text!{hex}"), 64);
+                let len = self.ctx.bv_lit(text.len() as u128, 64);
+                Ok(Some(self.values.text(data, len)))
+            }
             Expr::Path(path) => {
                 let pat = self
                     .frame
@@ -1518,6 +1883,13 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 let Some(value) = self.eval(st, *base)? else {
                     return Ok(None);
                 };
+                if let Sym::Struct(_) = value {
+                    return self
+                        .values
+                        .field(value, &name.to_string())
+                        .map(Some)
+                        .ok_or_else(|| format!("a field `{name}` the value struct does not have"));
+                }
                 let (obj, class) = self.object(value)?;
                 let (comp, ty) = self.field_comp(class, name)?;
                 let term = self.read_comp(&st.heap, &comp).select(Term::Bv(obj));
@@ -1548,6 +1920,30 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 };
                 let len = self.length(st, arr, &elem);
                 Ok(Some(Sym::Int(len.resize(exec::int_width(int), false), int)))
+            }
+            Expr::RecordLit {
+                fields,
+                spread: None,
+                ..
+            } if matches!(kind_of(self.db, &self.frame.infer[expr]), Kind::Value(_)) => {
+                let ty = self.frame.infer[expr].clone();
+                let mut given = Vec::new();
+                for field in fields {
+                    match self.eval(st, field.expr)? {
+                        Some(v) => given.push((field.name.to_string(), v)),
+                        None => return Ok(None),
+                    }
+                }
+                let mut values = Vec::new();
+                for (name, _) in value_fields(self.db, &ty) {
+                    let value = given
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| *v)
+                        .ok_or_else(|| format!("a value-struct literal without `{name}`"))?;
+                    values.push((name, value));
+                }
+                Ok(Some(self.values.structure(ty_key(self.db, &ty), values)))
             }
             Expr::RecordLit {
                 fields,
@@ -1584,6 +1980,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         op: BinaryOp,
     ) -> Ev<'ctx> {
         match op {
+            BinaryOp::Assignment { op: compound } if self.value_place(lhs).is_some() => {
+                self.assign_value_field(st, lhs, rhs, compound)
+            }
             BinaryOp::Assignment { op: compound }
                 if matches!(
                     self.frame.body[lhs],
@@ -1726,7 +2125,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             }
             (Some(a), Some(b)) => {
                 *st = self.join(then_st, else_st, cb);
-                Some(Self::known(merge_value(cb, a, b), "a branch value")?)
+                Some(Self::known(self.values.merge(cb, a, b), "a branch value")?)
             }
         })
     }
@@ -1745,8 +2144,21 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             TyKind::Struct(s, subst) if subst.is_empty() && !s.is_generic(db) => Some(*s),
             _ => None,
         };
+        // A value struct is no part of the heap: its fields, literals and
+        // the assignments to them touch none.
+        let value = |ty: &crate::Ty| matches!(kind_of(db, ty), Kind::Value(_));
         for &id in ids {
             let expr = &frame.body[id];
+            match expr {
+                Expr::Field { expr: base, .. } if value(&frame.infer[*base]) => continue,
+                Expr::RecordLit { .. } if value(&frame.infer[id]) => continue,
+                Expr::BinaryOp {
+                    lhs,
+                    op: Some(BinaryOp::Assignment { .. }),
+                    ..
+                } if is_value_place(db, frame, *lhs) => continue,
+                _ => {}
+            }
             let mut comps = Vec::new();
             let mut writes = false;
             match expr {
@@ -2196,17 +2608,54 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                     })?;
                     self.goals.push(st.pc.implies(holds));
                 }
-                let Some(range) = sort_of(template) else {
-                    return Ok(template);
-                };
                 let mut domain = Vec::new();
                 let mut terms = Vec::new();
                 for arg in args {
-                    domain.push(sort_of(*arg).ok_or("an argument that is not a scalar")?);
-                    terms.push(term_of(*arg).ok_or("an argument that is not a scalar")?);
+                    if let (Some(sort), Some(term)) = (sort_of(*arg), term_of(*arg)) {
+                        domain.push(sort);
+                        terms.push(term);
+                        continue;
+                    }
+                    // A value struct or a string: its scalars, in order.
+                    if !matches!(arg, Sym::Struct(_) | Sym::Text(_)) {
+                        return Err("an argument that is not a scalar".to_string());
+                    }
+                    let mut leaves = Vec::new();
+                    self.values
+                        .leaves(*arg, &mut leaves)
+                        .ok_or("an argument that is not a scalar")?;
+                    for leaf in leaves {
+                        domain.push(match leaf {
+                            Term::Bool(_) => Sort::Bool,
+                            Term::Bv(bv) => Sort::Bv(bv.width()),
+                            _ => return Err("an argument that is not a scalar".to_string()),
+                        });
+                        terms.push(leaf);
+                    }
                 }
-                let f = self.ctx.func(&format!("call!{name}"), &domain, &range);
-                Ok(sym_like(f.apply(&terms), template))
+                if let Some(range) = sort_of(template) {
+                    let f = self.ctx.func(&format!("call!{name}"), &domain, &range);
+                    return Ok(sym_like(f.apply(&terms), template));
+                }
+                if !matches!(template, Sym::Struct(_) | Sym::Text(_)) {
+                    return Ok(template);
+                }
+                // A value-struct or string result: one function per scalar.
+                let mut leaves = Vec::new();
+                self.values
+                    .leaves(template, &mut leaves)
+                    .ok_or("a result that is not modelled")?;
+                let mut results = Vec::new();
+                for (k, leaf) in leaves.into_iter().enumerate() {
+                    let range = match leaf {
+                        Term::Bool(_) => Sort::Bool,
+                        Term::Bv(bv) => Sort::Bv(bv.width()),
+                        _ => return Err("a result that is not modelled".to_string()),
+                    };
+                    let f = self.ctx.func(&format!("call!{name}!{k}"), &domain, &range);
+                    results.push(f.apply(&terms));
+                }
+                Ok(self.values.rebuild(template, &mut results.into_iter()))
             }
             CalleeModel::Contract => {
                 self.assumes.insert(format!("contract:{name}:body"));
@@ -2524,25 +2973,72 @@ fn binary_pv<'ctx>(
 fn shared_input<'ctx>(
     db: &dyn HirDatabase,
     ctx: &'ctx Context,
+    values: &Values<'ctx>,
     ty: &crate::Ty,
     idx: usize,
 ) -> Result<Sym<'ctx>, String> {
+    shared_input_named(db, ctx, values, ty, &format!("in!{idx}"))
+}
+
+/// As [`shared_input`], named `name`: a value struct is its fields, each
+/// named `<name>.<field>`, and a string its address `<name>!data` and count
+/// `<name>!len`.
+fn shared_input_named<'ctx>(
+    db: &dyn HirDatabase,
+    ctx: &'ctx Context,
+    values: &Values<'ctx>,
+    ty: &crate::Ty,
+    name: &str,
+) -> Result<Sym<'ctx>, String> {
+    if is_text(db, ty) {
+        return Ok(values.text(
+            ctx.bv_var(&format!("{name}!data"), 64),
+            ctx.bv_var(&format!("{name}!len"), 64),
+        ));
+    }
+    if value_like(db, ty) {
+        let mut fields = Vec::new();
+        for (field, fty) in value_fields(db, ty) {
+            let value = shared_input_named(db, ctx, values, &fty, &format!("{name}.{field}"))?;
+            fields.push((field, value));
+        }
+        return Ok(values.structure(ty_key(db, ty), fields));
+    }
+    let idx = name;
     match kind_of(db, ty) {
-        Kind::Int(int) => Ok(Sym::Int(
-            ctx.bv_var(&format!("in!{idx}"), exec::int_width(int)),
-            int,
-        )),
-        Kind::Bool => Ok(Sym::Bool(ctx.bool_var(&format!("in!{idx}")))),
+        Kind::Int(int) => Ok(Sym::Int(ctx.bv_var(idx, exec::int_width(int)), int)),
+        Kind::Bool => Ok(Sym::Bool(ctx.bool_var(idx))),
         // The same object in both versions: an identity survives the swap.
         // The type index is the side's own, set by `run_body`.
         Kind::Class | Kind::Array if heap_ref(db, ty) => {
-            Ok(Sym::Ref(ctx.bv_var(&format!("in!{idx}"), REF_WIDTH), 0))
+            Ok(Sym::Ref(ctx.bv_var(idx, REF_WIDTH), 0))
         }
         _ => Err("a parameter that is not an integer, `bool` or a modelled reference".to_string()),
     }
 }
 
+/// Whether a value struct type has the same fields (names and types, in
+/// order, all the way down) in both versions; true of any other type.
+fn same_layout(
+    old_db: &dyn HirDatabase,
+    old_ty: &crate::Ty,
+    new_db: &dyn HirDatabase,
+    new_ty: &crate::Ty,
+) -> bool {
+    let (a, b) = (value_fields(old_db, old_ty), value_fields(new_db, new_ty));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|((na, ta), (nb, tb))| {
+            na == nb
+                && ty_key(old_db, ta) == ty_key(new_db, tb)
+                && same_layout(old_db, ta, new_db, tb)
+        })
+}
+
 fn same_scalar(a: Sym<'_>, b: Sym<'_>) -> bool {
+    match (a, b) {
+        (Sym::Struct(_), Sym::Struct(_)) | (Sym::Text(_), Sym::Text(_)) => return true,
+        _ => {}
+    }
     match (a, b) {
         (Sym::Int(x, tx), Sym::Int(y, ty)) => {
             x.width() == y.width() && tx.signedness == ty.signedness
@@ -2629,6 +3125,15 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
             }
             v => *v,
         };
+        // A string input's address and count are any 64-bit values, which
+        // no real string need have: a model is not an input.
+        if is_text(side.db, &side.frame.infer[*pat])
+            || value_fields(side.db, &side.frame.infer[*pat])
+                .iter()
+                .any(|(_, ty)| !scalar(side.db, ty))
+        {
+            side.abstracted = true;
+        }
         st.vars.insert(*pat, value);
     }
     // A `requires` the interface encoding cannot express (it reads the
@@ -3142,8 +3647,18 @@ fn decide<'ctx>(
     }
 }
 
-fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
+fn show<'ctx>(values: &Values<'ctx>, model: &codira_smt::Model<'_>, value: Sym<'ctx>) -> String {
     match value {
+        Sym::Struct(idx) => match values.get(idx) {
+            Value::Struct(_, fields) => {
+                let fields: Vec<String> = fields
+                    .into_iter()
+                    .map(|(name, v)| format!("{name}: {}", show(values, model, v)))
+                    .collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            Value::Text(..) => "?".to_string(),
+        },
         Sym::Int(bv, ty) => match model.eval_bv_bits(bv) {
             Some(bits) => crate::verify::Value::Int {
                 bits,
@@ -3160,7 +3675,7 @@ fn show(model: &codira_smt::Model<'_>, value: Sym<'_>) -> String {
         Sym::Ref(r, _) => model
             .eval_bv_bits(r)
             .map_or_else(|| "?".to_string(), |bits| format!("object #{bits}")),
-        Sym::Opaque | Sym::Struct(_) | Sym::Text(_) => "?".to_string(),
+        Sym::Opaque | Sym::Text(_) => "?".to_string(),
     }
 }
 
@@ -3191,6 +3706,7 @@ pub fn prove_equivalence(
             construct: "a changed number of parameters".to_string(),
         };
     }
+    let values = Values::default();
     let mut inputs = Vec::new();
     let mut names = BTreeMap::new();
     let mut input_names = Vec::new();
@@ -3202,16 +3718,22 @@ pub fn prove_equivalence(
         .enumerate()
     {
         let (o, n) = match (
-            shared_input(old_db, &ctx, &old_frame.infer[*old_pat], idx),
-            shared_input(new_db, &ctx, &new_frame.infer[*new_pat], idx),
+            shared_input(old_db, &ctx, &values, &old_frame.infer[*old_pat], idx),
+            shared_input(new_db, &ctx, &values, &new_frame.infer[*new_pat], idx),
         ) {
             (Ok(o), Ok(n)) => (o, n),
             (Err(why), _) | (_, Err(why)) => return Equivalence::Unsupported { construct: why },
         };
         if !same_scalar(o, n)
-            || (matches!(o, Sym::Ref(..))
+            || (matches!(o, Sym::Ref(..) | Sym::Struct(_))
                 && ty_key(old_db, &old_frame.infer[*old_pat])
                     != ty_key(new_db, &new_frame.infer[*new_pat]))
+            || !same_layout(
+                old_db,
+                &old_frame.infer[*old_pat],
+                new_db,
+                &new_frame.infer[*new_pat],
+            )
         {
             return Equivalence::Unsupported {
                 construct: format!("parameter {idx} changed its type"),
@@ -3235,8 +3757,8 @@ pub fn prove_equivalence(
         }
     }
 
-    let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
-    let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
+    let mut old = Side::new(old_db, &ctx, &values, old_fn, "old", env);
+    let mut new = Side::new(new_db, &ctx, &values, new_fn, "new", env);
     for side in [&mut old, &mut new] {
         if let Err(construct) = run_body(side, &inputs) {
             return Equivalence::Unsupported { construct };
@@ -3252,15 +3774,21 @@ pub fn prove_equivalence(
     match (&old_out, &new_out) {
         (Some((a, old_heap)), Some((b, new_heap))) => {
             if !same_scalar(*a, *b)
-                || (matches!(a, Sym::Ref(..))
+                || (matches!(a, Sym::Ref(..) | Sym::Struct(_))
                     && ty_key(old_db, &old_fn.ret_type(old_db))
                         != ty_key(new_db, &new_fn.ret_type(new_db)))
+                || !same_layout(
+                    old_db,
+                    &old_fn.ret_type(old_db),
+                    new_db,
+                    &new_fn.ret_type(new_db),
+                )
             {
                 return Equivalence::Unsupported {
                     construct: "a changed result type".to_string(),
                 };
             }
-            if let Some(eq) = sym_eq(*a, *b) {
+            if let Some(eq) = values.equal(*a, *b) {
                 goal = goal.and(eq);
             }
             let related = match related_fields(old_db, &old, new_db, &new, env) {
@@ -3300,7 +3828,7 @@ pub fn prove_equivalence(
     let explain = |model: &codira_smt::Model<'_>| {
         let args: Vec<String> = input_names
             .iter()
-            .map(|n| format!("{n}: {}", show(model, names[n])))
+            .map(|n| format!("{n}: {}", show(&values, model, names[n])))
             .collect();
         let call = format!("{func_name}({})", args.join(", "));
         let differs: Vec<String> = heap_goals
@@ -3313,7 +3841,7 @@ pub fn prove_equivalence(
             .collect();
         match (old_result, new_result) {
             (Some(a), Some(b)) => {
-                let (va, vb) = (show(model, a), show(model, b));
+                let (va, vb) = (show(&values, model, a), show(&values, model, b));
                 if va != vb {
                     format!("{call}: the old version returns {va}, the new one {vb}")
                 } else if !differs.is_empty() {
@@ -3624,8 +4152,9 @@ fn infer_coupling<'ctx>(
         let args: Vec<Term<'ctx>> = invariant_columns(o, values).iter().map(|c| c.arg).collect();
         (args.len() == sorts.len()).then(|| rel.atom(&args))
     };
-    let mut old = Side::new(old_db, ctx, old_fn, "old~", env);
-    let mut new = Side::new(new_db, ctx, new_fn, "new~", env);
+    let values = Values::default();
+    let mut old = Side::new(old_db, ctx, &values, old_fn, "old~", env);
+    let mut new = Side::new(new_db, ctx, &values, new_fn, "new~", env);
     let (Ok(old_it), Ok(new_it)) = (iterate(&mut old, o, &inputs), iterate(&mut new, n, &inputs))
     else {
         return Vec::new();
@@ -3693,8 +4222,9 @@ fn couple(
 ) -> Result<((ProvenQuery, u8), Vec<(LoopSite, LoopSite)>), Equivalence> {
     let ctx = Context::new();
     let inputs = loop_inputs(&ctx, old_db, old_fn, o);
-    let mut old = Side::new(old_db, &ctx, old_fn, "old", env);
-    let mut new = Side::new(new_db, &ctx, new_fn, "new", env);
+    let values = Values::default();
+    let mut old = Side::new(old_db, &ctx, &values, old_fn, "old", env);
+    let mut new = Side::new(new_db, &ctx, &values, new_fn, "new", env);
     let old_it =
         iterate(&mut old, o, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
     let new_it =
