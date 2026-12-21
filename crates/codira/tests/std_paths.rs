@@ -212,3 +212,66 @@ public func main() {{
         "archive.tar.gz\narchive.tar\n.gz\n2 .gz\n/data\n.\n/data/archive.tar.zip\n/data/other.txt\na/b\na/c\n/abs\ntrue true true\ntrue true false\ntrue héllo\nworld\ntrue 4 255\n12 true false false\ntrue true false\n2\nfalse true\ntrue true true false\ntrue true\n"
     );
 }
+
+#[test]
+fn os_lists_creates_renames_and_removes_and_reports_what_failed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("seed.txt"), root.join("link")).unwrap();
+    let source = format!(
+        r#"
+import std.os.os.{{listdir, mkdir, mkdir_exist_ok, makedirs, rmdir, remove, rename, getcwd, chdir}}
+
+public func main() {{
+    let root = "{root}"
+    let made = mkdir(root + "/one").is_ok()
+    let twice = mkdir(root + "/one")
+    let twice_err = twice.is_err()
+    let code = twice.err()!.code
+    let ok_exist = mkdir_exist_ok(root + "/one").is_ok()
+    println(f"{{made}} {{twice_err}} {{code}} {{ok_exist}}")
+    let deep = makedirs(root + "/a/b/c", false).is_ok()
+    let deep_again = makedirs(root + "/a/b/c", true).is_ok()
+    let deep_strict = makedirs(root + "/a/b/c", false).is_err()
+    println(f"{{deep}} {{deep_again}} {{deep_strict}}")
+    let entries = listdir(root).unwrap_or([])
+    var dirs = 0
+    var files = 0
+    var links = 0
+    for entry in entries {{
+        if entry.is_dir {{ dirs += 1 }}
+        if entry.is_file {{ files += 1 }}
+        if entry.is_symlink {{ links += 1 }}
+    }}
+    println(f"{{dirs}} {{files}} {{links}}")
+    let moved = rename(root + "/seed.txt", root + "/moved.txt").is_ok()
+    let gone = remove(root + "/moved.txt").is_ok()
+    let remove_again = remove(root + "/moved.txt").is_err()
+    println(f"{{moved}} {{gone}} {{remove_again}}")
+    let removed_dir = rmdir(root + "/one").is_ok()
+    let missing_dir = rmdir(root + "/one").is_err()
+    let not_empty = rmdir(root + "/a").is_err()
+    println(f"{{removed_dir}} {{missing_dir}} {{not_empty}}")
+    let bad_list = listdir(root + "/nope").is_err()
+    println(f"{{bad_list}}")
+    let entered = chdir(root + "/a").is_ok()
+    let here = getcwd()
+    let ends = here.ends_with("/a")
+    println(f"{{entered}} {{ends}}")
+}}
+"#,
+        root = root.display()
+    );
+    let out = ok(&source);
+    // The seed file and the link, `one` (made), `a` (made): 2 directories,
+    // 1 file, 1 link on Unix.
+    let counts = if cfg!(unix) { "2 1 1" } else { "2 1 0" };
+    assert_eq!(
+        out,
+        format!(
+            "true true -4 true\ntrue true true\n{counts}\ntrue true true\ntrue true true\ntrue\ntrue true\n"
+        )
+    );
+}

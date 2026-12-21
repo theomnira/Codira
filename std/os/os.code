@@ -1,15 +1,40 @@
 // std/os/os.code
 // Operating system interface for Codira.
-// Provides functions for directory and file manipulation that delegate
-// to the underlying platform via FFI / compiler intrinsics.
+// Directory and file manipulation through the runtime's file, directory and
+// environment services (the ones `std.fs.fs`, `std.fs.dir` and `std.env.env`
+// wrap, called directly because those take a `str` and these take a
+// `String`). Every function returns a `Result` whose error is an `OsError`:
+// the runtime's `FS_ERR_*` code and a message.
+
+import root.result.result.{Result};
+import root.os.path.{isdir};
+import root.env.env.{current_dir};
+import root.fs.dir.{fs_dir_next, fs_dir_close, stat_kind, FS_KIND_FILE, FS_KIND_DIR, FS_KIND_SYMLINK};
+
+extern "C" {
+    func codira_fs_stat(path_addr: usize, path_len: usize, follow: u32, dst_addr: usize) -> i32;
+    func codira_fs_mkdir(path_addr: usize, path_len: usize, recursive: u32) -> i32;
+    func codira_fs_rmdir(path_addr: usize, path_len: usize) -> i32;
+    func codira_fs_remove(path_addr: usize, path_len: usize) -> i32;
+    func codira_fs_rename(from_addr: usize, from_len: usize, to_addr: usize, to_len: usize) -> i32;
+    func codira_fs_dir_open(path_addr: usize, path_len: usize) -> i64;
+    func codira_env_set_cwd(path_addr: usize, path_len: usize) -> i32;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func string_data(s: String) -> usize;
+    func load_u8(addr: usize) -> u8;
+}
 
 // ---------------------------------------------------------------------------
 // OsError
-// Represents an operating-system-level error with an error code and message.
+// An operating-system-level error: the runtime's `FS_ERR_*` code (negative;
+// -5 for an empty path) and a message.
 // ---------------------------------------------------------------------------
 public struct OsError {
-    code: i32,
-    message: String,
+    public code: i32,
+    public message: String,
 }
 
 // Creates a new OsError.
@@ -17,177 +42,191 @@ public func os_error(code: i32, message: String) -> OsError {
     return OsError { code: code, message: message };
 }
 
-// ---------------------------------------------------------------------------
-// Result type alias for OS operations.
-// On success contains the value; on failure contains an OsError.
-// ---------------------------------------------------------------------------
-public struct OsResult[T] {
-    value: T,
-    error: OsError,
-    is_ok: bool,
-}
-
-public func os_ok[T](value: T) -> OsResult[T] {
-    return OsResult { value: value, error: os_error(0, ""), is_ok: true };
-}
-
-public func os_err[T](err: OsError) -> OsResult[T] {
-    return OsResult { value: default(), error: err, is_ok: false };
+func failure(code: i32, message: String) -> Result[bool, OsError] {
+    return Result.Err(os_error(code, message));
 }
 
 // ---------------------------------------------------------------------------
 // DirEntry
-// Represents a single entry in a directory listing.
+// A single entry in a directory listing.
 // ---------------------------------------------------------------------------
 public struct DirEntry {
-    name: String,
-    is_dir: bool,
-    is_file: bool,
-    is_symlink: bool,
+    public name: String,
+    public is_dir: bool,
+    public is_file: bool,
+    public is_symlink: bool,
+}
+
+// The kind of what `path` names, without following a link: `FS_KIND_*`, or 0.
+func lstat_kind(path: String) -> u64 {
+    if path.len() == 0 {
+        return 0;
+    }
+    let record = stack_alloc(32, 8);
+    if codira_fs_stat(string_data(path), path.len(), 0, record) != 0 {
+        return 0;
+    }
+    return stat_kind(record);
 }
 
 // ---------------------------------------------------------------------------
 // listdir
-// Returns a list of entries in the directory at `path`.
-// Analogous to Python's os.listdir or Mojo's os.listdir.
+// The entries of the directory at `path` (not "." or ".."), in the operating
+// system's order. An entry whose name is not UTF-8 is skipped.
 // ---------------------------------------------------------------------------
-public func listdir(path: String) -> OsResult[Array[DirEntry]] {
-    // Delegate to platform-specific implementation.
-    let entries: Array[DirEntry] = _platform_listdir(path);
-    if entries.len() == 0 && !_platform_path_exists(path) {
-        return os_err(os_error(-1, "directory not found: " + path));
+public func listdir(path: String) -> Result[[DirEntry], OsError] {
+    if path.len() == 0 {
+        return Result.Err(os_error(-5, "empty path"));
     }
-    return os_ok(entries);
-}
-
-// ---------------------------------------------------------------------------
-// mkdir
-// Creates a directory at `path`. Fails if the directory already exists
-// unless `exist_ok` is true.
-// ---------------------------------------------------------------------------
-public func mkdir(path: String, exist_ok: bool) -> OsResult[bool] {
-    if _platform_path_exists(path) {
-        if exist_ok {
-            return os_ok(true);
+    let dir = codira_fs_dir_open(string_data(path), path.len());
+    if dir < 0 {
+        return Result.Err(os_error(dir as i32, "cannot list directory: " + path));
+    }
+    var entries: [DirEntry] = [];
+    let cap: usize = 4096;
+    let buf = stack_alloc(cap, 8);
+    var going = true;
+    while going {
+        let n = fs_dir_next(dir, buf, cap);
+        if n == 0 {
+            going = false;
+        } else if n > 0 {
+            let len = if n as usize > cap { cap } else { n as usize };
+            var bytes: [u8] = [];
+            var i: usize = 0;
+            while i < len {
+                bytes.push(load_u8(buf + i));
+                i = i + 1;
+            }
+            if let name = string_from_utf8(bytes) {
+                let kind = lstat_kind(path + "/" + name);
+                entries.push(DirEntry {
+                    name: name,
+                    is_dir: kind == FS_KIND_DIR(),
+                    is_file: kind == FS_KIND_FILE(),
+                    is_symlink: kind == FS_KIND_SYMLINK(),
+                });
+            }
+        } else if n != -8 {
+            going = false;
         }
-        return os_err(os_error(-1, "directory already exists: " + path));
     }
-    let success: bool = _platform_mkdir(path);
-    if !success {
-        return os_err(os_error(-1, "failed to create directory: " + path));
-    }
-    return os_ok(true);
+    fs_dir_close(dir);
+    return Result.Ok(entries);
 }
 
-// Convenience overload that defaults exist_ok to false.
-public func mkdir(path: String) -> OsResult[bool] {
-    return mkdir(path, false);
+// ---------------------------------------------------------------------------
+// mkdir / mkdir_exist_ok
+// Creates a directory at `path`. `mkdir` fails if it already exists;
+// `mkdir_exist_ok` does not.
+// ---------------------------------------------------------------------------
+public func mkdir(path: String) -> Result[bool, OsError] {
+    if path.len() == 0 {
+        return failure(-5, "empty path");
+    }
+    let code = codira_fs_mkdir(string_data(path), path.len(), 0);
+    if code != 0 {
+        return failure(code, "failed to create directory: " + path);
+    }
+    return Result.Ok(true);
+}
+
+public func mkdir_exist_ok(path: String) -> Result[bool, OsError] {
+    if isdir(path) {
+        return Result.Ok(true);
+    }
+    return mkdir(path);
 }
 
 // ---------------------------------------------------------------------------
 // makedirs
-// Creates a directory and all intermediate parent directories.
+// Creates a directory and all intermediate parent directories. With
+// `exist_ok` false it fails if `path` is already a directory.
 // ---------------------------------------------------------------------------
-public func makedirs(path: String, exist_ok: bool) -> OsResult[bool] {
-    let parts: Array[String] = _split_path_components(path);
-    let mut current: String = "";
-    let mut i: usize = 0;
-    while i < parts.len() {
-        if current.len() > 0 {
-            current = current + "/" + parts[i];
-        } else {
-            current = parts[i];
-        }
-        if !_platform_path_exists(current) {
-            let ok: bool = _platform_mkdir(current);
-            if !ok {
-                return os_err(os_error(-1, "failed to create directory: " + current));
-            }
-        }
-        i = i + 1;
+public func makedirs(path: String, exist_ok: bool) -> Result[bool, OsError] {
+    if path.len() == 0 {
+        return failure(-5, "empty path");
     }
-    return os_ok(true);
+    if isdir(path) {
+        if exist_ok {
+            return Result.Ok(true);
+        }
+        return failure(-4, "directory already exists: " + path);
+    }
+    let code = codira_fs_mkdir(string_data(path), path.len(), 1);
+    if code != 0 {
+        return failure(code, "failed to create directory: " + path);
+    }
+    return Result.Ok(true);
 }
 
 // ---------------------------------------------------------------------------
 // rmdir
 // Removes an empty directory at `path`.
 // ---------------------------------------------------------------------------
-public func rmdir(path: String) -> OsResult[bool] {
-    if !_platform_path_exists(path) {
-        return os_err(os_error(-1, "directory not found: " + path));
+public func rmdir(path: String) -> Result[bool, OsError] {
+    if path.len() == 0 {
+        return failure(-5, "empty path");
     }
-    let success: bool = _platform_rmdir(path);
-    if !success {
-        return os_err(os_error(-1, "failed to remove directory: " + path));
+    let code = codira_fs_rmdir(string_data(path), path.len());
+    if code != 0 {
+        return failure(code, "failed to remove directory: " + path);
     }
-    return os_ok(true);
+    return Result.Ok(true);
 }
 
 // ---------------------------------------------------------------------------
 // remove
 // Removes (deletes) a file at `path`.
 // ---------------------------------------------------------------------------
-public func remove(path: String) -> OsResult[bool] {
-    if !_platform_path_exists(path) {
-        return os_err(os_error(-1, "file not found: " + path));
+public func remove(path: String) -> Result[bool, OsError] {
+    if path.len() == 0 {
+        return failure(-5, "empty path");
     }
-    let success: bool = _platform_remove(path);
-    if !success {
-        return os_err(os_error(-1, "failed to remove file: " + path));
+    let code = codira_fs_remove(string_data(path), path.len());
+    if code != 0 {
+        return failure(code, "failed to remove file: " + path);
     }
-    return os_ok(true);
+    return Result.Ok(true);
 }
 
 // ---------------------------------------------------------------------------
 // rename
 // Renames / moves a file or directory from `src` to `dst`.
 // ---------------------------------------------------------------------------
-public func rename(src: String, dst: String) -> OsResult[bool] {
-    if !_platform_path_exists(src) {
-        return os_err(os_error(-1, "source not found: " + src));
+public func rename(src: String, dst: String) -> Result[bool, OsError] {
+    if src.len() == 0 || dst.len() == 0 {
+        return failure(-5, "empty path");
     }
-    let success: bool = _platform_rename(src, dst);
-    if !success {
-        return os_err(os_error(-1, "failed to rename: " + src + " -> " + dst));
+    let code = codira_fs_rename(string_data(src), src.len(), string_data(dst), dst.len());
+    if code != 0 {
+        return failure(code, "failed to rename: " + src + " -> " + dst);
     }
-    return os_ok(true);
+    return Result.Ok(true);
 }
 
 // ---------------------------------------------------------------------------
 // getcwd
-// Returns the current working directory.
+// The current working directory ("." when the process has none).
 // ---------------------------------------------------------------------------
 public func getcwd() -> String {
-    return _platform_getcwd();
+    if let dir = current_dir().ok() {
+        return dir;
+    }
+    return ".";
 }
 
 // ---------------------------------------------------------------------------
 // chdir
-// Changes the current working directory to `path`.
+// Changes the current working directory of the whole process to `path`.
 // ---------------------------------------------------------------------------
-public func chdir(path: String) -> OsResult[bool] {
-    if !_platform_path_exists(path) {
-        return os_err(os_error(-1, "directory not found: " + path));
+public func chdir(path: String) -> Result[bool, OsError] {
+    if path.len() == 0 {
+        return failure(-5, "empty path");
     }
-    let success: bool = _platform_chdir(path);
-    if !success {
-        return os_err(os_error(-1, "failed to change directory: " + path));
+    let code = codira_env_set_cwd(string_data(path), path.len());
+    if code < 0 {
+        return failure(code, "failed to change directory: " + path);
     }
-    return os_ok(true);
-}
-
-// ---------------------------------------------------------------------------
-// Platform stubs (implemented by the runtime / compiler backend).
-// ---------------------------------------------------------------------------
-extern func _platform_listdir(path: String) -> Array[DirEntry];
-extern func _platform_mkdir(path: String) -> bool;
-extern func _platform_rmdir(path: String) -> bool;
-extern func _platform_remove(path: String) -> bool;
-extern func _platform_rename(src: String, dst: String) -> bool;
-extern func _platform_getcwd() -> String;
-extern func _platform_chdir(path: String) -> bool;
-extern func _platform_path_exists(path: String) -> bool;
-func _split_path_components(path: String) -> Array[String] {
-    return path.split("/");
+    return Result.Ok(true);
 }
