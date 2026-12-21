@@ -42,6 +42,7 @@ extern "codira-intrinsic" {
     func store_u8(addr: usize, value: u8);
     func load_u64(addr: usize) -> u64;
     func string_data(s: String) -> usize;
+    func readable(base: usize, len: usize) -> bool;
 }
 
 // Why a network call failed.
@@ -181,11 +182,14 @@ public func stream_local_port(conn: TcpStream) -> Result[i64, NetError] {
     code_result(net_local_port(conn.fd))
 }
 
-func text_of_addr(call_result: i64, buf: usize) -> Result[String, NetError] {
+func text_of_addr(call_result: i64, buf: usize) -> Result[String, NetError]
+    requires readable(buf, 64)
+{
     if call_result < 0 {
         return Result.Err(net_error(call_result))
     }
-    let n = call_result as usize
+    // The buffer is 64 bytes (`peer_addr`, `local_addr`, `recv_from`).
+    let n = if call_result as usize > 64 { 64 } else { call_result as usize }
     let bytes = array_filled(0 as u8, n)
     var i: usize = 0
     while i < n {
@@ -213,15 +217,20 @@ public func local_addr(conn: TcpStream) -> Result[String, NetError] {
 
 // Reads up to `max` bytes (at least one unless at end-of-file; an empty array
 // is end-of-file).
+//
+// `max` is at most 1 MiB (a larger value is 1 MiB; the buffer is on the stack), and
+// what the runtime says it wrote is clamped to the buffer's size.
 public func read_bytes(conn: TcpStream, max: usize) -> Result[[u8], NetError] {
-    let buf = stack_alloc(max, 8)
-    let n = net_read(conn.fd, buf, max)
+    let room = if max > 1048576 { 1048576 } else { max }
+    let buf = stack_alloc(room, 8)
+    let n = net_read(conn.fd, buf, room)
     if n < 0 {
         return Result.Err(net_error(n))
     }
-    let bytes = array_filled(0 as u8, n as usize)
+    let got = if n as usize > room { room } else { n as usize }
+    let bytes = array_filled(0 as u8, got)
     var i: usize = 0
-    while i < n as usize {
+    while i < got {
         bytes[i] = load_u8(buf + i)
         i += 1
     }
@@ -243,8 +252,9 @@ public func read_to_end(conn: TcpStream) -> Result[[u8], NetError] {
         } else if n == 0 {
             going = false
         } else {
+            let got = if n as usize > chunk { chunk } else { n as usize }
             var i: usize = 0
-            while i < n as usize {
+            while i < got {
                 all.push(load_u8(buf + i))
                 i += 1
             }
@@ -338,17 +348,22 @@ public func send_to(sock: UdpSocket, host: String, port: u32, bytes: [u8]) -> Re
 }
 
 // Receives one datagram of at most `max` bytes (a longer one is cut).
+//
+// `max` is at most 65536 (no UDP datagram is longer); a larger value is 65536. It
+// was `stack_alloc(max + 1)`, which wraps to 0 bytes for `usize::MAX`.
 public func recv_from(sock: UdpSocket, max: usize) -> Result[Datagram, NetError] {
-    let buf = stack_alloc(max + 1, 8)
+    let room = if max > 65536 { 65536 } else { max }
+    let buf = stack_alloc(room + 1, 8)
     let from = stack_alloc(64, 8)
     let from_len = stack_alloc(8, 8)
-    let n = net_udp_recv_from(sock.fd, buf, max, from, 64, from_len)
+    let n = net_udp_recv_from(sock.fd, buf, room, from, 64, from_len)
     if n < 0 {
         return Result.Err(net_error(n))
     }
-    let data = array_filled(0 as u8, n as usize)
+    let got = if n as usize > room { room } else { n as usize }
+    let data = array_filled(0 as u8, got)
     var i: usize = 0
-    while i < n as usize {
+    while i < got {
         data[i] = load_u8(buf + i)
         i += 1
     }
