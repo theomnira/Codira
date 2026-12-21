@@ -927,7 +927,7 @@ fn value_like(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
             return true;
         }
         match kind_of(db, ty) {
-            Kind::Value(strukt) => crate::code_model::Struct::from(strukt)
+            Kind::Value(strukt) => strukt
                 .fields(db)
                 .into_iter()
                 .all(|f| go(db, &f.ty(db), depth + 1)),
@@ -940,7 +940,7 @@ fn value_like(db: &dyn HirDatabase, ty: &crate::Ty) -> bool {
 /// The fields of a value struct type in declaration order: name and type.
 fn value_fields(db: &dyn HirDatabase, ty: &crate::Ty) -> Vec<(String, crate::Ty)> {
     match kind_of(db, ty) {
-        Kind::Value(strukt) => crate::code_model::Struct::from(strukt)
+        Kind::Value(strukt) => strukt
             .fields(db)
             .into_iter()
             .map(|f| (f.name(db).to_string(), f.ty(db)))
