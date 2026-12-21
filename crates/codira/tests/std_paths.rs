@@ -147,6 +147,12 @@ fn a_pathlib_path_names_reads_writes_lists_and_removes_files() {
         r#"
 import std.pathlib.path.{{path_new, path_to_string, path_join, path_join_path, path_name, path_stem, path_suffix, path_suffixes, path_parent, path_exists, path_is_dir, path_is_file, path_absolute, path_cwd, path_home, path_stat, path_read_text, path_read_bytes, path_write_text, path_write_bytes, path_mkdir, path_rmdir, path_unlink, path_rename, path_iterdir, path_with_suffix, path_with_name}}
 
+// A path from the root: `/...` on Unix, `C:\\...`, `C:/...` or `\\...` on
+// Windows.
+func absolute(p: String) -> bool {{
+    p.starts_with("/") || p.starts_with("\\") || p.contains(":\\") || p.contains(":/")
+}}
+
 public func main() {{
     // Names, without touching the file system.
     let p = path_new("/data/archive.tar.gz")
@@ -165,9 +171,9 @@ public func main() {{
     println(path_to_string(path_join_path(path_new("a/"), path_new("c"))))
     println(path_to_string(path_join(path_new("a"), "/abs")))
     let rel = path_absolute(path_new("some/where"))
-    let rel_abs = path_to_string(rel).starts_with("/")
-    let cwd_abs = path_to_string(path_cwd()).starts_with("/")
-    let home_abs = path_to_string(path_home()).starts_with("/")
+    let rel_abs = absolute(path_to_string(rel))
+    let cwd_abs = absolute(path_to_string(path_cwd()))
+    let home_abs = absolute(path_to_string(path_home()))
     println(f"{{rel_abs}} {{cwd_abs}} {{home_abs}}")
 
     // The file system.
