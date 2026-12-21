@@ -764,6 +764,38 @@ fn heap_constructs_outside_the_level_are_unsupported() {
 }
 
 #[test]
+fn value_struct_and_string_loop_locals_are_their_scalars() {
+    let p = "struct P { x: i64, y: i64 }";
+    let acc = |body: &str| {
+        format!(
+            "{p}\npub func f(n: i64) -> P {{ var acc = P {{ x: 0, y: 0 }}; var i: i64 = 0; while i < n {{ {body} i = i + 1 }} acc }}"
+        )
+    };
+    let old = acc("acc.x = acc.x + i; acc.y = acc.y + 1;");
+    let outcome = prove(&old, &acc("acc.y += 1; acc.x += i;"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    assert!(!prove(&old, &acc("acc.y += 2; acc.x += i;"), "f").is_proven());
+    // A field written in the loop is a write of the local: after it, the
+    // local holds what the loop left, not what it held before.
+    let after = |tail: &str| {
+        format!(
+            "{p}\npub func f(n: i64) -> i64 {{ var acc = P {{ x: 0, y: 0 }}; var i: i64 = 0; while i < n {{ acc.x = acc.x + 1; i = i + 1 }} {tail} }}"
+        )
+    };
+    assert!(!prove(&after("acc.x"), &after("0"), "f").is_proven());
+    // A string carried round a loop.
+    let grow = |body: &str| {
+        format!(
+            "pub func f(t: str, n: i64) -> usize {{ var s = t; var i: i64 = 0; while i < n {{ {body} i = i + 1 }} s.len() }}"
+        )
+    };
+    let outcome = prove(&grow("s = s + t;"), &grow("let u = s + t; s = u;"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    assert!(!prove(&grow("s = s + t;"), &grow("s = t + s;"), "f").is_proven());
+}
+
+#[test]
 fn a_loop_may_allocate_and_its_objects_are_paired_by_iteration() {
     // A temporary per iteration, made two ways.
     let sum = |make: &str| {

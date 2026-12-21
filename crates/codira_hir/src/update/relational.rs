@@ -1066,6 +1066,35 @@ enum LoopTy {
     Bool,
     /// A reference, by its type's [`ty_key`].
     Ref(String),
+    /// A value struct or a string, by [`layout_key`]: one column per
+    /// scalar of it (see [`Values::leaves`]).
+    Value(String),
+}
+
+/// A value struct's or a string's shape, all the way down: two loop locals
+/// pair only if it is the same, so that their scalars line up.
+fn layout_key(db: &dyn HirDatabase, ty: &crate::Ty) -> String {
+    if is_text(db, ty) {
+        return "str".to_string();
+    }
+    let fields: Vec<String> = value_fields(db, ty)
+        .iter()
+        .map(|(name, fty)| format!("{name}: {}", layout_key(db, fty)))
+        .collect();
+    if fields.is_empty() {
+        ty_key(db, ty)
+    } else {
+        format!("{} {{ {} }}", ty_key(db, ty), fields.join(", "))
+    }
+}
+
+/// The sort of a scalar term.
+fn term_sort(term: Term<'_>) -> Option<Sort> {
+    match term {
+        Term::Bv(bv) => Some(Sort::Bv(bv.width())),
+        Term::Bool(_) => Some(Sort::Bool),
+        _ => None,
+    }
 }
 
 /// A loop local as an argument of a summary: scalars and references.
@@ -2832,6 +2861,12 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                         }
                     }
                 }
+                // `p.x = ..` of a local value struct writes `p`.
+                if let Some((pat, _)) = self.value_place(*lhs) {
+                    if st.vars.contains_key(&pat) {
+                        writes.insert(pat);
+                    }
+                }
             }
             node.walk_child_exprs(|c| stack.push(c));
         }
@@ -2849,6 +2884,54 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         };
         reads.extend(writes.iter().copied());
         Ok((named(reads)?, named(writes)?))
+    }
+
+    /// The summary arguments a loop local stands for: itself, or the
+    /// scalars of a value struct or string.
+    fn loop_columns(&self, v: Sym<'ctx>) -> Result<Vec<(Sort, Term<'ctx>)>, String> {
+        if let (Some(sort), Some(term)) = (loop_sort(v), loop_term(v)) {
+            return Ok(vec![(sort, term)]);
+        }
+        let missing = || "a loop over a local that is not modelled".to_string();
+        if !matches!(v, Sym::Struct(_) | Sym::Text(_)) {
+            return Err(missing());
+        }
+        let mut leaves = Vec::new();
+        self.values.leaves(v, &mut leaves).ok_or_else(missing)?;
+        leaves
+            .into_iter()
+            .map(|t| term_sort(t).map(|s| (s, t)).ok_or_else(missing))
+            .collect()
+    }
+
+    /// What a loop leaves in the local `local` that held `before`: the
+    /// summary function `loop!..!<local>` of `args`, or for a value struct or
+    /// string one function per scalar (`<local>!<k>`), put back together.
+    fn loop_output(
+        &self,
+        id: &str,
+        local: &str,
+        before: Sym<'ctx>,
+        domain: &[Sort],
+        args: &[Term<'ctx>],
+    ) -> Result<Sym<'ctx>, String> {
+        if let Some(range) = loop_sort(before) {
+            let f = self
+                .ctx
+                .func(&self.loop_function(id, local), domain, &range);
+            return Ok(loop_like(f.apply(args), before));
+        }
+        let columns = self.loop_columns(before)?;
+        let mut outs = Vec::new();
+        for (k, (range, _)) in columns.into_iter().enumerate() {
+            let f = self.ctx.func(
+                &self.loop_function(id, &format!("{local}!{k}")),
+                domain,
+                &range,
+            );
+            outs.push(f.apply(args));
+        }
+        Ok(self.values.rebuild(before, &mut outs.into_iter()))
     }
 
     fn loop_function(&self, id: &str, local: &str) -> String {
@@ -2881,9 +2964,14 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         let mut types = Vec::new();
         for (_, pat) in &reads {
             let v = st.vars[pat];
-            domain.push(loop_sort(v).ok_or("a loop over a local that is not modelled")?);
-            args.push(loop_term(v).ok_or("a loop over a local that is not modelled")?);
+            for (sort, term) in self.loop_columns(v)? {
+                domain.push(sort);
+                args.push(term);
+            }
             types.push(match v {
+                Sym::Struct(_) | Sym::Text(_) => {
+                    LoopTy::Value(layout_key(self.db, &self.frame.infer[*pat]))
+                }
                 Sym::Int(bv, ty) => LoopTy::Int(bv.width(), ty.signedness.is_signed()),
                 Sym::Ref(r, idx) => {
                     // The loop may store it anywhere: it escapes.
@@ -2901,11 +2989,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         }
         for (local, pat) in &writes {
             let v = st.vars[pat];
-            let range = loop_sort(v).ok_or("a loop assigning a local that is not modelled")?;
-            let f = self
-                .ctx
-                .func(&self.loop_function(&id, local), &domain, &range);
-            st.vars.insert(*pat, loop_like(f.apply(&args), v));
+            let after = self.loop_output(&id, local, v, &domain, &args)?;
+            st.vars.insert(*pat, after);
         }
         for comp in footprint.iter().filter(|c| heap_writes.contains(&c.name)) {
             self.havocked.insert(comp.name.clone());
@@ -4112,8 +4197,10 @@ fn iterate<'ctx>(
     let mut domain = Vec::new();
     for (_, pat) in &site.reads {
         let v = body_st.vars[pat];
-        args.push(loop_term(v).ok_or("a loop local that is not modelled")?);
-        domain.push(loop_sort(v).ok_or("a loop local that is not modelled")?);
+        for (sort, term) in side.loop_columns(v)? {
+            domain.push(sort);
+            args.push(term);
+        }
     }
     for comp in &footprint {
         domain.push(comp.sort.clone());
@@ -4122,12 +4209,8 @@ fn iterate<'ctx>(
     let mut out = Vec::new();
     for (local, pat) in &site.writes {
         let before = st.vars[pat];
-        let range = loop_sort(before).ok_or("a loop local that is not modelled")?;
-        let f = side
-            .ctx
-            .func(&side.loop_function(&site.id, local), &domain, &range);
-        let again = loop_like(f.apply(&args), before);
-        out.push(merge_value(c, again, before));
+        let again = side.loop_output(&site.id, local, before, &domain, &args)?;
+        out.push(side.values.merge(c, again, before));
     }
     let mut heap_out = Vec::new();
     for comp in footprint
@@ -4162,6 +4245,7 @@ fn iterate<'ctx>(
 /// the loop reads, `loopin!<id>!<name>`.
 fn loop_inputs<'ctx>(
     ctx: &'ctx Context,
+    values: &Values<'ctx>,
     db: &dyn HirDatabase,
     func: Function,
     site: &LoopSite,
@@ -4178,6 +4262,9 @@ fn loop_inputs<'ctx>(
             LoopTy::Bool => Sym::Bool(ctx.bool_var(&var)),
             // The type index is the side's own, set by `iterate`.
             LoopTy::Ref(_) => Sym::Ref(ctx.bv_var(&var, REF_WIDTH), 0),
+            LoopTy::Value(_) => {
+                shared_input_named(db, ctx, values, &frame.infer[*pat], &var).unwrap_or(Sym::Opaque)
+            }
         });
     }
     inputs
@@ -4236,7 +4323,8 @@ fn infer_coupling<'ctx>(
     o: &LoopSite,
     n: &LoopSite,
 ) -> Vec<String> {
-    let inputs = loop_inputs(ctx, old_db, old_fn, o);
+    let values = Values::default();
+    let inputs = loop_inputs(ctx, &values, old_db, old_fn, o);
     let head_columns = invariant_columns(o, &inputs);
     if head_columns.is_empty() {
         return Vec::new();
@@ -4258,7 +4346,6 @@ fn infer_coupling<'ctx>(
         let args: Vec<Term<'ctx>> = invariant_columns(o, values).iter().map(|c| c.arg).collect();
         (args.len() == sorts.len()).then(|| rel.atom(&args))
     };
-    let values = Values::default();
     let mut old = Side::new(old_db, ctx, &values, old_fn, "old~", env);
     let mut new = Side::new(new_db, ctx, &values, new_fn, "new~", env);
     let (Ok(old_it), Ok(new_it)) = (iterate(&mut old, o, &inputs), iterate(&mut new, n, &inputs))
@@ -4327,8 +4414,8 @@ fn couple(
     rlimit: u32,
 ) -> Result<((ProvenQuery, u8), Vec<(LoopSite, LoopSite)>), Equivalence> {
     let ctx = Context::new();
-    let inputs = loop_inputs(&ctx, old_db, old_fn, o);
     let values = Values::default();
+    let inputs = loop_inputs(&ctx, &values, old_db, old_fn, o);
     let mut old = Side::new(old_db, &ctx, &values, old_fn, "old", env);
     let mut new = Side::new(new_db, &ctx, &values, new_fn, "new", env);
     let old_it =
@@ -4338,7 +4425,7 @@ fn couple(
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
     for (a, b) in old_it.out.iter().zip(&new_it.out) {
-        if let Some(eq) = sym_eq(*a, *b) {
+        if let Some(eq) = values.equal(*a, *b) {
             goal = goal.and(eq);
         }
     }
