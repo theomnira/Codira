@@ -15,7 +15,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["std", "derive"] }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "color"] }
 log = { workspace = true }
 pretty_env_logger = { workspace = true }
 codira_abi = { version = "0.6.0-dev", path = "../codira_abi" }
