@@ -42,7 +42,7 @@ extend Bool {
 
     // Construct a Bool from a raw u8 value.
     // Any non-zero byte maps to `true`.
-    func from_u8(v: u8) -> Bool {
+    public func from_u8(v: u8) -> Bool {
         if v == 0 {
             return Bool { _value: 0 }
         }
@@ -50,12 +50,12 @@ extend Bool {
     }
 
     // Construct the canonical `true` value.
-    func true_value() -> Bool {
+    public func true_value() -> Bool {
         Bool { _value: 1 }
     }
 
     // Construct the canonical `false` value.
-    func false_value() -> Bool {
+    public func false_value() -> Bool {
         Bool { _value: 0 }
     }
 
@@ -64,14 +64,14 @@ extend Bool {
     // Logical AND.  Returns true only when both self and other are true.
     //
     // Note: unlike `&&`, this method always evaluates `other`.
-    func and(self, other: Bool) -> Bool {
+    public func and(self, other: Bool) -> Bool {
         Bool { _value: self._value & other._value }
     }
 
     // Logical OR.  Returns true when at least one operand is true.
     //
     // Note: unlike `||`, this method always evaluates `other`.
-    func or(self, other: Bool) -> Bool {
+    public func or(self, other: Bool) -> Bool {
         if self._value != 0 {
             return Bool { _value: 1 }
         }
@@ -82,7 +82,7 @@ extend Bool {
     }
 
     // Logical NOT.  Inverts the boolean value.
-    func not(self) -> Bool {
+    public func not(self) -> Bool {
         if self._value == 0 {
             return Bool { _value: 1 }
         }
@@ -90,31 +90,31 @@ extend Bool {
     }
 
     // Logical XOR (exclusive-or).  Returns true when exactly one operand is true.
-    func xor(self, other: Bool) -> Bool {
+    public func xor(self, other: Bool) -> Bool {
         Bool { _value: self._value ^ other._value }
     }
 
     // --- Equality ------------------------------------------------------
 
     // Returns true when self and other represent the same logical value.
-    func eq(self, other: Bool) -> bool {
+    public func eq(self, other: Bool) -> bool {
         self._value == other._value
     }
 
     // Returns true when self and other represent different logical values.
-    func ne(self, other: Bool) -> bool {
+    public func ne(self, other: Bool) -> bool {
         self._value != other._value
     }
 
     // --- Conversion ------------------------------------------------------
 
     // Convert to the native `bool` primitive.
-    func to_bool(self) -> bool {
+    public func to_bool(self) -> bool {
         self._value != 0
     }
 
     // Convert to an integer: 1 for true, 0 for false.
-    func to_int(self) -> i64 {
+    public func to_int(self) -> i64 {
         if self._value != 0 {
             return 1
         }
@@ -122,14 +122,14 @@ extend Bool {
     }
 
     // Convert to u8 (0 or 1).
-    func to_u8(self) -> u8 {
+    public func to_u8(self) -> u8 {
         self._value
     }
 
     // --- Trait implementations --------------------------------------------
 
     // Stringable — human-readable representation.
-    func to_string(self) -> String {
+    public func to_string(self) -> String {
         if self._value != 0 {
             return "true"
         }
@@ -137,32 +137,32 @@ extend Bool {
     }
 
     // Representable — debug representation.
-    func repr(self) -> String {
+    public func repr(self) -> String {
         if self._value != 0 {
             return "Bool(true)"
         }
         "Bool(false)"
     }
 
-    // Hashable — fold into a hasher.
-    func hash(self, hasher: Hasher) {
-        hasher.write_u8(self._value)
+    // Hashable (std.hashlib.hash) — the unkeyed hash value: 0 or 1.
+    public func hash_value(self) -> u64 {
+        (self._value as u64)
     }
 
     // Copyable — Bools are trivially copyable.
-    func copy(self) -> Bool {
+    public func copy(self) -> Bool {
         Bool { _value: self._value }
     }
 
     // Defaultable — default Bool is false.
-    func default() -> Bool {
+    public func default() -> Bool {
         Bool { _value: 0 }
     }
 
     // --- Static helpers --------------------------------------------------
 
     // Select one of two values based on a condition.
-    func select[T](cond: Bool, if_true: T, if_false: T) -> T {
+    public func select[T](cond: Bool, if_true: T, if_false: T) -> T {
         if cond._value != 0 {
             return if_true
         }
@@ -170,22 +170,22 @@ extend Bool {
     }
 
     // NAND gate — returns !(self & other).
-    func nand(self, other: Bool) -> Bool {
+    public func nand(self, other: Bool) -> Bool {
         self.and(other).not()
     }
 
     // NOR gate — returns !(self | other).
-    func nor(self, other: Bool) -> Bool {
+    public func nor(self, other: Bool) -> Bool {
         self.or(other).not()
     }
 
     // XNOR gate — returns !(self ^ other) — true when operands match.
-    func xnor(self, other: Bool) -> Bool {
+    public func xnor(self, other: Bool) -> Bool {
         self.xor(other).not()
     }
 
     // Implication: self → other.  False only when self=true and other=false.
-    func implies(self, other: Bool) -> Bool {
+    public func implies(self, other: Bool) -> Bool {
         self.not().or(other)
     }
 }
