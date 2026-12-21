@@ -4,6 +4,7 @@
 
 ## Get started
 
+- [Why Codira?](why-codira.md)
 - [Install and build Codira](install.md)
 - [Your first program](hello-world.md)
 - [Command line basics](cli.md)

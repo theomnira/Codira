@@ -1,9 +1,14 @@
-# Welcome
+# Welcome to Codira
 
-Codira is a statically typed, ahead-of-time compiled language for systems
-programming. This guide takes you from a working compiler checkout to a small
-native executable and editor diagnostics.
+Codira is a statically typed systems language that compiles ahead of time.
+Its design starts with a question. **Which promises about a program can
+the compiler and runtime check for you?**
 
-Start with [Install and build Codira](install.md), then create
-[your first program](hello-world.md). See [Repository references](references.md)
-for the language specifications and current implementation status.
+A function can promise to keep a value within bounds. A running service can
+require evidence that an update preserves its contracts before accepting new
+code. Codira also lets you describe work for different processors in one
+language, with different capabilities on each target.
+
+[Why Codira?](why-codira.md) follows a rate limiter through a bug and a live
+update. To start coding, [build Codira](install.md) and
+[run your first program](hello-world.md).
