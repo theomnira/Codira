@@ -657,12 +657,48 @@ fn heap_constructs_outside_the_level_are_unsupported() {
         "pub func f(c: Counter) -> Counter { Counter { n: c.n } }",
         "f"
     ));
-    // An allocation inside a loop.
-    assert!(unsupported(
-        "pub func f(c: Counter) { while c.n > 0 { let d = Counter { n: 0 }; c.n -= 1 } }",
-        "pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }",
-        "f"
-    ));
+}
+
+#[test]
+fn a_loop_may_allocate_and_its_objects_are_paired_by_iteration() {
+    // A temporary per iteration, made two ways.
+    let sum = |make: &str| {
+        heap(&format!(
+            "pub func f(n: i64) -> i64 {{ var i: i64 = 0; var s: i64 = 0; while i < n {{ {make} s = s + c.n; i = i + 1 }} s }}"
+        ))
+    };
+    let old = sum("let c = Counter { n: i };");
+    let outcome = prove(&old, &sum("let c = Counter { n: 0 }; c.n = i;"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    assert!(!prove(&old, &sum("let c = Counter { n: i + 1 };"), "f").is_proven());
+    // Each iteration's object is stored: its fields are part of what the
+    // loop leaves.
+    let keep = |make: &str| {
+        format!(
+            "class Node {{ v: i64, next: Node }}
+            class Holder {{ node: Node }}
+            pub func f(h: Holder, n: i64) {{ var i: i64 = 0; while i < n {{ {make} i = i + 1 }} }}"
+        )
+    };
+    let old = keep("h.node = Node { v: i, next: h.node };");
+    let same = keep("let m = Node { v: 0, next: h.node }; m.v = i; h.node = m;");
+    let outcome = prove(&old, &same, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    let other = keep("h.node = Node { v: i + 1, next: h.node };");
+    assert!(!prove(&old, &other, "f").is_proven());
+    // One version allocates in the loop and the other does not: what it
+    // writes there is a difference.
+    let old =
+        heap("pub func f(c: Counter) { while c.n > 0 { let d = Counter { n: 0 }; c.n -= 1 } }");
+    let new = heap("pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }");
+    assert!(!prove(&old, &new, "f").is_proven());
+    // An allocation after a loop that allocates.
+    let after = heap(
+        "pub func f(n: i64) -> i64 { var i: i64 = 0; while i < n { let t = Counter { n: i }; i = i + 1 } let d = Counter { n: 2 }; d.n }",
+    );
+    let outcome = prove(&after, &after, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- allocation
@@ -728,15 +764,47 @@ fn array_literals_have_their_length_and_elements() {
 }
 
 #[test]
-fn branches_that_allocate_differently_stop_later_allocation() {
+fn branches_that_allocate_differently_pair_later_allocations_by_index() {
+    // After the branch, the next index is `ite(b, 1, 0)`: still the same
+    // slot on both sides.
     let old = heap(
         "pub func f(b: bool) -> i64 { if b { let c = Counter { n: 1 }; } let d = Counter { n: 2 }; d.n }",
     );
     let outcome = prove(&old, &old, "f");
-    assert!(
-        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different numbers")),
-        "{outcome:?}"
-    );
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let mk = |tail: &str| {
+        heap(&format!(
+            "pub func mk(b: bool) -> Counter {{ if b {{ let t = Counter {{ n: 5 }}; }} {tail} }}"
+        ))
+    };
+    let old = mk("Counter { n: 1 }");
+    let outcome = prove(&old, &mk("let c = Counter { n: 0 }; c.n = 1; c"), "mk");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A different value in the returned object is a difference. Where `b`
+    // is false it sits in the slot the temporary takes where `b` is true:
+    // the temporary must not be reset as garbage there.
+    assert!(!prove(&old, &mk("Counter { n: if b { 1 } else { 2 } }"), "mk").is_proven());
+    // Two objects after the branch are different objects: the order of the
+    // writes to them does not matter.
+    let two = |writes: &str| {
+        heap(&format!(
+            "pub func g(b: bool) -> i64 {{ if b {{ let t = Counter {{ n: 5 }}; }} let c = Counter {{ n: 0 }}; let d = Counter {{ n: 0 }}; {writes} c.n }}"
+        ))
+    };
+    let outcome = prove(&two("c.n = 1; d.n = 2;"), &two("d.n = 2; c.n = 1;"), "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // Both versions allocate in the branch and use the object.
+    let f = |body: &str| {
+        heap(&format!(
+            "pub func f(b: bool) -> i64 {{ var r = 0; if b {{ {body} }} let d = Counter {{ n: 2 }}; r + d.n }}"
+        ))
+    };
+    let old = f("let c = Counter { n: 1 }; r = c.n;");
+    let new = f("let c = Counter { n: 0 }; c.n = 1; r = c.n;");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- calls over the heap

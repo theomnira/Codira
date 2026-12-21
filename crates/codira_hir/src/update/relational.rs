@@ -19,9 +19,9 @@
 //! functions, and -- the heap level -- reads and writes of class fields and
 //! array elements, `a.len()`, and class and array literals (allocation).
 //! Anything else -- a value-struct literal, a spread, a string, a `match`, a
-//! closure, a method call, another builtin, a function value, an allocation
-//! inside a `while` loop, a heap call to a callee `equal` only under `when`
-//! or one that may write anything -- is *unsupported*, with the construct
+//! closure, a method call, another builtin, a function value, a heap call to
+//! a callee `equal` only under `when` or one that may write anything -- is
+//! *unsupported*, with the construct
 //! named, and the update is refused.
 //!
 //! # The heap level
@@ -118,9 +118,14 @@
 //! heap (the shared entry arrays) and requires one iteration followed by the
 //! summary to leave the same locals and the same written components. Two
 //! loops are paired only if their footprints and write sets agree by name.
-//! Loop locals may be references (each one read escapes). An allocation
-//! inside a loop is unsupported (the allocation order no longer pairs
-//! objects).
+//! Loop locals may be references (each one read escapes). A loop body may
+//! allocate: in the coupling query each iteration's objects are paired by
+//! their order within the iteration, under names that carry the loop's id,
+//! and nothing is assumed of how they relate to the state the iteration
+//! starts from (only more behaviours). The main query never sees them but
+//! through the summary, and a later allocation is paired by its own order;
+//! nothing makes it distinct from what the loop made, which again only adds
+//! behaviours.
 //!
 //! A top-level loop pair gets an invariant from the compiler's own
 //! inference ([`crate::verify::infer`]): its candidates over the loop's
@@ -143,10 +148,14 @@
 //! every reference parameter. An object that no stored reference and no
 //! result mentions is garbage at return; its components are reset to their
 //! entry values on both sides before the heaps are compared, so a temporary
-//! that only one version makes is no difference. Two branches that allocate
-//! different numbers of a type stop any later allocation of it (the order no
-//! longer pairs them). A query that allocates is not exact: a model may
-//! differ only in an object that is garbage after all (mentioning is
+//! that only one version makes is no difference. After two branches that
+//! allocate different numbers of a type, the next index is a term (`ite` of
+//! the two counts) and the object is the element at it of `fresh!<type>`,
+//! an array both sides share; two allocations of a type are then one object
+//! exactly when their indices are equal. An object of such a type is never
+//! garbage: on another path a live object may have its index, and resetting
+//! it would hide what that object holds. A query that allocates is not exact: a
+//! model may differ only in an object that is garbage after all (mentioning is
 //! syntactic).
 //!
 //! # The product
@@ -518,9 +527,6 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             if contains_exit(&frame, *body) {
                 return Some("a `return` inside a `while` loop".to_string());
             }
-            if allocates(&frame, *condition) || allocates(&frame, *body) {
-                return Some("an allocation inside a `while` loop".to_string());
-            }
         }
     }
     None
@@ -662,9 +668,25 @@ struct St<'ctx> {
     vars: FxHashMap<PatId, Sym<'ctx>>,
     heap: HeapState<'ctx>,
     /// How many objects of each type (by [`ty_key`]) this path has
-    /// allocated; `None` after a merge of paths that allocated different
-    /// numbers.
-    allocs: BTreeMap<String, Option<u32>>,
+    /// allocated: a number, or after a merge of paths that allocated
+    /// different numbers, a term (`ite` of the two).
+    allocs: BTreeMap<String, AllocCount<'ctx>>,
+}
+
+/// How many objects of a type a path has allocated (see [`St::allocs`]).
+#[derive(Clone, Copy)]
+enum AllocCount<'ctx> {
+    Known(u32),
+    Term(BvExpr<'ctx>),
+}
+
+impl<'ctx> AllocCount<'ctx> {
+    fn term(self, ctx: &'ctx Context) -> BvExpr<'ctx> {
+        match self {
+            AllocCount::Known(k) => ctx.bv_lit(u128::from(k), 64),
+            AllocCount::Term(t) => t,
+        }
+    }
 }
 
 impl<'ctx> St<'ctx> {
@@ -837,6 +859,12 @@ struct Side<'a, 'ctx> {
     comps: FxHashMap<Loc, Comp>,
     /// The identities of the objects this side allocates, by name.
     fresh_objects: BTreeMap<String, BvExpr<'ctx>>,
+    /// Every allocation: its type (by [`ty_key`]), its index among that
+    /// type's allocations on its path, and the object.
+    alloc_records: Vec<(String, BvExpr<'ctx>, BvExpr<'ctx>)>,
+    /// The types this side allocated at an index that is a term (after
+    /// branches that allocated different numbers of them).
+    symbolic_allocs: BTreeSet<String>,
     /// Every reference this side stores into the heap.
     stored_refs: Vec<BvExpr<'ctx>>,
     /// Where the body reaches each loop: the path condition and the values
@@ -888,6 +916,8 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             tys: Vec::new(),
             comps: FxHashMap::default(),
             fresh_objects: BTreeMap::new(),
+            alloc_records: Vec::new(),
+            symbolic_allocs: BTreeSet::new(),
             stored_refs: Vec::new(),
             loop_entries: Vec::new(),
             objects: Vec::new(),
@@ -905,22 +935,45 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
     /// (reference equality is outside the fragment). Unreachable objects
     /// the versions allocate differently still count, so a model of such a
     /// query is not reported as a counterexample.
+    ///
+    /// After branches that allocated different numbers of a type, the index
+    /// is a term (`ite` of the two counts), and the object is the element
+    /// at it of `fresh!<type>`, an array both sides share: the pairing by
+    /// index is the same, whatever the path ([`freshness`] makes equal
+    /// indices one object and different ones different objects).
     fn allocate(&mut self, st: &mut St<'ctx>, ty: &crate::Ty) -> Result<Sym<'ctx>, String> {
         let key = ty_key(self.db, ty);
-        let count = st
-            .allocs
-            .get(&key)
-            .copied()
-            .unwrap_or(Some(0))
-            .ok_or_else(|| {
-                format!(
-                    "an allocation of `{key}` after branches that allocate different numbers of it"
-                )
-            })?;
-        st.allocs.insert(key.clone(), Some(count + 1));
+        let count = st.allocs.get(&key).copied().unwrap_or(AllocCount::Known(0));
         self.abstracted = true;
-        let name = format!("fresh!{key}!{count}");
-        let obj = self.ctx.bv_var(&name, REF_WIDTH);
+        let (name, obj, next) = match count {
+            AllocCount::Known(k) => {
+                // Inside a loop iteration (the coupling query) the names
+                // carry the loop's id: its objects are not the function's.
+                let name = format!("fresh!{key}!{}{k}", self.loop_prefix);
+                let obj = self.ctx.bv_var(&name, REF_WIDTH);
+                (name, obj, AllocCount::Known(k + 1))
+            }
+            AllocCount::Term(index) => {
+                let slots = self.ctx.array_var(
+                    &format!("fresh!{}{key}", self.loop_prefix),
+                    &Sort::Bv(64),
+                    &Sort::Bv(REF_WIDTH),
+                );
+                let Term::Bv(obj) = slots.select(Term::Bv(index)) else {
+                    unreachable!("an array of identities")
+                };
+                self.symbolic_allocs.insert(key.clone());
+                let name = format!("fresh!{key}!{}!{}", self.tag, self.alloc_records.len());
+                (
+                    name,
+                    obj,
+                    AllocCount::Term(index.add(self.ctx.bv_lit(1, 64))),
+                )
+            }
+        };
+        self.alloc_records
+            .push((key.clone(), count.term(self.ctx), obj));
+        st.allocs.insert(key, next);
         self.fresh_objects.insert(name, obj);
         Ok(Sym::Ref(obj, self.intern(ty)))
     }
@@ -1280,18 +1333,14 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             let comp = &self.comps[loc];
             (comp.name.clone(), comp.sort.clone())
         };
-        let mut allocs = a.allocs.clone();
-        for (key, count) in &b.allocs {
-            let merged = match a.allocs.get(key) {
-                Some(c) if c == count => *c,
-                _ => None,
+        let mut allocs = BTreeMap::new();
+        for key in a.allocs.keys().chain(b.allocs.keys()) {
+            let get = |st: &St<'ctx>| st.allocs.get(key).copied().unwrap_or(AllocCount::Known(0));
+            let merged = match (get(&a), get(&b)) {
+                (AllocCount::Known(x), AllocCount::Known(y)) if x == y => AllocCount::Known(x),
+                (x, y) => AllocCount::Term(sel.ite_bv(x.term(self.ctx), y.term(self.ctx))),
             };
             allocs.insert(key.clone(), merged);
-        }
-        for (key, count) in allocs.iter_mut() {
-            if !b.allocs.contains_key(key) {
-                *count = None;
-            }
         }
         St {
             pc: a.pc.or(b.pc),
@@ -2260,7 +2309,11 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         self.assumes
             .insert(format!("equivalence:{}:loop{id}", self.func_name));
         let (footprint, heap_writes) = self.loop_footprint(condition, body)?;
-        if !footprint.is_empty() || !heap_writes.is_empty() {
+        if !footprint.is_empty()
+            || !heap_writes.is_empty()
+            || allocates(&self.frame, condition)
+            || allocates(&self.frame, body)
+        {
             self.calls_seen = true;
         }
         self.loop_entries.push((
@@ -2622,6 +2675,32 @@ fn freshness<'ctx>(
     }
     let fresh: Vec<BvExpr<'ctx>> = fresh.into_values().collect();
     let mut facts = Vec::new();
+    if !old.symbolic_allocs.is_empty() || !new.symbolic_allocs.is_empty() {
+        // Some index is a term: two allocations of a type are one object
+        // exactly when their indices are equal (the same slot of the
+        // pairing), and objects of different types are different.
+        let mut records: Vec<&(String, BvExpr<'ctx>, BvExpr<'ctx>)> = Vec::new();
+        for record in old.alloc_records.iter().chain(&new.alloc_records) {
+            if !records.iter().any(|r| r.2.is_identical(record.2)) {
+                records.push(record);
+            }
+        }
+        for (i, (key_a, idx_a, a)) in records.iter().map(|r| (&r.0, r.1, r.2)).enumerate() {
+            for (key_b, idx_b, b) in records[i + 1..].iter().map(|r| (&r.0, r.1, r.2)) {
+                if key_a == key_b {
+                    facts.push(a.eq(b).iff(idx_a.eq(idx_b)));
+                } else {
+                    facts.push(a.eq(b).not());
+                }
+            }
+            for input in inputs {
+                if let Sym::Ref(r, _) = input {
+                    facts.push(a.eq(*r).not());
+                }
+            }
+        }
+        return BoolExpr::conjunction(ctx, &facts);
+    }
     for (i, a) in fresh.iter().enumerate() {
         for b in &fresh[i + 1..] {
             facts.push(a.eq(*b).not());
@@ -2945,7 +3024,22 @@ fn same_heap<'ctx>(
         }
     }
     let mut garbage: Vec<BvExpr<'ctx>> = Vec::new();
+    // An object of a type some allocation of which has an index that is a
+    // term may be, on some path, the very object a live one is on another
+    // (the same index): none of that type is garbage.
+    let aliasable = |obj: &BvExpr<'ctx>| {
+        old.alloc_records
+            .iter()
+            .chain(&new.alloc_records)
+            .find(|r| r.2.is_identical(*obj))
+            .is_some_and(|r| {
+                old.symbolic_allocs.contains(&r.0) || new.symbolic_allocs.contains(&r.0)
+            })
+    };
     for obj in old.fresh_objects.values().chain(new.fresh_objects.values()) {
+        if aliasable(obj) {
+            continue;
+        }
         let seen = garbage
             .iter()
             .any(|g| Term::Bv(*g).is_identical(Term::Bv(*obj)));
