@@ -13,6 +13,7 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+codira_compiler = { version = "0.6.0-dev", path = "../codira_compiler" }
 codira_hir_input = { version = "0.6.0-dev", path="../codira_hir_input" }
 codira_hir = { version = "0.6.0-dev", path="../codira_hir" }
 codira_vfs = { version = "0.6.0-dev", path = "../codira_vfs" }

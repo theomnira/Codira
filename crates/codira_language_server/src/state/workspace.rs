@@ -100,19 +100,35 @@ impl LanguageServerState {
 
         self.vfs_monitor.set_config(monitor_config);
 
-        // Create the set of packages
-        let mut package_set = PackageSet::default();
-        for (idx, _package) in packages.iter().enumerate() {
-            package_set.add_package(SourceRootId(idx as u32));
-        }
-        change.set_packages(package_set);
-
         // Store the current set of packages and update the source roots
         self.packages = Arc::new(packages);
+        // Existing VFS files need not produce another create event when
+        // workspace folders change. Rebuild their import cache here.
+        self.std_sources = Default::default();
+        {
+            let mut vfs = self.vfs.write();
+            let ids = vfs.iter().map(|(id, _)| id).collect::<Vec<_>>();
+            self.std_sources.refresh(&mut vfs, &self.packages, ids);
+        }
+        change.set_packages(self.package_set());
         change.set_roots(self.recompute_source_roots());
 
         // Apply all changes to the database
         self.analysis.apply_change(change);
+    }
+
+    pub(super) fn package_set(&self) -> PackageSet {
+        let mut packages = PackageSet::default();
+        for idx in 0..self.packages.len() {
+            packages.add_package(SourceRootId(idx as u32));
+        }
+        if self.std_sources.root.files().next().is_some() {
+            packages.add_named_package(
+                SourceRootId(self.packages.len() as u32),
+                codira_compiler::STD_PACKAGE_NAME,
+            );
+        }
+        packages
     }
 
     /// Recomputes all the source roots based on the `packages`
@@ -149,6 +165,9 @@ impl LanguageServerState {
             }
         }
 
+        if self.std_sources.root.files().next().is_some() {
+            source_roots.push(self.std_sources.root.clone());
+        }
         source_roots
     }
 }

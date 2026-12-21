@@ -43,8 +43,22 @@ pub use crate::{
         FileDiagnostics, SyncSummary,
     },
     native_build::find_clang,
-    std_library::{std_library_dir, STD_PACKAGE_NAME, STD_PATH_ENV},
+    std_library::{std_closure, std_library_dir, STD_PACKAGE_NAME, STD_PATH_ENV},
 };
+
+/// Standard-library module paths needed by a program source file.
+/// Editors can cache these per file and reload the closure only when they
+/// change.
+pub fn std_imports(text: &str) -> Vec<Vec<String>> {
+    let mut paths = codira_hir::import_paths_in_source(text)
+        .into_iter()
+        .filter_map(|import| std_library::std_module_path(&import, None))
+        .collect::<Vec<_>>();
+    if std_library::mentions_prelude_name(text) {
+        paths.push(std_library::program_prelude_path());
+    }
+    paths
+}
 
 #[derive(Debug, Clone)]
 pub enum PathOrInline {
