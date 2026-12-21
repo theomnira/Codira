@@ -3,10 +3,16 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-72 of 120 std modules are importable from a program
+86 of 120 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
+  std.ai.algorithm.reduction
+  std.ai.linalg.matmul
+  std.ai.linalg.vector
+  std.ai.nn.activation
+  std.ai.nn.layer
+  std.ai.quantize
   std.ai.runtime
   std.ai.tensor.buffer
   std.ai.tensor.raw
@@ -16,6 +22,7 @@ importable:
   std.base64.base64_string
   std.bit.bit
   std.bit.mask
+  std.builtin.string_literal
   std.builtin.type_aliases
   std.cap.cap
   std.cmp.cmp
@@ -44,11 +51,14 @@ importable:
   std.db.transaction
   std.env.env
   std.error.error
+  std.ffi.cstring
+  std.ffi.unsafe_union
   std.format.format
   std.format.repr
   std.fs.dir
   std.fs.file
   std.fs.fs
+  std.gpu.profiler
   std.hashlib.hash
   std.hashlib.hasher
   std.hashlib.string_hash
@@ -61,6 +71,8 @@ importable:
   std.math.constants
   std.math.fast
   std.math.math
+  std.math.polynomial
+  std.math.sequence
   std.memory.arc_pointer
   std.memory.page
   std.memory.pointer
@@ -69,29 +81,19 @@ importable:
   std.net.net
   std.net.socket
   std.net.tls
+  std.os.path
   std.process.process
   std.random.rng
   std.result.result
   std.sys.arg
   std.sys.terminate
   std.task.send
+  std.testing.suite
   std.text.ascii
   std.time.date
   std.time.time
 
 blocked:
-std.ai.algorithm.reduction
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.linalg.matmul
-    check (16 diagnostics): std/ai/linalg/matmul.code:49: access of private type `a.shape`
-std.ai.linalg.vector
-    check (10 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
-std.ai.nn.activation
-    check (10 diagnostics): std/ai/nn/activation.code:298: access of private type `src.shape`
-std.ai.nn.layer
-    check (38 diagnostics): std/ai/nn/layer.code:42: access of private type `y.shape`
-std.ai.quantize
-    check (8 diagnostics): std/ai/algorithm/reduction.code:206: access of private type `src.shape`
 std.builtin.bool
     check (10 diagnostics): std/builtin/bool.code:148: undefined type `Hasher`
 std.builtin.dtype
@@ -108,8 +110,6 @@ std.builtin.slice
     check (26 diagnostics): std/builtin/slice.code:51: the type `Pointer[T]` mentions the generic parameter `T`, which `from_ref` does not declare: a generic type needs its arguments written out, e.g. `Box[i32]` rather than `Box`
 std.builtin.sort
     check (69 diagnostics): std/builtin/sort.code:41: undefined value `__intrinsic_ilog2`
-std.builtin.string_literal
-    check (7 diagnostics): std/builtin/types.code:81: undefined type `f16`
 std.builtin.swap
     check (36 diagnostics): std/builtin/swap.code:34: undefined type `Pointer[T]`
 std.builtin.traits
@@ -137,10 +137,6 @@ std.collections.list
 std.collections.span
     check (31 diagnostics): std/collections/span.code:11: undefined type `Pointer[T]`
     needs: a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)
-std.ffi.cstring
-    check (45 diagnostics): std/ffi/cstring.code:12: undefined type `Array[u8]`
-std.ffi.unsafe_union
-    check (38 diagnostics): std/ffi/unsafe_union.code:15: undefined type `Array[u8]`
 std.gpu.globals
     check (102 diagnostics): std/gpu/globals.code:40: the module-level `let` `WARP_SIZE` is lazily initialised (its initializer is not a constant: it calls a function, which would run when the program starts; compute the value in a function and call that where it is needed), which needs an initializer that only computes (it may allocate, panic and loop, and read other lazy `let`s), but it does this: a method call the analysis cannot resolve (runs code outside the analysis, starts concurrent tasks, performs algebraic effects, handles `secret` data and needs a capability) `public let WARP_SIZE: usize = _resolve_warp_size();`
 std.gpu.host_info
@@ -149,16 +145,8 @@ std.gpu.id
     check (431 diagnostics): std/gpu/id.code:32: undefined type `StringLiteral`
 std.gpu.intrinsics
     check (585 diagnostics): std/gpu/intrinsics.code:69: undefined type `StringLiteral`
-std.gpu.profiler
-    check (9 diagnostics): std/gpu/profiler.code:40: method `perf_counter_ns` does not exist `time.perf_counter_ns()`
 std.gpu.warp
     check (431 diagnostics): std/gpu/warp.code:33: attempted to access a non-existent field in a struct. `globals.WARP_SIZE`
-std.math.polynomial
-    check (52 diagnostics): std/math/polynomial.code:19: undefined type `List[f64]`
-    needs: `List` (std.collections.list)
-std.math.sequence
-    check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
-    needs: `List` (std.collections.list)
 std.memory.alloc
     check (51 diagnostics): std/memory/alloc.code:59: mismatched type `0`
 std.memory.memory
@@ -167,8 +155,6 @@ std.memory.owned_pointer
     check (22 diagnostics): std/memory/owned_pointer.code:87: undefined value `__intrinsic_addr_to_ref`
 std.os.os
     check (9 diagnostics): std/os/os.code:35: undefined value `default`
-std.os.path
-    check (18 diagnostics): std/os/path.code:82: mismatched type `path.rfind("/")`
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
@@ -183,7 +169,5 @@ std.sys.info
     check (61 diagnostics): std/sys/info.code:27: undefined value `__intrinsic_target_os`
 std.sys.intrinsics
     check (151 diagnostics): std/sys/intrinsics.code:40: undefined trait `StringLiteral`
-std.testing.suite
-    check (23 diagnostics): std/testing/suite.code:32: undefined type `Array[TestResult]`
 std.testing.testing
     check (39 diagnostics): std/testing/testing.code:22: undefined value `panic`

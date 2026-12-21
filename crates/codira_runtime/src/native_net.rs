@@ -242,6 +242,11 @@ pub extern "C" fn codira_net_tcp_accept(listener: i64) -> i64 {
         return i64::from(refuse(NET_ERR_WRONG_KIND));
     };
     match blocking_io(|| inner.accept()) {
+        // Closing the listener wakes this call, on some systems with a
+        // connection of its own (`wake_listener`): a connection accepted on a
+        // listener that is closed by now is dropped, and the call fails as a
+        // call on a closed handle does.
+        Ok(_) if SOCKETS.lock().get(listener).is_none() => i64::from(refuse(NET_ERR_BAD_HANDLE)),
         Ok((stream, _)) => register(Socket::Stream(stream)),
         Err(error) => i64::from(error_code(&error)),
     }
@@ -483,8 +488,9 @@ pub extern "C" fn codira_net_udp_send_to(
 
 /// Receives one datagram into `buf_addr..buf_addr + cap` (a longer datagram is
 /// cut). Returns its length; the sender's address as `host:port` text goes to
-/// `from_addr..from_addr + from_cap`, its length to the `i64` at `from_len_addr`
-/// (either may be 0 to ignore the sender).
+/// `from_addr..from_addr + from_cap`, its length to the `i64` at
+/// `from_len_addr` (either may be 0 to ignore the sender; on Windows the
+/// length is 0 when the datagram was cut).
 pub extern "C" fn codira_net_udp_recv_from(
     handle: i64,
     buf_addr: usize,
@@ -519,8 +525,32 @@ pub extern "C" fn codira_net_udp_recv_from(
             }
             n as i64
         }
+        // Windows fills the buffer with the start of a datagram longer than
+        // it and then fails the call (`WSAEMSGSIZE`); elsewhere the datagram
+        // is cut silently. The result is the same: the buffer's worth. The
+        // sender's address is not known then.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(10040) => {
+            if from_len_addr != 0 {
+                // Safety: the program passes a writable `i64`.
+                unsafe { (from_len_addr as *mut i64).write_unaligned(0) };
+            }
+            cap as i64
+        }
         Err(error) => i64::from(error_code(&error)),
     }
+}
+
+/// A second handle on the TCP stream of the connection `handle`, for the TLS
+/// layer (`native_tls`): both refer to the same socket, so a timeout set on
+/// one applies to the other, and closing the connection ends both. A negative
+/// `NET_ERR_*` code when `handle` is not a connection.
+pub(crate) fn clone_stream(handle: i64) -> Result<TcpStream, i32> {
+    let socket = socket_for(handle)?;
+    let Socket::Stream(stream) = &*socket else {
+        return Err(refuse(NET_ERR_WRONG_KIND));
+    };
+    stream.try_clone().map_err(|error| error_code(&error))
 }
 
 /// Closes a socket of any kind. A call blocked on it in another task returns
@@ -540,16 +570,18 @@ pub extern "C" fn codira_net_close(handle: i64) -> i32 {
 }
 
 /// A thread blocked in `accept` on a listener returns only when a connection
-/// arrives or the descriptor is shut down. Unix has `shutdown(2)` on a
-/// listening socket; elsewhere connecting to ourselves wakes it.
+/// arrives or the descriptor is shut down. On Linux `shutdown(2)` on a
+/// listening socket wakes it; macOS and the BSDs refuse that (`ENOTCONN`) and
+/// leave the call blocked, so there, as on Windows, connecting to ourselves
+/// wakes it, and `codira_net_tcp_accept` drops that connection.
 fn wake_listener(listener: &TcpListener) {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
         // Safety: `shutdown(2)` on a descriptor we own.
         unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         if let Ok(mut addr) = listener.local_addr() {
             if addr.ip().is_unspecified() {
@@ -733,8 +765,10 @@ mod tests {
         let (listener, port) = listen();
         assert_eq!(codira_net_close(listener), 0);
         let (a, l) = host(LOOPBACK);
+        // Windows retries a refused connection for about two seconds before
+        // it reports it; the limit is above that.
         assert_eq!(
-            codira_net_tcp_connect(a, l, port, 2000),
+            codira_net_tcp_connect(a, l, port, 10_000),
             i64::from(NET_ERR_REFUSED)
         );
         // The address is taken.

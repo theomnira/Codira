@@ -14,13 +14,12 @@
 //! This test does, for every `std/**/*.code` file, what a program importing
 //! it does, with the one-line program `import std.<module>.*`:
 //!
-//! 1. *check*: the program and every standard-library file it reaches have
-//!    no diagnostics;
+//! 1. *check*: the program and every standard-library file it reaches have no
+//!    diagnostics;
 //! 2. *build*: the code generator compiles them all into libraries (each
 //!    imported module is compiled whole, whatever the program uses);
 //! 3. *load*: the runtime loads the program's library and the standard
-//!    library's, resolving every symbol they call, `extern "C"` ones
-//!    included.
+//!    library's, resolving every symbol they call, `extern "C"` ones included.
 //!
 //! A module is importable when all three pass. Otherwise the snapshot shows
 //! the stage that failed and its first error (for a check, in the module
@@ -92,8 +91,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
          data only); superseded by `Map` (std.collections.map)",
     ),
-    ("math.sequence", "`List` (std.collections.list)"),
-    ("math.polynomial", "`List` (std.collections.list)"),
 ];
 
 /// The repository root, derived from this crate's manifest directory.

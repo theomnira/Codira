@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Stop-the-world coordination between the collector and every thread that
-//!   runs Codira code: mutator registration, safepoints, blocking regions,
-//!   and the conservative scan of parked threads' stacks.
+//!   runs Codira code: mutator registration, safepoints, blocking regions, and
+//!   the conservative scan of parked threads' stacks.
 //!
 //! # Why
 //!
@@ -53,8 +53,8 @@
 //! own: a [`FiberMutator`] is a [`Record`] like a thread's, registered with
 //! the collector, whose stack base is the fiber's and whose frame-record
 //! chain head is the fiber's. Switching to a fiber installs its record,
-//! mode, guard depth and chain head as the thread's ([`FiberMutator::switch_in`]),
-//! and switching back puts the thread's own back
+//! mode, guard depth and chain head as the thread's
+//! ([`FiberMutator::switch_in`]), and switching back puts the thread's own back
 //! ([`FiberMutator::switch_out`]); everything above -- [`enter`],
 //! [`blocking`], [`poll`], preemption -- then works on the fiber as it
 //! does on a thread. A fiber suspends only inside a [`blocking`] region, so
@@ -67,13 +67,13 @@
 //! # What this does not cover
 //!
 //! - Code that calls Codira functions through raw function pointers without
-//!   holding a [`MutatorGuard`]: the collector does not know about the
-//!   thread. The runtime's own entry points take the guard.
+//!   holding a [`MutatorGuard`]: the collector does not know about the thread.
+//!   The runtime's own entry points take the guard.
 //! - A running mutator that never reaches a safepoint (a loop that neither
 //!   allocates, nor blocks, nor returns) delays a collection until it does.
-//! - A host function called from Codira code runs as part of the mutator;
-//!   if it blocks on something only the collecting thread can release, the
-//!   two wait for each other. Such waits belong in [`blocking`].
+//! - A host function called from Codira code runs as part of the mutator; if it
+//!   blocks on something only the collecting thread can release, the two wait
+//!   for each other. Such waits belong in [`blocking`].
 use std::{
     cell::{Cell, RefCell},
     marker::PhantomData,
@@ -451,7 +451,10 @@ fn park() {
 /// code (see `preempt`): parks the thread if a stop is requested, its whole
 /// stack scanned conservatively.
 #[cfg_attr(
-    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn park_preempted() {
@@ -541,10 +544,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
             self.record.low.store(self.previous, Ordering::Relaxed);
         }
     }
-    let resume = Resume {
-        record: &record,
-        previous,
-    };
+    let resume = Resume { record, previous };
     let result = f();
     drop(resume);
     std::hint::black_box(&registers);
@@ -580,7 +580,9 @@ pub fn enter_foreign(low: usize) {
     unsafe { *record.foreign_registers.get() = registers };
     let word = std::mem::size_of::<usize>();
     let previous = record.low.swap(low & !(word - 1), Ordering::Relaxed);
-    record.foreign_previous_low.store(previous, Ordering::Relaxed);
+    record
+        .foreign_previous_low
+        .store(previous, Ordering::Relaxed);
     record.in_foreign.store(true, Ordering::Relaxed);
     make_idle(record);
 }
@@ -596,9 +598,10 @@ pub fn leave_foreign() {
     }
     make_running(record);
     record.in_foreign.store(false, Ordering::Relaxed);
-    record
-        .low
-        .store(record.foreign_previous_low.load(Ordering::Relaxed), Ordering::Relaxed);
+    record.low.store(
+        record.foreign_previous_low.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
 }
 
 /// `codira.gc.foreign_enter`: see [`enter_foreign`].
@@ -666,13 +669,13 @@ impl World {
                             .extend_from_slice(unsafe { &*record.foreign_registers.get() });
                     }
                     world.stacks.push(ParkedStack {
-                    low,
-                    high: record.high,
-                    // Safety: `chain` is the address of the thread's chain
-                    // head, which lives as long as the thread, and the
-                    // thread is registered (so alive) and parked.
-                    head: unsafe { *(record.chain as *const *const frames::FrameRecord) },
-                    conservative: record.at_poll.load(Ordering::Relaxed),
+                        low,
+                        high: record.high,
+                        // Safety: `chain` is the address of the thread's chain
+                        // head, which lives as long as the thread, and the
+                        // thread is registered (so alive) and parked.
+                        head: unsafe { *(record.chain as *const *const frames::FrameRecord) },
+                        conservative: record.at_poll.load(Ordering::Relaxed),
                     })
                 }
             }
@@ -964,6 +967,14 @@ pub struct ThreadCheckpoint {
     chain: *const frames::FrameRecord,
 }
 
+impl ThreadCheckpoint {
+    /// How many mutator guards the thread held: a frame between two
+    /// checkpoints that entered Codira code from Rust took one more.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+}
+
 /// Saves the current thread's mutator state; see [`ThreadCheckpoint`].
 pub fn checkpoint() -> ThreadCheckpoint {
     ThreadCheckpoint {
@@ -1118,7 +1129,8 @@ mod tests {
                         let guard = enter();
                         // A call that takes a while, with a sliver of idle
                         // time between two of them.
-                        let until = std::time::Instant::now() + std::time::Duration::from_micros(300);
+                        let until =
+                            std::time::Instant::now() + std::time::Duration::from_micros(300);
                         while std::time::Instant::now() < until {
                             poll();
                             std::hint::spin_loop();
@@ -1144,7 +1156,10 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert!(ran, "no moment without a thread inside Codira code, gate closed");
+        assert!(
+            ran,
+            "no moment without a thread inside Codira code, gate closed"
+        );
     }
 
     #[test]
@@ -1160,7 +1175,10 @@ mod tests {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!entered.load(Ordering::SeqCst), "entered through a closed gate");
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "entered through a closed gate"
+        );
         drop(gate);
         thread.join().unwrap();
         assert!(entered.load(Ordering::SeqCst));

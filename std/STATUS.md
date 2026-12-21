@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 72 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 44 | The module's own file has diagnostics. |
+| importable | 86 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 2 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 32 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 72 importable modules, 66 are run end to end by a program against
+Of the 86 importable modules, 80 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -124,11 +124,8 @@ path is given.
 | `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`); module-level `let` constants now exist, and moving to them is an API change left to the module's owner. | L+CI |
 | `std.math.fast` | importable | f32 approximations within their stated error (`std_math_fast_is_within_its_stated_error`) | — | Bounds hold for positive normal inputs only; `fast_pow`, `fast_tan` have none; `fast_ipow_*` is not exact. | L+CI |
 | `std.math.math` | importable | libm-backed and intrinsic functions, rounding, `gcd`, `factorial`, classification, within 2 ulp of Rust's libm on the tested points (`std_math_math_matches_libm`) | — | `factorial`, `ipow`, `lcm` wrap on overflow. `tanh` is NaN above ~355; `sinh`/`tanh` lose all accuracy near 0 (untested; see Defects). | L+CI |
-| `std.memory.arc_pointer` | importable | shared plain data with an atomic strong count: `new`, `read`, `clone`, `destroy`, `strong_count`, `is_unique`, `ptr_eq`; crosses between tasks when its pointee may be shared (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `an_arc_pointer_crosses_when_its_pointee_can_be_shared`) | — | Plain data only (the compiler refuses any other `T`). Counts change only on explicit `clone`/`destroy`; copies are uncounted, and a copy used after the last `destroy` dangles. The pointee is read-only after `new`. | L+CI |
 | `std.memory.page` | importable | (imported only; the runtime services are run by `crates/codira_runtime/tests/native_memory.rs` with their own declarations) | — | Raw OS memory; W^X enforced by the runtime; 0 on failure. | L+CI (imported) |
-| `std.memory.pointer` | importable | checked typed addresses of plain data in raw memory: `alloc`, `free`, `read`, `write` (null-checked), arithmetic, comparison, `to_string`; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`, `a_pointer_to_a_string_is_refused_through_a_generic_wrapper`; `crates/codira/tests/raw_memory.rs`) | — | Plain data only (the compiler refuses any other `T`). Not memory safe: no lifetime, liveness or alignment checking. | L+CI |
 | `std.memory.region` | importable | arenas with quotas, alloc, used, free (`a_program_uses_std_memory_region_and_its_value_struct`) | — | Untraced memory: GC references stored there are invisible to the collector; stale addresses are not caught. Passing `Region` across modules allocates (value structs are boxed across modules). | L+CI |
-| `std.memory.unsafe_pointer` | importable | unchecked typed addresses of plain data: `alloc` (zeroed), `free`, `load`, `store`, element access, bulk copy and zeroing, arithmetic; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`) | — | Unsafe by design; plain data only (the compiler refuses any other `T`). | L+CI |
 | `std.net.net` | importable | Raw TCP and UDP over integer handles (a host is a `String`, so `std.http` can pass one parsed from a URL): connect (with timeout), listen, accept, read, write, `net_write_all`, shutdown, timeouts, `TCP_NODELAY`, local port and addresses, datagram send and receive, close, `NET_ERR_*` codes (runtime: `tcp_echoes_and_reports_end_of_file` (1 MB both ways), `errors_are_distinguished`, `closing_a_listener_wakes_a_blocked_accept`, `udp_sends_and_receives_datagrams`; `tcp_and_udp_through_std_net`, `crates/codira/tests/net_services.rs`) | — | Every wait goes through the blocking-I/O pool. No encryption (TLS is `std.net.tls`). IPv4 and IPv6 by the system resolver, which blocks. Linux tested; macOS and Windows use the same `std::net` calls (the runtime type-checks for Windows, nothing ran there). | L+CI |
 | `std.net.socket` | importable | `TcpStream`, `TcpListener`, `UdpSocket` with `Result` errors (`NetError` implements `Error`): `tcp_connect`, `tcp_listen`, `accept`, `read_bytes`, `read_to_end`, `write_all_bytes`, `write_all_string`, `shutdown_write`, `udp_bind`, `send_to`, `recv_from`, timeouts, close (`tcp_and_udp_through_std_net`; `a_codira_client_talks_to_a_rust_server`, which checks the wire bytes against a Rust server) | — | Sockets are not closed for you. An empty read is end-of-file. TLS is `std.net.tls`. | L+CI |
 | `std.net.tls` | importable | TLS 1.2 and 1.3 over a `TcpStream`, through the `rustls` crate with the `ring` provider (no protocol or cryptography of ours): `tls_client_config` (platform roots, or the bundled Mozilla roots when the platform has none, plus PEM authorities you pass), `tls_client_config_pinned` (only yours), `tls_server_config` (PEM chain and key), `tls_connect`, `tls_accept`, `tls_read_bytes`, `tls_write_all_bytes`, `tls_shutdown`, `tls_close`, `tls_alpn`, `tls_version`, `last_error` (runtime: `trusted_chain_carries_data_both_ways`, the refusals of an untrusted authority, a wrong name, an expired and a not-yet-valid certificate, IP-address names, truncation, extra trust anchors, bad configurations; `curl_and_openssl_talk_to_a_codira_https_server` (curl and openssl as peers: TLS 1.2 and 1.3, ALPN, IP and DNS names, 400 KB bodies, refusal without our authority), `a_codira_client_verifies_the_certificates_of_https_servers` (a rustls server: trusted, untrusted, wrong name, expired, other authority, cut connection), `crates/codira/tests/https_services.rs`) | `std.net.socket` | Verification is always on: there is no way to skip it. A connection cut without `close_notify` is `Truncated`. No client certificates, no session resumption control, no post-quantum hybrid key exchange (that needs the aws-lc-rs provider, a C library). Linux tested; macOS and Windows use the same crates (the runtime type-checks for Windows, nothing ran there). | L+CI |
@@ -151,20 +148,20 @@ path is given.
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
 | `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
-| `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
-| `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
-| `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
-| `std.math.sequence` | checks-but-not-importable | — | `std.collections.list` (`Pointer[T]`); *needs: `List` (std.collections.list)* | — | — |
-| `std.prelude` | checks-but-not-importable | — | imports all of `std/` (1051 diagnostics); programs have no prelude by design | — | — |
+| `std.ai.quantize` | importable | symmetric and asymmetric `i8` quantization, `dequantize`, `quantized_dot`, `quantization_error` (`std_ai_kernels.rs`: `quantization_round_trips_within_half_a_step`) | — | — | CI |
+| `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
+| `std.builtin.string_literal` | importable | `StringLiteral` (address and length of static bytes): `string_literal_from_raw`, `_len`, `_byte`, `_eq`, `_cmp` (`std_builtin_modules.rs`: `string_literal_describes_static_bytes_by_address_and_length`) | — | The compiler does not yet produce one from a `"..."` token; superseded by the planned `std.string`. | CI |
+| `std.math.sequence` | importable | `iota`, `arange`, `linspace`, returning the growable array `[i64]` / `[f64]` (`std_builtin_modules.rs`: `math_sequences_iota_arange_and_linspace`) | — | Returned `List` before; the growable array supersedes it. | CI |
+| `std.prelude` | checks-but-not-importable | — | by design, not a defect: it is the file that imports all of `std/` for the standard library's own check (1051 diagnostics are those of the modules that still fail); programs have no prelude, so nothing imports it and it is not meant to become importable | — | — |
 
 ## Fails
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.ai.algorithm.reduction` | fails | — | access of private type `src.shape` (its module-level `let`s now check) | — | — |
-| `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
-| `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
-| `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
+| `std.ai.algorithm.reduction` | importable | sums, means, variance, min/max, arg-extremes and row-wise reductions of an `f32` view (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses. | CI |
+| `std.ai.linalg.matmul` | importable | `matmul`, `gemm`, `transpose`, `matvec`, `outer` on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | Raw addresses, caller-owned memory. | CI |
+| `std.ai.nn.activation` | importable | `relu`, `sigmoid`, `tanh`, `gelu`, `softmax`, `softmax_rows`, .. on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
+| `std.ai.nn.layer` | importable | `linear`, `layer_norm`, `rms_norm`, attention scores on `f32` views (`std_ai_kernels.rs`: `matmul_reductions_activations_and_a_linear_layer_run`) | — | — | CI |
 | `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
 | `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
@@ -179,31 +176,34 @@ path is given.
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |
-| `std.collections.bitset` | fails | — | undefined type `Pointer[u64]`; *needs: an import of `Pointer` (std.memory.pointer), and its own fixes* | — | — |
-| `std.collections.dict` | fails | — | undefined type `Pointer[Entry[K, V]]`; *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
-| `std.collections.linked_list` | fails | — | *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | — | — |
-| `std.collections.list` | fails | — | *needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | — | — |
-| `std.collections.span` | fails | — | *needs: a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)* | Unchecked lifetime. | — |
-| `std.ffi.cstring` | fails | — | undefined type `Array[u8]` | — | — |
-| `std.ffi.unsafe_union` | fails | — | undefined type `Array[u8]` | Not a C union: a byte array, not layout-compatible. | — |
+| `std.collections.bitset` | fails | — | undefined type `Pointer[u64]`; *needs: `Pointer[u64]` (std.memory.pointer)* | — | — |
+| `std.collections.dict` | fails | — | undefined type `Pointer[Entry[K, V]]`; *needs: `Pointer[T]` (std.memory.pointer)* | Duplicate keys after a removal; can loop forever when tombstones fill the table (see Defects). Unkeyed hash: not DoS-resistant. | — |
+| `std.collections.linked_list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
+| `std.collections.list` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | — | — |
+| `std.collections.span` | fails | — | *needs: `Pointer[T]` (std.memory.pointer)* | Unchecked lifetime. | — |
+| `std.ffi.cstring` | importable | `CString`: `cstring_from_string`, `_from_bytes`, `_from_address`, `_to_string` (`String?`), `_len`, `_byte_at` (`u8?`), `_equals`, `_concat`, `null_cstring` (`std_ffi.rs`: `cstring_is_built_from_strings_bytes_and_addresses`) | — | Holds a `[u8]`, so there is no stable C address to hand out: that is the planned `std.ffi`'s job. | CI |
+| `std.ffi.unsafe_union` | importable | `UnsafeUnion`: a zero-filled byte region with little-endian store/load of integers, floats and bool, `store_bytes`/`load_bytes`, `zero`, `size` (`std_ffi.rs`: `an_unsafe_union_reinterprets_the_bytes_it_was_given`) | — | Not a C union: a byte array, not layout-compatible, with no C address. | CI |
 | `std.gpu.globals` | fails | — | `WARP_SIZE` is not a constant (its initializer calls a function) | No kernel launch exists. | — |
 | `std.gpu.host_info` | fails | — | use of possibly-uninitialized variable `info` | — | — |
 | `std.gpu.id` | fails | — | 547 diagnostics (`StringLiteral` parameters) | — | — |
 | `std.gpu.intrinsics` | fails | — | 638 diagnostics (undefined type `StringLiteral` first) | — | — |
-| `std.gpu.profiler` | fails | — | undefined type `String` | — | — |
+| `std.gpu.profiler` | importable | `ProfileBlock` (`new`, `from_start`, `name`, `start_time`, `elapsed_ns`, `finish`, `report`), `time_block`, `perf_counter_ns` (`std_gpu.rs`: `a_profile_block_times_a_block_and_reports_on_stderr`) | — | Times on the CPU's monotonic clock, not on a device. | CI |
 | `std.gpu.warp` | fails | — | 484 diagnostics (`globals.WARP_SIZE` read as a field first) | — | — |
 | `std.hashlib.hasher` | importable | `Hasher` trait (writers take the hasher by value and return it); `AHasher` and `Fnv1aHasher`, each with free functions that change the caller's hasher in place (`fnv1a_write_string(h, s)` with `var h`) and the trait's by-value writers; `hash_with[H: Hasher, V: Hashable]` (`the_std_hasher_takes_the_hasher_in_place`: FNV-1a of a `String` against its `hash_value`, the in-place and by-value writers against each other, `reset`) | — | `AHasher` uses fixed seeds: not DoS-resistant. Neither hasher is keyed. | L+CI |
-| `std.math.polynomial` | fails | — | *needs: `List` (std.collections.list)* | — | — |
+| `std.math.polynomial` | importable | Horner (`polynomial_evaluate`, `_f32`, `_fma`, `_ascending`, `_with_derivative`, `_compensated`), Estrin, `polynomial_from_roots`, on `[f64]` / `[f32]` (`std_builtin_modules.rs`: `polynomials_are_evaluated_by_every_scheme_and_built_from_roots`) | — | Estrin gave wrong results for odd coefficient counts before this module could be run; it pairs from the low-degree end now. | CI |
 | `std.memory.alloc` | fails | — | 93 diagnostics (`&` for `&&` among them) | — | — |
+| `std.memory.arc_pointer` | importable | shared plain data with an atomic strong count: `new`, `read`, `clone`, `destroy`, `strong_count`, `is_unique`, `ptr_eq`; crosses between tasks when its pointee may be shared (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `an_arc_pointer_crosses_when_its_pointee_can_be_shared`) | — | Plain data only (the compiler refuses any other `T`). Counts change only on explicit `clone`/`destroy`; copies are uncounted, and a copy used after the last `destroy` dangles. The pointee is read-only after `new`. | L+CI |
 | `std.memory.memory` | fails | — | undefined `__intrinsic_memcpy` | `constant_time_eq` is not checked to be constant time. | — |
 | `std.memory.owned_pointer` | fails | — | undefined `__intrinsic_addr_to_ref` | Nothing is freed automatically; copies can double free. | — |
+| `std.memory.pointer` | importable | checked typed addresses of plain data in raw memory: `alloc`, `free`, `read`, `write` (null-checked), arithmetic, comparison, `to_string`; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`, `a_pointer_to_a_string_is_refused_through_a_generic_wrapper`; `crates/codira/tests/raw_memory.rs`) | — | Plain data only (the compiler refuses any other `T`). Not memory safe: no lifetime, liveness or alignment checking. | L+CI |
+| `std.memory.unsafe_pointer` | importable | unchecked typed addresses of plain data: `alloc` (zeroed), `free`, `load`, `store`, element access, bulk copy and zeroing, arithmetic; never crosses between tasks (`crates/codira/tests/task_values.rs`: `the_standard_librarys_pointers_import_and_work`, `pointers_that_write_never_cross_between_tasks`) | — | Unsafe by design; plain data only (the compiler refuses any other `T`). | L+CI |
 | `std.os.os` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
-| `std.os.path` | fails | — | mismatched type `path.rfind("/")`; `_platform_*` services do not exist | `/` only: wrong on Windows. | — |
+| `std.os.path` | importable | `join`, `join3`, `split`, `splitext`, `basename`, `dirname`, `normpath`, `abspath`, and the queries `isdir`, `isfile`, `islink`, `exists` through the runtime's `codira_fs_stat` (`std_paths.rs`: `os_path_splits_joins_normalises_and_asks_the_file_system`) | — | `/` only: wrong on Windows. | CI |
 | `std.pathlib.path` | fails | — | undefined type `String`; `_platform_*` services do not exist | — | — |
 | `std.random.random` | fails | — | module-level `var`; *needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`); and the growable `Array`* | Not cryptographic. Its entropy source `_platform_random_seed` does not exist (the runtime now has one, `codira_random_fill`, which `std.random.rng` uses). `shuffle`/`random_choice` have modulo bias (see Defects). | — |
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
-| `std.testing.suite` | fails | — | undefined type `String` | — | — |
+| `std.testing.suite` | importable | `TestSuite`: `test_suite_new`, `_add_test`, `_run` (results in order, timed with `std.time.time`), `_run_and_print`, `_run_and_exit`; `SuiteResults` with `suite_results_all_passed`, `_failures`, `_report` (`std_testing.rs`: `a_suite_runs_its_tests_in_order_and_reports_each_outcome`) | — | A test returns `nil` (pass) or a message (fail); a panic is not caught, because the language cannot recover from one. | CI |
 | `std.testing.testing` | fails | — | undefined type `String` | — | — |
 
 ## Planned
@@ -318,7 +318,7 @@ Line numbers are as of this page's commit.
 | `std/hashlib/hasher.code:225` | `hash_with(hasher: mut Hasher, value: Hashable)` uses traits as types (trait objects), which the language does not have. |
 | `std/os/*.code`, `std/pathlib/path.code`, `std/sys/arg.code`, `std/format/*.code` | Declare `extern func _platform_*` (and `char_from_byte`) returning `String` or `Array`: no runtime provides these symbols, and a C-ABI extern cannot return a GC object. |
 | `std/os/path.code:9` | `PATH_SEP` is `/` on every platform. |
-| `std/memory/owned_pointer.code` | A design that needs destructors and move-only types, which the language does not have (now documented). |
+| `std/memory/owned_pointer.code`, `std/memory/arc_pointer.code` | Designs that need destructors and move-only types, which the language does not have (now documented). |
 | `std/ffi/unsafe_union.code:14` | `UnsafeUnion` stores a GC byte array, so its layout is not a C union's and it cannot be passed to C. |
 
 ## Runtime services today
