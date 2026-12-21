@@ -920,15 +920,50 @@ fn randomized(seed: u64, threads: usize, ops: usize, allow_trace: bool) {
     });
     drop(main);
 
-    // Everything is unreachable now; Cascade alone must reclaim all of it.
+    // Everything is unreachable now; Cascade alone must reclaim all of it,
+    // with one known exception (`CASCADE.md`, section 8): an unpublished
+    // object that a tracing collection kept only because a stale word on a
+    // parked mutator's stack looked like a pointer to it, after sweeping its
+    // referrer. The resynchronisation recounts it to zero but no queue names
+    // it (it was never queued: its count was above zero when its last hold
+    // was dropped), so it waits for the next tracing collection. Anything
+    // else left over fails here.
     for _ in 0..200 {
         model.with(|_| gc.cascade_step(1 << 20).unwrap());
+    }
+    let retained = model.with(|shadow| {
+        let stats = gc.cascade().unwrap().stats();
+        assert_eq!(
+            (stats.retiring_objects, stats.candidate_objects),
+            (0, 0),
+            "seed {seed}: Cascade still has work queued; {stats:?}"
+        );
+        for &object in shadow.objects.keys() {
+            let word = gc.cascade().unwrap().word(ptr(object));
+            assert!(
+                !word.is_published()
+                    && word.count() == 0
+                    && word.borrows() == 0
+                    && word.state() == OwnershipState::Shared,
+                "seed {seed}: {object:#x} never reclaimed and not explained by conservative \
+                 retention: {word:?}; {stats:?}"
+            );
+        }
+        shadow.objects.len()
+    });
+    if retained > 0 {
+        // The tracing collector frees them; the oracle checks each one.
+        model.with(|_| {
+            gc.collect_blocking().unwrap();
+            let log: Vec<GcPtr> = gc.observer().log.lock().drain(..).collect();
+            model.reclaimed.lock().extend(log.into_iter().map(key));
+        });
     }
     model.with(|shadow| {
         let stats = gc.cascade().unwrap().stats();
         assert!(
             shadow.objects.is_empty(),
-            "seed {seed}: {} objects never reclaimed; {stats:?}",
+            "seed {seed}: {} objects never reclaimed, {retained} of them after Cascade; {stats:?}",
             shadow.objects.len()
         );
         assert!(shadow.checked > 0);

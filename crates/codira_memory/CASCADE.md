@@ -520,6 +520,22 @@ is stopped and the heap's write lock is held:
    retained, or a cycle whose candidate-making decrement was dropped, would
    fall out of every queue.
 
+   One case is not covered: an **unpublished** object that the
+   conservative scan retained after the sweep freed its referrer. Its
+   recount is zero, but it was never in its owner's zero-count queue (its
+   count was above zero when the owner dropped its last hold), so no queue
+   names it and Cascade does not free it; the next tracing collection that
+   no longer sees the stale word does. That is retention, never a free:
+   resynchronisation cannot queue every unheld zero-count unpublished
+   survivor, because an object compiled code adopted and still holds in a
+   frame looks the same (tracked, held by no API mutator, counted zero).
+   Telling them apart needs an owner recorded in the word. Measured with
+   `randomized_threads_with_tracing_against_the_oracle` over 10,000 seeds
+   (six processes on four cores): four runs left one such object (state
+   Shared, count zero, unpublished, in no queue, no referrers); the test now
+   accepts exactly that leftover and checks that a tracing collection then
+   reclaims it.
+
 So the tracing collector reclaims every garbage cycle, including cycles
 that an abandoned pass or an obstinate mutator left behind. It also
 repairs every count that drifted upwards: references inside garbage that
