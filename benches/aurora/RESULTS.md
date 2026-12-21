@@ -142,6 +142,21 @@ Later commits of main were measured against the stored baseline:
   fix would be to compile small standard library functions into the
   caller, or to pass aggregates by value across the table.
 
+- **Map construction** (same machine). `HashKey.new(0, 0)`, which every
+  `Map.new()` and `Map.unkeyed()` calls for the field it stores, is a
+  non-generic standard library function, so it was called through the
+  dispatch table and its two-word result boxed in a heap object: a map of
+  five keys allocated four objects instead of three, and the extra one was
+  that. Marked `@inline`, a map of five keys allocates three objects
+  (800,001 for 200,000 maps became 600,001). `hashmap.small_build_fast` went
+  from 40.95 ms [38.47, 44.92] (2.09x Rust) to 27.08 [26.40, 31.19]
+  (1.39x), `small_build_secure` from 44.31 [42.08, 51.68] (1.89x) to 32.27
+  [31.21, 33.73] (1.42x). The 1K, 100K and 1M insert kernels moved by -2% to
+  -12% (not outside their intervals), and `small_get` and the lookups did not
+  move (A/B on the same binary: 4.34 [4.33, 4.37] and 4.37 [4.33, 5.03]).
+  What keeps the large insertions at 1.1-1.7x Rust is table growth, which
+  allocates a new control array and slot array at each doubling.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,
