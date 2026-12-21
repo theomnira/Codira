@@ -10,14 +10,14 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 61 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 6 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 45 | The module's own file has diagnostics. |
+| importable | 64 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 5 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 43 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 61 importable modules, 55 are run end to end by a program against
-independently computed values; `std.memory.page`,
+Of the 64 importable modules, 57 are run end to end by a program against
+independently computed values; `std.memory.page`, `std.builtin.bool`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
 `.raw`, `.shape`) are imported but not run.
@@ -77,6 +77,9 @@ path is given.
 |---|---|---|---|---|---|
 | `std.ai.runtime` | importable | f32 tensors, matmul, add, relu, softmax, a Linear layer trained by SGD (`crates/codira/tests/db_and_ai.rs`: `the_std_wrappers_compile_and_work`, `a_codira_program_trains_a_linear_layer_and_the_loss_falls`) | — | Experimental. Tensors are not traced by the GC and must be freed. | L+CI |
 | `std.atomic.atomic` | importable | `AtomicU64`, `AtomicI64`, `AtomicU32`, `AtomicBool`: handles to a cell of a `Region` (std.memory.region), shared by every copy, including those sent to tasks; `load`, `store`, `fetch_add`/`fetch_sub` (and `fetch_and`/`or`/`xor` on `AtomicU64`), `exchange`, `compare_exchange` (`CasResult`); `MemoryOrder`, `atomic_fence` (`std_atomics_are_shared_by_tasks`: eight tasks adding to one counter, compare-exchange that misses and wins) | — | Every operation is sequentially consistent whatever ordering it is given. The cell lives as long as its region: a handle used after `region_free`/`region_reset` is undefined. | L+CI |
+| `std.builtin.bool` | importable | `Bool`, a byte-backed boolean: logical operations, conversions, `to_string`, `repr`, `hash_value` (`std.hashlib.hash`'s), `copy`, `default` (imported by the import ratchet; not run) | — | Duplicates the primitive `bool`; its methods are not `public`, so only its own module calls them. | L+CI (imported) |
+| `std.builtin.traits` | importable | `Copyable`, `Movable`, `Sized`, `Defaultable`, `Destructible`, `EqualityComparable` and `Comparable` (with default `ne`, `le`, `gt`, `ge`, `cmp`; `==` and `<` on a type parameter bounded by them call `eq` and `lt`), `Stringable`, `Identifiable`, `Indexable[Index, Element]`, `Iterable[Element]` (`iter` returns a `dyn Iterator[Element]`), `Lengthable` (default `is_empty`), `Collection`, `Arithmetic` (`std_core_traits_and_comparing_assertions`) | — | `Hashable` and `Representable` are `std.hashlib.hash`'s and `std.format.repr`'s; the old `Writable` and `Formattable` (over `Writer` and `Formatter` types that never existed) are gone. | L+CI |
+| `std.sys.assert_compare` | importable | `assert_eq`, `assert_ne`, `assert_lt`, `assert_le` over any `EqualityComparable` / `Comparable` type, a failing one ending the program with its message (`std_core_traits_and_comparing_assertions`) | — | The message does not show the two values. | L+CI |
 | `std.base64.base64` | importable | base64, base32, base16 encode/decode over `[u8]` against the standard test vectors (`std_base64_matches_the_standard_test_vectors`) | — | Lenient, non-canonical decoder: accepts malformed input (`QQ=A` decodes to two bytes, see Defects); not for validation. Not constant time. | L+CI |
 | `std.base64.base64_string` | importable | base64, base32, base16 between `[u8]` and `String` against the standard test vectors (`std_string_modules_work`) | — | Lenient decoder, as `std.base64.base64`. Not constant time. | L+CI |
 | `std.bit.bit` | importable | counts, reversal, byte swap, rotations, widths, floor/ceil powers of two on `u64`/`u32` (`std_bit_operations_are_exact`) | — | `bit_ceil` above 2^63 returns 1. | L+CI |
@@ -141,7 +144,6 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
 | `std.ai.quantize` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | — | — |
 | `std.ai.linalg.vector` | checks-but-not-importable | — | its import `std.ai.algorithm.reduction` fails (`access of private type src.shape`) | Raw addresses. | — |
 | `std.builtin.string_literal` | checks-but-not-importable | — | its import `std.builtin.types` fails (undefined type `f16`) | — | — |
@@ -156,7 +158,6 @@ path is given.
 | `std.ai.linalg.matmul` | fails | — | access of private type `a.shape` (its module-level `let`s now check) | Raw addresses, caller-owned memory. | — |
 | `std.ai.nn.activation` | fails | — | access of a private field (`src.shape`) | — | — |
 | `std.ai.nn.layer` | fails | — | access of a private field (`y.shape`) | — | — |
-| `std.builtin.bool` | fails | — | undefined type `String` | Duplicates the primitive `bool`. | — |
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
 | `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
 | `std.builtin.int` | fails | — | undefined `__panic` (a prelude name not imported) | Duplicates the primitive integers. | — |
@@ -165,7 +166,6 @@ path is given.
 | `std.builtin.slice` | fails | — | `Pointer[T]` and `&T` references | Unchecked views. | — |
 | `std.builtin.sort` | fails | — | undefined `__intrinsic_ilog2` | Several algorithm defects (see Defects). | — |
 | `std.builtin.swap` | fails | — | undefined type `Pointer[T]` | — | — |
-| `std.builtin.traits` | fails | — | undefined type `Hasher`; *needs: `String` and a `Hasher` type; its generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) now check (8 diagnostics left, down from 16)* | Its `Hashable` and `Representable` conflict with `std.hashlib.hash` and `std.format.repr`. | — |
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |

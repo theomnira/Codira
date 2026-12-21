@@ -26,6 +26,7 @@
 // =============================================================================
 
 import root.builtin.traits.*;
+import root.hashlib.hash.{Hashable, combine_hash};
 
 // Represents an error with a message and an optional numeric code.
 public struct Error {
@@ -149,10 +150,9 @@ extend Error {
         Error { message: self.message, code: self.code }
     }
 
-    // Hashable
-    func hash(self, hasher: Hasher) {
-        hasher.write_i32(self.code)
-        hasher.write_string(self.message)
+    // Hashable (`std.hashlib.hash`) — the code and the message combined.
+    func hash_value(self) -> u64 {
+        combine_hash(self.code.hash_value(), self.message.hash_value())
     }
 
     // ---- Panic helpers ------------------------------------------------------

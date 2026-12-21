@@ -27,6 +27,7 @@
 // =============================================================================
 
 import root.builtin.traits.*;
+import root.hashlib.hash.{Hashable};
 
 // A single boolean value — either `true` or `false`.
 //
@@ -144,9 +145,9 @@ extend Bool {
         "Bool(false)"
     }
 
-    // Hashable — fold into a hasher.
-    func hash(self, hasher: Hasher) {
-        hasher.write_u8(self._value)
+    // Hashable (`std.hashlib.hash`) — the hash of the byte.
+    func hash_value(self) -> u64 {
+        self._value.hash_value()
     }
 
     // Copyable — Bools are trivially copyable.

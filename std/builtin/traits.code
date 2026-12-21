@@ -2,30 +2,26 @@
 // std/builtin/traits.code — Core traits (interfaces / protocols)
 // =============================================================================
 //
-// Traits are Codira's mechanism for bounded polymorphism.  A struct that
+// Traits are Codira's mechanism for bounded polymorphism.  A type that
 // implements a trait promises to provide every function the trait declares.
 //
-// The traits defined here form the bedrock of the standard library:
+// The traits defined here:
 //   - Lifecycle:   Copyable, Movable, Sized, Defaultable, Destructible
 //   - Comparison:  EqualityComparable, Comparable
-//   - Hashing:     Hashable
-//   - Formatting:  Stringable, Representable, Writable, Formattable
+//   - Formatting:  Stringable
 //   - Identity:    Identifiable
 //   - Containers:  Indexable, Iterable, Collection, Lengthable
-// =============================================================================
+//   - Arithmetic:  Arithmetic
 //
-// Migration note (2026-08-20): verified to parse cleanly under the current
-// grammar (spec/LANGUAGE_SPEC.md; checked via codira_syntax::SourceFile::
-// parse -- zero SyntaxErrors). The only fix needed was dropping the `&`
-// reference sigil from `Hasher`/`Writer`/`Formatter` parameter types --
-// Codira's grammar has no `&`/`&mut` at all (see
-// agents/RUST_TO_CODIRA_MIGRATION.md §3); those types are meant to be
-// `class` (GC reference) types, which need no sigil to pass by reference.
-// `trait` itself is still a Tier-2 construct (parses, not yet resolved into
-// name-resolvable HIR items -- see spec's §12 implementation status), so
-// this is "parses correctly," not "compiles and runs" -- see
-// spec/KGEN_SUPERSET_STATUS.md for the session-wide status.
+// Hashing and debug representations have their own modules, whose traits
+// the standard library's containers and `repr` use: `Hashable` is
+// `std.hashlib.hash`'s (`hash_value`, `hash_keyed`) and `Representable` is
+// `std.format.repr`'s. `==` and `<` on a type parameter call a bound's `eq`
+// and `lt`, so `EqualityComparable` and `Comparable` bounds make them work,
+// as `std.cmp.cmp`'s `Eq` and `Ord` do.
 // =============================================================================
+
+import root.iter.iter.{Iterator};
 
 // ---------------------------------------------------------------------------
 // Lifecycle traits
@@ -89,7 +85,7 @@ public trait Comparable: EqualityComparable {
 
     // Returns true when `self` is less than or equal to `other`.
     func le(self, other: Self) -> bool {
-        return self.lt(other) | self.eq(other);
+        return self.lt(other) || self.eq(other);
     }
 
     // Returns true when `self` is strictly greater than `other`.
@@ -115,23 +111,6 @@ public trait Comparable: EqualityComparable {
 }
 
 // ---------------------------------------------------------------------------
-// Hashing
-// ---------------------------------------------------------------------------
-
-// A type that can produce a deterministic hash value.
-public trait Hashable {
-    // Compute a hash of `self` and fold it into the given hasher state.
-    func hash(self, hasher: Hasher) ;
-
-    // Convenience: return a standalone u64 hash.
-    func hash_value(self) -> u64 {
-        let h = Hasher.new();
-        self.hash(h);
-        return h.finish();
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Formatting / Display traits
 // ---------------------------------------------------------------------------
 
@@ -139,26 +118,6 @@ public trait Hashable {
 public trait Stringable {
     // Return a human-readable string representation.
     func to_string(self) -> String;
-}
-
-// A type that can produce a debug / unambiguous representation.
-// The output should ideally be valid Codira syntax that could recreate
-// the value.
-public trait Representable {
-    // Return a debug string representation.
-    func repr(self) -> String;
-}
-
-// A type that can write its textual form into an output stream.
-public trait Writable {
-    // Write `self` into `writer`.
-    func write_to(self, writer: Writer) ;
-}
-
-// A type that supports format-string interpolation with a format spec.
-public trait Formattable {
-    // Format `self` according to `spec` and write into `formatter`.
-    func format(self, spec: StringSlice, formatter: Formatter) ;
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +146,7 @@ public trait Indexable[Index, Element] {
 // A type that can produce an iterator over its elements.
 public trait Iterable[Element] {
     // Return an iterator that yields elements of the collection.
-    func iter(self) -> Iterator[Element];
+    func iter(self) -> dyn Iterator[Element];
 }
 
 // A type whose length (number of elements) is queryable.

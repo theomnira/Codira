@@ -5253,9 +5253,7 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   `std.format.repr`: trait objects); what is still written on `Pointer[T]`
   (`std.collections.list` and `std.collections.dict`, superseded by `[T]`
   and `Map`, `span`, `linked_list`, `bitset`, and through `List`,
-  `std.math.sequence` and `std.math.polynomial`); `std.builtin.traits` (generic traits);
-  `std.sys.assert_compare` (`assert_eq` and friends: operators on a type
-  parameter); `std.random.random` (a global generator: there is no
+  `std.math.sequence` and `std.math.polynomial`); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
   passed as a `mut` parameter from public functions, and a function with

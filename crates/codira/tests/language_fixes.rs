@@ -651,6 +651,69 @@ public func main() {
     assert_eq!(stdout, "42\n");
 }
 
+/// `std.builtin.traits` and `std.sys.assert_compare` import and run: a
+/// program type implementing `Comparable` gets its default methods and
+/// `==`/`<` through the bound, `assert_eq`/`assert_lt` compare values of any
+/// such type (and fail with the message when they differ), and an
+/// `Iterable` hands out a `dyn Iterator`.
+#[test]
+fn std_core_traits_and_comparing_assertions() {
+    let main = r#"
+import std.builtin.traits.{EqualityComparable, Comparable, Stringable, Iterable, Lengthable}
+import std.sys.assert_compare.{assert_eq, assert_ne, assert_lt, assert_le}
+import std.iter.iter.{Iterator, Counter}
+struct Version { major: i64, minor: i64 }
+extend Version: EqualityComparable {
+    func eq(self, other: Version) -> bool { self.major == other.major && self.minor == other.minor }
+}
+extend Version: Comparable {
+    func lt(self, other: Version) -> bool {
+        self.major < other.major || (self.major == other.major && self.minor < other.minor)
+    }
+}
+extend Version: Stringable {
+    func to_string(self) -> String { f"{self.major}.{self.minor}" }
+}
+struct Upto { n: i64 }
+extend Upto: Iterable[i64] {
+    func iter(self) -> dyn Iterator[i64] { Counter.range(0, self.n) }
+}
+extend Upto: Lengthable {
+    func len(self) -> usize { self.n as usize }
+}
+func newest[T: Comparable](a: T, b: T) -> T { if a < b { b } else { a } }
+public func main() {
+    let a = Version { major: 1, minor: 4 }
+    let b = Version { major: 1, minor: 10 }
+    assert_lt(a, b)
+    assert_le(a, a)
+    assert_ne(a, b)
+    assert_eq(newest(a, b), b)
+    let ge = a.ge(b)
+    let le = a.le(b)
+    let order = b.cmp(a)
+    let text = newest(a, b).to_string()
+    println(f"{ge} {le} {order} {text}")
+    let it = Upto { n: 4 }.iter()
+    var total = 0
+    while true {
+        if let v = it.next() { total += v } else { break }
+    }
+    let empty = Upto { n: 0 }
+    let none = empty.is_empty()
+    println(f"{total} {none}")
+    assert_eq(a, b)
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", main)], &[]);
+    assert_eq!(stdout, "false true 1 1.10\n6 true\n", "{stderr}");
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("expected the two values to be equal"),
+        "{stderr}"
+    );
+}
+
 /// Every analysis sees a call with in-place arguments as changing exactly
 /// the variables passed in place: the verifier assumes nothing about their
 /// new values (and keeps what it knows of every other variable), the

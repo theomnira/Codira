@@ -51,10 +51,6 @@ use codira_compiler::{Config, Driver, OptimizationLevel, Target};
 const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     // What the compiler does not have yet.
     (
-        "sys.assert_compare",
-        "operators on a type parameter (`==`, `<` through traits) and `String` (`Stringable`)",
-    ),
-    (
         "random.random",
         "module-level mutable state (its generator is a global, and the compiler rejects a \
          module-level `var`)",
@@ -62,10 +58,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
     (
         "builtin.types",
         "the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare",
-    ),
-    (
-        "builtin.traits",
-        "generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) and `String`",
     ),
     (
         "memory.pointer",
