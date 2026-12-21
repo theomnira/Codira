@@ -354,12 +354,46 @@ fn strings_are_passed_through_and_compared_as_the_same_string() {
     let outcome = prove(&call("s"), &call("s"), "f");
     assert!(outcome.is_proven(), "{outcome:?}");
     assert!(!prove(&call("s"), &call("\"y\""), "f").is_proven());
-    // An operation on strings is outside the fragment.
-    let old = "pub func f(s: str, t: str) -> bool { s == t }";
-    assert!(matches!(
-        prove(old, old, "f"),
-        Equivalence::Unsupported { .. }
-    ));
+}
+
+#[test]
+fn string_comparisons_concatenation_and_length_are_by_content() {
+    let both = |old: &str, new: &str, ty: &str| {
+        let src = |body: &str| format!("pub func f(s: str, t: str) -> {ty} {{ {body} }}");
+        prove(&src(old), &src(new), "f")
+    };
+    for (old, new) in [
+        ("s == t", "t == s"),
+        ("s != t", "!(t == s)"),
+        ("s < t", "t > s"),
+        ("s <= t", "!(t < s)"),
+        ("s >= t", "t <= s"),
+    ] {
+        let outcome = both(old, new, "bool");
+        assert!(outcome.is_proven(), "{old} vs {new}: {outcome:?}");
+    }
+    // Strings of different lengths differ; a string equals itself.
+    let outcome = both(
+        "if s.len() != t.len() { s == t } else { false }",
+        "false",
+        "bool",
+    );
+    assert!(outcome.is_proven(), "{outcome:?}");
+    assert!(both("s == s", "true", "bool").is_proven());
+    // Nothing is known of two different strings of one length.
+    assert!(!both("s == t", "false", "bool").is_proven());
+    assert!(!both("s < t", "t < s", "bool").is_proven());
+    // Concatenation: its length is the sum, and it is a function of the two.
+    let outcome = both("(s + t).len()", "s.len() + t.len()", "usize");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    let outcome = both("s + t", "let u = s; u + t", "str");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    assert!(!both("s + t", "t + s", "str").is_proven());
+    // `String` too, with a compound assignment.
+    let src = |body: &str| format!("pub func f(s: String, t: str) -> String {{ {body} }}");
+    let outcome = prove(&src("var u = s; u += t; u"), &src("s + t"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 #[test]

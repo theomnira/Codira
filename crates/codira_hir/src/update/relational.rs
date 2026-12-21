@@ -488,6 +488,14 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
             {
                 None
             }
+            Expr::MethodCall { .. }
+                if matches!(
+                    frame.infer.builtin_call(id),
+                    Some(crate::BuiltinFn::StrLen | crate::BuiltinFn::String(crate::StringOp::Len))
+                ) =>
+            {
+                None
+            }
             Expr::MethodCall { .. } => Some("a method call".to_string()),
             Expr::Index { base, .. } if heap && heap_ref(db, &frame.infer[*base]) => None,
             Expr::Field { expr: base, .. }
@@ -1909,6 +1917,21 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 self.sym_of(term, &elem).map(Some)
             }
             Expr::MethodCall { receiver, .. }
+                if matches!(
+                    self.frame.infer.builtin_call(expr),
+                    Some(crate::BuiltinFn::StrLen | crate::BuiltinFn::String(crate::StringOp::Len))
+                ) =>
+            {
+                let Some(value) = self.eval(st, *receiver)? else {
+                    return Ok(None);
+                };
+                let (_, len) = self.text_parts(value)?;
+                let Kind::Int(int) = kind_of(self.db, &self.frame.infer[expr]) else {
+                    return Err("a length that is not an integer".to_string());
+                };
+                Ok(Some(Sym::Int(len.resize(exec::int_width(int), false), int)))
+            }
+            Expr::MethodCall { receiver, .. }
                 if self.frame.infer.builtin_call(expr) == Some(crate::BuiltinFn::ArrayLen) =>
             {
                 let Some(value) = self.eval(st, *receiver)? else {
@@ -2063,9 +2086,89 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 let Some(r) = self.eval(st, rhs)? else {
                     return Ok(None);
                 };
+                if let (Sym::Text(_), Sym::Text(_)) = (l, r) {
+                    return self.compare_text(cmp, l, r).map(|b| Some(Sym::Bool(b)));
+                }
                 Ok(Some(Self::known(exec::compare(cmp, l, r), "a comparison")?))
             }
         }
+    }
+
+    /// A string's address and count (see [`Value::Text`]).
+    fn text_parts(&self, value: Sym<'ctx>) -> Result<(BvExpr<'ctx>, BvExpr<'ctx>), String> {
+        match value {
+            Sym::Text(idx) => match self.values.get(idx) {
+                Value::Text(data, len) => Ok((data, len)),
+                Value::Struct(..) => Err("a string that is a value struct".to_string()),
+            },
+            _ => Err("a string operation on a value that is not a string".to_string()),
+        }
+    }
+
+    /// A comparison of two strings, by content. A string is read as its
+    /// content: its address stands for an injective id of it (see
+    /// [`Value::Text`]), so equal pairs are equal strings and strings of
+    /// different counts differ; beyond that, equality and order are
+    /// functions of the two strings both sides share (`str!eq`, `str!lt`).
+    /// The order of bytes is total, so `a > b` is `b < a` and `a <= b` is
+    /// `!(b < a)`.
+    fn compare_text(
+        &mut self,
+        cmp: crate::expr::CmpOp,
+        l: Sym<'ctx>,
+        r: Sym<'ctx>,
+    ) -> Result<BoolExpr<'ctx>, String> {
+        use crate::expr::{CmpOp, Ordering};
+        self.abstracted = true;
+        let (a, b) = (self.text_parts(l)?, self.text_parts(r)?);
+        let pair = |x: (BvExpr<'ctx>, BvExpr<'ctx>), y: (BvExpr<'ctx>, BvExpr<'ctx>)| {
+            [Term::Bv(x.0), Term::Bv(x.1), Term::Bv(y.0), Term::Bv(y.1)]
+        };
+        let sorts = [Sort::Bv(64), Sort::Bv(64), Sort::Bv(64), Sort::Bv(64)];
+        let eq = self.ctx.func("str!eq", &sorts, &Sort::Bool);
+        let lt = self.ctx.func("str!lt", &sorts, &Sort::Bool);
+        let atom = |f: &codira_smt::FuncDecl<'ctx>, args: [Term<'ctx>; 4]| match f.apply(&args) {
+            Term::Bool(b) => b,
+            _ => unreachable!("a predicate"),
+        };
+        Ok(match cmp {
+            CmpOp::Eq { negated } => {
+                // Equality of contents is symmetric.
+                self.assumptions
+                    .push(atom(&eq, pair(a, b)).iff(atom(&eq, pair(b, a))));
+                let same = a.1.eq(b.1).and(a.0.eq(b.0).or(atom(&eq, pair(a, b))));
+                if negated {
+                    same.not()
+                } else {
+                    same
+                }
+            }
+            CmpOp::Ord { ordering, strict } => {
+                let (x, y) = match ordering {
+                    Ordering::Less => (a, b),
+                    Ordering::Greater => (b, a),
+                };
+                if strict {
+                    atom(&lt, pair(x, y))
+                } else {
+                    atom(&lt, pair(y, x)).not()
+                }
+            }
+        })
+    }
+
+    /// `a + b` of two strings: its count is the sum, and its bytes a
+    /// function of the two both sides share (`str!cat`).
+    fn concat_text(&mut self, l: Sym<'ctx>, r: Sym<'ctx>) -> Result<Sym<'ctx>, String> {
+        self.abstracted = true;
+        let (a, b) = (self.text_parts(l)?, self.text_parts(r)?);
+        let sorts = [Sort::Bv(64), Sort::Bv(64), Sort::Bv(64), Sort::Bv(64)];
+        let f = self.ctx.func("str!cat", &sorts, &Sort::Bv(64));
+        let Term::Bv(data) = f.apply(&[Term::Bv(a.0), Term::Bv(a.1), Term::Bv(b.0), Term::Bv(b.1)])
+        else {
+            unreachable!("an address")
+        };
+        Ok(self.values.text(data, a.1.add(b.1)))
     }
 
     /// Arithmetic; a division adds the goal that it does not trap.
@@ -2076,6 +2179,9 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         l: Sym<'ctx>,
         r: Sym<'ctx>,
     ) -> Result<Sym<'ctx>, String> {
+        if let (Sym::Text(_), Sym::Text(_), ArithOp::Add) = (l, r, op) {
+            return self.concat_text(l, r);
+        }
         if matches!(op, ArithOp::Divide | ArithOp::Remainder) {
             if let (Sym::Int(a, ty), Sym::Int(b, _)) = (l, r) {
                 let width = a.width();
