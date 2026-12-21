@@ -122,19 +122,29 @@ public func ahasher_write_i64(inout hasher: AHasher, value: i64) {
 // AHasher: write_string, the bytes of `value` as `write_bytes` writes them.
 public func ahasher_write_string(inout hasher: AHasher, value: String) {
     let len = value.len()
-    let data = if len == 0 { 0 } else { string_data(value) }
+    if len == 0 {
+        hasher.state1 = ahasher_mix(hasher.state1, 0)
+        return
+    }
+    let data = string_data(value)
     var i: usize = 0
-    while i + 8 <= len {
+    while i + 8 <= len
+        invariant i <= len
+    {
         var block: u64 = 0
         var j: usize = 0
-        while j < 8 {
+        while j < 8
+            invariant j <= 8
+        {
             block = block | ((load_u8(data + i + j) as u64) << ((j * 8) as u64))
             j += 1
         }
         hasher.state0 = ahasher_mix(hasher.state0, block)
         i += 8
     }
-    while i < len {
+    while i < len
+        invariant i <= len
+    {
         hasher.state0 = ahasher_mix(hasher.state0, load_u8(data + i) as u64)
         i += 1
     }
