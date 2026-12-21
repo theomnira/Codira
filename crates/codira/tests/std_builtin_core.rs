@@ -204,3 +204,46 @@ public func main() {
         "5 true false false\nsum 3\n3 3\n3 7\ntrue 1..4\n3 12\ntrue\n4 true false\n10741\n0..10 step 4\n"
     );
 }
+
+#[test]
+fn errors_carry_a_message_and_a_code_and_can_end_the_program() {
+    let out = run(r#"
+import std.builtin.error.{Error}
+
+public func main() {
+    let a = Error.new("boom")
+    let b = Error.with_code("bad", 7)
+    let u = Error.unknown()
+    println(a.to_string())
+    println(b.to_string())
+    println(a.repr())
+    let code = u.get_code()
+    let has = a.has_code()
+    let has2 = b.has_code()
+    println(f"{code} {has} {has2}")
+    let oob = Error.out_of_bounds(5, 3)
+    println(oob.get_message())
+    println(Error.not_found("key").to_string())
+    println(Error.timeout("db").get_message())
+    let same = a.eq(Error.new("boom"))
+    let diff = a.ne(b)
+    println(f"{same} {diff}")
+    let h1 = a.hash_value()
+    let h2 = Error.new("boom").hash_value()
+    let hs = h1 == h2
+    println(f"{hs}")
+    b.panic_with_context("fatal")
+}
+"#);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Error: boom\nError(7): bad\nError { message: \"boom\", code: 0 }\n-1 false true\nindex out of bounds: index=5 length=3\nError(3): not found: key\ntimeout: db\ntrue true\ntrue\n"
+    );
+    // `panic_with_context` writes the message to standard error and aborts.
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("fatal: Error(7): bad"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
