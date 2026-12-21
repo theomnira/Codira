@@ -6086,7 +6086,10 @@ anyway: its rejections record why, and no checker admits it.
     other and from the parameters. An object that no stored reference and no
     result mentions is garbage and is not compared, so a temporary only one
     version makes is no difference. After branches that allocate different
-    numbers of a type, a further allocation of it is unsupported.
+    numbers of a type, the next object's index is an `ite` of the counts,
+    still the same slot on both sides; no object of that type is then
+    treated as garbage. A loop body may allocate: each iteration's objects
+    are paired by their order within the iteration.
   - Calls over the heap: a call to an unchanged (or `equal`) function that
     takes references or touches the heap is one shared uninterpreted
     function of its arguments and of every component it may touch, and it
@@ -6103,8 +6106,8 @@ anyway: its rejections record why, and no checker admits it.
     iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
     proves with `i >= 0`.
   - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, a heap call to a callee `equal` only
+    `match`, methods, closures, `for`, builtins other than `len`, a heap
+    call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
   - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
