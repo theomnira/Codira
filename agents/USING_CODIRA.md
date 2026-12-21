@@ -6456,7 +6456,9 @@ anyway: its rejections record why, and no checker admits it.
     it is below the current one. A host refuses lower ones with
     `RuntimeBuilder::update_min_prover_revision(n)` /
     `Runtime::set_update_min_prover_revision(n)` (C:
-    `codira_runtime_set_update_min_prover_revision`); the default, 0, admits
+    `codira_runtime_set_update_min_prover_revision`; C++:
+    `RuntimeOptions::update_min_prover_revision`; Bun:
+    `Runtime.requireProverRevision(n)`); the default, 0, admits
     every certificate. A certificate older than the field reads as
     revision 0. The format (`codira-update-certificate/1`) is unchanged.
   - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
