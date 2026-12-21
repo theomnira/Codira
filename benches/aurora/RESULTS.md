@@ -157,6 +157,30 @@ Later commits of main were measured against the stored baseline:
   What keeps the large insertions at 1.1-1.7x Rust is table growth, which
   allocates a new control array and slot array at each doubling.
 
+- **Where the frame-record cost is** (`graph.binary_trees`, same machine, 9
+  runs, medians; the record's parts switched off one at a time in the pass
+  to measure them, which is not sound and was not kept). Full records:
+  757 ms [746, 813]. Without the records at all (`CODIRA_GC_FRAMES=0`):
+  587 [560, 608]. Not zeroing the spill words at entry: 702 [691, 726]
+  (-55 ms). Not storing the stack pointer `lo`: 728 [682, 809] (-30, inside
+  the interval). Not storing the frame top `hi`: 780 [721, 828] (no change).
+  Not storing the spills: 656 [574, 933] (-100, wide). Not linking the
+  record into the chain (which lets LLVM delete the whole record): 596
+  [573, 625]. So the cost is the record's existence in memory: about 55 ms
+  to clear its words, about 100 to fill them, little for the link and the
+  header words, and none for the chain-head call (a thread-pointer variant
+  that removed it changed nothing, above). The words are cleared because a
+  collection may read any of them at the first safepoint call, before the
+  value that belongs there is defined; a word whose definition dominates
+  every safepoint call, such as a spilled argument, needs no clearing, but
+  `bottom_up`'s spilled values are call results, defined by the safepoint
+  itself, so that elision does not apply to it. What would remove the cost
+  is a frame walk by return address and a table of live slots per call site
+  (stack maps), which costs nothing per call and needs a table section and
+  an unwinder in the runtime; or, for functions with few spills, leaving
+  the frame to the conservative scan, which is sound and costs the
+  precision the relocation needs.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,
