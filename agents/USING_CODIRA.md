@@ -6273,6 +6273,17 @@ deterministic, so the verdict does not depend on the machine. On
 `eval/workloads` this cut proof time by 52% against one shared solver, with
 the same verdicts.
 
+**Products abstracted first.** A nonlinear obligation is first tried with
+every product of two or more unknowns replaced by an uninterpreted function
+of them (one per width; `a * b` and `b * a` are the same application), under
+the obligation's budget. Multiplication is a function, so a query that is
+unsatisfiable this way is proven; one that is not goes on to the real query
+as before. A goal that needs a product only as one value -- `x < a * b` from
+`x + 1 <= a * b` -- is then proven without bit-blasting a 64-bit multiplier;
+one that needs what multiplication means (`a * b == 6` from `a == 2` and
+`b == 3`) is decided by the real query. A proof found this way is not stored
+in the proof cache, which replays the real query.
+
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe
 proof. It reports how many proven obligations are covered and lists the rest
