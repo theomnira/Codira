@@ -200,6 +200,7 @@ jobs:
   test-cpp:
     name: Test C++ Runtime
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     needs: check
     strategy:
       fail-fast: false
@@ -270,11 +271,13 @@ jobs:
 
       - name: Test (debug)
         working-directory: ${{ runner.workspace }}/build/debug
-        run: ctest -C Debug
+        # A test that hangs is stopped after 5 minutes with its output shown,
+        # not after ctest's 25 minute default with nothing.
+        run: ctest -C Debug --timeout 300 --output-on-failure
 
       - name: Test (release)
         working-directory: ${{ runner.workspace }}/build/release
-        run: ctest -C Release
+        run: ctest -C Release --timeout 300 --output-on-failure
 
   style:
     name: Check Style
