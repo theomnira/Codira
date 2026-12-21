@@ -4240,6 +4240,13 @@ func sum_to(n: i64) -> i64
   caller); the verifier trusts it for as long as the value exists and does
   **not** check that the memory stays allocated: freeing it while a value
   still points into it is not caught.
+  `std.ai.tensor.buffer`'s views (`TensorF32`, `TensorF64`, `TensorI8`) keep
+  such an invariant: the bytes of `d0 * d1 * d2 * d3` elements at `data` are
+  theirs, aligned, with a byte count that does not wrap. Their fields are
+  read outside the module through `data()` and `shape()`, and their
+  constructors (`tensor_f32_1d`, `tensor_f32_2d`, `tensor_f32`, `tensor_f64`,
+  `tensor_i8`) require that memory of the caller. The element accessors
+  (`get`, `set`, ...) do not check their index yet.
 - **Calls of one-expression functions.** A call, in code, of a function
   whose whole body is one expression (`self.n`, an `if`/`else` expression, a
   record literal; not generic, not `extern`) has that expression's value, so
@@ -5555,9 +5562,7 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   `std.format.repr`: trait objects); what is still written on `Pointer[T]`
   (`std.collections.list` and `std.collections.dict`, superseded by `[T]`
   and `Map`, `span`, `linked_list`, `bitset`, and through `List`,
-  `std.math.sequence` and `std.math.polynomial`); `std.builtin.traits` (generic traits);
-  `std.sys.assert_compare` (`assert_eq` and friends: operators on a type
-  parameter); `std.random.random` (a global generator: there is no
+  `std.math.sequence` and `std.math.polynomial`); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
   passed as a `mut` parameter from public functions, and a function with
@@ -6273,6 +6278,17 @@ deterministic, so the verdict does not depend on the machine. On
 `eval/workloads` this cut proof time by 52% against one shared solver, with
 the same verdicts.
 
+**Products abstracted first.** A nonlinear obligation is first tried with
+every product of two or more unknowns replaced by an uninterpreted function
+of them (one per width; `a * b` and `b * a` are the same application), under
+the obligation's budget. Multiplication is a function, so a query that is
+unsatisfiable this way is proven; one that is not goes on to the real query
+as before. A goal that needs a product only as one value -- `x < a * b` from
+`x + 1 <= a * b` -- is then proven without bit-blasting a 64-bit multiplier;
+one that needs what multiplication means (`a * b == 6` from `a == 2` and
+`b == 3`) is decided by the real query. A proof found this way is not stored
+in the proof cache, which replays the real query.
+
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe
 proof. It reports how many proven obligations are covered and lists the rest
@@ -6347,7 +6363,10 @@ anyway: its rejections record why, and no checker admits it.
     other and from the parameters. An object that no stored reference and no
     result mentions is garbage and is not compared, so a temporary only one
     version makes is no difference. After branches that allocate different
-    numbers of a type, a further allocation of it is unsupported.
+    numbers of a type, the next object's index is an `ite` of the counts,
+    still the same slot on both sides; no object of that type is then
+    treated as garbage. A loop body may allocate: each iteration's objects
+    are paired by their order within the iteration.
   - Calls over the heap: a call to an unchanged (or `equal`) function that
     takes references or touches the heap is one shared uninterpreted
     function of its arguments and of every component it may touch, and it
@@ -6363,9 +6382,17 @@ anyway: its rejections record why, and no checker admits it.
     where the bodies reach the loop, and the coupling query proves each
     iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
     proves with `i >= 0`.
-  - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, a heap call to a callee `equal` only
+  - Value structs (non-generic; fields of integers, `bool`s, strings or
+    such structs) are inputs, locals and results: read, built by a literal,
+    assigned field by field on a local (`q.x = p.y`, `p.i.a += 1`),
+    compared field by field, and passed to shared callees as their fields.
+    A struct parameter or result whose layout changed is a changed type.
+    Strings are passed on and compared as their address and length (one
+    constant per literal content); no string operation is supported, so
+    `s == t` is refused. A value-struct or string loop local is not paired.
+  - Not supported: a value struct holding a reference, `..` spreads, string
+    operations, `match`, methods, closures, `for`, builtins other than `len`, a heap
+    call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
   - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
@@ -6453,7 +6480,9 @@ anyway: its rejections record why, and no checker admits it.
     it is below the current one. A host refuses lower ones with
     `RuntimeBuilder::update_min_prover_revision(n)` /
     `Runtime::set_update_min_prover_revision(n)` (C:
-    `codira_runtime_set_update_min_prover_revision`); the default, 0, admits
+    `codira_runtime_set_update_min_prover_revision`; C++:
+    `RuntimeOptions::update_min_prover_revision`; Bun:
+    `Runtime.requireProverRevision(n)`); the default, 0, admits
     every certificate. A certificate older than the field reads as
     revision 0. The format (`codira-update-certificate/1`) is unchanged.
   - From C: `codira_runtime_set_update_policy(runtime, true)` (any time

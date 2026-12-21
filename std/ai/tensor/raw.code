@@ -64,7 +64,7 @@ extern "codira-intrinsic" {
     public func popcount_u64(value: u64) -> u64;
 
     // Region predicates: they exist only inside `requires`, where they name
-    // the memory a caller promises to own (see `get_f32`).
+    // the memory a caller promises to own (see `copy_f32`).
     func readable(base: usize, len: usize) -> bool;
     func writable(base: usize, len: usize) -> bool;
 }
@@ -157,7 +157,13 @@ public func set_u8(base: usize, index: usize, value: u8)
 // Forward order, so this is correct when the ranges are disjoint or when
 // `dst` is below `src`, and wrong for an overlapping shift upward -- the same
 // contract as C's `memcpy` rather than `memmove`.
-public func copy_f32(src: usize, dst: usize, count: usize) {
+public func copy_f32(src: usize, dst: usize, count: usize)
+    requires readable(src, count * 4)
+    requires writable(dst, count * 4)
+    requires count <= 4611686018427387903
+    requires src % 4 == 0
+    requires dst % 4 == 0
+{
     let mut i: usize = 0;
     while i < count {
         set_f32(dst, i, get_f32(src, i));
@@ -166,7 +172,11 @@ public func copy_f32(src: usize, dst: usize, count: usize) {
 }
 
 // Set `count` f32 values starting at `dst` to `value`.
-public func fill_f32(dst: usize, count: usize, value: f32) {
+public func fill_f32(dst: usize, count: usize, value: f32)
+    requires writable(dst, count * 4)
+    requires count <= 4611686018427387903
+    requires dst % 4 == 0
+{
     let mut i: usize = 0;
     while i < count {
         set_f32(dst, i, value);
@@ -175,7 +185,13 @@ public func fill_f32(dst: usize, count: usize, value: f32) {
 }
 
 // Copy `count` f64 values from `src` to `dst`.
-public func copy_f64(src: usize, dst: usize, count: usize) {
+public func copy_f64(src: usize, dst: usize, count: usize)
+    requires readable(src, count * 8)
+    requires writable(dst, count * 8)
+    requires count <= 2305843009213693951
+    requires src % 8 == 0
+    requires dst % 8 == 0
+{
     let mut i: usize = 0;
     while i < count {
         set_f64(dst, i, get_f64(src, i));
@@ -184,7 +200,11 @@ public func copy_f64(src: usize, dst: usize, count: usize) {
 }
 
 // Set `count` f64 values starting at `dst` to `value`.
-public func fill_f64(dst: usize, count: usize, value: f64) {
+public func fill_f64(dst: usize, count: usize, value: f64)
+    requires writable(dst, count * 8)
+    requires count <= 2305843009213693951
+    requires dst % 8 == 0
+{
     let mut i: usize = 0;
     while i < count {
         set_f64(dst, i, value);

@@ -276,7 +276,7 @@ public func fs_ok() -> i64 { 7 }
 #[test]
 fn importing_a_std_module_with_errors_reports_them_against_the_std_file() {
     let program = r#"
-import std.collections.list.{list_new}
+import std.collections.array.*
 
 public func main() {}
 "#;
@@ -285,13 +285,13 @@ public func main() {}
     let stderr = text(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("--> std/collections/list.code:"),
+        stderr.contains("--> std/collections/array.code:"),
         "{stderr}"
     );
     assert!(
         stderr.contains(
-            "error: the standard-library module `std.collections.list` \
-             (std/collections/list.code) has"
+            "error: the standard-library module `std.collections.array` \
+             (std/collections/array.code) has"
         ),
         "{stderr}"
     );
@@ -302,10 +302,10 @@ public func main() {}
 
 #[test]
 fn errors_of_a_module_a_std_module_imports_are_reported_too() {
-    // `std/sys/assert_compare.code` checks clean, but imports
-    // `std/builtin/traits.code`, which does not.
+    // `std/prelude.code` checks clean, but imports every module of `std/`,
+    // `std/builtin/dtype.code` among them, which does not.
     let program = r#"
-import std.sys.assert_compare.*
+import std.prelude.*
 
 public func main() {}
 "#;
@@ -314,11 +314,11 @@ public func main() {}
     let stderr = text(&output.stderr) + &text(&output.stdout);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("the standard-library module `std.builtin.traits`"),
+        stderr.contains("the standard-library module `std.builtin.dtype`"),
         "{stderr}"
     );
     assert!(
-        !stderr.contains("the standard-library module `std.sys.assert_compare`"),
+        !stderr.contains("the standard-library module `std.prelude`"),
         "{stderr}"
     );
 }
@@ -1149,6 +1149,82 @@ public func main() {
 
 /// `Map`, `Set`, `Deque`, `BinaryHeap` and `Counter` from `std.collections`,
 /// on the growable arrays, against values worked out by hand.
+/// `List`, `Span`, `LinkedList`, `Dict` and `BitSet` hold any element
+/// type in storage the collector traces: strings, arrays and objects kept
+/// only by the collections survive the collections made while they fill.
+#[test]
+fn std_collections_list_span_linked_list_dict_and_bitset_hold_any_type() {
+    let program = r#"
+import std.collections.list.{List}
+import std.collections.span.{Span, MutableSpan}
+import std.collections.linked_list.{LinkedList}
+import std.collections.dict.{Dict}
+import std.collections.bitset.{BitSet}
+
+class Box { var n: i64, var label: String }
+
+public func main() {
+    // Elements the collector must trace, kept only by the collections,
+    // while garbage is made between insertions.
+    let list: List[Box] = List.new()
+    let linked: LinkedList[String] = LinkedList.new()
+    let dict: Dict[String, [i64]] = Dict.new()
+    for i in 0..20000 {
+        let seven = i * 7
+        let junk = f"junk-{i}-{seven}"
+        list.push(Box { n: i, label: f"box-{i}" })
+        linked.push_back(f"s{i}")
+        let slot = i % 500
+        let _ = dict.set(f"k{slot}", [i, i + 1])
+        if junk.len() == 0 { println("never") }
+    }
+    var sum = 0
+    for i in 0..list.len() { sum += list.get(i).n }
+    println(list.len(), " ", sum, " ", list.get(12345).label, " ", list.any(func(b) { b.label == "box-19999" }))
+    println(linked.len(), " ", linked.get(10000), " ", linked.pop_back()!, " ", linked.contains("s5".to_string()))
+    println(dict.len(), " ", dict.keys()[0], " ", dict.get("k7".to_string())![0])
+
+    let words = List.from_array(["pear", "fig", "apple", "fig"])
+    words.sort()
+    println(words.get(0), " ", words.get(1), " ", words.get(3), " ", words.count("fig"), " ", words.index_of("pear")!)
+    let removed = words.remove_value("fig")
+    println(removed, " ", words.len(), " ", words.pop()!, " ", words.try_get(9) == nil)
+
+    let xs = [1, 2, 3, 4, 5]
+    let mid = Span.of_range(xs, 1, 4)
+    MutableSpan.of(xs).slice(2, 5).fill(0)
+    println(mid.len(), " ", mid.get(0), " ", mid.get(1), " ", mid.equals(Span.of([2, 0, 0])), " ", Span.of(xs).starts_with(Span.of([1, 2])))
+
+    let order: Dict[str, i64] = Dict.new()
+    let _ = order.set("b", 2)
+    let _ = order.set("a", 1)
+    let _ = order.set("b", 20)
+    let _ = order.remove("a")
+    let _ = order.set("a", 9)
+    let ks = order.keys()
+    println(ks[0], ks[1], " ", order.get("b")!, " ", order.values()[1])
+
+    let bits = BitSet.new(130)
+    let _ = bits.insert(3)
+    let _ = bits.insert(129)
+    let rest = bits.complement()
+    println(bits.count(), " ", rest.count(), " ", bits.union(rest).is_full(), " ", bits.to_indices()[1])
+}
+"#;
+    let (_dir, stdout) = run_ok(&[("mod.code", program)]);
+    assert_eq!(
+        stdout,
+        "20000 199990000 box-12345 true\n\
+         20000 s10000 s19999 true\n\
+         500 k0 19507\n\
+         apple fig pear 2 3\n\
+         true 3 pear true\n\
+         3 2 0 true true\n\
+         ba 20 9\n\
+         2 128 true 129\n"
+    );
+}
+
 #[test]
 fn std_collections_map_set_deque_heap_and_counter() {
     let program = r#"

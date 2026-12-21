@@ -48,8 +48,9 @@
 //!
 //! # Fibers
 //!
-//! A runtime that runs tasks as fibers (stacks switched in user space, each
-//! pinned to the thread it started on) gives every fiber a mutator of its
+//! A runtime that runs tasks as fibers (stacks switched in user space, which
+//! may resume on another thread than the one they suspended on) gives every
+//! fiber a mutator of its
 //! own: a [`FiberMutator`] is a [`Record`] like a thread's, registered with
 //! the collector, whose stack base is the fiber's and whose frame-record
 //! chain head is the fiber's. Switching to a fiber installs its record,
@@ -154,8 +155,11 @@ struct Record {
     /// The thread is in a foreign call.
     in_foreign: AtomicBool,
     /// The thread's handle for preemption (`preempt::interrupt`), 0 where
-    /// threads are not interrupted.
-    thread: usize,
+    /// threads are not interrupted. A fiber's is the thread it runs on,
+    /// stored by [`FiberMutator::switch_in`] before the fiber runs (a
+    /// collector reads it only after seeing `running`, which the fiber sets
+    /// later).
+    thread: AtomicUsize,
 }
 
 // Safety: `foreign_registers` is written only by the owning thread while it
@@ -241,7 +245,7 @@ fn registered_or_new() -> Option<Arc<Record>> {
                     foreign_registers: std::cell::UnsafeCell::new([0; 16]),
                     foreign_previous_low: AtomicUsize::new(0),
                     in_foreign: AtomicBool::new(false),
-                    thread: super::preempt::current_thread(),
+                    thread: AtomicUsize::new(super::preempt::current_thread()),
                 });
                 REGISTRY.lock().records.push(record.clone());
                 *holder = Some(Holder(record));
@@ -293,6 +297,11 @@ fn wait_for_stop_to_end(registry: &mut parking_lot::MutexGuard<'_, Registry>) {
 
 /// Makes the current thread running, waiting first for any collection in
 /// progress to end.
+///
+/// Never inlined: [`blocking`] calls it after `f`, which may suspend a fiber
+/// that then resumes on another thread, and an inlined copy could reuse the
+/// address of `MODE` computed before `f` -- the previous thread's.
+#[inline(never)]
 fn make_running(record: &Record) {
     loop {
         record.running.store(true, Ordering::SeqCst);
@@ -414,6 +423,9 @@ pub struct MutatorGuard {
 }
 
 impl Drop for MutatorGuard {
+    // Never inlined: a task's guard is dropped after its code ran, which
+    // may have suspended its fiber and resumed it on another thread.
+    #[inline(never)]
     fn drop(&mut self) {
         let depth = DEPTH.with(|depth| {
             let value = depth.get() - 1;
@@ -768,7 +780,7 @@ pub(crate) fn stop_the_world<R>(f: impl FnOnce(&World) -> R) -> R {
                     if record.running.load(Ordering::SeqCst)
                         && !std::ptr::eq(current, Arc::as_ptr(record))
                     {
-                        super::preempt::interrupt(record.thread);
+                        super::preempt::interrupt(record.thread.load(Ordering::Relaxed));
                     }
                 }
             }
@@ -844,8 +856,7 @@ impl MutatorState {
 }
 
 /// The mutator of one fiber (see "Fibers"): registered with the collector
-/// from [`FiberMutator::new`] until dropped, which must happen on the
-/// fiber's thread once the fiber has finished.
+/// from [`FiberMutator::new`] until dropped, once the fiber has finished.
 pub struct FiberMutator {
     record: Arc<Record>,
     /// The fiber's frame-record chain head; its address is the record's
@@ -857,9 +868,9 @@ pub struct FiberMutator {
 }
 
 impl FiberMutator {
-    /// Registers a fiber whose stack's highest address is `stack_base`,
-    /// pinned to the current thread (which preemption interrupts while the
-    /// fiber runs).
+    /// Registers a fiber whose stack's highest address is `stack_base`. The
+    /// fiber may run on any thread, one at a time; [`switch_in`](Self::switch_in)
+    /// records which, for preemption.
     pub fn new(stack_base: usize) -> FiberMutator {
         let head = Box::new(std::cell::UnsafeCell::new(std::ptr::null()));
         let record = Arc::new(Record {
@@ -872,7 +883,7 @@ impl FiberMutator {
             foreign_registers: std::cell::UnsafeCell::new([0; 16]),
             foreign_previous_low: AtomicUsize::new(0),
             in_foreign: AtomicBool::new(false),
-            thread: super::preempt::current_thread(),
+            thread: AtomicUsize::new(super::preempt::current_thread()),
         });
         REGISTRY.lock().records.push(record.clone());
         let state = MutatorState {
@@ -895,15 +906,18 @@ impl FiberMutator {
     ///
     /// # Safety
     ///
-    /// The fiber runs next on this thread (the one it was created on), and
-    /// the thread is not running Codira code itself (it is in the fiber
-    /// scheduler, outside any guard).
+    /// The fiber runs next on this thread, nowhere else until it is
+    /// switched out, and the thread is not running Codira code itself (it is
+    /// in the fiber scheduler, outside any guard).
     pub unsafe fn switch_in(&self) -> MutatorState {
         let thread = MutatorState::save();
         debug_assert_ne!(
             thread.mode, RUNNING,
             "a thread running Codira code switched to a fiber"
         );
+        self.record
+            .thread
+            .store(super::preempt::current_thread(), Ordering::Relaxed);
         self.state.get().install();
         thread
     }

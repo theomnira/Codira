@@ -1,409 +1,304 @@
 // std/collections/list.code
-// Dynamic array (growable, contiguous storage) — analogous to Vec / Python list.
-// Memory layout: pointer + length + capacity, all on the stack; buffer on the heap.
+// List[T]: a growable list of any element type.
+//
+//     import std.collections.list.{List}
+//
+//     let names: List[String] = List.new()
+//     names.push("ada".to_string())
+//     names.insert(0, "alan".to_string())
+//     println(names.len(), " ", names.get(1))
+//
+// The elements live in a growable array (`[T]`), which the collector
+// traces: a `List` holds strings, arrays, classes or anything else, and
+// they stay alive and move as the collector moves them. `push` and `pop`
+// are amortized O(1), `insert` and `remove` O(n), `get` and `set` O(1).
+// A `List` is a class: assigning or passing it shares the one list.
+//
+// `[T]` itself is Codira's growable array, with the same operations as
+// builtins; `List` gives them the shape of a class with methods, plus the
+// ones that need `Eq` or `Ord` (std.cmp.cmp) on the element type, which the
+// builtin forms do not take for an arbitrary `T`.
+//
+// This file used to keep its elements in raw memory through
+// `Pointer[T]`; that held only plain data and hid everything else from the
+// collector, so it never compiled for most element types. The free
+// functions of that design (`list_new`, `push(list, x) -> List`, ..) are
+// gone with it: every operation is a method.
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal node: raw heap buffer managed by the List itself.
-// ─────────────────────────────────────────────────────────────────────────────
-
-public class RawBuf[T] {
-    ptr: Pointer[T],
-    cap: usize,
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// List[T] — a generic, dynamically-resizable array.
-// ─────────────────────────────────────────────────────────────────────────────
+import root.sys.terminate.{panic};
+import root.cmp.cmp.{Eq, Ord};
 
 public class List[T] {
-    buf:  RawBuf[T],
-    len:  usize,
+    items: [T],
 }
 
-// ── Construction ─────────────────────────────────────────────────────────────
-
-/// Creates a new, empty list with zero capacity.
-public func list_new[T]() -> List[T] {
-    let buf = RawBuf[T] { ptr: null_ptr(), cap: 0 };
-    return List[T] { buf: buf, len: 0 };
-}
-
-/// Creates a new list pre-allocated to hold at least `capacity` elements.
-public func list_with_capacity[T](capacity: usize) -> List[T] {
-    let ptr = heap_alloc(capacity);
-    let buf = RawBuf[T] { ptr: ptr, cap: capacity };
-    return List[T] { buf: buf, len: 0 };
-}
-
-/// Creates a list from a fixed-size array (copies elements).
-public func list_from_array[T](arr: Span[T]) -> List[T] {
-    let out = list_with_capacity(arr.len);
-    var i: usize = 0;
-    while i < arr.len {
-        raw_store(out.buf.ptr, i, span_get(arr, i));
-        i = i + 1;
+extend List[T] {
+    // An empty list.
+    public func new() -> List[T] {
+        List { items: [] }
     }
-    out.len = arr.len;
-    return out;
-}
 
-// ── Capacity helpers (internal) ──────────────────────────────────────────────
-
-/// Doubles capacity (or sets to 4 if currently 0).
-func list_grow[T](this: List[T]) -> List[T] {
-    var new_cap: usize = 0;
-    if this.buf.cap == 0 {
-        new_cap = 4;
-    } else {
-        new_cap = this.buf.cap * 2;
+    // An empty list with room for `capacity` elements before it grows.
+    public func with_capacity(capacity: usize) -> List[T] {
+        let items: [T] = []
+        items.reserve(capacity)
+        List { items: items }
     }
-    let new_ptr = heap_alloc(new_cap);
-    // Copy old data
-    var i: usize = 0;
-    while i < this.len {
-        raw_store(new_ptr, i, raw_load(this.buf.ptr, i));
-        i = i + 1;
+
+    // A list of the elements of `items`, in order (a copy: later changes
+    // to either leave the other alone).
+    public func from_array(items: [T]) -> List[T] {
+        List { items: items.copy() }
     }
-    heap_free(this.buf.ptr);
-    let new_buf = RawBuf[T] { ptr: new_ptr, cap: new_cap };
-    return List[T] { buf: new_buf, len: this.len };
-}
 
-/// Ensures the list can hold at least `min_cap` elements.
-func list_ensure_capacity[T](this: List[T], min_cap: usize) -> List[T] {
-    var out = this;
-    while out.buf.cap < min_cap {
-        out = list_grow(out);
+    // The number of elements.
+    public func len(self) -> usize {
+        self.items.len()
     }
-    return out;
-}
 
-// ── Core API ─────────────────────────────────────────────────────────────────
-
-/// Returns the number of elements currently stored.
-public func len[T](this: List[T]) -> usize {
-    return this.len;
-}
-
-/// Returns the total number of elements the backing buffer can hold.
-public func capacity[T](this: List[T]) -> usize {
-    return this.buf.cap;
-}
-
-/// Returns true when the list contains zero elements.
-public func is_empty[T](this: List[T]) -> bool {
-    return this.len == 0;
-}
-
-// ── Element access ───────────────────────────────────────────────────────────
-
-/// Returns the element at `index`. Panics if out of bounds.
-public func get[T](this: List[T], index: usize) -> T {
-    if index >= this.len {
-        panic("List.get: index out of bounds");
+    // How many elements fit before the list grows.
+    public func capacity(self) -> usize {
+        self.items.capacity()
     }
-    return raw_load(this.buf.ptr, index);
-}
 
-/// Overwrites the element at `index` with `value`. Panics if out of bounds.
-public func set[T](this: List[T], index: usize, value: T) -> List[T] {
-    if index >= this.len {
-        panic("List.set: index out of bounds");
+    public func is_empty(self) -> bool {
+        self.items.is_empty()
     }
-    raw_store(this.buf.ptr, index, value);
-    return this;
-}
 
-/// Returns the first element. Panics if the list is empty.
-public func first[T](this: List[T]) -> T {
-    return get(this, 0);
-}
-
-/// Returns the last element. Panics if the list is empty.
-public func last[T](this: List[T]) -> T {
-    return get(this, this.len - 1);
-}
-
-// ── Mutation ─────────────────────────────────────────────────────────────────
-
-/// Appends `value` to the end of the list, growing if necessary.
-public func push[T](this: List[T], value: T) -> List[T] {
-    let out = list_ensure_capacity(this, this.len + 1);
-    raw_store(out.buf.ptr, out.len, value);
-    out.len = out.len + 1;
-    return out;
-}
-
-/// Removes and returns the last element. Panics if empty.
-public func pop[T](this: List[T]) -> (List[T], T) {
-    if this.len == 0 {
-        panic("List.pop: list is empty");
-    }
-    let val = raw_load(this.buf.ptr, this.len - 1);
-    let out = this;
-    out.len = out.len - 1;
-    return (out, val);
-}
-
-/// Inserts `value` at `index`, shifting subsequent elements right.
-public func insert[T](this: List[T], index: usize, value: T) -> List[T] {
-    if index > this.len {
-        panic("List.insert: index out of bounds");
-    }
-    let out = list_ensure_capacity(this, this.len + 1);
-    // Shift elements right from end down to index
-    var i = out.len;
-    while i > index {
-        raw_store(out.buf.ptr, i, raw_load(out.buf.ptr, i - 1));
-        i = i - 1;
-    }
-    raw_store(out.buf.ptr, index, value);
-    out.len = out.len + 1;
-    return out;
-}
-
-/// Removes the element at `index`, shifting subsequent elements left.
-public func remove[T](this: List[T], index: usize) -> (List[T], T) {
-    if index >= this.len {
-        panic("List.remove: index out of bounds");
-    }
-    let val = raw_load(this.buf.ptr, index);
-    var i = index;
-    while i < this.len - 1 {
-        raw_store(this.buf.ptr, i, raw_load(this.buf.ptr, i + 1));
-        i = i + 1;
-    }
-    let out = this;
-    out.len = out.len - 1;
-    return (out, val);
-}
-
-/// Removes all elements without freeing the backing buffer.
-public func clear[T](this: List[T]) -> List[T] {
-    let out = this;
-    out.len = 0;
-    return out;
-}
-
-// ── Search / query ───────────────────────────────────────────────────────────
-
-/// Returns `true` if any element equals `value`.
-public func contains[T](this: List[T], value: T) -> bool {
-    var i: usize = 0;
-    while i < this.len {
-        if raw_load(this.buf.ptr, i) == value {
-            return true;
+    // The element at `index`; panics if `index >= len()`.
+    public func get(self, index: usize) -> T {
+        if index >= self.items.len() {
+            panic("List.get: index out of bounds")
         }
-        i = i + 1;
+        self.items[index]
     }
-    return false;
-}
 
-/// Returns the index of the first occurrence of `value`, or -1.
-public func index_of[T](this: List[T], value: T) -> isize {
-    var i: usize = 0;
-    while i < this.len {
-        if raw_load(this.buf.ptr, i) == value {
-            return i as isize;
+    // The element at `index`, or nil if there is none.
+    public func try_get(self, index: usize) -> T? {
+        if index >= self.items.len() {
+            return nil
         }
-        i = i + 1;
+        self.items[index]
     }
-    return -1;
-}
 
-/// Counts occurrences of `value`.
-public func count[T](this: List[T], value: T) -> usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while i < this.len {
-        if raw_load(this.buf.ptr, i) == value {
-            n = n + 1;
+    // Replaces the element at `index`; panics if `index >= len()`.
+    public func set(self, index: usize, value: T) {
+        if index >= self.items.len() {
+            panic("List.set: index out of bounds")
         }
-        i = i + 1;
+        self.items[index] = value
     }
-    return n;
-}
 
-// ── Bulk operations ──────────────────────────────────────────────────────────
-
-/// Appends every element of `other` to the end of `self`.
-public func extend[T](this: List[T], other: List[T]) -> List[T] {
-    let out = list_ensure_capacity(this, this.len + other.len);
-    var i: usize = 0;
-    while i < other.len {
-        raw_store(out.buf.ptr, out.len, raw_load(other.buf.ptr, i));
-        out.len = out.len + 1;
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Returns a new list containing elements from `start` (inclusive) to `end` (exclusive).
-public func slice[T](this: List[T], start: usize, end: usize) -> List[T] {
-    if start > end {
-        panic("List.slice: start > end");
-    }
-    if end > this.len {
-        panic("List.slice: end out of bounds");
-    }
-    let new_len = end - start;
-    let out = list_with_capacity(new_len);
-    var i: usize = 0;
-    while i < new_len {
-        raw_store(out.buf.ptr, i, raw_load(this.buf.ptr, start + i));
-        i = i + 1;
-    }
-    out.len = new_len;
-    return out;
-}
-
-/// Reverses the list in-place.
-public func reverse[T](this: List[T]) -> List[T] {
-    if this.len <= 1 {
-        return this;
-    }
-    var lo: usize = 0;
-    var hi: usize = this.len - 1;
-    while lo < hi {
-        let tmp = raw_load(this.buf.ptr, lo);
-        raw_store(this.buf.ptr, lo, raw_load(this.buf.ptr, hi));
-        raw_store(this.buf.ptr, hi, tmp);
-        lo = lo + 1;
-        hi = hi - 1;
-    }
-    return this;
-}
-
-// ── Sorting (in-place quicksort) ─────────────────────────────────────────────
-
-/// Sorts the list in ascending order (requires T to support `<`).
-public func sort[T](this: List[T]) -> List[T] {
-    if this.len <= 1 {
-        return this;
-    }
-    quicksort_impl(this.buf.ptr, 0, this.len - 1);
-    return this;
-}
-
-func quicksort_impl[T](ptr: Pointer[T], lo: usize, hi: usize) {
-    if lo >= hi {
-        return;
-    }
-    let pivot = raw_load(ptr, hi);
-    var i = lo;
-    var j = lo;
-    while j < hi {
-        if raw_load(ptr, j) < pivot {
-            let tmp = raw_load(ptr, i);
-            raw_store(ptr, i, raw_load(ptr, j));
-            raw_store(ptr, j, tmp);
-            i = i + 1;
+    public func first(self) -> T? {
+        if self.items.is_empty() {
+            return nil
         }
-        j = j + 1;
+        self.items[0]
     }
-    // Place pivot in its final position
-    let tmp = raw_load(ptr, i);
-    raw_store(ptr, i, raw_load(ptr, hi));
-    raw_store(ptr, hi, tmp);
-    if i > 0 {
-        quicksort_impl(ptr, lo, i - 1);
+
+    public func last(self) -> T? {
+        self.items.last()
     }
-    quicksort_impl(ptr, i + 1, hi);
-}
 
-// ── Functional combinators ───────────────────────────────────────────────────
-
-/// Returns a new list produced by applying `f` to every element.
-public func map[T, U](this: List[T], f: func(T) -> U) -> List[U] {
-    let out = list_with_capacity(this.len);
-    var i: usize = 0;
-    while i < this.len {
-        let mapped = f(raw_load(this.buf.ptr, i));
-        raw_store(out.buf.ptr, i, mapped);
-        i = i + 1;
+    // Adds `value` at the end.
+    public func push(self, value: T) {
+        self.items.push(value)
     }
-    out.len = this.len;
-    return out;
-}
 
-/// Returns a new list containing only elements for which `pred` is true.
-public func filter[T](this: List[T], pred: func(T) -> bool) -> List[T] {
-    var out = list_new();
-    var i: usize = 0;
-    while i < this.len {
-        let elem = raw_load(this.buf.ptr, i);
-        if pred(elem) {
-            out = push(out, elem);
+    // Removes and returns the last element; nil when empty.
+    public func pop(self) -> T? {
+        self.items.pop()
+    }
+
+    // Inserts `value` before the element at `index` (`index == len()`
+    // appends); panics if `index > len()`.
+    public func insert(self, index: usize, value: T) {
+        if index > self.items.len() {
+            panic("List.insert: index out of bounds")
         }
-        i = i + 1;
+        self.items.insert(index, value)
     }
-    return out;
-}
 
-/// Reduces the list to a single value by repeatedly applying `f`.
-/// `init` is the initial accumulator value.
-public func reduce[T, U](this: List[T], init: U, f: func(U, T) -> U) -> U {
-    var acc = init;
-    var i: usize = 0;
-    while i < this.len {
-        acc = f(acc, raw_load(this.buf.ptr, i));
-        i = i + 1;
-    }
-    return acc;
-}
-
-/// Returns true if `pred` holds for every element.
-public func all[T](this: List[T], pred: func(T) -> bool) -> bool {
-    var i: usize = 0;
-    while i < this.len {
-        if !pred(raw_load(this.buf.ptr, i)) {
-            return false;
+    // Removes and returns the element at `index`; panics if
+    // `index >= len()`.
+    public func remove(self, index: usize) -> T {
+        if index >= self.items.len() {
+            panic("List.remove: index out of bounds")
         }
-        i = i + 1;
+        self.items.remove(index)
     }
-    return true;
-}
 
-/// Returns true if `pred` holds for at least one element.
-public func any[T](this: List[T], pred: func(T) -> bool) -> bool {
-    var i: usize = 0;
-    while i < this.len {
-        if pred(raw_load(this.buf.ptr, i)) {
-            return true;
+    // Removes every element (the capacity is kept).
+    public func clear(self) {
+        self.items.clear()
+    }
+
+    // Adds the elements of `other` at the end, in order.
+    public func extend_from(self, other: List[T]) {
+        self.items.append(other.items.copy())
+    }
+
+    // A new list of the elements from `start` up to (not including) `end`;
+    // panics if `start > end` or `end > len()`.
+    public func slice(self, start: usize, end: usize) -> List[T] {
+        if start > end || end > self.items.len() {
+            panic("List.slice: range out of bounds")
         }
-        i = i + 1;
+        List { items: self.items[start..end] }
     }
-    return false;
-}
 
-// ── Iteration ────────────────────────────────────────────────────────────────
-
-/// Iterator state for List[T].
-public struct ListIter[T] {
-    list: List[T],
-    pos:  usize,
-}
-
-/// Returns a forward iterator over the list.
-public func iter[T](this: List[T]) -> ListIter[T] {
-    return ListIter[T] { list: this, pos: 0 };
-}
-
-/// Advances the iterator, returning the next element or none.
-public func iter_next[T](it: ListIter[T]) -> (ListIter[T], Optional[T]) {
-    if it.pos >= it.list.len {
-        return (it, none());
+    // Reverses the elements in place.
+    public func reverse(self) {
+        self.items.reverse()
     }
-    let val = raw_load(it.list.buf.ptr, it.pos);
-    let next_it = ListIter[T] { list: it.list, pos: it.pos + 1 };
-    return (next_it, some(val));
+
+    // A copy of the elements, as an array.
+    public func to_array(self) -> [T] {
+        self.items.copy()
+    }
+
+    // A new list with the same elements.
+    public func copy(self) -> List[T] {
+        List { items: self.items.copy() }
+    }
+
+    // The elements for which `keep` is true, in order, as a new list.
+    public func filter(self, keep: func(T) -> bool) -> List[T] {
+        List { items: self.items.filter(keep) }
+    }
+
+    // Whether `pred` is true for some element (stops at the first).
+    public func any(self, pred: func(T) -> bool) -> bool {
+        self.items.any(pred)
+    }
+
+    // Whether `pred` is true for every element (stops at the first that
+    // is not).
+    public func all(self, pred: func(T) -> bool) -> bool {
+        self.items.all(pred)
+    }
+
+    // Calls `f` with each element, first to last.
+    public func for_each(self, f: func(T)) {
+        for item in self.items {
+            f(item)
+        }
+    }
 }
 
-// ── Cleanup ──────────────────────────────────────────────────────────────────
-
-/// Frees the backing buffer. The list must not be used after this call.
-public func drop[T](this: List[T]) {
-    if this.buf.cap > 0 {
-        heap_free(this.buf.ptr);
+extend List[T: Eq] {
+    // Whether some element equals `value`.
+    public func contains(self, value: T) -> bool {
+        self.index_of(value) != nil
     }
+
+    // The index of the first element equal to `value`, or nil.
+    public func index_of(self, value: T) -> usize? {
+        var i: usize = 0
+        while i < self.items.len() {
+            if self.items[i].eq(value) {
+                return i
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // How many elements equal `value`.
+    public func count(self, value: T) -> usize {
+        var n: usize = 0
+        for item in self.items {
+            if item.eq(value) {
+                n += 1
+            }
+        }
+        n
+    }
+
+    // Removes the first element equal to `value`; returns whether there
+    // was one.
+    public func remove_value(self, value: T) -> bool {
+        if let at = self.index_of(value) {
+            let _ = self.items.remove(at)
+            return true
+        }
+        false
+    }
+}
+
+extend List[T: Ord] {
+    // Sorts the elements in place, smallest first. Stable (equal elements
+    // keep their order): a merge sort, O(n log n), with one buffer of `n`
+    // elements.
+    public func sort(self) {
+        let n = self.items.len()
+        if n < 2 {
+            return
+        }
+        var from = self.items
+        var to = self.items.copy()
+        var width: usize = 1
+        while width < n {
+            var lo: usize = 0
+            while lo < n {
+                let mid = min_usize(lo + width, n)
+                let hi = min_usize(lo + 2 * width, n)
+                var i = lo
+                var j = mid
+                var k = lo
+                while k < hi {
+                    // Take from the right only when it is strictly smaller:
+                    // equal elements keep their order.
+                    if j < hi && (i >= mid || from[j].lt(from[i])) {
+                        to[k] = from[j]
+                        j += 1
+                    } else {
+                        to[k] = from[i]
+                        i += 1
+                    }
+                    k += 1
+                }
+                lo = hi
+            }
+            let swap = from
+            from = to
+            to = swap
+            width *= 2
+        }
+        // `from` holds the sorted elements: the original array or the
+        // buffer, after an odd number of passes.
+        self.items = from
+    }
+
+    // The smallest element, or nil when empty (the first of equal ones).
+    public func min(self) -> T? {
+        if self.items.is_empty() {
+            return nil
+        }
+        var best = self.items[0]
+        for item in self.items {
+            if item.lt(best) {
+                best = item
+            }
+        }
+        best
+    }
+
+    // The largest element, or nil when empty (the first of equal ones).
+    public func max(self) -> T? {
+        if self.items.is_empty() {
+            return nil
+        }
+        var best = self.items[0]
+        for item in self.items {
+            if best.lt(item) {
+                best = item
+            }
+        }
+        best
+    }
+}
+
+func min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
 }

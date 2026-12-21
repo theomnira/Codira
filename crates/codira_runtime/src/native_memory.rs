@@ -202,10 +202,19 @@ thread_local! {
     static LAST_HUGE_PAGES: Cell<u32> = const { Cell::new(0) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_last_huge_pages<R>(f: impl FnOnce(&Cell<u32>) -> R) -> R {
+    LAST_HUGE_PAGES.with(f)
+}
+
 /// Exchanges the thread's last huge-page result with `state`: a switch to
 /// or from a fiber (`tasks::fiber`), whose result is its own.
 pub(crate) fn swap_fiber_huge_pages(state: &mut u32) {
-    *state = LAST_HUGE_PAGES.with(|last| last.replace(*state));
+    *state = with_last_huge_pages(|last| last.replace(*state));
 }
 
 /// Maps pages backed by huge pages where the OS grants them, regular pages
@@ -216,7 +225,7 @@ pub(crate) fn swap_fiber_huge_pages(state: &mut u32) {
 /// with `PROT_MTE` are not something every kernel can map.
 pub extern "C" fn codira_page_alloc_huge(size: usize, prot: u32) -> usize {
     if memtag::is_active() {
-        LAST_HUGE_PAGES.with(|last| last.set(0));
+        with_last_huge_pages(|last| last.set(0));
         return codira_page_alloc(size, prot);
     }
     match pages::alloc_huge(size, prot) {
@@ -226,7 +235,7 @@ pub extern "C" fn codira_page_alloc_huge(size: usize, prot: u32) -> usize {
                 HugePages::Advised => 1,
                 HugePages::Granted => 2,
             };
-            LAST_HUGE_PAGES.with(|last| last.set(status));
+            with_last_huge_pages(|last| last.set(status));
             ptr.as_ptr() as usize
         }
         Err(_) => 0,
@@ -236,7 +245,7 @@ pub extern "C" fn codira_page_alloc_huge(size: usize, prot: u32) -> usize {
 /// What the last [`codira_page_alloc_huge`] on this thread got: `2` huge
 /// pages, `1` transparent huge pages requested (Linux), `0` regular pages.
 pub extern "C" fn codira_page_huge_status() -> u32 {
-    LAST_HUGE_PAGES.with(Cell::get)
+    with_last_huge_pages(Cell::get)
 }
 
 /// Changes the protection of pages mapped by `codira_page_alloc*`.

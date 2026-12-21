@@ -1,12 +1,46 @@
 // std/pathlib/path.code
 // Object-oriented path abstraction for Codira.
-// Wraps a filesystem path string and provides rich methods for querying,
+// Wraps a filesystem path string and provides methods for querying,
 // manipulating, reading, and writing.
+//
+// A `Path` is a class holding the path text; everything here is a free
+// function over it (`path_join(p, "x")`). The file system is reached through
+// the runtime's file services (the ones `std.fs.fs` and `std.fs.dir` wrap),
+// directly, because those wrappers take a `str` and a `Path` holds a
+// `String`. There is no `resolve` (canonical path): the runtime has no
+// service for it.
+
+import root.os.path.{isdir, isfile, islink, exists};
+import root.env.env.{current_dir, get_var};
+import root.fs.dir.{stat_kind, stat_size, stat_mtime_secs, fs_dir_next, fs_dir_close,
+                    FS_KIND_FILE, FS_KIND_DIR, FS_KIND_SYMLINK};
+import root.fs.fs.{fs_read, fs_write_all, fs_size, fs_close, FS_READ, FS_WRITE, FS_CREATE, FS_TRUNCATE};
+
+extern "C" {
+    func codira_fs_open(path_addr: usize, path_len: usize, flags: u32) -> i64;
+    func codira_fs_stat(path_addr: usize, path_len: usize, follow: u32, dst_addr: usize) -> i32;
+    func codira_fs_mkdir(path_addr: usize, path_len: usize, recursive: u32) -> i32;
+    func codira_fs_rmdir(path_addr: usize, path_len: usize) -> i32;
+    func codira_fs_remove(path_addr: usize, path_len: usize) -> i32;
+    func codira_fs_rename(from_addr: usize, from_len: usize, to_addr: usize, to_len: usize) -> i32;
+    func codira_fs_dir_open(path_addr: usize, path_len: usize) -> i64;
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func string_data(s: String) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+}
+
+// The error code of an empty path, which the runtime does not accept.
+func empty_path_error() -> i64 {
+    return -5;
+}
 
 // ---------------------------------------------------------------------------
 // Path
-// A heap-allocated path object. Stores the raw path string and provides
-// methods inspired by Python's pathlib.Path and Mojo's pathlib.Path.
+// A heap-allocated path object. Stores the raw path string.
 // ---------------------------------------------------------------------------
 public class Path {
     _raw: String,
@@ -21,14 +55,23 @@ public func path_new(raw: String) -> Path {
     return Path { _raw: raw };
 }
 
-// Creates a Path representing the current working directory.
+// Creates a Path representing the current working directory ("." when the
+// process has none).
 public func path_cwd() -> Path {
-    return path_new(_platform_getcwd());
+    if let dir = current_dir().ok() {
+        return path_new(dir);
+    }
+    return path_new(".");
 }
 
-// Creates a Path to the user's home directory.
+// Creates a Path to the user's home directory: `$HOME`, or "/" without one.
 public func path_home() -> Path {
-    return path_new(_platform_home_dir());
+    if let home = get_var("HOME").ok() {
+        if home.len() > 0 {
+            return path_new(home);
+        }
+    }
+    return path_new("/");
 }
 
 // ---------------------------------------------------------------------------
@@ -68,11 +111,10 @@ public func path_join_path(this: Path, other: Path) -> Path {
 // Returns the final component of the path.
 // ---------------------------------------------------------------------------
 public func path_name(this: Path) -> String {
-    let idx: i64 = this._raw.rfind("/");
-    if idx < 0 {
-        return this._raw;
+    if let idx = this._raw.rfind("/") {
+        return this._raw.slice(idx + 1, this._raw.len());
     }
-    return this._raw.slice((idx + 1) as usize, this._raw.len());
+    return this._raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -81,11 +123,12 @@ public func path_name(this: Path) -> String {
 // ---------------------------------------------------------------------------
 public func path_stem(this: Path) -> String {
     let n: String = path_name(this);
-    let idx: i64 = n.rfind(".");
-    if idx <= 0 {
-        return n;
+    if let idx = n.rfind(".") {
+        if idx > 0 {
+            return n.slice(0, idx);
+        }
     }
-    return n.slice(0, idx as usize);
+    return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -95,11 +138,12 @@ public func path_stem(this: Path) -> String {
 // ---------------------------------------------------------------------------
 public func path_suffix(this: Path) -> String {
     let n: String = path_name(this);
-    let idx: i64 = n.rfind(".");
-    if idx <= 0 {
-        return "";
+    if let idx = n.rfind(".") {
+        if idx > 0 {
+            return n.slice(idx, n.len());
+        }
     }
-    return n.slice(idx as usize, n.len());
+    return "";
 }
 
 // ---------------------------------------------------------------------------
@@ -107,12 +151,12 @@ public func path_suffix(this: Path) -> String {
 // Returns all extensions as an array.
 // Example: "archive.tar.gz" -> [".tar", ".gz"]
 // ---------------------------------------------------------------------------
-public func path_suffixes(this: Path) -> Array[String] {
+public func path_suffixes(this: Path) -> [String] {
     let n: String = path_name(this);
-    let parts: Array[String] = n.split(".");
-    let mut result: Array[String] = Array.new();
+    let parts: [String] = n.split(".");
+    var result: [String] = [];
     // First part is the stem, skip it.
-    let mut i: usize = 1;
+    var i: usize = 1;
     while i < parts.len() {
         result.push("." + parts[i]);
         i = i + 1;
@@ -125,47 +169,33 @@ public func path_suffixes(this: Path) -> Array[String] {
 // Returns the logical parent directory of this path.
 // ---------------------------------------------------------------------------
 public func path_parent(this: Path) -> Path {
-    let idx: i64 = this._raw.rfind("/");
-    if idx < 0 {
-        return path_new(".");
+    if let idx = this._raw.rfind("/") {
+        let dir: String = this._raw.slice(0, idx);
+        if dir.len() == 0 {
+            return path_new("/");
+        }
+        return path_new(dir);
     }
-    let dir: String = this._raw.slice(0, idx as usize);
-    if dir.len() == 0 {
-        return path_new("/");
-    }
-    return path_new(dir);
+    return path_new(".");
 }
 
 // ---------------------------------------------------------------------------
-// exists
-// Returns true if this path exists on the filesystem.
+// exists / is_dir / is_file / is_symlink
 // ---------------------------------------------------------------------------
 public func path_exists(this: Path) -> bool {
-    return _platform_path_exists(this._raw);
+    return exists(this._raw);
 }
 
-// ---------------------------------------------------------------------------
-// is_dir
-// Returns true if this path is an existing directory.
-// ---------------------------------------------------------------------------
 public func path_is_dir(this: Path) -> bool {
-    return _platform_is_dir(this._raw);
+    return isdir(this._raw);
 }
 
-// ---------------------------------------------------------------------------
-// is_file
-// Returns true if this path is an existing regular file.
-// ---------------------------------------------------------------------------
 public func path_is_file(this: Path) -> bool {
-    return _platform_is_file(this._raw);
+    return isfile(this._raw);
 }
 
-// ---------------------------------------------------------------------------
-// is_symlink
-// Returns true if this path is a symbolic link.
-// ---------------------------------------------------------------------------
 public func path_is_symlink(this: Path) -> bool {
-    return _platform_is_link(this._raw);
+    return islink(this._raw);
 }
 
 // ---------------------------------------------------------------------------
@@ -176,124 +206,231 @@ public func path_absolute(this: Path) -> Path {
     if this._raw.starts_with("/") {
         return this;
     }
-    let cwd: String = _platform_getcwd();
-    return path_new(cwd + "/" + this._raw);
-}
-
-// ---------------------------------------------------------------------------
-// resolve
-// Returns the canonical absolute path, resolving all symlinks and
-// normalizing "." and ".." components.
-// ---------------------------------------------------------------------------
-public func path_resolve(this: Path) -> Path {
-    return path_new(_platform_realpath(this._raw));
+    return path_join(path_cwd(), this._raw);
 }
 
 // ---------------------------------------------------------------------------
 // stat
-// Returns metadata about the file/directory this path points to.
+// Metadata about the file or directory this path points to (following
+// symbolic links), or `nil` when there is none.
 // ---------------------------------------------------------------------------
 public struct FileStat {
-    size: u64,
-    is_dir: bool,
-    is_file: bool,
-    is_symlink: bool,
-    created: u64,
-    modified: u64,
-    accessed: u64,
-    permissions: u32,
+    public size: u64,
+    public is_dir: bool,
+    public is_file: bool,
+    public is_symlink: bool,
+    // Last modification, in seconds since the Unix epoch (0 where the
+    // platform has none).
+    public modified: i64,
 }
 
-public func path_stat(this: Path) -> FileStat {
-    return _platform_stat(this._raw);
-}
-
-// ---------------------------------------------------------------------------
-// read_text
-// Reads the entire file as a UTF-8 string.
-// ---------------------------------------------------------------------------
-public func path_read_text(this: Path) -> String {
-    return _platform_read_text(this._raw);
-}
-
-// ---------------------------------------------------------------------------
-// read_bytes
-// Reads the entire file as a byte array.
-// ---------------------------------------------------------------------------
-public func path_read_bytes(this: Path) -> Array[u8] {
-    return _platform_read_bytes(this._raw);
+public func path_stat(this: Path) -> FileStat? {
+    if this._raw.len() == 0 {
+        return nil;
+    }
+    let record = stack_alloc(32, 8);
+    if codira_fs_stat(string_data(this._raw), this._raw.len(), 1, record) != 0 {
+        return nil;
+    }
+    let kind = stat_kind(record);
+    return FileStat {
+        size: stat_size(record),
+        is_dir: kind == FS_KIND_DIR(),
+        is_file: kind == FS_KIND_FILE(),
+        is_symlink: islink(this._raw),
+        modified: stat_mtime_secs(record),
+    };
 }
 
 // ---------------------------------------------------------------------------
-// write_text
-// Writes `content` to the file as UTF-8, creating or overwriting it.
+// read_bytes / read_text
+// The whole file, or `nil` when it cannot be read (`read_text`: or is not
+// UTF-8).
 // ---------------------------------------------------------------------------
+public func path_read_bytes(this: Path) -> [u8]? {
+    if this._raw.len() == 0 {
+        return nil;
+    }
+    let fd = codira_fs_open(string_data(this._raw), this._raw.len(), FS_READ());
+    if fd < 0 {
+        return nil;
+    }
+    let size = fs_size(fd);
+    if size < 0 {
+        fs_close(fd);
+        return nil;
+    }
+    var bytes: [u8] = [];
+    let chunk: usize = 4096;
+    let buf = stack_alloc(chunk, 8);
+    var failed = false;
+    var going = true;
+    while going {
+        let got = fs_read(fd, buf, chunk);
+        if got < 0 {
+            failed = true;
+            going = false;
+        } else if got == 0 {
+            going = false;
+        } else {
+            let n = if got as usize > chunk { chunk } else { got as usize };
+            var i: usize = 0;
+            while i < n {
+                bytes.push(load_u8(buf + i));
+                i = i + 1;
+            }
+        }
+    }
+    fs_close(fd);
+    if failed {
+        return nil;
+    }
+    return bytes;
+}
+
+public func path_read_text(this: Path) -> String? {
+    if let bytes = path_read_bytes(this) {
+        return string_from_utf8(bytes);
+    }
+    return nil;
+}
+
+// ---------------------------------------------------------------------------
+// write_text / write_bytes
+// Writes the file (created, or truncated); true when every byte was written.
+// ---------------------------------------------------------------------------
+public func path_write_bytes(this: Path, data: [u8]) -> bool {
+    if this._raw.len() == 0 {
+        return false;
+    }
+    let fd = codira_fs_open(string_data(this._raw), this._raw.len(), FS_WRITE() | FS_CREATE() | FS_TRUNCATE());
+    if fd < 0 {
+        return false;
+    }
+    let chunk: usize = 4096;
+    let buf = stack_alloc(chunk, 8);
+    var done: usize = 0;
+    var ok = true;
+    while ok && done < data.len() {
+        let want = if data.len() - done < chunk { data.len() - done } else { chunk };
+        var i: usize = 0;
+        while i < want {
+            store_u8(buf + i, data[done + i]);
+            i = i + 1;
+        }
+        if fs_write_all(fd, buf, want) < 0 {
+            ok = false;
+        }
+        done = done + want;
+    }
+    fs_close(fd);
+    return ok;
+}
+
 public func path_write_text(this: Path, content: String) -> bool {
-    return _platform_write_text(this._raw, content);
-}
-
-// ---------------------------------------------------------------------------
-// write_bytes
-// Writes raw bytes to the file, creating or overwriting it.
-// ---------------------------------------------------------------------------
-public func path_write_bytes(this: Path, data: Array[u8]) -> bool {
-    return _platform_write_bytes(this._raw, data);
+    if this._raw.len() == 0 {
+        return false;
+    }
+    let fd = codira_fs_open(string_data(this._raw), this._raw.len(), FS_WRITE() | FS_CREATE() | FS_TRUNCATE());
+    if fd < 0 {
+        return false;
+    }
+    var ok = true;
+    if content.len() > 0 {
+        ok = fs_write_all(fd, string_data(content), content.len()) >= 0;
+    }
+    fs_close(fd);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
 // mkdir
 // Creates this directory. If `parents` is true, creates intermediate
-// directories as needed. If `exist_ok` is true, does not error when the
+// directories as needed. If `exist_ok` is true, does not fail when the
 // directory already exists.
 // ---------------------------------------------------------------------------
 public func path_mkdir(this: Path, parents: bool, exist_ok: bool) -> bool {
-    if parents {
-        return _platform_makedirs(this._raw, exist_ok);
+    if this._raw.len() == 0 {
+        return false;
     }
-    if _platform_path_exists(this._raw) {
+    if isdir(this._raw) {
         return exist_ok;
     }
-    return _platform_mkdir(this._raw);
+    let recursive: u32 = if parents { 1 } else { 0 };
+    return codira_fs_mkdir(string_data(this._raw), this._raw.len(), recursive) == 0;
 }
 
 // ---------------------------------------------------------------------------
-// rmdir
-// Removes this directory (must be empty).
+// rmdir / unlink
+// Removes this directory (which must be empty), or this file.
 // ---------------------------------------------------------------------------
 public func path_rmdir(this: Path) -> bool {
-    return _platform_rmdir(this._raw);
+    if this._raw.len() == 0 {
+        return false;
+    }
+    return codira_fs_rmdir(string_data(this._raw), this._raw.len()) == 0;
 }
 
-// ---------------------------------------------------------------------------
-// unlink
-// Removes this file.
-// ---------------------------------------------------------------------------
 public func path_unlink(this: Path) -> bool {
-    return _platform_remove(this._raw);
+    if this._raw.len() == 0 {
+        return false;
+    }
+    return codira_fs_remove(string_data(this._raw), this._raw.len()) == 0;
 }
 
 // ---------------------------------------------------------------------------
 // rename
-// Renames/moves this path to `target`, returning a new Path for target.
+// Renames/moves this path to `target`: the Path of the target, or `nil` when
+// the rename failed.
 // ---------------------------------------------------------------------------
-public func path_rename(this: Path, target: String) -> Path {
-    _platform_rename(this._raw, target);
+public func path_rename(this: Path, target: String) -> Path? {
+    if this._raw.len() == 0 || target.len() == 0 {
+        return nil;
+    }
+    let code = codira_fs_rename(string_data(this._raw), this._raw.len(), string_data(target), target.len());
+    if code != 0 {
+        return nil;
+    }
     return path_new(target);
 }
 
 // ---------------------------------------------------------------------------
 // iterdir
-// Iterates over entries in this directory.
-// Returns an array of Path objects.
+// The entries of this directory as Paths (not "." or ".."), in the operating
+// system's order; empty when it cannot be read.
 // ---------------------------------------------------------------------------
-public func path_iterdir(this: Path) -> Array[Path] {
-    let names: Array[String] = _platform_listdir_names(this._raw);
-    let mut result: Array[Path] = Array.new();
-    let mut i: usize = 0;
-    while i < names.len() {
-        result.push(path_join(this, names[i]));
-        i = i + 1;
+public func path_iterdir(this: Path) -> [Path] {
+    var result: [Path] = [];
+    if this._raw.len() == 0 {
+        return result;
     }
+    let dir = codira_fs_dir_open(string_data(this._raw), this._raw.len());
+    if dir < 0 {
+        return result;
+    }
+    let cap: usize = 4096;
+    let buf = stack_alloc(cap, 8);
+    var going = true;
+    while going {
+        let n = fs_dir_next(dir, buf, cap);
+        if n == 0 {
+            going = false;
+        } else if n > 0 {
+            let len = if n as usize > cap { cap } else { n as usize };
+            var bytes: [u8] = [];
+            var i: usize = 0;
+            while i < len {
+                bytes.push(load_u8(buf + i));
+                i = i + 1;
+            }
+            if let name = string_from_utf8(bytes) {
+                result.push(path_join(this, name));
+            }
+        } else if n != -8 {
+            going = false;
+        }
+    }
+    fs_dir_close(dir);
     return result;
 }
 
@@ -315,25 +452,3 @@ public func path_with_name(this: Path, new_name: String) -> Path {
     let p: Path = path_parent(this);
     return path_join(p, new_name);
 }
-
-// ---------------------------------------------------------------------------
-// Platform stubs.
-// ---------------------------------------------------------------------------
-extern func _platform_getcwd() -> String;
-extern func _platform_home_dir() -> String;
-extern func _platform_path_exists(path: String) -> bool;
-extern func _platform_is_dir(path: String) -> bool;
-extern func _platform_is_file(path: String) -> bool;
-extern func _platform_is_link(path: String) -> bool;
-extern func _platform_realpath(path: String) -> String;
-extern func _platform_stat(path: String) -> FileStat;
-extern func _platform_read_text(path: String) -> String;
-extern func _platform_read_bytes(path: String) -> Array[u8];
-extern func _platform_write_text(path: String, content: String) -> bool;
-extern func _platform_write_bytes(path: String, data: Array[u8]) -> bool;
-extern func _platform_mkdir(path: String) -> bool;
-extern func _platform_makedirs(path: String, exist_ok: bool) -> bool;
-extern func _platform_rmdir(path: String) -> bool;
-extern func _platform_remove(path: String) -> bool;
-extern func _platform_rename(src: String, dst: String) -> bool;
-extern func _platform_listdir_names(path: String) -> Array[String];

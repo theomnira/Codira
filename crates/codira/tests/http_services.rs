@@ -998,6 +998,88 @@ fn a_codira_server_with_a_task_per_connection_serves_many_clients_at_once() {
     );
 }
 
+const CONCURRENT_HELPER: &str = r#"
+import std.net.socket.*
+import std.http.message.*
+import std.http.server.*
+import std.time.time.{sleep_ms}
+import std.result.result.{Result}
+
+func app(req: Request) -> Response {
+    let path = target_path(req.target)
+    if path == "/slow" {
+        // Waiting in a handler must not hold up the other connections.
+        sleep_ms(300)
+        return text_response(200, "done".to_string())
+    }
+    text_response(200, "fast".to_string())
+}
+
+public func main() {
+    match tcp_listen("127.0.0.1", {port}) {
+        Result.Ok(listener) -> {
+            match serve_concurrently(listener, app, server_config(), {connections}) {
+                Result.Ok(n) -> println(f"accepted {n}"),
+                Result.Err(_) -> println("accept failed"),
+            }
+            println("all connections served")
+        },
+        Result.Err(_) -> println("listen failed"),
+    }
+}
+"#;
+
+#[test]
+fn serve_concurrently_serves_many_clients_at_once() {
+    let port = free_port();
+    let clients: u32 = 16;
+    let program = CONCURRENT_HELPER
+        .replace("{port}", &port.to_string())
+        .replace("{connections}", &(clients + 1).to_string());
+    let server = Server::start(&program, port);
+
+    // All the clients connect, then all ask for the slow page together.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients as usize));
+    let started = Instant::now();
+    let handles: Vec<_> = (0..clients)
+        .map(|i| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                barrier.wait();
+                // Two requests on the connection: a slow one and a fast one.
+                stream
+                    .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .unwrap();
+                let slow = read_reply(&mut stream, false);
+                stream
+                    .write_all(b"GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let fast = read_reply(&mut stream, false);
+                (i, slow.body, fast.body)
+            })
+        })
+        .collect();
+    for handle in handles {
+        let (_, slow, fast) = handle.join().unwrap();
+        assert_eq!(slow, b"done");
+        assert_eq!(fast, b"fast");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("16 clients, each a 300 ms request and a fast one, took {elapsed:?}");
+    // Served one at a time, 16 slow requests take 16 * 0.3 s = 4.8 s.
+    assert!(
+        elapsed < Duration::from_millis(3000),
+        "16 clients took {elapsed:?}: connections were not served at once"
+    );
+    let (ok, stdout, stderr) = server.finish();
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(
+        stdout.trim_end().ends_with("all connections served"),
+        "{stdout}"
+    );
+}
+
 const SLOW: &str = r#"
 import std.net.socket.*
 import std.http.message.*

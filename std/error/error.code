@@ -96,12 +96,14 @@ public struct AnyError {
 
 extend AnyError {
     // An error with `message` as its root cause.
+    @inline
     public func new(message: String) -> AnyError {
         AnyError { cause: message, contexts: [], kind: nil, original: nil }
     }
 
     // The error described by `message`, caused by `source` if there is one,
     // made from an error of the type named `type_name`.
+    @inline
     public func wrap(message: String, source: String?, type_name: str) -> AnyError {
         if let cause = source {
             AnyError { cause: cause, contexts: [message], kind: type_name, original: nil }
@@ -146,6 +148,7 @@ extend AnyError {
 
     // This error with the context `text` added; the error it was made from
     // is not changed (its context array is copied).
+    @inline
     func with_text(self, text: String) -> AnyError {
         if self.contexts.is_empty() {
             return AnyError { cause: self.cause, contexts: [text], kind: self.kind, original: self.original }
@@ -156,11 +159,13 @@ extend AnyError {
     }
 
     // The root cause's message.
+    @inline
     public func root_cause(self) -> String {
         self.cause
     }
 
     // The messages from the outermost context to the root cause.
+    @inline
     public func chain(self) -> [String] {
         var out: [String] = []
         var i = self.contexts.len()
@@ -174,12 +179,14 @@ extend AnyError {
 
     // The name of the type of the error this was made from (`FileError`),
     // or `nil` for one made from a message.
+    @inline
     public func error_type(self) -> str? {
         self.kind
     }
 
     // The chain, outermost first, separated by `: `:
     // `reading app.toml: file not found`.
+    @inline
     public func to_string(self) -> String {
         var out = "".to_string()
         var i = self.contexts.len()

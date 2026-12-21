@@ -211,6 +211,21 @@ thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
 
+/// [`CURRENT`], through a function that is never inlined: a task's code
+/// may suspend between two accesses and resume on another thread, and an
+/// inlined access could reuse the address of the previous thread's slot
+/// (see `fiber`).
+#[inline(never)]
+fn with_current<R>(f: impl FnOnce(&RefCell<Option<Arc<TaskCtx>>>) -> R) -> R {
+    CURRENT.with(f)
+}
+
+/// [`OPEN`], as [`with_current`].
+#[inline(never)]
+fn with_open<R>(f: impl FnOnce(&RefCell<Vec<Open>>) -> R) -> R {
+    OPEN.with(f)
+}
+
 impl TaskCtx {
     fn is_cancelled(&self) -> bool {
         let mut task = self;
@@ -233,7 +248,7 @@ impl TaskSet {
             pending: AtomicUsize::new(0),
             lock: Mutex::new(()),
             finished: WaitQueue::new(),
-            parent: CURRENT.with(|current| current.borrow().clone()),
+            parent: with_current(|current| current.borrow().clone()),
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
@@ -341,7 +356,7 @@ fn run(job: Job) {
             set: Arc::clone(&set),
             index: job.index,
         });
-        let previous = CURRENT.with(|current| current.replace(Some(task)));
+        let previous = with_current(|current| current.replace(Some(task)));
         let previous_priority = scheduler::set_current_priority(job.priority);
         {
             let _guard = codira_memory::gc::safepoint::enter();
@@ -362,7 +377,7 @@ fn run(job: Job) {
             region.end();
         }
         scheduler::set_current_priority(previous_priority);
-        CURRENT.with(|current| *current.borrow_mut() = previous);
+        with_current(|current| *current.borrow_mut() = previous);
         #[cfg(debug_assertions)]
         if set.ended.load(Ordering::Acquire) {
             fatal("a task outlived its scope");
@@ -375,7 +390,7 @@ fn run(job: Job) {
 /// [`TaskSet`]). False outside any task, unless a [`CancelToken`] in force
 /// on the thread was cancelled.
 pub fn is_cancelled() -> bool {
-    CURRENT.with(|current| {
+    with_current(|current| {
         current
             .borrow()
             .as_ref()
@@ -407,7 +422,7 @@ impl CancelToken {
             pending: AtomicUsize::new(0),
             lock: Mutex::new(()),
             finished: WaitQueue::new(),
-            parent: CURRENT.with(|current| current.borrow().clone()),
+            parent: with_current(|current| current.borrow().clone()),
             cancel_from: AtomicUsize::new(usize::MAX),
             next_index: AtomicUsize::new(1),
             ended: AtomicBool::new(false),
@@ -433,11 +448,12 @@ impl CancelToken {
         struct Restore(Option<Arc<TaskCtx>>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+                with_current(|current| *current.borrow_mut() = self.0.take());
             }
         }
-        let _restore =
-            Restore(CURRENT.with(|current| current.replace(Some(Arc::clone(&self.task)))));
+        let _restore = Restore(with_current(|current| {
+            current.replace(Some(Arc::clone(&self.task)))
+        }));
         f()
     }
 }
@@ -625,15 +641,15 @@ pub(crate) enum Open {
 /// Exchanges the thread's open scopes and groups with `state`: a switch to
 /// or from a fiber (`fiber`), whose scopes are its own.
 fn swap_fiber_open(state: &mut Vec<Open>) {
-    OPEN.with(|open| std::mem::swap(&mut *open.borrow_mut(), state));
+    with_open(|open| std::mem::swap(&mut *open.borrow_mut(), state));
 }
 
 fn note_opened(open: Open) {
-    OPEN.with(|o| o.borrow_mut().push(open));
+    with_open(|o| o.borrow_mut().push(open));
 }
 
 fn note_closed(handle: usize) {
-    OPEN.with(|o| {
+    with_open(|o| {
         let mut open = o.borrow_mut();
         if let Some(at) = open
             .iter()
@@ -647,7 +663,7 @@ fn note_closed(handle: usize) {
 /// How many scopes and groups this thread has open.
 #[cfg(unix)]
 pub(crate) fn open_depth() -> usize {
-    OPEN.with(|o| o.borrow().len())
+    with_open(|o| o.borrow().len())
 }
 
 /// Ends, innermost first, the scopes and groups this thread opened after
@@ -658,7 +674,7 @@ pub(crate) fn open_depth() -> usize {
 /// may borrow from them until it is joined.
 #[cfg(unix)]
 pub(crate) fn abandon_since(depth: usize) {
-    let opened = OPEN.with(|o| {
+    let opened = with_open(|o| {
         let mut open = o.borrow_mut();
         let at = depth.min(open.len());
         open.split_off(at)
@@ -690,7 +706,7 @@ pub(crate) struct TaskContext {
 #[cfg(unix)]
 pub(crate) fn task_context() -> TaskContext {
     TaskContext {
-        current: CURRENT.with(|c| c.borrow().clone()),
+        current: with_current(|c| c.borrow().clone()),
         priority: scheduler::current_priority(),
     }
 }
@@ -699,7 +715,7 @@ pub(crate) fn task_context() -> TaskContext {
 #[cfg(unix)]
 pub(crate) fn restore_task_context(context: TaskContext) {
     scheduler::set_current_priority(context.priority);
-    CURRENT.with(|c| *c.borrow_mut() = context.current);
+    with_current(|c| *c.borrow_mut() = context.current);
 }
 
 /// Copies a task's argument bytes.
@@ -1713,6 +1729,139 @@ mod tests {
         );
         // Five tests, and this one (which returns at once there).
         assert!(stdout.contains("test result: ok. 6 passed"), "{stdout}");
+    }
+
+    /// Runs the `migration_*` tests of this module in a child process with
+    /// fibers on, four workers and every readied fiber moved to another
+    /// worker (`CODIRA_FIBER_MIGRATE=always`).
+    #[test]
+    fn migration_tests_run_with_forced_migration() {
+        if std::env::var_os("CODIRA_FIBER_TESTS").is_some() || !fiber_mode_supported() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tasks::tests::migration_", "--test-threads=1"])
+            .env("CODIRA_TASK_FIBERS", "1")
+            .env("CODIRA_TASK_WORKERS", "4")
+            .env("CODIRA_FIBER_MIGRATE", "always")
+            .env("CODIRA_FIBER_TESTS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "migration tests failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Two tests, and this one (which returns at once there).
+        assert!(stdout.contains("test result: ok. 3 passed"), "{stdout}");
+    }
+
+    /// Tasks that ran on more than one thread, and waits that saw a wrong
+    /// task, priority or fiber identity after resuming.
+    static MOVED: AtomicUsize = AtomicUsize::new(0);
+    static WRONG: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn receive_many(args: *mut u8) {
+        // SAFETY: the test passes a channel handle and a count.
+        let (channel, count) = unsafe { *args.cast::<(usize, usize)>() };
+        let me = with_current(|current| current.borrow().as_ref().map(|task| task.index));
+        let fiber = fiber::identity();
+        let priority = scheduler::current_priority();
+        let mut threads = std::collections::HashSet::new();
+        for _ in 0..count {
+            threads.insert(std::thread::current().id());
+            let _ = receive(channel);
+            let now = with_current(|current| current.borrow().as_ref().map(|task| task.index));
+            if now != me
+                || fiber::identity() != fiber
+                || scheduler::current_priority() != priority
+                || is_cancelled()
+            {
+                WRONG.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        threads.insert(std::thread::current().id());
+        if threads.len() > 1 {
+            MOVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Under forced migration a waiting task resumes on other threads, and
+    /// after every resume sees its own task, priority and fiber identity.
+    #[test]
+    fn migration_a_task_resumes_elsewhere_and_keeps_its_state() {
+        fiber_test(|| {
+            MOVED.store(0, Ordering::SeqCst);
+            WRONG.store(0, Ordering::SeqCst);
+            let before = stats().fiber_migrations;
+            let scope = scope_begin();
+            let channel = channel_new(scope, 1, 8);
+            let args = (channel, 200usize);
+            for _ in 0..8 {
+                scope_spawn(
+                    scope,
+                    receive_many as TaskEntry as usize,
+                    std::ptr::from_ref(&args) as usize,
+                    std::mem::size_of::<(usize, usize)>(),
+                );
+            }
+            for value in 0..8 * 200 {
+                send(channel, value);
+            }
+            scope_end(scope);
+            assert_eq!(WRONG.load(Ordering::SeqCst), 0, "{:?}", stats());
+            assert!(MOVED.load(Ordering::SeqCst) > 0, "{:?}", stats());
+            assert!(stats().fiber_migrations > before, "{:?}", stats());
+        });
+    }
+
+    extern "C" fn relay(args: *mut u8) {
+        // SAFETY: the test passes two channel handles and a count.
+        let (from, to, count) = unsafe { *args.cast::<(usize, usize, usize)>() };
+        for _ in 0..count {
+            let value = receive(from);
+            send(to, value + 1);
+        }
+    }
+
+    /// Values pass intact through a chain of tasks that keep moving between
+    /// workers.
+    #[test]
+    fn migration_a_relay_chain_delivers_every_value() {
+        fiber_test(|| {
+            const STAGES: usize = 6;
+            const COUNT: usize = 2000;
+            let scope = scope_begin();
+            let channels: Vec<usize> = (0..=STAGES).map(|_| channel_new(scope, 2, 8)).collect();
+            let args: Vec<(usize, usize, usize)> = (0..STAGES)
+                .map(|i| (channels[i], channels[i + 1], COUNT))
+                .collect();
+            for stage in &args {
+                scope_spawn(
+                    scope,
+                    relay as TaskEntry as usize,
+                    std::ptr::from_ref(stage) as usize,
+                    std::mem::size_of::<(usize, usize, usize)>(),
+                );
+            }
+            let feeder = std::thread::spawn({
+                let first = channels[0];
+                move || {
+                    for value in 0..COUNT as i64 {
+                        send(first, value);
+                    }
+                }
+            });
+            let mut sum = 0i64;
+            for _ in 0..COUNT {
+                sum += receive(channels[STAGES]);
+            }
+            feeder.join().unwrap();
+            scope_end(scope);
+            let n = COUNT as i64;
+            assert_eq!(sum, n * (n - 1) / 2 + n * STAGES as i64);
+        });
     }
 
     fn fiber_mode_supported() -> bool {

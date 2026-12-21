@@ -210,15 +210,10 @@ public func main() {{
     }}
     match tcp_listen("127.0.0.1", {port}) {{
         Result.Ok(listener) -> {{
-            var n = 0
-            while n < 40 {{
-                match accept(listener) {{
-                    Result.Ok(stream) -> {{
-                        serve_tls_connection(stream, config, app, server_config())
-                    }},
-                    Result.Err(_) -> {{ return }},
-                }}
-                n += 1
+            // One task per connection: a client stalled in its handshake holds up no other.
+            match serve_tls_concurrently(listener, config, app, server_config(), 40) {{
+                Result.Ok(n) -> println(f"accepted {{n}}"),
+                Result.Err(_) -> println("accept failed"),
             }}
         }},
         Result.Err(_) -> println("listen failed"),

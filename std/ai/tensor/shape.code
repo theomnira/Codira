@@ -30,12 +30,17 @@ public let MAX_RANK: usize = 4;
 //
 // Dimensions beyond `rank` are held at 1 rather than 0, so that `element_count`
 // is a plain product and needs no special case for the unused tail.
+//
+// The fields are public: a shape keeps no promise of its own (any extents
+// describe some tensor), and the tensor views in `std.ai.tensor.buffer` state
+// their invariants over them -- a contract clause may read fields but may not
+// call `element_count`.
 public struct Shape {
-    rank: usize,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-    d3: usize,
+    public rank: usize,
+    public d0: usize,
+    public d1: usize,
+    public d2: usize,
+    public d3: usize,
 }
 
 // =============================================================================

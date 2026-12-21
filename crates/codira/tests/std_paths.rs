@@ -127,3 +127,151 @@ public func main() {{
         )
     );
 }
+
+#[test]
+fn a_pathlib_path_names_reads_writes_lists_and_removes_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let source = format!(
+        r#"
+import std.pathlib.path.{{path_new, path_to_string, path_join, path_join_path, path_name, path_stem, path_suffix, path_suffixes, path_parent, path_exists, path_is_dir, path_is_file, path_absolute, path_cwd, path_home, path_stat, path_read_text, path_read_bytes, path_write_text, path_write_bytes, path_mkdir, path_rmdir, path_unlink, path_rename, path_iterdir, path_with_suffix, path_with_name}}
+
+public func main() {{
+    // Names, without touching the file system.
+    let p = path_new("/data/archive.tar.gz")
+    println(path_name(p))
+    println(path_stem(p))
+    println(path_suffix(p))
+    let sfx = path_suffixes(p)
+    let n = sfx.len()
+    let last = sfx[1]
+    println(f"{{n}} {{last}}")
+    println(path_to_string(path_parent(p)))
+    println(path_to_string(path_parent(path_new("file"))))
+    println(path_to_string(path_with_suffix(p, ".zip")))
+    println(path_to_string(path_with_name(p, "other.txt")))
+    println(path_to_string(path_join(path_new("a"), "b")))
+    println(path_to_string(path_join_path(path_new("a/"), path_new("c"))))
+    println(path_to_string(path_join(path_new("a"), "/abs")))
+    let rel = path_absolute(path_new("some/where"))
+    let rel_abs = path_to_string(rel).starts_with("/")
+    let cwd_abs = path_to_string(path_cwd()).starts_with("/")
+    let home_abs = path_to_string(path_home()).starts_with("/")
+    println(f"{{rel_abs}} {{cwd_abs}} {{home_abs}}")
+
+    // The file system.
+    let root = path_new("{root}")
+    let dir = path_join(root, "a/b/c")
+    let made = path_mkdir(dir, true, false)
+    let again = path_mkdir(dir, false, true)
+    let strict = path_mkdir(dir, false, false)
+    println(f"{{made}} {{again}} {{strict}}")
+    let file = path_join(dir, "note.txt")
+    let wrote = path_write_text(file, "héllo\nworld")
+    let text = path_read_text(file)
+    let first = text!
+    println(f"{{wrote}} {{first}}")
+    let bin = path_join(dir, "data.bin")
+    let wrote_bin = path_write_bytes(bin, [0, 1, 2, 255])
+    let bytes = path_read_bytes(bin)
+    let got = bytes!
+    let m = got.len()
+    let b3 = got[3] as i64
+    println(f"{{wrote_bin}} {{m}} {{b3}}")
+    let info = path_stat(file)
+    let st = info!
+    println(f"{{st.size}} {{st.is_file}} {{st.is_dir}} {{st.is_symlink}}")
+    let here = path_exists(file)
+    let isd = path_is_dir(dir)
+    let isf = path_is_file(dir)
+    println(f"{{here}} {{isd}} {{isf}}")
+    let entries = path_iterdir(dir)
+    let count = entries.len()
+    println(f"{{count}}")
+    let renamed = path_rename(file, path_to_string(path_join(dir, "moved.txt")))
+    let moved = renamed!
+    let old_gone = path_exists(file)
+    let new_here = path_exists(moved)
+    println(f"{{old_gone}} {{new_here}}")
+    let unlinked = path_unlink(moved)
+    let bin_gone = path_unlink(bin)
+    let rmd = path_rmdir(dir)
+    let gone = path_exists(dir)
+    println(f"{{unlinked}} {{bin_gone}} {{rmd}} {{gone}}")
+    let missing = path_read_text(path_join(root, "nope.txt"))
+    let none = missing == nil
+    let no_stat = path_stat(path_join(root, "nope.txt")) == nil
+    println(f"{{none}} {{no_stat}}")
+}}
+"#,
+        root = root.display()
+    );
+    let out = ok(&source);
+    assert_eq!(
+        out,
+        "archive.tar.gz\narchive.tar\n.gz\n2 .gz\n/data\n.\n/data/archive.tar.zip\n/data/other.txt\na/b\na/c\n/abs\ntrue true true\ntrue true false\ntrue héllo\nworld\ntrue 4 255\n12 true false false\ntrue true false\n2\nfalse true\ntrue true true false\ntrue true\n"
+    );
+}
+
+#[test]
+fn os_lists_creates_renames_and_removes_and_reports_what_failed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.txt"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("seed.txt"), root.join("link")).unwrap();
+    let source = format!(
+        r#"
+import std.os.os.{{listdir, mkdir, mkdir_exist_ok, makedirs, rmdir, remove, rename, getcwd, chdir}}
+
+public func main() {{
+    let root = "{root}"
+    let made = mkdir(root + "/one").is_ok()
+    let twice = mkdir(root + "/one")
+    let twice_err = twice.is_err()
+    let code = twice.err()!.code
+    let ok_exist = mkdir_exist_ok(root + "/one").is_ok()
+    println(f"{{made}} {{twice_err}} {{code}} {{ok_exist}}")
+    let deep = makedirs(root + "/a/b/c", false).is_ok()
+    let deep_again = makedirs(root + "/a/b/c", true).is_ok()
+    let deep_strict = makedirs(root + "/a/b/c", false).is_err()
+    println(f"{{deep}} {{deep_again}} {{deep_strict}}")
+    let entries = listdir(root).unwrap_or([])
+    var dirs = 0
+    var files = 0
+    var links = 0
+    for entry in entries {{
+        if entry.is_dir {{ dirs += 1 }}
+        if entry.is_file {{ files += 1 }}
+        if entry.is_symlink {{ links += 1 }}
+    }}
+    println(f"{{dirs}} {{files}} {{links}}")
+    let moved = rename(root + "/seed.txt", root + "/moved.txt").is_ok()
+    let gone = remove(root + "/moved.txt").is_ok()
+    let remove_again = remove(root + "/moved.txt").is_err()
+    println(f"{{moved}} {{gone}} {{remove_again}}")
+    let removed_dir = rmdir(root + "/one").is_ok()
+    let missing_dir = rmdir(root + "/one").is_err()
+    let not_empty = rmdir(root + "/a").is_err()
+    println(f"{{removed_dir}} {{missing_dir}} {{not_empty}}")
+    let bad_list = listdir(root + "/nope").is_err()
+    println(f"{{bad_list}}")
+    let entered = chdir(root + "/a").is_ok()
+    let here = getcwd()
+    let ends = here.ends_with("/a")
+    println(f"{{entered}} {{ends}}")
+}}
+"#,
+        root = root.display()
+    );
+    let out = ok(&source);
+    // The seed file and the link, `one` (made), `a` (made): 2 directories,
+    // 1 file, 1 link on Unix.
+    let counts = if cfg!(unix) { "2 1 1" } else { "2 1 0" };
+    assert_eq!(
+        out,
+        format!(
+            "true true -4 true\ntrue true true\n{counts}\ntrue true true\ntrue true true\ntrue\ntrue true\n"
+        )
+    );
+}

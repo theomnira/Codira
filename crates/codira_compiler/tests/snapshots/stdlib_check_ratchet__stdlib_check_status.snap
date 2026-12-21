@@ -3,8 +3,8 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-88 of 120 std files check clean
-0 syntax, 1449 semantic
+99 of 120 std files check clean
+0 syntax, 1089 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
    0 syntax     0 semantic  ai/algorithm/reduction.code
@@ -22,35 +22,35 @@ snapshot_kind: text
    0 syntax     0 semantic  base64/base64_string.code
    0 syntax     0 semantic  bit/bit.code
    0 syntax     0 semantic  bit/mask.code
-   0 syntax     2 semantic  builtin/bool.code
+   0 syntax     0 semantic  builtin/bool.code
    0 syntax   213 semantic  builtin/dtype.code
-   0 syntax    11 semantic  builtin/error.code
-   0 syntax    34 semantic  builtin/int.code
-   0 syntax    23 semantic  builtin/range.code
+   0 syntax     0 semantic  builtin/error.code
+   0 syntax    32 semantic  builtin/int.code
+   0 syntax     0 semantic  builtin/range.code
    0 syntax    61 semantic  builtin/simd.code
    0 syntax    11 semantic  builtin/slice.code
    0 syntax    15 semantic  builtin/sort.code
    0 syntax     0 semantic  builtin/string_literal.code
    0 syntax     6 semantic  builtin/swap.code
-   0 syntax     8 semantic  builtin/traits.code
-   0 syntax    67 semantic  builtin/tuple.code
+   0 syntax     0 semantic  builtin/traits.code
+   0 syntax    64 semantic  builtin/tuple.code
    0 syntax     0 semantic  builtin/type_aliases.code
    0 syntax     7 semantic  builtin/types.code
    0 syntax     0 semantic  cap/cap.code
-   0 syntax     0 semantic  cmp/cmp.code
-   0 syntax    44 semantic  collections/array.code
+   0 syntax    29 semantic  cmp/cmp.code
+   0 syntax    43 semantic  collections/array.code
    0 syntax     0 semantic  collections/binary_heap.code
-   0 syntax    24 semantic  collections/bitset.code
+   0 syntax     0 semantic  collections/bitset.code
    0 syntax     0 semantic  collections/counter.code
    0 syntax     0 semantic  collections/deque.code
-   0 syntax    80 semantic  collections/dict.code
+   0 syntax     0 semantic  collections/dict.code
    0 syntax     0 semantic  collections/frozen.code
-   0 syntax   101 semantic  collections/linked_list.code
-   0 syntax    42 semantic  collections/list.code
+   0 syntax     0 semantic  collections/linked_list.code
+   0 syntax     0 semantic  collections/list.code
    0 syntax     0 semantic  collections/map.code
    0 syntax     0 semantic  collections/optional.code
    0 syntax     0 semantic  collections/set.code
-   0 syntax    17 semantic  collections/span.code
+   0 syntax     0 semantic  collections/span.code
    0 syntax     0 semantic  collections/string.code
    0 syntax     0 semantic  complex/complex.code
    0 syntax     0 semantic  complex/complex_string.code
@@ -99,7 +99,7 @@ snapshot_kind: text
    0 syntax    16 semantic  memory/alloc.code
    0 syntax     0 semantic  memory/arc_pointer.code
    0 syntax    22 semantic  memory/memory.code
-   0 syntax     5 semantic  memory/owned_pointer.code
+   0 syntax     4 semantic  memory/owned_pointer.code
    0 syntax     0 semantic  memory/page.code
    0 syntax     0 semantic  memory/pointer.code
    0 syntax     0 semantic  memory/region.code
@@ -107,9 +107,9 @@ snapshot_kind: text
    0 syntax     0 semantic  net/net.code
    0 syntax     0 semantic  net/socket.code
    0 syntax     0 semantic  net/tls.code
-   0 syntax     9 semantic  os/os.code
+   0 syntax     0 semantic  os/os.code
    0 syntax     0 semantic  os/path.code
-   0 syntax    31 semantic  pathlib/path.code
+   0 syntax     0 semantic  pathlib/path.code
    0 syntax     0 semantic  prelude.code
    0 syntax     0 semantic  process/process.code
    0 syntax    32 semantic  random/random.code
@@ -122,7 +122,7 @@ snapshot_kind: text
    0 syntax     0 semantic  sys/terminate.code
    0 syntax     0 semantic  task/send.code
    0 syntax     0 semantic  testing/suite.code
-   0 syntax    34 semantic  testing/testing.code
+   0 syntax     0 semantic  testing/testing.code
    0 syntax     0 semantic  text/ascii.code
    0 syntax     0 semantic  time/date.code
    0 syntax     0 semantic  time/time.code

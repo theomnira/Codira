@@ -4286,6 +4286,28 @@ impl<'ctx> Exec<'_, 'ctx> {
                                 outcome = Some(first);
                             }
                         }
+                        // A nonlinear query first gets its products replaced
+                        // by an uninterpreted function (`abstract_products`),
+                        // under the query's budget: a goal that needs a product
+                        // only as one value is then proven without
+                        // bit-blasting a multiplier, and an abstracted query
+                        // that is unsatisfiable proves the real one. Such a
+                        // proof is not recorded in the proof cache, whose
+                        // replay re-checks the real query.
+                        let mut abstracted = false;
+                        if outcome.is_none()
+                            && (Term::Bool(pending.premise).is_nonlinear()
+                                || Term::Bool(neg_goal).is_nonlinear())
+                        {
+                            let first = self.ctx.solver();
+                            first.assert(pending.premise.abstract_products());
+                            first.assert(neg_goal.abstract_products());
+                            first.set_rlimit(budget);
+                            if first.check_detailed() == CheckOutcome::Unsat {
+                                outcome = Some(CheckOutcome::Unsat);
+                                abstracted = true;
+                            }
+                        }
                         let fresh = outcome.is_none().then(|| self.ctx.solver());
                         let solver = fresh.as_ref().unwrap_or(&shared);
                         let outcome = match outcome {
@@ -4299,7 +4321,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                         };
                         let verdict = match outcome {
                             CheckOutcome::Unsat => {
-                                if let (Some(cache), Some(key)) = (&cache, &qkey) {
+                                if let (Some(cache), Some(key), false) = (&cache, &qkey, abstracted)
+                                {
                                     let route = if fresh.is_some() {
                                         codira_smt::cache::Route::Fresh
                                     } else {

@@ -22,6 +22,7 @@
 // =============================================================================
 
 import root.builtin.traits.*;
+import root.hashlib.hash.{Hashable};
 import root.builtin.types.*;
 import root.memory.unsafe_pointer.*;
 
@@ -242,10 +243,10 @@ extend OwnedPointer[T: EqualityComparable] {
     }
 }
 
-// Hashable — hashes the pointee, not the address.
+// Hashable (`std.hashlib.hash`) — hashes the pointee, not the address.
 extend OwnedPointer[T: Hashable] {
-    public func hash(self, hasher: &Hasher) {
-        self._inner.load().hash(hasher);
+    public func hash_value(self) -> u64 {
+        return self._inner.load().hash_value();
     }
 }
 

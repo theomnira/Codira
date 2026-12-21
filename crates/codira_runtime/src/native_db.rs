@@ -121,12 +121,31 @@ thread_local! {
     static OPEN_TXNS: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_scopes<R>(f: impl FnOnce(&std::cell::RefCell<Vec<i64>>) -> R) -> R {
+    SCOPES.with(f)
+}
+
+#[inline(never)]
+fn with_open_txns<R>(f: impl FnOnce(&std::cell::RefCell<Vec<i64>>) -> R) -> R {
+    OPEN_TXNS.with(f)
+}
+
+#[inline(never)]
+fn with_last_os_error<R>(f: impl FnOnce(&Cell<i32>) -> R) -> R {
+    LAST_OS_ERROR.with(f)
+}
+
 /// Where this thread's `transact` marks and open transactions stand.
 #[cfg(unix)]
 pub(crate) fn mark() -> (usize, usize) {
     (
-        SCOPES.with(|s| s.borrow().len()),
-        OPEN_TXNS.with(|t| t.borrow().len()),
+        with_scopes(|s| s.borrow().len()),
+        with_open_txns(|t| t.borrow().len()),
     )
 }
 
@@ -137,7 +156,7 @@ pub(crate) fn mark() -> (usize, usize) {
 /// from closing.
 #[cfg(unix)]
 pub(crate) fn abandon_since(mark: (usize, usize)) {
-    let opened = OPEN_TXNS.with(|t| {
+    let opened = with_open_txns(|t| {
         let mut open = t.borrow_mut();
         let at = mark.1.min(open.len());
         open.split_off(at)
@@ -145,11 +164,11 @@ pub(crate) fn abandon_since(mark: (usize, usize)) {
     for txn in opened.into_iter().rev() {
         let _ = codira_db_abort(txn);
     }
-    SCOPES.with(|s| s.borrow_mut().truncate(mark.0));
+    with_scopes(|s| s.borrow_mut().truncate(mark.0));
 }
 
 fn note_finished(txn: i64) {
-    OPEN_TXNS.with(|t| {
+    with_open_txns(|t| {
         let mut open = t.borrow_mut();
         if let Some(at) = open.iter().rposition(|&h| h == txn) {
             open.remove(at);
@@ -160,13 +179,13 @@ fn note_finished(txn: i64) {
 /// Exchanges the thread's `transact` scopes with `state`: a switch to or
 /// from a fiber (`tasks::fiber`), whose scopes are its own.
 pub(crate) fn swap_fiber_scopes(state: &mut Vec<i64>) {
-    SCOPES.with(|scopes| std::mem::swap(&mut *scopes.borrow_mut(), state));
+    with_scopes(|scopes| std::mem::swap(&mut *scopes.borrow_mut(), state));
 }
 
 /// Exchanges the thread's open transactions with `state`: a switch to or
 /// from a fiber (`tasks::fiber`), whose transactions are its own.
 pub(crate) fn swap_fiber_transactions(state: &mut Vec<i64>) {
-    OPEN_TXNS.with(|txns| std::mem::swap(&mut *txns.borrow_mut(), state));
+    with_open_txns(|txns| std::mem::swap(&mut *txns.borrow_mut(), state));
 }
 
 /// Marks this thread as inside a `transact` of database `db`. Returns `0`, or
@@ -174,7 +193,7 @@ pub(crate) fn swap_fiber_transactions(state: &mut Vec<i64>) {
 /// `transact` would be a second, independent transaction, which is never what
 /// the nesting suggests.
 pub extern "C" fn codira_db_scope_enter(db: i64) -> i32 {
-    SCOPES.with(|scopes| {
+    with_scopes(|scopes| {
         let mut scopes = scopes.borrow_mut();
         if scopes.contains(&db) {
             return refuse(DB_ERR_NESTED);
@@ -187,7 +206,7 @@ pub extern "C" fn codira_db_scope_enter(db: i64) -> i32 {
 /// Ends the mark [`codira_db_scope_enter`] made. Returns `0`, or
 /// [`DB_ERR_INVALID_ARGUMENT`] when there is none.
 pub extern "C" fn codira_db_scope_leave(db: i64) -> i32 {
-    SCOPES.with(|scopes| {
+    with_scopes(|scopes| {
         let mut scopes = scopes.borrow_mut();
         match scopes.iter().rposition(|&d| d == db) {
             Some(at) => {
@@ -243,7 +262,7 @@ thread_local! {
 /// Exchanges the thread's last OS error with `state`: a switch to or from a
 /// fiber (`tasks::fiber`), whose error is its own.
 pub(crate) fn swap_fiber_os_error(state: &mut i32) {
-    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
+    *state = with_last_os_error(|last| last.replace(*state));
 }
 
 /// Maps an engine error to a `DB_ERR_*` code and records its OS error
@@ -253,7 +272,7 @@ fn error_code(error: &Error) -> i32 {
         Error::Io(io) => io.raw_os_error().unwrap_or(0),
         _ => 0,
     };
-    LAST_OS_ERROR.with(|last| last.set(os));
+    with_last_os_error(|last| last.set(os));
     match error {
         Error::Io(_) => DB_ERR_IO,
         Error::Corruption { .. } => DB_ERR_CORRUPTION,
@@ -266,7 +285,7 @@ fn error_code(error: &Error) -> i32 {
 
 /// Records a failure the runtime detected itself (no OS error number).
 fn refuse(code: i32) -> i32 {
-    LAST_OS_ERROR.with(|last| last.set(0));
+    with_last_os_error(|last| last.set(0));
     code
 }
 
@@ -435,7 +454,7 @@ pub extern "C" fn codira_db_begin(db: i64) -> i64 {
             .insert(shared)
             .unwrap_or_else(|_| i64::from(refuse(DB_ERR_TOO_MANY_OPEN)));
         if handle > 0 {
-            OPEN_TXNS.with(|t| t.borrow_mut().push(handle));
+            with_open_txns(|t| t.borrow_mut().push(handle));
         }
         handle
     })
@@ -636,7 +655,7 @@ pub extern "C" fn codira_db_close(db: i64) -> i32 {
 /// this thread's last [`DB_ERR_IO`], or `0` if its last failed database call
 /// failed for another reason.
 pub extern "C" fn codira_db_last_os_error() -> i32 {
-    LAST_OS_ERROR.with(Cell::get)
+    with_last_os_error(Cell::get)
 }
 
 /// Returns the definitions of every function in this module, for the

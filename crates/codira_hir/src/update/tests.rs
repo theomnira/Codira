@@ -278,14 +278,84 @@ fn a_contract_callee_is_known_only_by_its_ensures() {
 
 #[test]
 fn what_is_outside_the_fragment_is_unsupported_and_named() {
-    let old = "struct P { x: i64 }\npub func f(p: P) -> i64 { p.x }";
+    // A value struct holding a reference is not a value of the fragment:
+    // the reference would be shared by every copy.
+    let old = "class C { n: i64 }\nstruct P { c: C }\npub func f(p: P) -> i64 { 0 }";
     let outcome = prove(old, old, "f");
     let Equivalence::Unsupported { construct } = outcome else {
         panic!("{outcome:?}")
     };
     assert!(construct.contains("parameter of type `P`"), "{construct}");
 
-    let old = "pub func f(x: i64) -> i64 { let s = \"a\"; x }";
+    let old = "pub func f(x: i64) -> i64 { match x { 0 => 1, _ => x } }";
+    assert!(matches!(
+        prove(old, old, "f"),
+        Equivalence::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn value_structs_are_inputs_and_results_field_by_field() {
+    let p = "struct P { x: i64, y: i64 }";
+    let old = format!("{p}\npub func swap(p: P) -> P {{ P {{ x: p.y, y: p.x }} }}");
+    let new = format!("{p}\npub func swap(p: P) -> P {{ var q = p; q.x = p.y; q.y = p.x; q }}");
+    let outcome = prove(&old, &new, "swap");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A field left alone is a difference, shown field by field.
+    let wrong = format!("{p}\npub func swap(p: P) -> P {{ var q = p; q.x = p.y; q }}");
+    let Equivalence::Refuted { counterexample } = prove(&old, &wrong, "swap") else {
+        panic!("not refuted")
+    };
+    assert!(counterexample.contains("p: { x: "), "{counterexample}");
+    // Compound assignment to a field, and a nested struct.
+    let q = "struct In { a: i64 }\nstruct Out { i: In, b: bool }";
+    let old = format!("{q}\npub func f(o: Out) -> i64 {{ var p = o; p.i.a += 1; if p.b {{ p.i.a }} else {{ 0 }} }}");
+    let new = format!("{q}\npub func f(o: Out) -> i64 {{ if o.b {{ o.i.a + 1 }} else {{ 0 }} }}");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // Passed to a shared callee: its fields are the callee's arguments.
+    let old =
+        format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ g(p) + 1 }}");
+    let new =
+        format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ 1 + g(p) }}");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let other = format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ 1 + g(P {{ x: p.y, y: p.x }}) }}");
+    assert!(!prove(&old, &other, "f").is_proven());
+    // A struct whose layout changed is a changed parameter type.
+    let old = format!("{p}\npub func f(p: P) -> i64 {{ p.x }}");
+    let new = "struct P { y: i64, x: i64 }\npub func f(p: P) -> i64 { p.x }";
+    let Equivalence::Unsupported { construct } = prove(&old, new, "f") else {
+        panic!("not unsupported")
+    };
+    assert!(construct.contains("changed its type"), "{construct}");
+}
+
+#[test]
+fn strings_are_passed_through_and_compared_as_the_same_string() {
+    let outcome = prove(
+        "pub func f(s: str) -> str { s }",
+        "pub func f(s: str) -> str { let t = s; t }",
+        "f",
+    );
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Equal literals are one string; different ones are not proven equal.
+    let lit =
+        |s: &str| format!("pub func f(b: bool) -> str {{ if b {{ \"{s}\" }} else {{ \"x\" }} }}");
+    assert!(prove(&lit("a"), &lit("a"), "f").is_proven());
+    assert!(!prove(&lit("a"), &lit("b"), "f").is_proven());
+    // A string passed to a shared callee.
+    let call = |arg: &str| {
+        format!("func g(s: str) -> i64 {{ 1 }}\npub func f(s: str) -> i64 {{ g({arg}) }}")
+    };
+    let outcome = prove(&call("s"), &call("s"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    assert!(!prove(&call("s"), &call("\"y\""), "f").is_proven());
+    // An operation on strings is outside the fragment.
+    let old = "pub func f(s: str, t: str) -> bool { s == t }";
     assert!(matches!(
         prove(old, old, "f"),
         Equivalence::Unsupported { .. }
@@ -657,12 +727,48 @@ fn heap_constructs_outside_the_level_are_unsupported() {
         "pub func f(c: Counter) -> Counter { Counter { n: c.n } }",
         "f"
     ));
-    // An allocation inside a loop.
-    assert!(unsupported(
-        "pub func f(c: Counter) { while c.n > 0 { let d = Counter { n: 0 }; c.n -= 1 } }",
-        "pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }",
-        "f"
-    ));
+}
+
+#[test]
+fn a_loop_may_allocate_and_its_objects_are_paired_by_iteration() {
+    // A temporary per iteration, made two ways.
+    let sum = |make: &str| {
+        heap(&format!(
+            "pub func f(n: i64) -> i64 {{ var i: i64 = 0; var s: i64 = 0; while i < n {{ {make} s = s + c.n; i = i + 1 }} s }}"
+        ))
+    };
+    let old = sum("let c = Counter { n: i };");
+    let outcome = prove(&old, &sum("let c = Counter { n: 0 }; c.n = i;"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    assert!(!prove(&old, &sum("let c = Counter { n: i + 1 };"), "f").is_proven());
+    // Each iteration's object is stored: its fields are part of what the
+    // loop leaves.
+    let keep = |make: &str| {
+        format!(
+            "class Node {{ v: i64, next: Node }}
+            class Holder {{ node: Node }}
+            pub func f(h: Holder, n: i64) {{ var i: i64 = 0; while i < n {{ {make} i = i + 1 }} }}"
+        )
+    };
+    let old = keep("h.node = Node { v: i, next: h.node };");
+    let same = keep("let m = Node { v: 0, next: h.node }; m.v = i; h.node = m;");
+    let outcome = prove(&old, &same, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    let other = keep("h.node = Node { v: i + 1, next: h.node };");
+    assert!(!prove(&old, &other, "f").is_proven());
+    // One version allocates in the loop and the other does not: what it
+    // writes there is a difference.
+    let old =
+        heap("pub func f(c: Counter) { while c.n > 0 { let d = Counter { n: 0 }; c.n -= 1 } }");
+    let new = heap("pub func f(c: Counter) { while c.n > 0 { c.n -= 1 } }");
+    assert!(!prove(&old, &new, "f").is_proven());
+    // An allocation after a loop that allocates.
+    let after = heap(
+        "pub func f(n: i64) -> i64 { var i: i64 = 0; while i < n { let t = Counter { n: i }; i = i + 1 } let d = Counter { n: 2 }; d.n }",
+    );
+    let outcome = prove(&after, &after, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- allocation
@@ -728,15 +834,47 @@ fn array_literals_have_their_length_and_elements() {
 }
 
 #[test]
-fn branches_that_allocate_differently_stop_later_allocation() {
+fn branches_that_allocate_differently_pair_later_allocations_by_index() {
+    // After the branch, the next index is `ite(b, 1, 0)`: still the same
+    // slot on both sides.
     let old = heap(
         "pub func f(b: bool) -> i64 { if b { let c = Counter { n: 1 }; } let d = Counter { n: 2 }; d.n }",
     );
     let outcome = prove(&old, &old, "f");
-    assert!(
-        matches!(outcome, Equivalence::Unsupported { ref construct } if construct.contains("different numbers")),
-        "{outcome:?}"
-    );
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let mk = |tail: &str| {
+        heap(&format!(
+            "pub func mk(b: bool) -> Counter {{ if b {{ let t = Counter {{ n: 5 }}; }} {tail} }}"
+        ))
+    };
+    let old = mk("Counter { n: 1 }");
+    let outcome = prove(&old, &mk("let c = Counter { n: 0 }; c.n = 1; c"), "mk");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A different value in the returned object is a difference. Where `b`
+    // is false it sits in the slot the temporary takes where `b` is true:
+    // the temporary must not be reset as garbage there.
+    assert!(!prove(&old, &mk("Counter { n: if b { 1 } else { 2 } }"), "mk").is_proven());
+    // Two objects after the branch are different objects: the order of the
+    // writes to them does not matter.
+    let two = |writes: &str| {
+        heap(&format!(
+            "pub func g(b: bool) -> i64 {{ if b {{ let t = Counter {{ n: 5 }}; }} let c = Counter {{ n: 0 }}; let d = Counter {{ n: 0 }}; {writes} c.n }}"
+        ))
+    };
+    let outcome = prove(&two("c.n = 1; d.n = 2;"), &two("d.n = 2; c.n = 1;"), "g");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // Both versions allocate in the branch and use the object.
+    let f = |body: &str| {
+        heap(&format!(
+            "pub func f(b: bool) -> i64 {{ var r = 0; if b {{ {body} }} let d = Counter {{ n: 2 }}; r + d.n }}"
+        ))
+    };
+    let old = f("let c = Counter { n: 1 }; r = c.n;");
+    let new = f("let c = Counter { n: 0 }; c.n = 1; r = c.n;");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
 }
 
 // ---- calls over the heap
