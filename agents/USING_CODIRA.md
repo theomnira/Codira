@@ -6105,8 +6105,16 @@ anyway: its rejections record why, and no checker admits it.
     where the bodies reach the loop, and the coupling query proves each
     iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
     proves with `i >= 0`.
-  - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, a heap
+  - Value structs (non-generic; fields of integers, `bool`s, strings or
+    such structs) are inputs, locals and results: read, built by a literal,
+    assigned field by field on a local (`q.x = p.y`, `p.i.a += 1`),
+    compared field by field, and passed to shared callees as their fields.
+    A struct parameter or result whose layout changed is a changed type.
+    Strings are passed on and compared as their address and length (one
+    constant per literal content); no string operation is supported, so
+    `s == t` is refused. A value-struct or string loop local is not paired.
+  - Not supported: a value struct holding a reference, `..` spreads, string
+    operations, `match`, methods, closures, `for`, builtins other than `len`, a heap
     call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
