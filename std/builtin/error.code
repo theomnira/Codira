@@ -25,146 +25,156 @@
 //    a type that isn't there.
 // =============================================================================
 
-import root.builtin.traits.*;
+import root.builtin.type_aliases.{Never};
+
+extern "C" {
+    func codira_write_stderr(buf: usize, count: usize);
+    func codira_abort() -> Never;
+}
+
+extern "codira-intrinsic" {
+    func string_data(s: String) -> usize;
+}
+
+// Writes `message` and a newline to standard error, then aborts: what
+// `std.sys.terminate.panic` does for a `str`, for a `String`.
+func panic_text(message: String) -> Never {
+    let line = message + "\n";
+    codira_write_stderr(string_data(line), line.len());
+    codira_abort()
+}
 
 // Represents an error with a message and an optional numeric code.
 public struct Error {
     // Human-readable description of the error.
-    message: String,
+    public message: String,
 
     // Machine-readable error code.  Zero conventionally means "no specific
     // code" or "generic error".
-    code: i32,
+    public code: i32,
 }
 
 extend Error {
     // ---- Construction ---------------------------------------------------
 
     // Create an Error from a message string with code 0.
-    func new(message: String) -> Error {
+    public func new(message: String) -> Error {
         Error { message: message, code: 0 }
     }
 
     // Create an Error from a message and a numeric code.
-    func with_code(message: String, code: i32) -> Error {
+    public func with_code(message: String, code: i32) -> Error {
         Error { message: message, code: code }
     }
 
     // Create a generic "unknown error".
-    func unknown() -> Error {
+    public func unknown() -> Error {
         Error { message: "unknown error", code: -1 }
     }
 
     // Create an "out of bounds" error with context about the index and length.
-    func out_of_bounds(index: usize, length: usize) -> Error {
-        let msg = "index out of bounds: index="
-            + __intrinsic_to_string(index)
-            + " length="
-            + __intrinsic_to_string(length)
+    public func out_of_bounds(index: usize, length: usize) -> Error {
+        let msg = "index out of bounds: index=" + index.to_string() + " length=" + length.to_string();
         Error { message: msg, code: 1 }
     }
 
     // Create an "invalid argument" error.
-    func invalid_argument(detail: String) -> Error {
+    public func invalid_argument(detail: String) -> Error {
         Error { message: "invalid argument: " + detail, code: 2 }
     }
 
     // Create a "not found" error.
-    func not_found(what: String) -> Error {
+    public func not_found(what: String) -> Error {
         Error { message: "not found: " + what, code: 3 }
     }
 
     // Create an "already exists" error.
-    func already_exists(what: String) -> Error {
+    public func already_exists(what: String) -> Error {
         Error { message: "already exists: " + what, code: 4 }
     }
 
     // Create a "permission denied" error.
-    func permission_denied(detail: String) -> Error {
+    public func permission_denied(detail: String) -> Error {
         Error { message: "permission denied: " + detail, code: 5 }
     }
 
     // Create a "not implemented" error.
-    func not_implemented(feature: String) -> Error {
+    public func not_implemented(feature: String) -> Error {
         Error { message: "not implemented: " + feature, code: 6 }
     }
 
     // Create an "overflow" error.
-    func overflow(detail: String) -> Error {
+    public func overflow(detail: String) -> Error {
         Error { message: "overflow: " + detail, code: 7 }
     }
 
     // Create a "timeout" error.
-    func timeout(detail: String) -> Error {
+    public func timeout(detail: String) -> Error {
         Error { message: "timeout: " + detail, code: 8 }
     }
 
     // ---- Accessors --------------------------------------------------------
 
     // Return the error message.
-    func get_message(self) -> String {
+    public func get_message(self) -> String {
         self.message
     }
 
     // Return the numeric error code.
-    func get_code(self) -> i32 {
+    public func get_code(self) -> i32 {
         self.code
     }
 
     // Return true if this error has a specific (non-zero) code.
-    func has_code(self) -> bool {
+    public func has_code(self) -> bool {
         self.code != 0
     }
 
     // ---- Trait implementations ---------------------------------------------
 
     // Stringable — display the error for end-users.
-    func to_string(self) -> String {
+    public func to_string(self) -> String {
         if self.code != 0 {
-            return "Error(" + __intrinsic_to_string(self.code) + "): " + self.message
+            return "Error(" + self.code.to_string() + "): " + self.message;
         }
         "Error: " + self.message
     }
 
     // Representable — debug representation.
-    func repr(self) -> String {
-        "Error { message: \""
-            + self.message
-            + "\", code: "
-            + __intrinsic_to_string(self.code)
-            + " }"
+    public func repr(self) -> String {
+        "Error { message: \"" + self.message + "\", code: " + self.code.to_string() + " }"
     }
 
     // EqualityComparable — two errors are equal when both message and code match.
-    func eq(self, other: Error) -> bool {
-        self.code == other.code & self.message == other.message
+    public func eq(self, other: Error) -> bool {
+        self.code == other.code && self.message == other.message
     }
 
-    func ne(self, other: Error) -> bool {
+    public func ne(self, other: Error) -> bool {
         !(self.eq(other))
     }
 
     // Copyable — Errors are copyable (the String inside may ref-count or COW).
-    func copy(self) -> Error {
+    public func copy(self) -> Error {
         Error { message: self.message, code: self.code }
     }
 
-    // Hashable
-    func hash(self, hasher: Hasher) {
-        hasher.write_i32(self.code)
-        hasher.write_string(self.message)
+    // Hashable (std.hashlib.hash) — the unkeyed hash value: the message's hash
+    // folded with the code.
+    public func hash_value(self) -> u64 {
+        (self.message.hash() as u64) ^ ((self.code as i64) as u64)
     }
 
     // ---- Panic helpers ------------------------------------------------------
 
     // Raise this error as a panic, immediately terminating the program.
     // (See migration note above re: dropping the `!` never-return type.)
-    func panic(self) {
-        __panic(self.to_string())
+    public func panic(self) {
+        panic_text(self.to_string())
     }
 
     // Raise this error as a panic with an additional context message.
-    func panic_with_context(self, context: String) {
-        __panic(context + ": " + self.to_string())
+    public func panic_with_context(self, context: String) {
+        panic_text(context + ": " + self.to_string())
     }
 }
