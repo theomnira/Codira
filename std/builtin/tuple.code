@@ -46,6 +46,7 @@
 // =============================================================================
 
 import root.builtin.traits.*;
+import root.hashlib.hash.{Hashable, combine_hash};
 
 // =============================================================================
 // Tuple2 — pair
@@ -93,10 +94,12 @@ extend Tuple2[A, B] {
     func copy(self) -> Tuple2[A, B] {
         Tuple2 { _0: self._0, _1: self._1 }
     }
+}
 
-    func hash(self, hasher: Hasher) {
-        hasher.write(self._0)
-        hasher.write(self._1)
+// Hashable (`std.hashlib.hash`) — the elements' hashes combined in order.
+extend Tuple2[A: Hashable, B: Hashable] {
+    func hash_value(self) -> u64 {
+        combine_hash(self._0.hash_value(), self._1.hash_value())
     }
 }
 
