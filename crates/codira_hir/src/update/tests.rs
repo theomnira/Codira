@@ -218,6 +218,31 @@ fn a_division_that_may_trap_is_refuted() {
 }
 
 #[test]
+fn versions_that_trap_alike_are_equivalent() {
+    // The same division, written two ways: both trap at `x == 0`.
+    let old = "pub func f(x: i64) -> i64 { 100 / x }";
+    let new = "pub func f(x: i64) -> i64 { let d = x; 100 / d + 0 }";
+    let outcome = prove(old, new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Traps in different places, on the same inputs.
+    let old = "pub func f(a: [i64], i: i64) -> i64 { let v = a[i]; v * 2 }";
+    let new = "pub func f(a: [i64], i: i64) -> i64 { a[i] + a[i] }";
+    assert!(prove(old, new, "f").is_proven());
+    // A trap one version guards against is a difference: refuted, with the
+    // input on which only one traps.
+    let old = "pub func f(x: i64) -> i64 { 100 / x }";
+    let new = "pub func f(x: i64) -> i64 { if x == 0 { 0 } else { 100 / x } }";
+    let Equivalence::Refuted { counterexample } = prove(old, new, "f") else {
+        panic!("not refuted")
+    };
+    assert!(counterexample.contains("x: 0"), "{counterexample}");
+    // Where neither traps, the results must still agree.
+    let new = "pub func f(x: i64) -> i64 { 100 / x + 1 }";
+    assert!(!prove(old, new, "f").is_proven());
+}
+
+#[test]
 fn requires_and_when_bound_the_inputs() {
     let old = "pub func f(x: i64) -> i64 requires x >= 0 { x }";
     let new = "pub func f(x: i64) -> i64 requires x >= 0 { if x < 0 { 0 } else { x } }";
@@ -1208,10 +1233,13 @@ fn a_loop_over_an_array_is_coupled_with_its_heap() {
         coupling.smtlib2
     );
 
-    // Starting below zero, no invariant keeps the index in bounds: an
-    // inferred clause must be proven at the entry, and none is.
+    // Starting below zero, no invariant keeps the index in bounds, but both
+    // versions trap on the first iteration: they trap alike.
     let below = |src: &str| src.replace("var i: i64 = 0;", "var i: i64 = -1;");
-    assert!(!prove(&below(old), &below(new), "sum").is_proven());
+    let outcome = prove(&below(old), &below(new), "sum");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // Only one of them starting below zero is a difference.
+    assert!(!prove(&below(old), new, "sum").is_proven());
 
     let old = "pub func clear(a: [i64]) {
         var i: i64 = 0;

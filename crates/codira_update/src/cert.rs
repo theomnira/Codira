@@ -67,7 +67,14 @@ pub const FORMAT: &str = "codira-update-certificate/1";
 ///   a `requires` that reads the heap, or divides by anything but a non-zero
 ///   literal, is assumed only where it is defined (before, a scalar one was
 ///   assumed everywhere, which leans on every caller having been verified).
-pub const PROVER_REVISION: u32 = 1;
+/// - **2**: two versions that trap on the same inputs (a division by zero, an
+///   index out of bounds) are equivalent there; before, no trap was allowed at
+///   all. Strings are compared by content (`==`, `<`, `+` and `len()` over
+///   shared functions of the two), value structs and strings are inputs,
+///   results and loop locals scalar by scalar, and allocations after branches
+///   and inside loops are paired by index. What a contract clause needs to be
+///   defined stays a goal, never a trap.
+pub const PROVER_REVISION: u32 = 2;
 
 fn is_zero(value: &u32) -> bool {
     *value == 0

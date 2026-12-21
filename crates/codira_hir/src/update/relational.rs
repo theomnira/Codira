@@ -22,11 +22,15 @@
 //! structs) and strings are values too: a value struct is its fields, read,
 //! built by a literal and assigned field by field on a local, and compared
 //! field by field; a string is the address of its bytes and their count, one
-//! constant per literal content, and only passed on and compared as that
-//! pair (no string operation is in the fragment, so nothing changes its
-//! bytes). A call to a shared callee takes and returns their parts. A value
-//! struct or string loop local is not paired.
-//! Anything else -- a spread, a string operation, a `match`, a closure, a
+//! constant per literal content. A string is read as its content, its
+//! address an injective id of it (strings are never changed in place): equal
+//! pairs are equal strings and strings of different counts differ; `==`, `<`
+//! (and `>`, `<=`, `>=`, by totality) and `+` are functions of the two both
+//! sides share (`str!eq`, symmetric; `str!lt`; `str!cat`, whose count is
+//! the sum), and `len()` is the count. A call to a shared callee takes and
+//! returns their parts. A value-struct or string loop local is one summary
+//! column per scalar; an assignment to a field of it in the loop writes it.
+//! Anything else -- a `match`, a closure, a
 //! method call, another builtin, a function value, a heap call to
 //! a callee `equal` only under `when` or one that may write anything -- is
 //! *unsupported*, with the construct
@@ -199,10 +203,14 @@
 //! are not paired, and the function is reported unsupported.
 //!
 //! What a proof establishes is *partial* equivalence: wherever both versions
-//! terminate, they return the same value. Divisions are not allowed to trap:
-//! every `/` and `%` of either version must have a non-zero divisor (and no
-//! signed `MIN / -1`) on every path the premise admits, and that is part of
-//! the goal.
+//! terminate, they return the same value. A trap -- a `/` or `%` by zero or
+//! a signed `MIN / -1`, an index out of bounds -- ends the run, and the
+//! process with it: the goal is that the two versions trap on the same
+//! inputs, and that where neither traps they return the same value and
+//! leave the same heap ([`trap_equivalent`]). A trap is compared as an
+//! event, not by its message. The coupling query of a loop pair asks the
+//! same of one iteration. What a contract clause needs to be defined (it is
+//! never run) is a goal, never a trap.
 //!
 //! A counterexample is reported as one only when the query used no
 //! abstraction (no call, no loop): then the model is an input on which the two
@@ -1129,8 +1137,13 @@ struct Side<'a, 'ctx> {
     func_name: String,
     env: &'a CallEnv,
     fresh: u32,
-    /// Conditions the product must establish (already guarded by the path).
+    /// Conditions the product must establish (already guarded by the path):
+    /// a callee's `when`, and what a contract clause needs to be defined.
     goals: Vec<BoolExpr<'ctx>>,
+    /// Where the code does not trap: an index in bounds, a division that
+    /// does not trap (each guarded by its path). The side traps on an input
+    /// where one fails; see [`trap_equivalent`].
+    traps: Vec<BoolExpr<'ctx>>,
     /// Facts the product may assume (already guarded by the path).
     assumptions: Vec<BoolExpr<'ctx>>,
     returns: Vec<(BoolExpr<'ctx>, Sym<'ctx>, HeapState<'ctx>)>,
@@ -1195,6 +1208,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             env,
             fresh: 0,
             goals: Vec::new(),
+            traps: Vec::new(),
             assumptions: Vec::new(),
             returns: Vec::new(),
             loops: Vec::new(),
@@ -1492,7 +1506,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         if signed {
             ok = ok.and(wide.sge(self.ctx.bv_lit(0, width)));
         }
-        self.goals.push(st.pc.implies(ok));
+        self.traps.push(st.pc.implies(ok));
         st.pc = st.pc.and(ok);
         Ok(index.resize(64, signed))
     }
@@ -2220,7 +2234,7 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                     let minus_one = self.ctx.bv_lit(u128::MAX, width);
                     safe = safe.and(a.eq(min).and(b.eq(minus_one)).not());
                 }
-                self.goals.push(st.pc.implies(safe));
+                self.traps.push(st.pc.implies(safe));
             }
         }
         Self::known(exec::arith(op, l, r), "an operator")
@@ -2600,15 +2614,22 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
             // only where they hold: in a state where one fails, an
             // ill-defined clause (`x / 0 == 3`) could be false and would
             // hide that very failure.
-            let goals = self.goals.len();
+            let (goals, traps) = (self.goals.len(), self.traps.len());
             let mut at = St {
                 pc: st.pc,
                 vars: vars.clone(),
                 heap: st.heap.clone(),
                 allocs: st.allocs.clone(),
             };
-            match self.eval(&mut at, clause) {
+            // A clause is not run: what it needs to be defined is a goal at
+            // the call, not a trap of the caller.
+            let defined: Vec<BoolExpr<'ctx>> = Vec::new();
+            let value = self.eval(&mut at, clause);
+            let mut defined = defined;
+            defined.extend(self.traps.drain(traps..));
+            match value {
                 Ok(Some(Sym::Bool(b))) => {
+                    self.goals.extend(defined);
                     let sides = BoolExpr::conjunction(self.ctx, &self.goals[goals..]);
                     self.assumptions.push(st.pc.and(sides).implies(b));
                 }
@@ -3340,11 +3361,12 @@ fn run_body<'ctx>(side: &mut Side<'_, 'ctx>, inputs: &[Sym<'ctx>]) -> Result<(),
         {
             continue;
         }
-        let goals = side.goals.len();
+        let (goals, traps) = (side.goals.len(), side.traps.len());
         let mut at = st.clone();
         let value = side.eval(&mut at, clause);
-        let sides = BoolExpr::conjunction(side.ctx, &side.goals[goals..]);
-        side.goals.truncate(goals);
+        let mut defined: Vec<BoolExpr<'ctx>> = side.goals.drain(goals..).collect();
+        defined.extend(side.traps.drain(traps..));
+        let sides = BoolExpr::conjunction(side.ctx, &defined);
         if let Ok(Some(Sym::Bool(b))) = value {
             side.assumptions.push(sides.implies(b));
         }
@@ -3870,6 +3892,37 @@ fn show<'ctx>(values: &Values<'ctx>, model: &codira_smt::Model<'_>, value: Sym<'
     }
 }
 
+/// `eq` joins what must hold where neither version traps, or, with no trap
+/// in either, the goal itself.
+fn require<'ctx>(
+    trapping: bool,
+    goal: &mut BoolExpr<'ctx>,
+    same: &mut BoolExpr<'ctx>,
+    eq: BoolExpr<'ctx>,
+) {
+    if trapping {
+        *same = same.and(eq);
+    } else {
+        *goal = goal.and(eq);
+    }
+}
+
+/// The two versions trap on the same inputs, and where neither does,
+/// `same` holds. A side traps where one of its `traps` (each `pc => ok`)
+/// fails: the run stops there, and the process with it, whatever the
+/// version, so two versions that trap alike are equivalent there (a trap
+/// is compared as an event, not by its message).
+fn trap_equivalent<'ctx>(
+    ctx: &'ctx Context,
+    old: &[BoolExpr<'ctx>],
+    new: &[BoolExpr<'ctx>],
+    same: BoolExpr<'ctx>,
+) -> BoolExpr<'ctx> {
+    let old_traps = BoolExpr::conjunction(ctx, old).not();
+    let new_traps = BoolExpr::conjunction(ctx, new).not();
+    old_traps.iff(new_traps).and(old_traps.not().implies(same))
+}
+
 /// Proves that `new_fn` (in `new_db`) returns what `old_fn` (in `old_db`)
 /// returns, on every input satisfying both versions' `requires` and `when`,
 /// with every call modelled as `env` says. See the module docs.
@@ -3960,6 +4013,10 @@ pub fn prove_equivalence(
     let new_result = new_out.as_ref().map(|o| o.0);
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
+    // What must hold where neither version traps (with no trap in either,
+    // simply part of the goal).
+    let trapping = !old.traps.is_empty() || !new.traps.is_empty();
+    let mut same = ctx.bool_true();
     let mut heap_goals = Vec::new();
     let mut relied: Vec<String> = Vec::new();
     match (&old_out, &new_out) {
@@ -3980,7 +4037,7 @@ pub fn prove_equivalence(
                 };
             }
             if let Some(eq) = values.equal(*a, *b) {
-                goal = goal.and(eq);
+                require(trapping, &mut goal, &mut same, eq);
             }
             let related = match related_fields(old_db, &old, new_db, &new, env) {
                 Ok(r) => r,
@@ -4003,12 +4060,15 @@ pub fn prove_equivalence(
                 Err(construct) => return Equivalence::Unsupported { construct },
             }
             for (_, eq) in &heap_goals {
-                goal = goal.and(*eq);
+                require(trapping, &mut goal, &mut same, *eq);
             }
         }
         // A side that never returns is trivially partially equivalent;
         // only with both missing is there nothing to compare.
         _ => {}
+    }
+    if trapping {
+        goal = goal.and(trap_equivalent(&ctx, &old.traps, &new.traps, same));
     }
     for assumption in old.assumptions.iter().chain(&new.assumptions) {
         premise = premise.and(*assumption);
@@ -4367,7 +4427,10 @@ fn infer_coupling<'ctx>(
             rules.push((at_head.and(facts).and(it.body_pc), next));
         }
     }
-    let goal = BoolExpr::conjunction(ctx, &old.goals).and(BoolExpr::conjunction(ctx, &new.goals));
+    let goal = BoolExpr::conjunction(ctx, &old.goals)
+        .and(BoolExpr::conjunction(ctx, &new.goals))
+        .and(BoolExpr::conjunction(ctx, &old.traps))
+        .and(BoolExpr::conjunction(ctx, &new.traps));
     let facts = BoolExpr::conjunction(ctx, &old.assumptions)
         .and(BoolExpr::conjunction(ctx, &new.assumptions));
     let problem = Problem {
@@ -4424,14 +4487,26 @@ fn couple(
         iterate(&mut new, n, &inputs).map_err(|c| Equivalence::Unsupported { construct: c })?;
     let mut goal =
         BoolExpr::conjunction(&ctx, &old.goals).and(BoolExpr::conjunction(&ctx, &new.goals));
+    // Where neither iteration traps, the same values; and they trap alike
+    // (see `trap_equivalent`). With no trap in either, simply the goal.
+    let trapping = !old.traps.is_empty() || !new.traps.is_empty();
+    let mut same = ctx.bool_true();
     for (a, b) in old_it.out.iter().zip(&new_it.out) {
         if let Some(eq) = values.equal(*a, *b) {
-            goal = goal.and(eq);
+            if trapping {
+                same = same.and(eq);
+            } else {
+                goal = goal.and(eq);
+            }
         }
     }
     // `pair_loops` checked that the two write the same components.
     for ((_, a), (_, b)) in old_it.heap_out.iter().zip(&new_it.heap_out) {
-        goal = goal.and(a.eq(*b));
+        if trapping {
+            same = same.and(a.eq(*b));
+        } else {
+            goal = goal.and(a.eq(*b));
+        }
     }
     // The invariant: assumed of the shared state the iteration starts from
     // (the main query proved it where each body reaches the loop), and
@@ -4444,6 +4519,9 @@ fn couple(
             let again = invariant_over(&ctx, o, &it.next, invariant);
             goal = goal.and(it.body_pc.implies(again));
         }
+    }
+    if trapping {
+        goal = goal.and(trap_equivalent(&ctx, &old.traps, &new.traps, same));
     }
     for assumption in old.assumptions.iter().chain(&new.assumptions) {
         premise = premise.and(*assumption);
