@@ -27,20 +27,17 @@
 //         text_response(404, "not found\n".to_string())
 //     }
 //
-//     // One task per connection. A function value cannot cross to a task, so
-//     // the program names the handler inside its own task function:
-//     func connection(stream: TcpStream) {
-//         serve_connection(stream, app, server_config())
-//     }
+//     // One task per connection: `serve_concurrently` accepts and hands each
+//     // connection to a task of its own. The handler is a `send func`, a function
+//     // value that may cross to a task: a named function, or a closure that
+//     // captures only what can cross.
 //     public func main() {
 //         let listener = tcp_listen("0.0.0.0", 8080)!
-//         scope {
-//             while true {
-//                 let stream = accept(listener)!
-//                 spawn connection(stream)
-//             }
-//         }
+//         serve_concurrently(listener, app, server_config(), 1000000)
 //     }
+//
+// (`serve_tls_concurrently` is the same for HTTPS; `serve_connection` and
+// `serve_tls_connection` serve one connection, for a program that spawns its own.)
 //
 // What the server does by itself: answers a request it cannot parse with a 400
 // (and 431, 413, 501, 505 where those are what is wrong), closes after such an
@@ -346,4 +343,69 @@ public func serve_sequential(listener: TcpListener, handler: func(Request) -> Re
         }
     }
     Result.Ok(done)
+}
+
+// The task of one connection of `serve_concurrently`.
+func connection_task(stream: TcpStream, handler: send func(Request) -> Response, config: ServerConfig) {
+    let served = serve_connection(stream, handler, config)
+    if served < 0 {
+        return
+    }
+}
+
+// The task of one connection of `serve_tls_concurrently`.
+func tls_connection_task(stream: TcpStream, tls: TlsConfig, handler: send func(Request) -> Response, config: ServerConfig) {
+    let served = serve_tls_connection(stream, tls, handler, config)
+    if served < 0 {
+        return
+    }
+}
+
+// Accepts up to `max_connections` connections and serves each in a task of its own
+// (many clients at once; a slow one holds up no other), returning how many it
+// accepted, or the error that stopped the accepting (after the connections accepted
+// so far have been served: the tasks end before this returns). `handler` runs in
+// many tasks at once: it must not share mutable state without a lock.
+public func serve_concurrently(listener: TcpListener, handler: send func(Request) -> Response, config: ServerConfig, max_connections: i64) -> Result[i64, HttpError] {
+    var accepted: i64 = 0
+    var failed = false
+    scope {
+        while accepted < max_connections && !failed {
+            match accept(listener) {
+                Result.Ok(stream) -> {
+                    spawn connection_task(stream, handler, config)
+                    accepted += 1
+                },
+                Result.Err(_) -> { failed = true },
+            }
+        }
+    }
+    if failed {
+        Result.Err(HttpError.Network(-8))
+    } else {
+        Result.Ok(accepted)
+    }
+}
+
+// `serve_concurrently` for HTTPS: each connection does its TLS handshake in its own
+// task, so a client that stalls in the handshake holds up no other.
+public func serve_tls_concurrently(listener: TcpListener, tls: TlsConfig, handler: send func(Request) -> Response, config: ServerConfig, max_connections: i64) -> Result[i64, HttpError] {
+    var accepted: i64 = 0
+    var failed = false
+    scope {
+        while accepted < max_connections && !failed {
+            match accept(listener) {
+                Result.Ok(stream) -> {
+                    spawn tls_connection_task(stream, tls, handler, config)
+                    accepted += 1
+                },
+                Result.Err(_) -> { failed = true },
+            }
+        }
+    }
+    if failed {
+        Result.Err(HttpError.Network(-8))
+    } else {
+        Result.Ok(accepted)
+    }
 }
