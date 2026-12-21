@@ -302,10 +302,10 @@ public func main() {}
 
 #[test]
 fn errors_of_a_module_a_std_module_imports_are_reported_too() {
-    // `std/sys/assert_compare.code` checks clean, but imports
-    // `std/builtin/traits.code`, which does not.
+    // `std/prelude.code` checks clean, but imports every module of `std/`,
+    // `std/builtin/dtype.code` among them, which does not.
     let program = r#"
-import std.sys.assert_compare.*
+import std.prelude.*
 
 public func main() {}
 "#;
@@ -314,11 +314,11 @@ public func main() {}
     let stderr = text(&output.stderr) + &text(&output.stdout);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("the standard-library module `std.builtin.traits`"),
+        stderr.contains("the standard-library module `std.builtin.dtype`"),
         "{stderr}"
     );
     assert!(
-        !stderr.contains("the standard-library module `std.sys.assert_compare`"),
+        !stderr.contains("the standard-library module `std.prelude`"),
         "{stderr}"
     );
 }

@@ -137,9 +137,11 @@ public func main() {
     println(f"{pick} {nand}")
 }
 "#);
-    assert_eq!(out, "false true false true\ntrue true Bool(false) 1\nfalse true\n10 false\n");
+    assert_eq!(
+        out,
+        "false true false true\ntrue true Bool(false) 1\nfalse true\n10 false\n"
+    );
 }
-
 
 #[test]
 fn ranges_count_contain_step_and_collect() {
