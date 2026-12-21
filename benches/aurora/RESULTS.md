@@ -99,6 +99,26 @@ Later commits of main were measured against the stored baseline:
   allocations of the map, its control words and its slots, and follows the
   allocation path (below).
 
+- **The allocation path** (same machine, 20M class instances of two words
+  that escape into a 1024-slot ring, so each is a heap allocation and dies
+  soon after; 15 interleaved runs, medians with the 2nd and 14th value).
+  Before: 578 ms [538, 760] = 28.9 ns per object, against 8.6 ns for a
+  Rust `Box::new` and drop; of that about 7 ns is the paced collections and
+  22 ns the allocation, 2.5x `Box`. Instructions per object (callgrind, 2M
+  objects): about 320 for the allocation, against about 60 for malloc:
+  `Heap::alloc` 104, `memset` for the payload 11, `alloc_payload` 47,
+  `codira_runtime::new` 26, `Type::is_concrete` 21, the stress check 27,
+  `alloc_or_collect` 20, `Type::from_raw` 17. `from_raw` took a strong count
+  of the type store with an atomic add on every allocation, from every
+  thread, and never gave it back. After borrowing the type instead, a
+  one-load stress check, a direct `is_concrete` and word stores for small
+  payloads: 441 ms [392, 543] = 22.1 ns per object (-24%, about 1.9x
+  `Box`), 12% fewer instructions: the time gain is larger than the
+  instruction gain because the removed atomic was the cost. What is left
+  is the layers of `Heap::alloc` and `alloc_payload` (the thread-cache
+  lookup, the safepoint and fault checks, the header initialisation), which
+  would be a rewrite of the safepoint path.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,
