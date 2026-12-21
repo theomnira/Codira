@@ -938,6 +938,10 @@ pub enum Pat {
         name: Name,
     }, // E.g. `a`
     Literal(Literal), // E.g. `42`
+    Range {
+        start: PatId,
+        end: PatId,
+    }, // E.g. `48u8..=57u8`
     TupleStruct {
         path: Option<Path>,
         args: Vec<PatId>,
@@ -953,10 +957,17 @@ pub enum Pat {
 
 impl Pat {
     pub fn walk_child_pats(&self, mut f: impl FnMut(PatId)) {
-        if let Pat::TupleStruct { args, .. } | Pat::Tuple(args) = self {
-            for &arg in args {
-                f(arg);
+        match self {
+            Pat::TupleStruct { args, .. } | Pat::Tuple(args) => {
+                for &arg in args {
+                    f(arg);
+                }
             }
+            Pat::Range { start, end } => {
+                f(*start);
+                f(*end);
+            }
+            _ => {}
         }
     }
 }
@@ -1856,6 +1867,12 @@ impl<'a> ExprCollector<'a> {
                     return id;
                 }
                 pat
+            }
+            ast::PatKind::RangePat(rp) => {
+                let mut bounds = rp.bounds();
+                let start = self.collect_pat_opt(bounds.next().map(ast::Pat::from));
+                let end = self.collect_pat_opt(bounds.next().map(ast::Pat::from));
+                Pat::Range { start, end }
             }
             ast::PatKind::TupleStructPat(ts) => {
                 let path = ts.path().and_then(Path::from_ast);

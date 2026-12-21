@@ -3913,6 +3913,29 @@ impl InferenceResultBuilder<'_> {
 
         match pattern {
             Pat::Bind { .. } | Pat::Wild | Pat::Missing => self.set_pat_type(pat, ty),
+            Pat::Range { start, end } => {
+                self.infer_match_pat(start, &ty);
+                self.infer_match_pat(end, &ty);
+                let normalized = self.normalize(&ty);
+                if !matches!(
+                    normalized.interned(),
+                    TyKind::Int(_)
+                        | TyKind::Float(_)
+                        | TyKind::InferenceVar(
+                            InferTy::Int(_) | InferTy::Float(_) | InferTy::Type(_)
+                        )
+                        | TyKind::Unknown
+                ) {
+                    self.diagnostics.push(InferenceDiagnostic::ExprError {
+                        id: pat.into(),
+                        message: format!(
+                            "range patterns only match numeric types, not `{}`",
+                            ty.display(self.db)
+                        ),
+                    });
+                }
+                self.set_pat_type(pat, ty);
+            }
             Pat::Literal(literal) => {
                 let literal_ty = match &literal {
                     Literal::Bool(_) => TyKind::Bool.intern(),
@@ -4369,7 +4392,7 @@ impl InferenceResultBuilder<'_> {
         match &self.body[pat] {
             Pat::Bind { .. } | Pat::Wild | Pat::Missing => true,
             Pat::Tuple(args) => args.iter().all(|&arg| self.is_irrefutable(arg)),
-            Pat::Path(_) | Pat::Literal(_) | Pat::TupleStruct { .. } => false,
+            Pat::Path(_) | Pat::Literal(_) | Pat::Range { .. } | Pat::TupleStruct { .. } => false,
         }
     }
 

@@ -2711,3 +2711,31 @@ fn a_literal_of_a_struct_with_private_fields_is_its_modules_alone() {
         "{diags}"
     );
 }
+
+#[test]
+fn match_inclusive_range_patterns_typecheck() {
+    let diags = crate::utils::tests::diagnostics_files(
+        r#"
+    //- /mod.code
+    func is_digit(b: u8) -> bool {
+        match b {
+            48u8..=57u8 -> true,
+            _ -> false,
+        }
+    }
+    func classify_signed(x: i32) -> i32 {
+        match x {
+            -10..=-1 -> -1,
+            0..=0 -> 0,
+            1..=10 -> 1,
+            _ -> 2,
+        }
+    }
+    public func main() {
+        let _ = is_digit(49u8)
+        let _ = classify_signed(-5)
+    }
+    "#,
+    );
+    assert!(diags.is_empty(), "expected no diagnostics, got:\n{diags}");
+}

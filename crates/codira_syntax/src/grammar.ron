@@ -395,6 +395,7 @@ Grammar(
         "BIND_PAT",
         "PLACEHOLDER_PAT",
         "LITERAL_PAT",
+        "RANGE_PAT",
         "PATH_PAT",
         "TUPLE_STRUCT_PAT",
         "TUPLE_PAT",
@@ -953,6 +954,7 @@ Grammar(
         ),
         "PlaceholderPat": (),
         "LiteralPat": (options: ["Literal"]),
+        "RangePat": (collections: [("bounds", "LiteralPat")]),
         "PathPat": (options: ["Path"]),
         "TupleStructPat": (
             options: ["Path"],
@@ -973,6 +975,7 @@ Grammar(
                 "BindPat",
                 "PlaceholderPat",
                 "LiteralPat",
+                "RangePat",
                 "PathPat",
                 "TupleStructPat",
                 "TuplePat",
