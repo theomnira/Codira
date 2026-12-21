@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-86 of 120 std modules are importable from a program
+91 of 120 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -27,12 +27,17 @@ importable:
   std.cap.cap
   std.cmp.cmp
   std.collections.binary_heap
+  std.collections.bitset
   std.collections.counter
   std.collections.deque
+  std.collections.dict
   std.collections.frozen
+  std.collections.linked_list
+  std.collections.list
   std.collections.map
   std.collections.optional
   std.collections.set
+  std.collections.span
   std.collections.string
   std.complex.complex
   std.complex.complex_string
@@ -122,21 +127,6 @@ std.builtin.types
     needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare
 std.collections.array
     check (50 diagnostics): std/collections/array.code:12: undefined type `FixedBuf[T, N]`
-std.collections.bitset
-    check (37 diagnostics): std/collections/bitset.code:13: undefined type `Pointer[u64]`
-    needs: an import of `Pointer` (std.memory.pointer), and its own fixes
-std.collections.dict
-    check (90 diagnostics): std/collections/dict.code:34: undefined type `Pointer[Entry[K, V]]`
-    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only); superseded by `Map` (std.collections.map)
-std.collections.linked_list
-    check (134 diagnostics): std/collections/linked_list.code:11: undefined type `Pointer[Node[T]]`
-    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)
-std.collections.list
-    check (55 diagnostics): std/collections/list.code:10: undefined type `Pointer[T]`
-    needs: a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, `sort`, `map`, .. are builtin methods
-std.collections.span
-    check (31 diagnostics): std/collections/span.code:11: undefined type `Pointer[T]`
-    needs: a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain data only)
 std.gpu.globals
     check (102 diagnostics): std/gpu/globals.code:40: the module-level `let` `WARP_SIZE` is lazily initialised (its initializer is not a constant: it calls a function, which would run when the program starts; compute the value in a function and call that where it is needed), which needs an initializer that only computes (it may allocate, panic and loop, and read other lazy `let`s), but it does this: a method call the analysis cannot resolve (runs code outside the analysis, starts concurrent tasks, performs algebraic effects, handles `secret` data and needs a capability) `public let WARP_SIZE: usize = _resolve_warp_size();`
 std.gpu.host_info
@@ -158,7 +148,7 @@ std.os.os
 std.pathlib.path
     check (31 diagnostics): std/pathlib/path.code:71: mismatched type `this._raw.rfind("/")`
 std.prelude
-    check (641 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
+    check (501 diagnostics): std/builtin/bool.code:148: a trait is not a type: write `dyn Trait` for a value of any type implementing it (a trait object, called through a vtable), or take a generic parameter bounded by the trait (`[T: Trait]`, resolved per instantiation) `Hasher`
 std.random.random
     check (34 diagnostics): std/random/random.code:27: module-level `var` is not supported: `spawn`ed tasks run in parallel, so state every task could write (`_global_rng`) would be a data race; keep the state in a class instance passed to the code that needs it (and hand it to one task at a time, or through a channel), or make it a module-level `let` if it never changes `let mut _global_rng: RngState = RngState { s0: 0, s1: 0, s2:...`
     needs: module-level mutable state (its generator is a global, and the compiler rejects a module-level `var`)
