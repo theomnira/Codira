@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - End-to-end tests of the path modules of `std` (`std.os.path`,
-//!   `std.pathlib.path`): programs built and run by the real `codira`
-//!   binary split, join and normalise paths and ask the file system about
-//!   a directory, a file and a link the test created.
+//!   `std.pathlib.path`): programs built and run by the real `codira` binary
+//!   split, join and normalise paths and ask the file system about a directory,
+//!   a file and a link the test created.
 
 use std::{
     path::{Path, PathBuf},
@@ -52,7 +52,13 @@ fn ok(source: &str) -> String {
 #[test]
 fn os_path_splits_joins_normalises_and_asks_the_file_system() {
     let scratch = tempfile::tempdir().unwrap();
+    // On Windows, `canonicalize` puts a `\\?\` prefix on the path, and such
+    // a path takes no `/` separators, which `join` writes; it is dropped.
     let root = scratch.path().canonicalize().unwrap();
+    let root = match root.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) => std::path::PathBuf::from(rest),
+        None => root,
+    };
     std::fs::create_dir(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/data.txt"), "x").unwrap();
     #[cfg(unix)]
@@ -103,14 +109,21 @@ public func main() {{
     println(f"{{link}} {{plain}}")
 }}
 "#,
-        root = root.display()
+        root = root.display().to_string().replace('\\', "\\\\")
     );
     let out = ok(&source);
-    let expected_link = if cfg!(unix) { "true false" } else { "false false" };
+    let expected_link = if cfg!(unix) {
+        "true false"
+    } else {
+        "false false"
+    };
+    // A relative path made absolute is under the current directory, which
+    // on Windows starts with a drive rather than `/`.
+    let rel_is_absolute = !cfg!(windows);
     assert_eq!(
         out,
         format!(
-            "a/b\na/b\n/b\na/b/c\n/usr/lib\nlibc.so\n/\ntrue\ndir/archive.tar\n.gz\n.bashrc\ntrue\nc.txt\n/a/b\n/a/b/d\n../x\n.\n/r\ntrue\ntrue true false false true\n{expected_link}\n"
+            "a/b\na/b\n/b\na/b/c\n/usr/lib\nlibc.so\n/\ntrue\ndir/archive.tar\n.gz\n.bashrc\ntrue\nc.txt\n/a/b\n/a/b/d\n../x\n.\n/r\n{rel_is_absolute}\ntrue true false false true\n{expected_link}\n"
         )
     );
 }

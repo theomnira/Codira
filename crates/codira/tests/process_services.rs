@@ -3,13 +3,13 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - End-to-end test of `std.process.process` (Unix): a Codira program run
-//!   by the real `codira` binary starts child processes and checks what they
-//!   did: an exit code, the output of a program captured through a pipe,
-//!   standard input fed through a pipe and closed for end-of-file, an
-//!   argument that holds shell syntax arriving unchanged, an environment
-//!   variable and a working directory given to a child, a signal that ended
-//!   one, a program that does not exist, and a child killed while it runs.
+//! - End-to-end test of `std.process.process` (Unix): a Codira program run by
+//!   the real `codira` binary starts child processes and checks what they did:
+//!   an exit code, the output of a program captured through a pipe, standard
+//!   input fed through a pipe and closed for end-of-file, an argument that
+//!   holds shell syntax arriving unchanged, an environment variable and a
+//!   working directory given to a child, a signal that ended one, a program
+//!   that does not exist, and a child killed while it runs.
 
 // The service under test is Unix-only; elsewhere the file would hold only
 // unused helpers, which `-D warnings` rejects.

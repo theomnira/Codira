@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - End-to-end tests of trait objects (`dyn Trait`): values of structs,
-//!   classes and primitives in one `[dyn Shape]`, calls through the vtable
-//!   (an overriding method and a default one), objects returned from a
-//!   function, `downcast()` to the concrete type, the object-safety errors,
-//!   the effects of making and calling one, and the Cranelift refusal.
+//!   classes and primitives in one `[dyn Shape]`, calls through the vtable (an
+//!   overriding method and a default one), objects returned from a function,
+//!   `downcast()` to the concrete type, the object-safety errors, the effects
+//!   of making and calling one, and the Cranelift refusal.
 
 use std::{path::Path, process::Command};
 
@@ -159,7 +159,10 @@ fn object_safety_and_misuse_are_rejected() {
     ];
     for (source, message) in cases {
         let stderr = run_err(&[("mod.code", source)]);
-        assert!(stderr.contains(message), "expected `{message}` in:\n{stderr}");
+        assert!(
+            stderr.contains(message),
+            "expected `{message}` in:\n{stderr}"
+        );
     }
 }
 

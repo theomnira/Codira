@@ -49,7 +49,8 @@ impl TreeSink for TextTreeSink<'_> {
         match mem::replace(&mut self.state, State::Normal) {
             State::PendingStart => {
                 self.inner.start_node(kind);
-                // No need to attach trivias to previous node; there is no previous node.
+                // No need to attach trivias to previous node; there is no
+                // previous node.
                 return;
             }
             State::PendingFinish => self.inner.finish_node(),

@@ -3,8 +3,8 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - The read of a lazily initialised module-level `let`: the value lives in
-//!   a runtime-owned cell (its address is in a `codira.lazy:` dispatch-table
+//! - The read of a lazily initialised module-level `let`: the value lives in a
+//!   runtime-owned cell (its address is in a `codira.lazy:` dispatch-table
 //!   slot), and a read is
 //!
 //!   ```text
@@ -67,7 +67,9 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .builder
             .build_load(i32_type, cell, "lazy.state")
             .expect("failed to load the state of a lazy cell");
-        let load = state.as_instruction_value().expect("a load is an instruction");
+        let load = state
+            .as_instruction_value()
+            .expect("a load is an instruction");
         load.set_alignment(4).expect("4 is a valid alignment");
         load.set_atomic_ordering(inkwell::AtomicOrdering::Acquire)
             .expect("a load can be atomic");

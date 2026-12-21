@@ -506,10 +506,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let scalar = matches!(self.shape(&ty), Shape::Int(_) | Shape::Bool);
         let (place, value) = if scalar {
             let place = self.eval_place(state, lhs)?;
-            let current = match compound {
-                Some(_) => Some(self.read_place(state, &place, &ty)),
-                None => None,
-            };
+            let current = compound.map(|_| self.read_place(state, &place, &ty));
             let value = self.eval(state, rhs)?;
             let value = match (compound, current) {
                 (Some(op), Some(current)) => {

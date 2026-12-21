@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The error type of the storage engine: I/O failures, detected
-//!   corruption, write-write conflicts, a poisoned database, and schema
-//!   errors from the table layer.
+//! - The error type of the storage engine: I/O failures, detected corruption,
+//!   write-write conflicts, a poisoned database, and schema errors from the
+//!   table layer.
 
 use std::{fmt, io};
 

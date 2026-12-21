@@ -247,7 +247,8 @@ pub(crate) fn binary<'ctx>(op: BinOp, lhs: Sym<'ctx>, rhs: Sym<'ctx>) -> Option<
                 BinOp::BitwiseAnd => int(l.bitand(r)),
                 BinOp::BitwiseOr => int(l.bitor(r)),
                 BinOp::BitwiseXor => int(l.bitxor(r)),
-                // The amount is taken modulo the width, as in the compiled code.
+                // The amount is taken modulo the width, as in the compiled
+                // code.
                 BinOp::LeftShift => int(l.shl(super::exec::shift_amount(r))),
                 BinOp::RightShift if signed => int(l.ashr(super::exec::shift_amount(r))),
                 BinOp::RightShift => int(l.lshr(super::exec::shift_amount(r))),

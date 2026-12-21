@@ -84,7 +84,8 @@ fn trace_collect() {
     assert_eq!(events.next(), Some(Event::Start));
     assert_eq!(events.next(), Some(Event::End));
     assert_eq!(events.next(), Some(Event::Start));
-    assert_variant!(events.next(), Some(Event::Deallocation(..))); // Don't care about the order
+    assert_variant!(events.next(), Some(Event::Deallocation(..))); // Don't care
+                                                                   // about the order
     assert_variant!(events.next(), Some(Event::Deallocation(..)));
     assert_eq!(events.next(), Some(Event::End));
     assert_eq!(events.next(), None);

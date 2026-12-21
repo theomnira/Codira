@@ -752,6 +752,10 @@ public func main() {
     assert_eq!(run_ok(source), expected);
     let dir = package_with(source);
     let output = codira_run(dir.path(), &["--jit"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 }

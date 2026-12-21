@@ -4,16 +4,17 @@
 //!
 //! Functionality:
 //! - End-to-end tests of `std.net.tls` and of HTTPS in `std.http`, over real
-//!   TCP connections on the loopback interface, against peers that are not ours.
-//! - A server written in Codira (`serve_tls_connection`) is driven by `curl` and
-//!   `openssl s_client`: a request and a body in each direction, a connection
-//!   kept for two requests, the protocol and ALPN agreed, and the refusals a
-//!   client must make (a certificate from an authority it does not trust, one
-//!   for another name), and a client that does not speak TLS.
+//!   TCP connections on the loopback interface, against peers that are not
+//!   ours.
+//! - A server written in Codira (`serve_tls_connection`) is driven by `curl`
+//!   and `openssl s_client`: a request and a body in each direction, a
+//!   connection kept for two requests, the protocol and ALPN agreed, and the
+//!   refusals a client must make (a certificate from an authority it does not
+//!   trust, one for another name), and a client that does not speak TLS.
 //! - A client written in Codira (`get`, `fetch_tls`) talks to a TLS server
 //!   written in Rust (`rustls`): it trusts the authority it is given, refuses
-//!   one it is not, refuses a certificate for another name, an expired one,
-//!   and a connection cut without `close_notify`.
+//!   one it is not, refuses a certificate for another name, an expired one, and
+//!   a connection cut without `close_notify`.
 //!
 //! Certificates are made on the spot by a throwaway authority.
 
@@ -149,8 +150,18 @@ impl Program {
         let status = self.child.wait().unwrap();
         let mut stdout = String::new();
         let mut stderr = String::new();
-        self.child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
-        self.child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        self.child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
         (status.success(), stdout, stderr)
     }
 }
@@ -221,14 +232,27 @@ func text_of(path: str) -> String {{
     }}
 }}
 "#,
-        cert = cert.display(),
-        key = key.display(),
+        cert = cert.display().to_string().replace('\\', "\\\\"),
+        key = key.display().to_string().replace('\\', "\\\\"),
     )
 }
+
+/// Where curl writes a body nobody reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Options every curl call here takes: on Windows, curl's TLS (Schannel)
+/// asks for the revocation status of the test authority's certificate,
+/// which nothing can answer, and refuses the connection.
+const CURL_TLS: &[&str] = if cfg!(windows) {
+    &["--ssl-no-revoke"]
+} else {
+    &[]
+};
 
 fn curl(args: &[&str]) -> (bool, String, String) {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "30"])
+        .args(CURL_TLS)
         .args(args)
         .output()
         .expect("curl is needed for this test");
@@ -258,7 +282,13 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     let url = |path: &str| format!("https://localhost:{port}{path}");
 
     // A GET, with the protocol curl reports.
-    let (ok, out, err) = curl(&["--cacert", ca_arg, "-w", "|%{http_code}|%{http_version}", &url("/hello")]);
+    let (ok, out, err) = curl(&[
+        "--cacert",
+        ca_arg,
+        "-w",
+        "|%{http_code}|%{http_version}",
+        &url("/hello"),
+    ]);
     assert!(ok, "{err}");
     assert_eq!(out, "hello over tls\n|200|1.1");
 
@@ -272,7 +302,15 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     let file = dir.path().join("payload");
     std::fs::write(&file, &payload).unwrap();
     let echoed = Command::new("curl")
-        .args(["-sS", "--max-time", "30", "--cacert", ca_arg, "--data-binary"])
+        .args(CURL_TLS)
+        .args([
+            "-sS",
+            "--max-time",
+            "30",
+            "--cacert",
+            ca_arg,
+            "--data-binary",
+        ])
         .arg(format!("@{}", file.display()))
         .arg(url("/echo"))
         .output()
@@ -283,8 +321,13 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     assert!(ok);
     assert_eq!(out.len(), 300_000);
 
-    // By IP address: the certificate carries the address, and is checked for it.
-    let (ok, out, err) = curl(&["--cacert", ca_arg, &format!("https://127.0.0.1:{port}/hello")]);
+    // By IP address: the certificate carries the address, and is checked for
+    // it.
+    let (ok, out, err) = curl(&[
+        "--cacert",
+        ca_arg,
+        &format!("https://127.0.0.1:{port}/hello"),
+    ]);
     assert!(ok, "{err}");
     assert_eq!(out, "hello over tls\n");
 
@@ -294,12 +337,18 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     assert!(err.to_lowercase().contains("certificate"), "{err}");
 
     // ALPN: the server accepts http/1.1.
-    let (ok, _, err) = curl(&["-v", "-o", "/dev/null", "--cacert", ca_arg, &url("/hello")]);
+    let (ok, _, err) = curl(&["-v", "-o", NULL_DEVICE, "--cacert", ca_arg, &url("/hello")]);
     assert!(ok, "{err}");
-    assert!(err.contains("ALPN: server accepted http/1.1"), "{err}");
+    // curl 7.x words it "ALPN, server accepted to use http/1.1", curl 8 says
+    // "ALPN: server accepted http/1.1"; the runners have both.
+    assert!(
+        err.contains("ALPN: server accepted http/1.1")
+            || err.contains("ALPN, server accepted to use http/1.1"),
+        "{err}"
+    );
 
-    // openssl: TLS 1.3 and TLS 1.2 both work, and the chain verifies against our
-    // authority; the same name checks for the other name fail.
+    // openssl: TLS 1.3 and TLS 1.2 both work, and the chain verifies against
+    // our authority; the same name checks for the other name fail.
     let s_client = |extra: &[&str]| {
         let mut child = Command::new("openssl")
             .args(["s_client", "-connect"])
@@ -328,8 +377,12 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
 
     // A client that does not speak TLS is dropped; the server goes on.
     let mut plain = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    plain.write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-    plain.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    plain
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    plain
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut seen = Vec::new();
     let _ = plain.read_to_end(&mut seen);
     assert!(!String::from_utf8_lossy(&seen).contains("hello over tls"));
@@ -342,9 +395,9 @@ fn curl_and_openssl_talk_to_a_codira_https_server() {
     drop(dir);
 }
 
-/// A TLS server in Rust: serves one request per connection, `limit` connections.
-/// `cut` ends each connection without `close_notify`. Returns the port and what
-/// each connection's request said.
+/// A TLS server in Rust: serves one request per connection, `limit`
+/// connections. `cut` ends each connection without `close_notify`. Returns the
+/// port and what each connection's request said.
 // `ring` is the provider the runtime uses; its default_provider() is deprecated
 // only because it offers no post-quantum key exchange.
 #[allow(deprecated)]
@@ -491,7 +544,7 @@ public func main() {{
     println(f"url: {{up}} {{us}}")
 }}
 "#,
-        ca = ca_file.display(),
+        ca = ca_file.display().to_string().replace('\\', "\\\\"),
         good = p_good,
         other = p_other,
         old = p_old,
@@ -500,8 +553,8 @@ public func main() {{
     );
     let out = run(&program);
     let lines: Vec<&str> = out.lines().collect();
-    // Each line, in order; "-104" is a refused certificate, and the indented line
-    // after it says why.
+    // Each line, in order; "-104" is a refused certificate, and the indented
+    // line after it says why.
     let expect: [(&str, &str); 12] = [
         ("good: 200 hello from rustls", ""),
         ("good ip: 200 hello from rustls", ""),

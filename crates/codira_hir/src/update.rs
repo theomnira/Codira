@@ -543,6 +543,7 @@ enum NamedWrite {
 /// write anywhere (`None`: everything). Inferred by `verify::frame_infer`,
 /// else its type-level write set, as a caller sees it.
 struct NamedFrame {
+    #[allow(clippy::type_complexity)]
     items: Vec<((Option<u32>, Option<Vec<String>>), NamedWrite)>,
     /// Per item, the heap components that name its object from its
     /// parameter: each step's class (as the heap names it) and field.
@@ -599,10 +600,7 @@ fn named_frame(db: &dyn HirDatabase, func: Function) -> NamedFrame {
             let TyKind::Struct(strukt, _) = ty.interned() else {
                 return None;
             };
-            let field = Struct::from(*strukt)
-                .fields(db)
-                .into_iter()
-                .nth(*idx as usize)?;
+            let field = (*strukt).fields(db).into_iter().nth(*idx as usize)?;
             steps.push((ty.display(db).to_string(), field.name(db).to_string()));
             ty = field.ty(db);
         }

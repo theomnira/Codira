@@ -5,10 +5,11 @@
 //! Functionality:
 //! - Tests of `GcPolicy` and the collection API: pacing collects a churning
 //!   mutator without any limit and follows the live set, pacing off collects
-//!   nothing, a host allocation never starts a paced collection, a failure at the limit reports what is live, back-to-back
-//!   blocking collections leave Codira code its window, concurrent blocking
-//!   calls coalesce, `request_collection` returns at once and is served, and
-//!   the statistics count all of it.
+//!   nothing, a host allocation never starts a paced collection, a failure at
+//!   the limit reports what is live, back-to-back blocking collections leave
+//!   Codira code its window, concurrent blocking calls coalesce,
+//!   `request_collection` returns at once and is served, and the statistics
+//!   count all of it.
 //!
 //! In a test binary of its own: the safepoint registry is process-wide, so a
 //! collection here stops the mutator threads of every other test in the same

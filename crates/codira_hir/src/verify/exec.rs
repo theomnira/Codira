@@ -301,7 +301,7 @@ pub(super) fn replace_identifier(text: &str, name: &str, with: &str) -> String {
     while i < chars.len() {
         let matches_here = chars[i..].starts_with(&target)
             && (i == 0 || (!is_word(chars[i - 1]) && chars[i - 1] != '.'))
-            && chars.get(i + target.len()).map_or(true, |c| !is_word(*c));
+            && chars.get(i + target.len()).is_none_or(|c| !is_word(*c));
         if matches_here {
             out.push_str(with);
             i += target.len();
@@ -1141,7 +1141,10 @@ impl<'ctx> Exec<'_, 'ctx> {
             return;
         }
         let receiver = receiver.map(|r| (r, data.inout_self()));
-        let operands = args.iter().copied().zip(data.inout_params().iter().copied());
+        let operands = args
+            .iter()
+            .copied()
+            .zip(data.inout_params().iter().copied());
         for (arg, inout) in receiver.into_iter().chain(operands) {
             if !inout {
                 continue;
@@ -2751,7 +2754,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                 };
             }
             ColumnSource::Elems(ty) => {
-                return Some(Term::Array(self.read_loc(&state.heap, &Loc::Elems(ty.clone()))));
+                return Some(Term::Array(
+                    self.read_loc(&state.heap, &Loc::Elems(ty.clone())),
+                ));
             }
             _ => {}
         }
@@ -3010,10 +3015,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                 }
             }
             for shape in shapes {
-                let (defs_before, named_before) = (
-                    self.defs.borrow().len(),
-                    self.named_arrays.borrow().len(),
-                );
+                let (defs_before, named_before) =
+                    (self.defs.borrow().len(), self.named_arrays.borrow().len());
                 *self.quant_bounds.borrow_mut() = shape
                     .iter()
                     .map(|level| match *level {
@@ -3088,10 +3091,11 @@ impl<'ctx> Exec<'_, 'ctx> {
                             if *inclusive { "=" } else { "" },
                         ));
                     }
-                    let predicate_text = fixed.iter().fold(
-                        self.frame.text(self.db, predicate),
-                        |t, (name, with)| replace_identifier(&t, name, with),
-                    );
+                    let predicate_text = fixed
+                        .iter()
+                        .fold(self.frame.text(self.db, predicate), |t, (name, with)| {
+                            replace_identifier(&t, name, with)
+                        });
                     text.push_str(&predicate_text);
                     out.push(infer::Templated {
                         formula,
@@ -3147,8 +3151,15 @@ impl<'ctx> Exec<'_, 'ctx> {
             add(ColumnSource::Var(pat), name.clone(), ty);
             // An unsigned loop index is also offered as a signed number, so
             // it can be compared with the signed locals it counts.
-            if let (Some(name), ColumnTy::Int { signed: false, width, .. }, true) =
-                (name, ty, loop_var == Some(pat))
+            if let (
+                Some(name),
+                ColumnTy::Int {
+                    signed: false,
+                    width,
+                    ..
+                },
+                true,
+            ) = (name, ty, loop_var == Some(pat))
             {
                 add(
                     ColumnSource::AsSigned(pat),
@@ -3166,7 +3177,8 @@ impl<'ctx> Exec<'_, 'ctx> {
                     (Sym::Bool(a), Sym::Bool(b)) => a.is_identical(b),
                     _ => false,
                 };
-                if let (false, Some(entry_ty)) = (same && !assigned.contains(&pat), ColumnTy::of(entry))
+                if let (false, Some(entry_ty)) =
+                    (same && !assigned.contains(&pat), ColumnTy::of(entry))
                 {
                     add(
                         ColumnSource::Entry(pat),
@@ -3261,16 +3273,29 @@ impl<'ctx> Exec<'_, 'ctx> {
                         continue;
                     };
                     let ty = match (&source, ty) {
-                        // `a.len()` is a `usize`; its signed twin is spelt `as iN`.
-                        (ColumnSource::Len { signed, .. }, ColumnTy::Int { signed: s, width, .. }) => {
+                        // `a.len()` is a `usize`; its signed twin is spelt `as
+                        // iN`.
+                        (
+                            ColumnSource::Len { signed, .. },
                             ColumnTy::Int {
-                                signed: s,
-                                width,
-                                tag: !*signed,
-                            }
-                        }
-                        (ColumnSource::Field { class, field, .. } | ColumnSource::OldField { class, field, .. }, ty) => {
-                            match class.strukt.fields(self.db).into_iter().nth(*field as usize) {
+                                signed: s, width, ..
+                            },
+                        ) => ColumnTy::Int {
+                            signed: s,
+                            width,
+                            tag: !*signed,
+                        },
+                        (
+                            ColumnSource::Field { class, field, .. }
+                            | ColumnSource::OldField { class, field, .. },
+                            ty,
+                        ) => {
+                            match class
+                                .strukt
+                                .fields(self.db)
+                                .into_iter()
+                                .nth(*field as usize)
+                            {
                                 Some(f) => self.tagged(ty, &f.ty(self.db)),
                                 None => ty,
                             }
@@ -3428,7 +3453,13 @@ impl<'ctx> Exec<'_, 'ctx> {
         // iteration. Over a range of integers it is the loop variable itself;
         // over anything else it is the ghost `index` (see `BodyContracts::
         // for_index`), counting from zero, bounded by an array's length.
-        let index_pat = self.frame.body.contracts().for_index.get(&for_expr).copied();
+        let index_pat = self
+            .frame
+            .body
+            .contracts()
+            .for_index
+            .get(&for_expr)
+            .copied();
         let counter = match (range, index_pat) {
             (Some((Sym::Int(start, ty), Sym::Int(end, _), inclusive)), _)
                 if start.width() == end.width() =>
@@ -3446,11 +3477,9 @@ impl<'ctx> Exec<'_, 'ctx> {
                 let ty = IntTy::usize().resolve(&self.db.target_data_layout());
                 let width = int_width(ty);
                 let end = match iterated {
-                    Some(Sym::Ref(arr, ty_idx)) if self.heap_on => {
-                        self.array_elem(ty_idx).map(|elem| {
-                            self.read_len(&state.heap, arr, &elem).resize(width, false)
-                        })
-                    }
+                    Some(Sym::Ref(arr, ty_idx)) if self.heap_on => self
+                        .array_elem(ty_idx)
+                        .map(|elem| self.read_len(&state.heap, arr, &elem).resize(width, false)),
                     _ => None,
                 };
                 Some(ForIndex {
@@ -3467,15 +3496,12 @@ impl<'ctx> Exec<'_, 'ctx> {
         let idx_pat = counter.map_or(pat, |c| c.pat);
         let entry_state = state.clone();
         let mut inferred: Option<usize> = None;
-        if self.infer.is_some()
-            && contract.invariants.is_empty()
-            && !self.contains_break(for_expr)
+        if self.infer.is_some() && contract.invariants.is_empty() && !self.contains_break(for_expr)
         {
             if let Some(ForIndex { start, ty, .. }) = counter {
                 let mut at_start = entry_state.clone();
                 self.bind(&mut at_start, idx_pat, Sym::Int(start, ty));
-                let mut assigned: Vec<PatId> =
-                    self.assigned_locals(for_expr).into_iter().collect();
+                let mut assigned: Vec<PatId> = self.assigned_locals(for_expr).into_iter().collect();
                 assigned.sort_by_key(|p| u32::from(p.into_raw()));
                 inferred = self.begin_inferred_loop(&at_start, for_expr, &assigned, Some(idx_pat));
             }
@@ -3515,17 +3541,21 @@ impl<'ctx> Exec<'_, 'ctx> {
         let element = self.fresh_for_ty(&self.frame.infer[pat].clone(), "for");
         // The index at the head of an arbitrary iteration, with what is known
         // of it: not before the start, before the end where there is one.
-        let head_index: Option<Sym<'ctx>> = counter.and_then(|c| {
+        let head_index: Option<Sym<'ctx>> = counter.map(|c| {
             if c.is_loop_var {
-                return Some(element);
+                return element;
             }
             let name = self.fresh_name("index");
-            Some(Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty))
+            Sym::Int(self.ctx.bv_var(&name, c.start.width()), c.ty)
         });
         let head_facts = match (counter, head_index) {
             (Some(c), Some(Sym::Int(i, _))) if c.start.width() == i.width() => {
                 let signed = c.ty.signedness.is_signed();
-                let from = if signed { c.start.sle(i) } else { c.start.ule(i) };
+                let from = if signed {
+                    c.start.sle(i)
+                } else {
+                    c.start.ule(i)
+                };
                 let to = c.end.map(|end| match (c.inclusive, signed) {
                     (false, true) => i.slt(end),
                     (false, false) => i.ult(end),
@@ -3547,14 +3577,14 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let (Some(c), Some(Sym::Int(i, _)), Some(Sym::Ref(arr, ty_idx))) =
             (counter, head_index, iterated)
         {
-            if !c.is_loop_var && self.heap_on && !self.loop_writes_elements(for_expr, &assigned_set_again)
+            if !c.is_loop_var
+                && self.heap_on
+                && !self.loop_writes_elements(for_expr, &assigned_set_again)
             {
                 if let Some(elem_ty) = self.array_elem(ty_idx) {
                     let at = self.read_elem(&body_state.heap, arr, &elem_ty, i.resize(64, false));
                     let same = match (element, at) {
-                        (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => {
-                            Some(x.eq(y))
-                        }
+                        (Sym::Int(x, _), Sym::Int(y, _)) if x.width() == y.width() => Some(x.eq(y)),
                         (Sym::Bool(x), Sym::Bool(y)) => Some(x.iff(y)),
                         _ => None,
                     };
@@ -3572,9 +3602,10 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let (Some(k), Some(index), Some(facts)) = (inferred, head_index, head_facts) {
             let mut at_head = body_state.clone();
             self.bind(&mut at_head, idx_pat, index);
-            if let (Some(atom), Some(terms)) =
-                (self.inferred_atom(k, &at_head), self.inferred_terms(k, &at_head))
-            {
+            if let (Some(atom), Some(terms)) = (
+                self.inferred_atom(k, &at_head),
+                self.inferred_terms(k, &at_head),
+            ) {
                 body_state.pc = body_state.pc.and(atom);
                 if let Some(infer) = self.infer.as_mut() {
                     infer.loops[k].head = terms;
@@ -3592,7 +3623,8 @@ impl<'ctx> Exec<'_, 'ctx> {
         let end_of_body = self.eval(&mut body_state, loop_body);
         let LoopFrame { breaks, continues } = self.loops.pop().unwrap_or_default();
         // The region's invariant, which the head assumes, must hold again at
-        // every back-edge and at every `break` (a `for` loop leaves by its head).
+        // every back-edge and at every `break` (a `for` loop leaves by its
+        // head).
         if let Some(before) = region_closed {
             if end_of_body.is_some() {
                 self.region_back_edge(&body_state, for_expr, before);
@@ -3719,7 +3751,11 @@ impl<'ctx> Exec<'_, 'ctx> {
         if let Some(value) = index {
             self.bind(&mut with_index, pat, value);
         }
-        self.pure(&self.frame, self.env_at(&with_index.vars, &with_index), clause)
+        self.pure(
+            &self.frame,
+            self.env_at(&with_index.vars, &with_index),
+            clause,
+        )
     }
 
     /// Whether the `size` bytes at `addr` lie inside one of this function's

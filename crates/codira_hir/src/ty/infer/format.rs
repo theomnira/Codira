@@ -3,8 +3,8 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Type checking of the holes with a format spec in an interpolated
-//!   literal (`f"{x:>8.3}"`, `Expr::Format`; see `builtin::format`).
+//! - Type checking of the holes with a format spec in an interpolated literal
+//!   (`f"{x:>8.3}"`, `Expr::Format`; see `builtin::format`).
 //!
 //! The value is inferred like any expression, a `{w}` width or precision as
 //! an integer of any type, and the hole is a `String`. Whether the spec

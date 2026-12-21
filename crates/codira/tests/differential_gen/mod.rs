@@ -3,37 +3,37 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - A seeded generator of random, well-typed Codira programs inside the
-//!   scalar core that both code generators compile: the LLVM backend
-//!   (`codira run`) and the Cranelift backend (`codira run --jit`).
+//! - A seeded generator of random, well-typed Codira programs inside the scalar
+//!   core that both code generators compile: the LLVM backend (`codira run`)
+//!   and the Cranelift backend (`codira run --jit`).
 //! - Every program is free of undefined behaviour by construction, so any
-//!   difference in what the two backends print is a bug in one of them (or in
-//!   a stage they share only partly), never a licence the language gives them:
+//!   difference in what the two backends print is a bug in one of them (or in a
+//!   stage they share only partly), never a licence the language gives them:
 //!   - integer `+`, `-`, `*`, unary `-` and casts wrap or truncate, which the
 //!     language defines and both backends implement;
 //!   - a shift amount is taken modulo the operand's width, which the language
 //!     defines (`agents/USING_CODIRA.md`, "Integer arithmetic"); half the
 //!     shifts mask it to `0..width` in the source, the others shift by any
 //!     value, negative and too-wide amounts included;
-//!   - a divisor is forced odd, and for a signed type also non-negative
-//!     (`(d & MAX) | 1`), so it is never zero and never `-1`: such a division
-//!     panics (on both backends), and a program that panics is not one whose
-//!     output can be compared;
-//!   - float-to-integer casts saturate (`NaN` gives 0) in both backends, as
-//!     the language defines them;
+//!   - a divisor is forced odd, and for a signed type also non-negative (`(d &
+//!     MAX) | 1`), so it is never zero and never `-1`: such a division panics
+//!     (on both backends), and a program that panics is not one whose output
+//!     can be compared;
+//!   - float-to-integer casts saturate (`NaN` gives 0) in both backends, as the
+//!     language defines them;
 //!   - functions only call functions generated before them, so there is no
 //!     recursion, and every loop runs a bounded counter that its body never
-//!     assigns, so every program terminates. A cost estimate bounds the
-//!     dynamic work of each function, so no program runs for long.
+//!     assigns, so every program terminates. A cost estimate bounds the dynamic
+//!     work of each function, so no program runs for long.
 //! - The subset is exactly what `crates/codira_cranelift/src/lib.rs` compiles:
-//!   integers of 8 to 64 bits, `f32`/`f64`, `bool`; `let`/`var`, assignment
-//!   and compound assignment; arithmetic, bitwise, shift, comparison and
-//!   logical operators; casts; `if`/`else` as a statement and as a value;
-//!   `while`; `loop` with `break` and with `break value`; `return`; calls; and
-//!   `println` of scalars and string literals. `for` and `continue` are not
-//!   generated: the Cranelift backend refuses both (they reach the catch-all
-//!   "this kind of expression"), and a refused program falls back to LLVM,
-//!   which would compare LLVM with itself.
+//!   integers of 8 to 64 bits, `f32`/`f64`, `bool`; `let`/`var`, assignment and
+//!   compound assignment; arithmetic, bitwise, shift, comparison and logical
+//!   operators; casts; `if`/`else` as a statement and as a value; `while`;
+//!   `loop` with `break` and with `break value`; `return`; calls; and `println`
+//!   of scalars and string literals. `for` and `continue` are not generated:
+//!   the Cranelift backend refuses both (they reach the catch-all "this kind of
+//!   expression"), and a refused program falls back to LLVM, which would
+//!   compare LLVM with itself.
 //! - Floats are printed directly: both backends print them as the runtime's
 //!   formatter does (regression test `float_printing_agrees` in
 //!   `differential.rs`).

@@ -2,30 +2,29 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of importing the standard library from a program
-//!   the real `codira` binary builds and
-//!   runs programs that `import std.<module>`, and the standard-library
-//!   modules they import are compiled into libraries of their own in the
-//!   program's `target/` directory, which the runtime loads with the
-//!   program.
-//! - A program computes a SHA-256 through `std.crypto.hash` and prints it;
-//!   one writes and reads back a file through `std.fs.fs`; one uses
+//! - End-to-end tests of importing the standard library from a program the real
+//!   `codira` binary builds and runs programs that `import std.<module>`, and
+//!   the standard-library modules they import are compiled into libraries of
+//!   their own in the program's `target/` directory, which the runtime loads
+//!   with the program.
+//! - A program computes a SHA-256 through `std.crypto.hash` and prints it; one
+//!   writes and reads back a file through `std.fs.fs`; one uses
 //!   `std.memory.region`, whose functions take and return a value struct.
 //! - Programs import `std.bit`, `std.math.constants`, `std.math.fast`,
 //!   `std.hashlib.hash`, `std.base64.base64` and `std.random.rng` and check
 //!   what they print against values computed independently: bit operations
-//!   exactly, the constants as the IEEE 754 values Rust has, the fast approximations
-//!   against Rust's libm within the error each states, FNV-1a and the
-//!   base16/32/64 encodings against the published test vectors, the
+//!   exactly, the constants as the IEEE 754 values Rust has, the fast
+//!   approximations against Rust's libm within the error each states, FNV-1a
+//!   and the base16/32/64 encodings against the published test vectors, the
 //!   generator against a reference xoshiro256**.
-//! - `std.math.math` against Rust's libm, `std.time.time`'s durations,
-//!   clocks and sleep, `std.complex.complex` against exact values, and
+//! - `std.math.math` against Rust's libm, `std.time.time`'s durations, clocks
+//!   and sleep, `std.complex.complex` against exact values, and
 //!   `std.sys.terminate`'s `panic` (its message on standard error and an
 //!   abnormal exit): all four call `panic`, which returns `Never`.
-//! - A program importing a standard-library module with errors does not
-//!   build, and the errors are reported against the standard-library file.
-//! - `std.json.json`: a document parsed, read, changed, built and printed
-//!   (its conformance and property tests are in `tests/json.rs`).
+//! - A program importing a standard-library module with errors does not build,
+//!   and the errors are reported against the standard-library file.
+//! - `std.json.json`: a document parsed, read, changed, built and printed (its
+//!   conformance and property tests are in `tests/json.rs`).
 
 use std::{
     path::{Path, PathBuf},
@@ -1112,8 +1111,8 @@ public func main() {
     show(total("{good}.missing"))
 }
 "#
-    .replace("{good}", good.to_str().unwrap())
-    .replace("{bad}", bad.to_str().unwrap());
+    .replace("{good}", &good.to_str().unwrap().replace('\\', "\\\\"))
+    .replace("{bad}", &bad.to_str().unwrap().replace('\\', "\\\\"));
     let (_dir, stdout) = run_ok(&[("mod.code", &program)]);
     assert_eq!(stdout, "42\n2\nnot found\n");
 }
@@ -1512,10 +1511,10 @@ public func main() {
 }
 
 /// The modules written against `String`: `std.collections.string`,
-/// `std.format.format`, `std.hashlib.string_hash`, `std.complex.complex_string`,
-/// `std.base64.base64_string` and `std.sys.arg`, checked against values
-/// computed independently (the hashes by Rust's FNV-1a, the encodings by the
-/// RFC 4648 test vectors).
+/// `std.format.format`, `std.hashlib.string_hash`,
+/// `std.complex.complex_string`, `std.base64.base64_string` and `std.sys.arg`,
+/// checked against values computed independently (the hashes by Rust's FNV-1a,
+/// the encodings by the RFC 4648 test vectors).
 #[test]
 fn std_string_modules_work() {
     let dir = package_with(&[(

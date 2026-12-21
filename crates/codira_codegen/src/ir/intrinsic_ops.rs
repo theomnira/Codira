@@ -14,6 +14,7 @@ use inkwell::{
 
 mod gpu;
 mod low_level;
+pub(crate) use low_level::cache_line_size_for;
 
 /// The width and interpretation of one memory access.
 #[derive(Clone, Copy, PartialEq, Eq)]

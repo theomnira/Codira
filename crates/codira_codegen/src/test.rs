@@ -739,9 +739,9 @@ fn fibonacci_loop() {
 
 #[test]
 fn loop_issue_llvm13() {
-    // A bug was surfaced by switching to LLVM13. When using a loop in code an exit
-    // block was generated which didnt have a predecessor (because nobody jumped
-    // to it), this caused LLVM13 to crash.
+    // A bug was surfaced by switching to LLVM13. When using a loop in code an
+    // exit block was generated which didnt have a predecessor (because nobody
+    // jumped to it), this caused LLVM13 to crash.
     test_snapshot(
         "loop_issue_llvm13",
         r#"
@@ -1105,10 +1105,10 @@ fn string_literal() {
     // A literal is `{ ptr, usize }` over a private constant global. Three
     // things this asserts, each load-bearing:
     //
-    //   - the global is `private unnamed_addr constant`, so the linker may merge
-    //     the two identical literals below into one copy;
-    //   - the length is the byte count and excludes the trailing NUL, which exists
-    //     only so the pointer can be handed to C unchanged;
+    //   - the global is `private unnamed_addr constant`, so the linker may
+    //     merge the two identical literals below into one copy;
+    //   - the length is the byte count and excludes the trailing NUL, which
+    //     exists only so the pointer can be handed to C unchanged;
     //   - the value is a constant struct, so a literal costs no instructions.
     test_snapshot_unoptimized(
         "string_literal",
@@ -1481,9 +1481,23 @@ fn test_snapshot_unoptimized(name: &str, text: &str) {
 }
 
 fn test_snapshot_with_optimization(name: &str, text: &str, opt: OptimizationLevel) {
+    test_snapshot_for(name, text, opt, Target::host_target().unwrap());
+}
+
+/// For a snapshot whose code LLVM shapes by the target's costs: on AArch64,
+/// which has no remainder instruction, a division and remainder pair becomes
+/// a division, a product and a difference. Taken for x86-64 Linux on every
+/// host, so the one snapshot holds everywhere.
+#[cfg(feature = "target-x86")]
+fn test_snapshot_on_x86_64(name: &str, text: &str) {
+    let target = Target::search("x86_64-unknown-linux-gnu").unwrap();
+    test_snapshot_for(name, text, OptimizationLevel::Default, target);
+}
+
+fn test_snapshot_for(name: &str, text: &str, opt: OptimizationLevel, target: Target) {
     let mut db = MockDatabase::with_files(text);
     db.set_optimization_level(opt);
-    db.set_target(Target::host_target().unwrap());
+    db.set_target(target);
 
     // Build and extra diagnostics
     let messages = RefCell::new(Vec::new());
@@ -1807,8 +1821,9 @@ fn tuple_expr() {
 /// a tuple costs nothing versus returning the values some other way, so
 /// stdlib signatures never have to trade clarity for speed.
 #[test]
+#[cfg(feature = "target-x86")]
 fn tuple_is_zero_overhead() {
-    test_snapshot(
+    test_snapshot_on_x86_64(
         "tuple_is_zero_overhead",
         r#"
     func divmod(a: i32, b: i32) -> (i32, i32) {
@@ -1936,8 +1951,9 @@ fn tuple_pattern() {
 /// function at once. Optimised, so the whole thing folds to a constant --
 /// destructuring costs nothing.
 #[test]
+#[cfg(feature = "target-x86")]
 fn tuple_pattern_is_zero_overhead() {
-    test_snapshot(
+    test_snapshot_on_x86_64(
         "tuple_pattern_is_zero_overhead",
         r#"
     func divmod(a: i64, b: i64) -> (i64, i64) {

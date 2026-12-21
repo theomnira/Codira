@@ -76,8 +76,9 @@ pub(crate) fn handle_completion(
 
     let position = from_lsp::file_position(&snapshot, params.text_document_position)?;
 
-    // If the completion was triggered after a single colon there is nothing to do.
-    // We only want completion after a *double* colon (::) or after a dot (.).
+    // If the completion was triggered after a single colon there is nothing to
+    // do. We only want completion after a *double* colon (::) or after a dot
+    // (.).
     if is_position_at_single_colon(&snapshot, position, params.context)? {
         return Ok(None);
     }
@@ -102,18 +103,21 @@ fn build_hierarchy_from_flat_list(
 
     // Iterate over all elements in the list from back to front.
     while let Some((mut node, parent_index)) = symbols_and_parent.pop() {
-        // If this node has children (added by the code below), they are in the reverse
-        // order. This is because we iterate the input from back to front.
+        // If this node has children (added by the code below), they are in the
+        // reverse order. This is because we iterate the input from back to
+        // front.
         if let Some(children) = &mut node.children {
             children.reverse();
         }
 
         // Get the parent index of the current node.
         let parent = match parent_index {
-            // If the parent doesnt have a node, directly use the result vector (its a root).
+            // If the parent doesnt have a node, directly use the result vector
+            // (its a root).
             None => &mut result,
 
-            // If there is a parent, get a reference to the children vector of that parent.
+            // If there is a parent, get a reference to the children vector of
+            // that parent.
             Some(i) => symbols_and_parent[i]
                 .0
                 .children

@@ -3,10 +3,10 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - A function whose `if` and `else` both end the process (or both
-//!   return) builds and runs: neither branch is followed by a jump to the
-//!   merge block, and the function does not append a `return` after a
-//!   block that is already terminated.
+//! - A function whose `if` and `else` both end the process (or both return)
+//!   builds and runs: neither branch is followed by a jump to the merge block,
+//!   and the function does not append a `return` after a block that is already
+//!   terminated.
 
 use std::{
     path::{Path, PathBuf},

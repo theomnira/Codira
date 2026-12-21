@@ -3,13 +3,13 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Proof stability measurement in the style of Mariposa (Zhou et al.,
-//!   OOPSLA 2023): decide one recorded query many times under different
-//!   solver seeds and different syntactic orderings (conjuncts of the
-//!   premise permuted, declarations reordered), and report whether the
-//!   verdict and the deterministic cost (Z3's `rlimit count`) hold still.
-//! - A query is *unstable* when its verdict differs between runs, or when
-//!   the cost of its proofs varies by more than a stated factor.
+//! - Proof stability measurement in the style of Mariposa (Zhou et al., OOPSLA
+//!   2023): decide one recorded query many times under different solver seeds
+//!   and different syntactic orderings (conjuncts of the premise permuted,
+//!   declarations reordered), and report whether the verdict and the
+//!   deterministic cost (Z3's `rlimit count`) hold still.
+//! - A query is *unstable* when its verdict differs between runs, or when the
+//!   cost of its proofs varies by more than a stated factor.
 //!
 //! Every run is reproducible: the permutation and the seed of run `i` are a
 //! function of the query text and `i` only.

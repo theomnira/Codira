@@ -4,6 +4,12 @@ on:
     branches:
       - main
       - release/*
+  # A change to how the release is built is checked before it merges.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/**
+      - scripts/install-llvm.sh
 
 env:
   RUSTFLAGS: -Dwarnings
@@ -16,17 +22,21 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - os: "ubuntu-latest"
+          # codira-launcher ships next to codira, which looks for it there
+          # when it builds an executable (crates/codira/src/ops/exe.rs).
+          # ubuntu-22.04 as in CI: scripts/install-llvm.sh has no LLVM 22
+          # packages for ubuntu-latest (26.04).
+          - os: "ubuntu-22.04"
             dir: linux-x86_64
-            artifacts: "codira libcodira_runtime.so"
+            artifacts: "codira codira-launcher libcodira_runtime.so"
             RUSTFLAGS: "-Dwarnings"
           - os: "windows-latest"
             dir: windows-x86_64
-            artifacts: "codira.exe codira_runtime.dll codira_runtime.dll.lib"
-            RUSTFLAGS: "-Dwarnings -Ctarget-feature=+crt-static"
+            artifacts: "codira.exe codira-launcher.exe codira_runtime.dll codira_runtime.dll.lib"
+            RUSTFLAGS: "-Dwarnings -Ctarget-feature=+crt-static -Lnative=C:\\winsdk-um-x64"
           - os: "macOS-latest"
             dir: macos-x86_64
-            artifacts: "codira libcodira_runtime.dylib"
+            artifacts: "codira codira-launcher libcodira_runtime.dylib"
             RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@v4
@@ -39,25 +49,14 @@ jobs:
           profile: minimal
           override: true
 
-      - name: Install LLVM (Linux)
-        if: runner.os == 'Linux'
-        run: sudo bash scripts/install-llvm.sh
+      # The same setup as CI: the shared action installs LLVM 22 on every
+      # platform, with lld@22 on macOS (codira_lld builds against its
+      # headers), and the Windows SDK libraries are linked where the static
+      # CRT build looks for them (psapi.lib and the rest).
+      - name: Link the Windows SDK libraries
+        uses: ./.github/actions/windows-sdk-libs
 
-      - name: Install LLVM (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          # llvm@14 is the wrong major version -- Codira targets LLVM 22.1
-          # (inkwell's `llvm22-1` feature) -- and was why this job's build
-          # never got as far as needing Z3 to fail on: it would have failed
-          # here first once LLVM version checking rejected the mismatch.
-          brew install llvm@22
-          llvm_prefix="$(brew --prefix llvm@22)"
-          echo "${llvm_prefix}/bin" >> "$GITHUB_PATH"
-          echo "LLVM_SYS_221_PREFIX=${llvm_prefix}" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=${llvm_prefix}/lib" >> "$GITHUB_ENV"
-
-      - name: Install LLVM (Windows)
-        if: runner.os == 'Windows'
+      - name: Install LLVM
         uses: ./.github/actions/install-llvm
 
       - name: Install Z3

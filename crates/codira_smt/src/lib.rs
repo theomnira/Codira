@@ -24,16 +24,16 @@
 //! is located and linked.
 
 pub mod cache;
-pub mod independent;
-pub mod portfolio;
 mod cores;
 mod ffi;
 mod horn;
+pub mod independent;
+pub mod portfolio;
 pub mod stability;
 
-pub use horn::{Definition, Horn, HornVerdict, View};
-
 use std::ffi::{c_int, CStr, CString};
+
+pub use horn::{Definition, Horn, HornVerdict, View};
 
 /// An owned Z3 context: the arena every expression, sort, and solver
 /// created through this crate's API lives in. Expressions and solvers
@@ -1094,15 +1094,26 @@ impl<'ctx> Term<'ctx> {
                 let n = unsafe { ffi::Z3_get_app_num_args(c, app) };
                 (0..n).map(move |i| unsafe { ffi::Z3_get_app_arg(c, app, i) })
             };
+            let product = || args().filter(|a| !numeral(*a)).count() >= 2;
+            let by_unknown = || args().nth(1).is_some_and(|d| !numeral(d));
             found = match decl {
-                ffi::Z3_OP_BMUL | ffi::Z3_OP_BSMUL_NO_OVFL..=ffi::Z3_OP_BSMUL_NO_UDFL => {
-                    args().filter(|a| !numeral(*a)).count() >= 2
-                }
-                ffi::Z3_OP_BSDIV..=ffi::Z3_OP_BSMOD
-                | ffi::Z3_OP_BSDIV0..=ffi::Z3_OP_BSMOD0
-                | ffi::Z3_OP_BSDIV_I..=ffi::Z3_OP_BSMOD_I => {
-                    args().nth(1).is_some_and(|d| !numeral(d))
-                }
+                ffi::Z3_OP_BMUL => product(),
+                ffi::Z3_OP_BSDIV..=ffi::Z3_OP_BSMOD => by_unknown(),
+                // The bit-vector operators past these are numbered
+                // differently by different Z3 releases (4.12 added
+                // overflow checks among them), so they go by name.
+                ffi::Z3_OP_BNUM..ffi::Z3_OP_BV_END => match unsafe { decl_name(c, ast) }.as_deref()
+                {
+                    Some(
+                        "bvsmul_noovfl" | "bvumul_noovfl" | "bvsmul_noudfl" | "bvsmul_ovfl"
+                        | "bvumul_ovfl",
+                    ) => product(),
+                    Some(
+                        "bvsdiv0" | "bvudiv0" | "bvsrem0" | "bvurem0" | "bvsmod0" | "bvsdiv_i"
+                        | "bvudiv_i" | "bvsrem_i" | "bvurem_i" | "bvsmod_i",
+                    ) => by_unknown(),
+                    _ => false,
+                },
                 _ => false,
             };
             !found
@@ -1234,6 +1245,19 @@ impl<'ctx> FuncDecl<'ctx> {
     pub fn range(&self) -> &Sort {
         &self.range
     }
+}
+
+/// The name of the operator applied at `ast`, an application: Z3's name for
+/// it (`bvsmul_noovfl`), which unlike its kind number is the same in every
+/// release.
+///
+/// # Safety
+///
+/// `ast` is an application in the context `c`.
+unsafe fn decl_name(c: ffi::Z3_context, ast: ffi::Z3_ast) -> Option<String> {
+    let decl = ffi::Z3_get_app_decl(c, ffi::Z3_to_app(c, ast));
+    let text = ffi::Z3_get_symbol_string(c, ffi::Z3_get_decl_name(c, decl));
+    (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
 }
 
 /// The linked Z3's own version string, e.g. `Z3 4.13.0.0`.
@@ -1580,8 +1604,8 @@ pub fn implies<'ctx>(
 mod tests {
     use super::*;
 
-    /// The operator codes `is_nonlinear` matches are Z3's, and it finds
-    /// products and divisions by a non-numeral but not by a numeral.
+    /// The operator codes and names `is_nonlinear` matches are Z3's, and it
+    /// finds products and divisions by a non-numeral but not by a numeral.
     #[test]
     fn nonlinear_terms_are_found() {
         let ctx = Context::new();
@@ -1597,13 +1621,16 @@ mod tests {
         assert_eq!(kind(Term::Bv(x.udiv(y))), ffi::Z3_OP_BSDIV + 1);
         assert_eq!(kind(Term::Bv(x.srem(y))), ffi::Z3_OP_BSDIV + 2);
         assert_eq!(kind(Term::Bv(x.urem(y))), ffi::Z3_OP_BSDIV + 3);
+        // The overflow checks are numbered differently by different Z3
+        // releases; their names are the same.
+        let name = |t: Term<'_>| unsafe { decl_name(ctx.raw, t.raw()) };
         assert_eq!(
-            kind(Term::Bool(x.mul_no_overflow(y, true))),
-            ffi::Z3_OP_BSMUL_NO_OVFL
+            name(Term::Bool(x.mul_no_overflow(y, true))).as_deref(),
+            Some("bvsmul_noovfl")
         );
         assert_eq!(
-            kind(Term::Bool(x.mul_no_overflow(y, false))),
-            ffi::Z3_OP_BSMUL_NO_OVFL + 1
+            name(Term::Bool(x.mul_no_overflow(y, false))).as_deref(),
+            Some("bvumul_noovfl")
         );
 
         for t in [x.mul(y), x.sdiv(y), x.udiv(y), x.srem(y), x.urem(y)] {

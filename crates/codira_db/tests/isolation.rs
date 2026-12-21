@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Isolation tests for the snapshot-isolation transactions: stable
-//!   snapshots, no dirty reads, first committer wins, no lost updates under
-//!   concurrent increments, consistent snapshots under concurrent transfers,
-//!   and a demonstration that write skew IS possible (snapshot isolation is
-//!   not serializable).
+//! - Isolation tests for the snapshot-isolation transactions: stable snapshots,
+//!   no dirty reads, first committer wins, no lost updates under concurrent
+//!   increments, consistent snapshots under concurrent transfers, and a
+//!   demonstration that write skew IS possible (snapshot isolation is not
+//!   serializable).
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},

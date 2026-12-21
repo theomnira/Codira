@@ -3,14 +3,13 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of `@region` functions: the same program with and
-//!   without the attribute returns the same result, with frame allocation off
-//!   and on; objects kept past their loop iteration, arrays whose length is
-//!   known only at run time and long array literals come from the region;
-//!   heap objects referred to only from region objects survive the
-//!   collections the heap limit forces; every region is closed and its
-//!   chunks released when the function returns, also through early
-//!   returns, `?` and recursion.
+//! - End-to-end tests of `@region` functions: the same program with and without
+//!   the attribute returns the same result, with frame allocation off and on;
+//!   objects kept past their loop iteration, arrays whose length is known only
+//!   at run time and long array literals come from the region; heap objects
+//!   referred to only from region objects survive the collections the heap
+//!   limit forces; every region is closed and its chunks released when the
+//!   function returns, also through early returns, `?` and recursion.
 //! - Region checks are on in debug builds (as these tests run): every close
 //!   also stops the world and verifies nothing refers into the region.
 

@@ -1128,7 +1128,9 @@ impl<'a> ExprCollector<'a> {
     fn collect_const_body(&mut self, node: &ast::ConstDef) {
         let body = self.collect_expr_opt(node.initializer());
         self.body_expr = Some(body);
-        let ret_type = self.type_ref_builder.alloc_from_node_opt(node.type_ref().as_ref());
+        let ret_type = self
+            .type_ref_builder
+            .alloc_from_node_opt(node.type_ref().as_ref());
         self.ret_type = Some(ret_type);
     }
 
@@ -1359,11 +1361,10 @@ impl<'a> ExprCollector<'a> {
                                 BinOp::BitwiseAnd => BinaryOp::ArithOp(ArithOp::BitAnd),
                                 BinOp::BitwiseOr => BinaryOp::ArithOp(ArithOp::BitOr),
                                 BinOp::BitwiseXor => BinaryOp::ArithOp(ArithOp::BitXor),
-                                //BinOp::Power => BinaryOp::ArithOp(ArithOp::Power),
+                                //BinOp::Power =>
+                                // BinaryOp::ArithOp(ArithOp::Power),
                                 BinOp::BooleanAnd => BinaryOp::LogicOp(LogicOp::And),
-                                BinOp::BooleanOr | BinOp::Implies => {
-                                    BinaryOp::LogicOp(LogicOp::Or)
-                                }
+                                BinOp::BooleanOr | BinOp::Implies => BinaryOp::LogicOp(LogicOp::Or),
                                 // `a <==> b` is `a == b`; the contract
                                 // checker only accepts it on booleans.
                                 BinOp::Iff => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
@@ -2153,8 +2154,8 @@ pub(crate) fn integer_lit(str: &str, suffix: Option<&str>) -> (Literal, Vec<Lite
     let (value, err) = if let Ok(i) = u128::from_str_radix(str, base) {
         (i, None)
     } else {
-        // Small bases are lexed as if they were base 10, e.g. the string might be
-        // `0b10201`. This will cause the conversion above to fail.
+        // Small bases are lexed as if they were base 10, e.g. the string might
+        // be `0b10201`. This will cause the conversion above to fail.
         let from_lexer = base < 10
             && str
                 .chars()
@@ -2553,8 +2554,7 @@ mod diagnostics {
                         // what `InvalidLiteral` says; the escape itself is
                         // inside the highlighted span, so the reader can see
                         // which one it was.
-                        LiteralError::InvalidByteEscape
-                        | LiteralError::UnknownEscape(_) => {
+                        LiteralError::InvalidByteEscape | LiteralError::UnknownEscape(_) => {
                             sink.push(InvalidLiteral { literal });
                         }
                         LiteralError::InvalidInterpolation(reason) => sink.push(ExprError {

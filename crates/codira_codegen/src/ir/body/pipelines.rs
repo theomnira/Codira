@@ -21,9 +21,9 @@
 //! - `next`: drop this element and pull the next one from the source (a
 //!   `filter` that rejects, a `skip` still counting);
 //! - `after`: this stage's stream has ended, so stop pulling from everything
-//!   that feeds it (a `take` that has given its `n` elements, a
-//!   `take_while` that has seen its first rejected element, a `zip` whose
-//!   other side is exhausted, a terminal that has its answer).
+//!   that feeds it (a `take` that has given its `n` elements, a `take_while`
+//!   that has seen its first rejected element, a `zip` whose other side is
+//!   exhausted, a terminal that has its answer).
 //!
 //! That is exactly the order of evaluation of Rust's pull-based iterators:
 //! each element passes through every stage before the next is pulled, and

@@ -34,8 +34,8 @@ impl Default for Config {
     fn default() -> Self {
         let target = Target::host_target();
         Config {
-            // This unwrap is safe because we only compile for targets that have an implemented host
-            // triple.
+            // This unwrap is safe because we only compile for targets that have
+            // an implemented host triple.
             target: target.unwrap(),
             optimization_lvl: OptimizationLevel::Default,
             mode: BuildMode::default(),

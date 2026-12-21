@@ -5,21 +5,21 @@
 //! Functionality:
 //! - End-to-end tests of `std.crypto.stream`, `std.crypto.mac` and
 //!   `std.crypto.kdf`: a Codira program built and run by the real `codira`
-//!   binary imports them and prints digests, tags and derived keys, which
-//!   are compared with the published test vectors (FIPS 180-4, RFC 4231,
-//!   RFC 5869) and with `std.crypto.hash`'s one-shot digest.
-//! - `std.crypto.aead`: a message sealed and opened under both algorithms
-//!   (the ciphertext of AES-256-GCM's empty-message case is the published
-//!   tag), and a tampered message refused without writing.
+//!   binary imports them and prints digests, tags and derived keys, which are
+//!   compared with the published test vectors (FIPS 180-4, RFC 4231, RFC 5869)
+//!   and with `std.crypto.hash`'s one-shot digest.
+//! - `std.crypto.aead`: a message sealed and opened under both algorithms (the
+//!   ciphertext of AES-256-GCM's empty-message case is the published tag), and
+//!   a tampered message refused without writing.
 //! - `std.crypto.ed25519` and `std.crypto.x25519`: the RFC 8032 and RFC 7748
-//!   vectors through a program, and a forged signature and a small-order
-//!   peer refused.
+//!   vectors through a program, and a forged signature and a small-order peer
+//!   refused.
 //! - `std.crypto.mlkem` and `std.crypto.mldsa`: a NIST ACVP key-generation
-//!   vector through a program (the first bytes of the key), a key exchange
-//!   and a signature end to end, and a forged ciphertext, a changed message
-//!   and a wrong context refused.
-//! - The error paths: a finished stream's handle, an unsupported algorithm,
-//!   a mismatched tag and an output longer than HKDF allows.
+//!   vector through a program (the first bytes of the key), a key exchange and
+//!   a signature end to end, and a forged ciphertext, a changed message and a
+//!   wrong context refused.
+//! - The error paths: a finished stream's handle, an unsupported algorithm, a
+//!   mismatched tag and an output longer than HKDF allows.
 
 use std::{
     path::{Path, PathBuf},

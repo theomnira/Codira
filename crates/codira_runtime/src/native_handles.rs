@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The generation-checked handle table behind the database
-//!   (`native_db`) and tensor (`native_ai`) services: the same scheme as the
-//!   file handles of `native_fs`, made generic and given a *kind* tag so that
-//!   a handle of one kind (a transaction) can never be mistaken for a handle
-//!   of another (a database) even though each kind has its own table.
+//! - The generation-checked handle table behind the database (`native_db`) and
+//!   tensor (`native_ai`) services: the same scheme as the file handles of
+//!   `native_fs`, made generic and given a *kind* tag so that a handle of one
+//!   kind (a transaction) can never be mistaken for a handle of another (a
+//!   database) even though each kind has its own table.
 //!
 //! A handle is a positive `i64`:
 //!

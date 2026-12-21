@@ -3,26 +3,26 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - The runtime's typed-table services: what the code a `table`
-//!   declaration expands to calls (see `codira_hir`'s `table_derive`), over
-//!   the engine's typed tables (`codira_db::table`) and the transactions of
-//!   `native_db`.
-//! - A table is described to every call by a *schema descriptor*, text of
-//!   the form `Users;id:i,name:T,age:i;id;by_age:age` -- name; columns
-//!   (`i` an `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter
-//!   is a nullable column); the primary-key columns, comma separated, in key
-//!   order; indexes as `index:column` or `index:column+column` for several
-//!   columns (the last part may be empty or missing). A column may end in
-//!   `=default` (see `parse_default`): what rows stored before the column
-//!   existed read as. `codira_dbt_ensure` creates the table, or brings a
-//!   stored one to the descriptor (new columns, new and dropped indexes) or
-//!   refuses with a message naming the column. The descriptor is parsed on every call, so nothing outlives a
-//!   transaction and a stale descriptor cannot be trusted by accident.
-//! - Rows cross the boundary as *row handles*: a generation-checked handle
-//!   on a vector of column values, filled and read one column at a time.
-//!   Text moves a byte at a time, which keeps the boundary free of
-//!   addresses and layouts at the cost of speed. A query returns a *row-set
-//!   handle*, from which rows are copied into row handles.
+//! - The runtime's typed-table services: what the code a `table` declaration
+//!   expands to calls (see `codira_hir`'s `table_derive`), over the engine's
+//!   typed tables (`codira_db::table`) and the transactions of `native_db`.
+//! - A table is described to every call by a *schema descriptor*, text of the
+//!   form `Users;id:i,name:T,age:i;id;by_age:age` -- name; columns (`i` an
+//!   `i64`, `f` an `f64`, `b` a `bool`, `t` text; a capital letter is a
+//!   nullable column); the primary-key columns, comma separated, in key order;
+//!   indexes as `index:column` or `index:column+column` for several columns
+//!   (the last part may be empty or missing). A column may end in `=default`
+//!   (see `parse_default`): what rows stored before the column existed read as.
+//!   `codira_dbt_ensure` creates the table, or brings a stored one to the
+//!   descriptor (new columns, new and dropped indexes) or refuses with a
+//!   message naming the column. The descriptor is parsed on every call, so
+//!   nothing outlives a transaction and a stale descriptor cannot be trusted by
+//!   accident.
+//! - Rows cross the boundary as *row handles*: a generation-checked handle on a
+//!   vector of column values, filled and read one column at a time. Text moves
+//!   a byte at a time, which keeps the boundary free of addresses and layouts
+//!   at the cost of speed. A query returns a *row-set handle*, from which rows
+//!   are copied into row handles.
 //!
 //! Errors are `DB_ERR_*` codes; the table layer adds [`DB_ERR_DUPLICATE_KEY`]
 //! (an `insert` of a key the table has) and uses [`DB_ERR_SCHEMA`] for a
@@ -123,7 +123,7 @@ fn parse_default(ty: ColumnType, text: &str) -> Option<Value> {
             _ => return None,
         }),
         ColumnType::Text => {
-            if text.len() % 2 != 0 {
+            if !text.len().is_multiple_of(2) {
                 return None;
             }
             let bytes: Option<Vec<u8>> = (0..text.len())
@@ -288,23 +288,24 @@ fn set_cell(row: i64, column: i64, edit: impl FnOnce(&mut Cell)) -> i32 {
 /// Reads one column of a row.
 fn cell_of<R>(row: i64, column: i64, read: impl FnOnce(&Cell) -> Option<R>) -> Option<R> {
     let rows = ROWS.lock();
-    let cell = rows
-        .get(row)?
-        .get(usize::try_from(column).ok()?)?;
+    let cell = rows.get(row)?.get(usize::try_from(column).ok()?)?;
     read(cell)
 }
 
-/// Stores an `i64` in a column of a row. Returns `0` or a negative `DB_ERR_*` code.
+/// Stores an `i64` in a column of a row. Returns `0` or a negative `DB_ERR_*`
+/// code.
 pub extern "C" fn codira_dbt_row_set_i64(row: i64, column: i64, value: i64) -> i32 {
     guarded(|| set_cell(row, column, |c| *c = Cell::I64(value)))
 }
 
-/// Stores an `f64` in a column of a row. Returns `0` or a negative `DB_ERR_*` code.
+/// Stores an `f64` in a column of a row. Returns `0` or a negative `DB_ERR_*`
+/// code.
 pub extern "C" fn codira_dbt_row_set_f64(row: i64, column: i64, value: f64) -> i32 {
     guarded(|| set_cell(row, column, |c| *c = Cell::F64(value)))
 }
 
-/// Stores a `bool` (non-zero is true) in a column of a row. Returns `0` or a negative `DB_ERR_*` code.
+/// Stores a `bool` (non-zero is true) in a column of a row. Returns `0` or a
+/// negative `DB_ERR_*` code.
 pub extern "C" fn codira_dbt_row_set_bool(row: i64, column: i64, value: i32) -> i32 {
     guarded(|| set_cell(row, column, |c| *c = Cell::Bool(value != 0)))
 }
@@ -339,9 +340,7 @@ pub extern "C" fn codira_dbt_row_set_null(row: i64, column: i64) -> i32 {
 
 /// Whether a column is NULL (`1`) or not (`0`).
 pub extern "C" fn codira_dbt_row_is_null(row: i64, column: i64) -> i32 {
-    guarded(|| {
-        cell_of(row, column, |c| Some(i32::from(matches!(c, Cell::Null)))).unwrap_or(0)
-    })
+    guarded(|| cell_of(row, column, |c| Some(i32::from(matches!(c, Cell::Null)))).unwrap_or(0))
 }
 
 /// The `i64` in a column, or `0` if it holds something else (check types with
@@ -472,12 +471,22 @@ fn write_row(txn: i64, schema_addr: usize, schema_len: usize, row: i64, replace:
 }
 
 /// Inserts the row; `DB_ERR_DUPLICATE_KEY` if its key is taken.
-pub extern "C" fn codira_dbt_insert(txn: i64, schema_addr: usize, schema_len: usize, row: i64) -> i32 {
+pub extern "C" fn codira_dbt_insert(
+    txn: i64,
+    schema_addr: usize,
+    schema_len: usize,
+    row: i64,
+) -> i32 {
     guarded(|| write_row(txn, schema_addr, schema_len, row, false))
 }
 
 /// Inserts the row, or replaces the one with its key.
-pub extern "C" fn codira_dbt_upsert(txn: i64, schema_addr: usize, schema_len: usize, row: i64) -> i32 {
+pub extern "C" fn codira_dbt_upsert(
+    txn: i64,
+    schema_addr: usize,
+    schema_len: usize,
+    row: i64,
+) -> i32 {
     guarded(|| write_row(txn, schema_addr, schema_len, row, true))
 }
 
@@ -520,7 +529,12 @@ pub extern "C" fn codira_dbt_get(txn: i64, schema_addr: usize, schema_len: usize
 
 /// Deletes the row whose primary key is in the row `key`.
 /// Returns `1` if it existed, `0` if not, or a negative `DB_ERR_*` code.
-pub extern "C" fn codira_dbt_delete(txn: i64, schema_addr: usize, schema_len: usize, key: i64) -> i32 {
+pub extern "C" fn codira_dbt_delete(
+    txn: i64,
+    schema_addr: usize,
+    schema_len: usize,
+    key: i64,
+) -> i32 {
     guarded(|| {
         let schema = match parse_schema(schema_addr, schema_len) {
             Ok(schema) => schema,
@@ -841,10 +855,17 @@ fn parse_steps(addr: usize, len: usize) -> Result<Vec<Step>, i32> {
         steps.push(match kind {
             "rename" => {
                 let (from, to) = rest.split_once('>').ok_or_else(bad)?;
-                Step::Rename { from: from.into(), to: to.into() }
+                Step::Rename {
+                    from: from.into(),
+                    to: to.into(),
+                }
             }
-            "retype" => Step::Retype { column: rest.into() },
-            "drop" => Step::Drop { column: rest.into() },
+            "retype" => Step::Retype {
+                column: rest.into(),
+            },
+            "drop" => Step::Drop {
+                column: rest.into(),
+            },
             _ => return Err(bad()),
         });
     }
@@ -1031,45 +1052,142 @@ pub extern "C" fn codira_dbt_rows_free(rows: i64) -> i32 {
 /// dispatch table.
 pub(crate) fn functions() -> Vec<FunctionDefinition> {
     vec![
-        IntoFunctionDefinition::into(codira_dbt_row_new as extern "C" fn(i64) -> i64, "codira_dbt_row_new"),
-        IntoFunctionDefinition::into(codira_dbt_row_free as extern "C" fn(i64) -> i32, "codira_dbt_row_free"),
-        IntoFunctionDefinition::into(codira_dbt_row_set_i64 as extern "C" fn(i64, i64, i64) -> i32, "codira_dbt_row_set_i64"),
-        IntoFunctionDefinition::into(codira_dbt_row_set_f64 as extern "C" fn(i64, i64, f64) -> i32, "codira_dbt_row_set_f64"),
-        IntoFunctionDefinition::into(codira_dbt_row_set_bool as extern "C" fn(i64, i64, i32) -> i32, "codira_dbt_row_set_bool"),
-        IntoFunctionDefinition::into(codira_dbt_row_set_text as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_set_text"),
-        IntoFunctionDefinition::into(codira_dbt_row_text_push as extern "C" fn(i64, i64, i32) -> i32, "codira_dbt_row_text_push"),
-        IntoFunctionDefinition::into(codira_dbt_row_set_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_set_null"),
-        IntoFunctionDefinition::into(codira_dbt_row_is_null as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_is_null"),
-        IntoFunctionDefinition::into(codira_dbt_prefix as extern "C" fn(i64, usize, usize, i64, i32, i64) -> i64, "codira_dbt_prefix"),
-        IntoFunctionDefinition::into(codira_dbt_row_i64 as extern "C" fn(i64, i64) -> i64, "codira_dbt_row_i64"),
-        IntoFunctionDefinition::into(codira_dbt_row_f64 as extern "C" fn(i64, i64) -> f64, "codira_dbt_row_f64"),
-        IntoFunctionDefinition::into(codira_dbt_row_bool as extern "C" fn(i64, i64) -> i32, "codira_dbt_row_bool"),
-        IntoFunctionDefinition::into(codira_dbt_row_text_len as extern "C" fn(i64, i64) -> i64, "codira_dbt_row_text_len"),
-        IntoFunctionDefinition::into(codira_dbt_row_text_byte as extern "C" fn(i64, i64, i64) -> i32, "codira_dbt_row_text_byte"),
-        IntoFunctionDefinition::into(codira_dbt_ensure as extern "C" fn(i64, usize, usize) -> i32, "codira_dbt_ensure"),
-        IntoFunctionDefinition::into(codira_dbt_aggregate as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32, i64) -> i64, "codira_dbt_aggregate"),
-        IntoFunctionDefinition::into(codira_dbt_aggregate_prefix as extern "C" fn(i64, usize, usize, i64, i32, i64) -> i64, "codira_dbt_aggregate_prefix"),
-        IntoFunctionDefinition::into(codira_dbt_version as extern "C" fn(i64, usize, usize) -> i64, "codira_dbt_version"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_plan as extern "C" fn(i64, usize, usize, usize, usize) -> i64, "codira_dbt_migrate_plan"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_rows as extern "C" fn(i64) -> i64, "codira_dbt_migrate_rows"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_active as extern "C" fn(i64, i64) -> i32, "codira_dbt_migrate_active"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_old_cell as extern "C" fn(i64, i64, i64) -> i64, "codira_dbt_migrate_old_cell"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_set_cell as extern "C" fn(i64, i64, i64, i64) -> i32, "codira_dbt_migrate_set_cell"),
-        IntoFunctionDefinition::into(codira_dbt_migrate_commit as extern "C" fn(i64, i64) -> i32, "codira_dbt_migrate_commit"),
-        IntoFunctionDefinition::into(codira_dbt_insert as extern "C" fn(i64, usize, usize, i64) -> i32, "codira_dbt_insert"),
-        IntoFunctionDefinition::into(codira_dbt_upsert as extern "C" fn(i64, usize, usize, i64) -> i32, "codira_dbt_upsert"),
-        IntoFunctionDefinition::into(codira_dbt_get as extern "C" fn(i64, usize, usize, i64) -> i64, "codira_dbt_get"),
-        IntoFunctionDefinition::into(codira_dbt_delete as extern "C" fn(i64, usize, usize, i64) -> i32, "codira_dbt_delete"),
         IntoFunctionDefinition::into(
-            codira_dbt_query as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32, i64) -> i64,
+            codira_dbt_row_new as extern "C" fn(i64) -> i64,
+            "codira_dbt_row_new",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_free as extern "C" fn(i64) -> i32,
+            "codira_dbt_row_free",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_set_i64 as extern "C" fn(i64, i64, i64) -> i32,
+            "codira_dbt_row_set_i64",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_set_f64 as extern "C" fn(i64, i64, f64) -> i32,
+            "codira_dbt_row_set_f64",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_set_bool as extern "C" fn(i64, i64, i32) -> i32,
+            "codira_dbt_row_set_bool",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_set_text as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_row_set_text",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_text_push as extern "C" fn(i64, i64, i32) -> i32,
+            "codira_dbt_row_text_push",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_set_null as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_row_set_null",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_is_null as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_row_is_null",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_prefix as extern "C" fn(i64, usize, usize, i64, i32, i64) -> i64,
+            "codira_dbt_prefix",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_i64 as extern "C" fn(i64, i64) -> i64,
+            "codira_dbt_row_i64",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_f64 as extern "C" fn(i64, i64) -> f64,
+            "codira_dbt_row_f64",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_bool as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_row_bool",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_text_len as extern "C" fn(i64, i64) -> i64,
+            "codira_dbt_row_text_len",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_row_text_byte as extern "C" fn(i64, i64, i64) -> i32,
+            "codira_dbt_row_text_byte",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_ensure as extern "C" fn(i64, usize, usize) -> i32,
+            "codira_dbt_ensure",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_aggregate
+                as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32, i64) -> i64,
+            "codira_dbt_aggregate",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_aggregate_prefix as extern "C" fn(i64, usize, usize, i64, i32, i64) -> i64,
+            "codira_dbt_aggregate_prefix",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_version as extern "C" fn(i64, usize, usize) -> i64,
+            "codira_dbt_version",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_plan as extern "C" fn(i64, usize, usize, usize, usize) -> i64,
+            "codira_dbt_migrate_plan",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_rows as extern "C" fn(i64) -> i64,
+            "codira_dbt_migrate_rows",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_active as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_migrate_active",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_old_cell as extern "C" fn(i64, i64, i64) -> i64,
+            "codira_dbt_migrate_old_cell",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_set_cell as extern "C" fn(i64, i64, i64, i64) -> i32,
+            "codira_dbt_migrate_set_cell",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_migrate_commit as extern "C" fn(i64, i64) -> i32,
+            "codira_dbt_migrate_commit",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_insert as extern "C" fn(i64, usize, usize, i64) -> i32,
+            "codira_dbt_insert",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_upsert as extern "C" fn(i64, usize, usize, i64) -> i32,
+            "codira_dbt_upsert",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_get as extern "C" fn(i64, usize, usize, i64) -> i64,
+            "codira_dbt_get",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_delete as extern "C" fn(i64, usize, usize, i64) -> i32,
+            "codira_dbt_delete",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_query
+                as extern "C" fn(i64, usize, usize, usize, usize, i64, i64, i32, i64) -> i64,
             "codira_dbt_query",
         ),
-        IntoFunctionDefinition::into(codira_dbt_rows_len as extern "C" fn(i64) -> i64, "codira_dbt_rows_len"),
-        IntoFunctionDefinition::into(codira_dbt_rows_row as extern "C" fn(i64, i64) -> i64, "codira_dbt_rows_row"),
-        IntoFunctionDefinition::into(codira_dbt_rows_free as extern "C" fn(i64) -> i32, "codira_dbt_rows_free"),
+        IntoFunctionDefinition::into(
+            codira_dbt_rows_len as extern "C" fn(i64) -> i64,
+            "codira_dbt_rows_len",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_rows_row as extern "C" fn(i64, i64) -> i64,
+            "codira_dbt_rows_row",
+        ),
+        IntoFunctionDefinition::into(
+            codira_dbt_rows_free as extern "C" fn(i64) -> i32,
+            "codira_dbt_rows_free",
+        ),
     ]
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1178,12 +1296,21 @@ mod tests {
         }
         // The primary key and an index, ascending and descending.
         assert_eq!(ids_limited(txn, "", None, None, 0, -1), vec![1, 2, 3, 4]);
-        assert_eq!(ids_limited(txn, "", None, None, DBT_DESC, -1), vec![4, 3, 2, 1]);
+        assert_eq!(
+            ids_limited(txn, "", None, None, DBT_DESC, -1),
+            vec![4, 3, 2, 1]
+        );
         assert_eq!(ids_limited(txn, "", None, None, DBT_DESC, 2), vec![4, 3]);
         assert_eq!(ids_limited(txn, "by_name", None, None, 0, 3), vec![2, 4, 3]);
-        assert_eq!(ids_limited(txn, "by_name", None, None, DBT_DESC, 3), vec![1, 3, 4]);
+        assert_eq!(
+            ids_limited(txn, "by_name", None, None, DBT_DESC, 3),
+            vec![1, 3, 4]
+        );
         // Zero takes none; a negative limit is no limit.
-        assert_eq!(ids_limited(txn, "by_name", None, None, 0, 0), Vec::<i64>::new());
+        assert_eq!(
+            ids_limited(txn, "by_name", None, None, 0, 0),
+            Vec::<i64>::new()
+        );
         assert_eq!(ids_limited(txn, "by_name", None, None, 0, -5).len(), 4);
         // A composite-key prefix scan takes the same flags.
         let (addr, len) = text(SCHEMA);
@@ -1221,7 +1348,20 @@ mod tests {
             (count, value)
         };
         let all = |kind: i32, column: i64| {
-            value(codira_dbt_aggregate(txn, schema, schema_len, key_addr, key_len, 0, 0, kind << 8, column), column)
+            value(
+                codira_dbt_aggregate(
+                    txn,
+                    schema,
+                    schema_len,
+                    key_addr,
+                    key_len,
+                    0,
+                    0,
+                    kind << 8,
+                    column,
+                ),
+                column,
+            )
         };
         assert_eq!(all(DBT_COUNT, 0), (4, Value::I64(4)));
         assert_eq!(all(DBT_SUM, 2), (4, Value::F64(4.0)));
@@ -1235,21 +1375,46 @@ mod tests {
             row
         };
         let flags = DBT_HAS_LO | DBT_HAS_HI | (DBT_SUM << 8);
-        let sum = codira_dbt_aggregate(txn, schema, schema_len, index_addr, index_len, a, a, flags, 2);
+        let sum = codira_dbt_aggregate(
+            txn, schema, schema_len, index_addr, index_len, a, a, flags, 2,
+        );
         assert_eq!(value(sum, 2), (2, Value::F64(5.5)));
         let flags = DBT_HAS_LO | DBT_HAS_HI | (DBT_COUNT << 8);
-        let count = codira_dbt_aggregate(txn, schema, schema_len, index_addr, index_len, a, a, flags, 0);
+        let count = codira_dbt_aggregate(
+            txn, schema, schema_len, index_addr, index_len, a, a, flags, 0,
+        );
         assert_eq!(value(count, 0), (2, Value::I64(2)));
         codira_dbt_row_free(a);
         // The key prefix form (here the whole key).
         let rows = codira_dbt_aggregate_prefix(txn, schema, schema_len, 0, DBT_MAX, 2);
         assert_eq!(value(rows, 2), (4, Value::F64(4.0)));
         // Misuse: an unknown kind, a text column, a bad column, a bad handle.
-        let bad_kind = codira_dbt_aggregate(txn, schema, schema_len, key_addr, key_len, 0, 0, 9 << 8, 0);
+        let bad_kind =
+            codira_dbt_aggregate(txn, schema, schema_len, key_addr, key_len, 0, 0, 9 << 8, 0);
         assert_eq!(bad_kind, i64::from(DB_ERR_INVALID_ARGUMENT));
-        let text_sum = codira_dbt_aggregate(txn, schema, schema_len, key_addr, key_len, 0, 0, DBT_SUM << 8, 1);
+        let text_sum = codira_dbt_aggregate(
+            txn,
+            schema,
+            schema_len,
+            key_addr,
+            key_len,
+            0,
+            0,
+            DBT_SUM << 8,
+            1,
+        );
         assert_eq!(text_sum, i64::from(DB_ERR_SCHEMA));
-        let bad_column = codira_dbt_aggregate(txn, schema, schema_len, key_addr, key_len, 0, 0, DBT_SUM << 8, -1);
+        let bad_column = codira_dbt_aggregate(
+            txn,
+            schema,
+            schema_len,
+            key_addr,
+            key_len,
+            0,
+            0,
+            DBT_SUM << 8,
+            -1,
+        );
         assert_eq!(bad_column, i64::from(DB_ERR_INVALID_ARGUMENT));
         let bad_txn = codira_dbt_aggregate(0, schema, schema_len, key_addr, key_len, 0, 0, 0, 0);
         assert!(bad_txn < 0);
@@ -1289,11 +1454,17 @@ mod tests {
             assert_eq!(codira_dbt_migrate_set_cell(plan, row, 0, new), 0);
             // A value of the wrong type is refused.
             let wrong = key(7);
-            assert_eq!(codira_dbt_migrate_set_cell(plan, row, 0, wrong), DB_ERR_SCHEMA);
+            assert_eq!(
+                codira_dbt_migrate_set_cell(plan, row, 0, wrong),
+                DB_ERR_SCHEMA
+            );
             codira_dbt_row_free(new);
             codira_dbt_row_free(wrong);
         }
-        assert_eq!(codira_dbt_migrate_old_cell(plan, 9, 0), i64::from(DB_ERR_INVALID_ARGUMENT));
+        assert_eq!(
+            codira_dbt_migrate_old_cell(plan, 9, 0),
+            i64::from(DB_ERR_INVALID_ARGUMENT)
+        );
         assert_eq!(codira_dbt_migrate_commit(txn, plan), 0);
         // The plan is gone; the table is the migrated one at version 2.
         assert_eq!(codira_dbt_migrate_rows(plan), i64::from(DB_ERR_BAD_HANDLE));
@@ -1306,19 +1477,29 @@ mod tests {
         assert_eq!(codira_dbt_row_text_byte(row, 2, 1), i32::from(b'2'));
         codira_dbt_row_free(row);
         // Again: nothing to rewrite, the version stays.
-        assert_eq!(codira_dbt_migrate_plan(txn, addr, len, steps_addr, steps_len), 0);
+        assert_eq!(
+            codira_dbt_migrate_plan(txn, addr, len, steps_addr, steps_len),
+            0
+        );
         assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
         assert_eq!(codira_dbt_version(txn, addr, len), 2);
         // A refusal says what to write.
         let other = "People;id:i,name:i,points:t;id;by_name:name";
         let (other_addr, other_len) = text(other);
-        assert_eq!(codira_dbt_migrate_plan(txn, other_addr, other_len, steps_addr, steps_len), i64::from(DB_ERR_SCHEMA));
+        assert_eq!(
+            codira_dbt_migrate_plan(txn, other_addr, other_len, steps_addr, steps_len),
+            i64::from(DB_ERR_SCHEMA)
+        );
         let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
         assert!(last.contains("migrate { retype name: String via"), "{last}");
         // Malformed steps.
         for bad in ["rename:a", "frob:a", "rename"] {
             let (bad_addr, bad_len) = text(bad);
-            assert_eq!(codira_dbt_migrate_plan(txn, addr, len, bad_addr, bad_len), i64::from(DB_ERR_SCHEMA), "{bad}");
+            assert_eq!(
+                codira_dbt_migrate_plan(txn, addr, len, bad_addr, bad_len),
+                i64::from(DB_ERR_SCHEMA),
+                "{bad}"
+            );
         }
         codira_db_abort(txn);
         codira_db_close(db);
@@ -1338,7 +1519,10 @@ mod tests {
         assert_eq!(ensure(composite), 0);
         // The same columns in another order, or a different set, redefine the
         // index: its entries are rebuilt (here there are no rows).
-        assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"), 0);
+        assert_eq!(
+            ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:score+name"),
+            0
+        );
         assert_eq!(ensure("People;id:i,name:t,score:f,ok:b;id;by_ns:name"), 0);
         // Unknown, repeated, key and empty column lists are refused.
         for bad in ["name+nope", "name+name", "name+id", "name+", "+name"] {
@@ -1360,14 +1544,19 @@ mod tests {
         assert_eq!(insert(txn, person(2, "bob", -2.0, false)), 0);
         assert_eq!(insert(txn, person(1, "ann", 1.5, true)), 0);
         assert_eq!(insert(txn, person(3, "ann", 0.5, true)), 0);
-        assert_eq!(insert(txn, person(2, "dup", 0.0, true)), DB_ERR_DUPLICATE_KEY);
+        assert_eq!(
+            insert(txn, person(2, "dup", 0.0, true)),
+            DB_ERR_DUPLICATE_KEY
+        );
 
         let k = key(1);
         let found = codira_dbt_get(txn, schema, schema_len, k);
         assert!(found > 0);
         assert_eq!(codira_dbt_row_i64(found, 0), 1);
         assert_eq!(codira_dbt_row_text_len(found, 1), 3);
-        let name: Vec<u8> = (0..3).map(|i| codira_dbt_row_text_byte(found, 1, i) as u8).collect();
+        let name: Vec<u8> = (0..3)
+            .map(|i| codira_dbt_row_text_byte(found, 1, i) as u8)
+            .collect();
         assert_eq!(name, b"ann");
         assert_eq!(codira_dbt_row_f64(found, 2), 1.5);
         assert_eq!(codira_dbt_row_bool(found, 3), 1);
@@ -1392,7 +1581,13 @@ mod tests {
         );
         let ann = name_key("ann");
         assert_eq!(
-            ids(txn, "by_name", Some(ann), Some(ann), DBT_HAS_LO | DBT_HAS_HI),
+            ids(
+                txn,
+                "by_name",
+                Some(ann),
+                Some(ann),
+                DBT_HAS_LO | DBT_HAS_HI
+            ),
             vec![1, 3]
         );
         let lo = {
@@ -1433,7 +1628,11 @@ mod tests {
             let (addr, len) = text(other);
             assert_eq!(codira_dbt_ensure(txn, addr, len), DB_ERR_SCHEMA, "{other}");
             let row = person(1, "x", 0.0, true);
-            assert_eq!(codira_dbt_insert(txn, addr, len, row), DB_ERR_SCHEMA, "{other}");
+            assert_eq!(
+                codira_dbt_insert(txn, addr, len, row),
+                DB_ERR_SCHEMA,
+                "{other}"
+            );
             codira_dbt_row_free(row);
         }
         assert_eq!(ids(txn, "", None, None, 0), Vec::<i64>::new());
@@ -1461,7 +1660,10 @@ mod tests {
         // The old declaration is now the one that differs.
         assert_eq!(codira_dbt_ensure(txn, schema, schema_len), DB_ERR_SCHEMA);
         let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
-        assert!(last.contains("column `rank` is in the database but not in the declaration"), "{last}");
+        assert!(
+            last.contains("column `rank` is in the database but not in the declaration"),
+            "{last}"
+        );
         // Old rows read the defaults.
         let key = key(1);
         let row = codira_dbt_get(txn, addr, len, key);
@@ -1481,9 +1683,18 @@ mod tests {
         codira_dbt_rows_free(rows);
         // Refusals say which column.
         for (bad, needle) in [
-            ("People;id:i,name:i,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;", "column `name`"),
-            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869;id;", "column `tag`"),
-            ("People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T,more:i;id;", "new column `more` has no default"),
+            (
+                "People;id:i,name:i,score:f,ok:b,rank:i=7,note:t=6869,tag:T;id;",
+                "column `name`",
+            ),
+            (
+                "People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869;id;",
+                "column `tag`",
+            ),
+            (
+                "People;id:i,name:t,score:f,ok:b,rank:i=7,note:t=6869,tag:T,more:i;id;",
+                "new column `more` has no default",
+            ),
         ] {
             let (addr, len) = text(bad);
             assert_eq!(codira_dbt_ensure(txn, addr, len), DB_ERR_SCHEMA, "{bad}");
@@ -1535,7 +1746,10 @@ mod tests {
             DB_ERR_INVALID_ARGUMENT
         );
         assert_eq!(codira_dbt_row_set_i64(row, 1, 5), 0);
-        assert_eq!(codira_dbt_insert(txn, schema, schema_len, row), DB_ERR_SCHEMA);
+        assert_eq!(
+            codira_dbt_insert(txn, schema, schema_len, row),
+            DB_ERR_SCHEMA
+        );
         // Out-of-range columns and bytes, and the wrong accessor.
         assert_eq!(codira_dbt_row_set_i64(row, 4, 1), DB_ERR_INVALID_ARGUMENT);
         assert_eq!(codira_dbt_row_set_i64(row, -1, 1), DB_ERR_INVALID_ARGUMENT);
@@ -1547,7 +1761,10 @@ mod tests {
         assert_eq!(codira_dbt_row_free(row), 0);
         assert_eq!(codira_dbt_row_free(row), DB_ERR_BAD_HANDLE);
         assert_eq!(codira_dbt_row_set_i64(row, 0, 1), DB_ERR_BAD_HANDLE);
-        assert_eq!(codira_dbt_insert(txn, schema, schema_len, row), DB_ERR_BAD_HANDLE);
+        assert_eq!(
+            codira_dbt_insert(txn, schema, schema_len, row),
+            DB_ERR_BAD_HANDLE
+        );
         assert_eq!(codira_dbt_rows_len(row), i64::from(DB_ERR_BAD_HANDLE));
         assert_eq!(codira_dbt_rows_free(txn), DB_ERR_BAD_HANDLE);
         let one = key(1);
@@ -1555,7 +1772,10 @@ mod tests {
             codira_dbt_get(db, schema, schema_len, one),
             i64::from(DB_ERR_BAD_HANDLE)
         );
-        assert_eq!(codira_dbt_get(txn, schema, schema_len, txn), i64::from(DB_ERR_BAD_HANDLE));
+        assert_eq!(
+            codira_dbt_get(txn, schema, schema_len, txn),
+            i64::from(DB_ERR_BAD_HANDLE)
+        );
         // An unknown index.
         let (index, index_len) = text("by_nothing");
         assert_eq!(
@@ -1565,7 +1785,10 @@ mod tests {
         // After the transaction ends its handle is refused.
         codira_dbt_row_free(one);
         assert_eq!(codira_db_commit(txn), 1);
-        assert_eq!(codira_dbt_ensure(txn, schema, schema_len), DB_ERR_BAD_HANDLE);
+        assert_eq!(
+            codira_dbt_ensure(txn, schema, schema_len),
+            DB_ERR_BAD_HANDLE
+        );
         codira_db_close(db);
     }
 

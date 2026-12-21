@@ -3,10 +3,10 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - File services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/fs/fs.code`): open, read, write, seek,
-//!   fsync, close, size, remove, rename and directory sync. Every function is
-//!   registered in each runtime's dispatch table.
+//! - File services the runtime provides to Codira programs through `extern "C"`
+//!   declarations (`std/fs/fs.code`): open, read, write, seek, fsync, close,
+//!   size, remove, rename and directory sync. Every function is registered in
+//!   each runtime's dispatch table.
 //!
 //! The conventions are those of `native_memory`: addresses and lengths cross
 //! the boundary as `usize`, and every failure is a return value, never a
@@ -14,9 +14,9 @@
 //! not defined; each body also runs under `catch_unwind`, so a bug here
 //! becomes [`FS_ERR_OTHER`] instead of an abort).
 //!
-//! * Operations that produce a number (`open`, `read`, `write`, `seek`,
-//!   `size`) return an `i64`: the value when it is zero or more, a negative
-//!   `FS_ERR_*` code otherwise.
+//! * Operations that produce a number (`open`, `read`, `write`, `seek`, `size`)
+//!   return an `i64`: the value when it is zero or more, a negative `FS_ERR_*`
+//!   code otherwise.
 //! * Operations that only succeed or fail return an `i32`: `0`, or a negative
 //!   `FS_ERR_*` code.
 //! * [`codira_fs_last_os_error`] returns the raw OS error number (`errno`,
@@ -354,6 +354,15 @@ pub extern "C" fn codira_fs_open(path_addr: usize, path_len: usize, flags: u32) 
         }
         let file = match retry(|| options.open(path)) {
             Ok(file) => file,
+            // Windows refuses to open a directory as a file with access
+            // denied; it is the same mistake as on Unix, so the same error.
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) =>
+            {
+                return i64::from(refuse(FS_ERR_IS_A_DIRECTORY));
+            }
             Err(error) => return i64::from(error_code(&error)),
         };
         // Opening a directory read-only succeeds on Unix; nothing a file
