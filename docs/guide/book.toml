@@ -1,0 +1,8 @@
+[book]
+title = "Codira: Getting Started"
+authors = []
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "light"
