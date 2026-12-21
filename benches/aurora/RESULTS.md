@@ -119,6 +119,29 @@ Later commits of main were measured against the stored baseline:
   lookup, the safepoint and fault checks, the header initialisation), which
   would be a rewrite of the safepoint path.
 
+- **The `AnyError` path** (same machine, 11 runs). `result.converted_err`
+  (1M failures converted by `?`) was 204.91 ms [190.98, 229.47], 6.63x
+  Rust's time; it is 88.72 ms [86.36, 101.89], 2.96x, after the change
+  below. `result.context_err` went from 444.54 [417.30, 485.19] (8.44x) to
+  339.20 [331.18, 348.58] (6.50x); the rest of it is the context array's
+  growth and the collections (74 for the 1M errors, 118 ms of the 347).
+  Cause: a function of the standard library that is not generic and not
+  `@inline` is called through the dispatch table, and a call across it
+  passes each struct argument and returns each `String` in a heap object
+  made for the call. `AnyError.new(message)` followed by `root_cause()`
+  allocated six objects (236 bytes) where the same code written inline
+  allocates two; `root_cause()` alone, called on an existing error,
+  allocated two objects per call. Marking the small non-generic
+  `AnyError` methods (`new`, `wrap`, `with_text`, `root_cause`,
+  `error_type`, `chain`, `to_string`) and `ParseError.message` `@inline`
+  compiles them into the caller: `AnyError.new` now allocates two objects,
+  `into_any` three (it was seven), 148 ms to 52 ms and 187 ms to 82 ms per
+  million. The same boxing applies to every other non-generic standard
+  library function that takes or returns a struct or a `String`; the
+  gain there is available wherever a hot loop calls one, and a general
+  fix would be to compile small standard library functions into the
+  caller, or to pass aggregates by value across the table.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,
