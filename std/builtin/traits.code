@@ -8,10 +8,9 @@
 // The traits defined here form the bedrock of the standard library:
 //   - Lifecycle:   Copyable, Movable, Sized, Defaultable, Destructible
 //   - Comparison:  EqualityComparable, Comparable
-//   - Hashing:     Hashable
-//   - Formatting:  Stringable, Representable, Writable, Formattable
+//   - Formatting:  Stringable, Representable
 //   - Identity:    Identifiable
-//   - Containers:  Indexable, Iterable, Collection, Lengthable
+//   - Containers:  Indexable, Lengthable
 // =============================================================================
 //
 // Migration note (2026-08-20): verified to parse cleanly under the current
@@ -89,7 +88,7 @@ public trait Comparable: EqualityComparable {
 
     // Returns true when `self` is less than or equal to `other`.
     func le(self, other: Self) -> bool {
-        return self.lt(other) | self.eq(other);
+        return self.lt(other) || self.eq(other);
     }
 
     // Returns true when `self` is strictly greater than `other`.
@@ -117,19 +116,10 @@ public trait Comparable: EqualityComparable {
 // ---------------------------------------------------------------------------
 // Hashing
 // ---------------------------------------------------------------------------
-
-// A type that can produce a deterministic hash value.
-public trait Hashable {
-    // Compute a hash of `self` and fold it into the given hasher state.
-    func hash(self, hasher: Hasher) ;
-
-    // Convenience: return a standalone u64 hash.
-    func hash_value(self) -> u64 {
-        let h = Hasher.new();
-        self.hash(h);
-        return h.finish();
-    }
-}
+//
+// `Hashable` is declared in `std.hashlib.hash`, where the integer types, the
+// floats, `bool`, `str` and `String` implement it. (A `Hashable` here took a
+// `Hasher` trait object, which the language does not have.)
 
 // ---------------------------------------------------------------------------
 // Formatting / Display traits
@@ -149,17 +139,9 @@ public trait Representable {
     func repr(self) -> String;
 }
 
-// A type that can write its textual form into an output stream.
-public trait Writable {
-    // Write `self` into `writer`.
-    func write_to(self, writer: Writer) ;
-}
-
-// A type that supports format-string interpolation with a format spec.
-public trait Formattable {
-    // Format `self` according to `spec` and write into `formatter`.
-    func format(self, spec: StringSlice, formatter: Formatter) ;
-}
+// There is no `Writable` or `Formattable` here: they took a `Writer` and a
+// `Formatter` trait object. Interpolation (`f"{x}"`) and `to_string` are the
+// language's own.
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -184,11 +166,7 @@ public trait Indexable[Index, Element] {
     func set(self, index: Index, value: Element) ;
 }
 
-// A type that can produce an iterator over its elements.
-public trait Iterable[Element] {
-    // Return an iterator that yields elements of the collection.
-    func iter(self) -> Iterator[Element];
-}
+// Iteration is `Iterator[T]` in `std.iter.iter`, which a `for` loop uses.
 
 // A type whose length (number of elements) is queryable.
 public trait Lengthable {
@@ -199,12 +177,6 @@ public trait Lengthable {
     func is_empty(self) -> bool {
         return self.len() == 0;
     }
-}
-
-// A general-purpose collection trait combining indexing, iteration, and length.
-public trait Collection[Index, Element]: Indexable[Index, Element], Iterable[Element], Lengthable {
-    // Check whether `value` is contained in this collection.
-    func contains(self, value: Element) -> bool;
 }
 
 // ---------------------------------------------------------------------------

@@ -172,7 +172,7 @@ path is given.
 | `std.builtin.slice` | fails | — | `Pointer[T]` and `&T` references | Unchecked views. | — |
 | `std.builtin.sort` | fails | — | undefined `__intrinsic_ilog2` | Several algorithm defects (see Defects). | — |
 | `std.builtin.swap` | fails | — | undefined type `Pointer[T]` | — | — |
-| `std.builtin.traits` | fails | — | undefined type `Hasher`; *needs: `String` and a `Hasher` type; its generic traits (`Indexable[Index, Element]`, `Iterable[Element]`) now check (8 diagnostics left, down from 16)* | Its `Hashable` and `Representable` conflict with `std.hashlib.hash` and `std.format.repr`. | — |
+| `std.builtin.traits` | importable | `Copyable`, `Movable`, `Sized`, `Defaultable`, `Destructible`, `EqualityComparable`, `Comparable` (with `ne`, `le`, `gt`, `ge`, `cmp` defaults), `Stringable`, `Representable`, `Identifiable`, `Indexable`, `Lengthable`, `Arithmetic` (`std_builtin_core.rs`: `the_core_traits_bound_generic_code_and_supply_their_defaults`) | — | `Hashable` is `std.hashlib.hash`'s; `Writable`, `Formattable` and `Iterable` were removed (they took trait-object parameters; iteration is `std.iter.iter`'s `Iterator[T]`). | CI |
 | `std.builtin.tuple` | fails | — | undefined type `String` | Duplicates language tuples. | — |
 | `std.builtin.types` | fails | — | undefined type `f16`; *needs: the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare* | — | — |
 | `std.collections.array` | fails | — | undefined `FixedBuf[T, N]` (const generics) | — | — |

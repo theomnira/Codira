@@ -1,0 +1,112 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 15, 2026
+//!
+//! Functionality:
+//! - End-to-end tests of `std.builtin` modules that a program imports and runs:
+//!   each test builds and runs a program with the real `codira` binary and
+//!   compares what it prints.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn std_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../std")
+        .canonicalize()
+        .unwrap()
+}
+
+fn run(source: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("codira.toml"),
+        "[package]\nname = \"app\"\nauthors = []\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/mod.code"), source).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_codira"))
+        .args(["run", "--manifest-path"])
+        .arg(dir.path().join("codira.toml"))
+        .args(["--color", "disable"])
+        .env("CODIRA_STD_PATH", std_dir())
+        .output()
+        .expect("failed to spawn codira")
+}
+
+fn ok(source: &str) -> String {
+    let out = run(source);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn the_core_traits_bound_generic_code_and_supply_their_defaults() {
+    let out = ok(r#"
+import std.builtin.traits.{EqualityComparable, Comparable, Lengthable, Stringable, Identifiable, Defaultable}
+
+struct Temp {
+    degrees: i64,
+}
+
+extend Temp: EqualityComparable {
+    func eq(self, other: Temp) -> bool { self.degrees == other.degrees }
+}
+
+extend Temp: Comparable {
+    func lt(self, other: Temp) -> bool { self.degrees < other.degrees }
+}
+
+extend Temp: Stringable {
+    func to_string(self) -> String { f"{self.degrees} C" }
+}
+
+extend Temp: Identifiable {
+    func id(self) -> u64 { self.degrees as u64 }
+}
+
+struct Bag {
+    items: [i64],
+}
+
+extend Bag: Lengthable {
+    func len(self) -> usize { self.items.len() }
+}
+
+func larger[T: Comparable](a: T, b: T) -> T {
+    if a.gt(b) { return a }
+    b
+}
+
+func describe[T: Stringable](x: T) -> String { x.to_string() }
+
+public func main() {
+    let cold = Temp { degrees: 3 }
+    let warm = Temp { degrees: 21 }
+    let top = larger(cold, warm)
+    println(describe(top))
+    let ne = cold.ne(warm)
+    let le = cold.le(cold)
+    let ge = cold.ge(warm)
+    let order = cold.cmp(warm)
+    println(f"{ne} {le} {ge} {order}")
+    let id = warm.id()
+    println(f"{id}")
+    let bag = Bag { items: [1, 2, 3] }
+    let empty = Bag { items: [] }
+    let n = bag.len()
+    let e1 = bag.is_empty()
+    let e2 = empty.is_empty()
+    println(f"{n} {e1} {e2}")
+}
+"#);
+    assert_eq!(out, "21 C\ntrue true false -1\n21\n3 false true\n");
+}
