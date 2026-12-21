@@ -247,3 +247,34 @@ public func main() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn the_primitive_types_implement_the_comparison_and_formatting_traits() {
+    let out = ok(r#"
+import std.builtin.traits.{Stringable, EqualityComparable, Comparable}
+
+func show[T: Stringable](x: T) -> String { x.to_string() }
+func same[T: EqualityComparable](a: T, b: T) -> bool { a.eq(b) }
+func below[T: Comparable](a: T, b: T) -> bool { a.lt(b) }
+
+public func main() {
+    let a: i64 = 5
+    let f: f32 = 2.5
+    println(show(a))
+    println(show(f))
+    println(show("hi"))
+    println(show(true))
+    let owned: String = "own".to_string()
+    println(show(owned))
+    let s1 = same(3, 3)
+    let s2 = same("a", "b")
+    let b1 = below(1.5, 2.5)
+    let b2 = below("pear", "apple")
+    println(f"{s1} {s2} {b1} {b2}")
+    let x: u8 = 200
+    let y = show(x)
+    println(y)
+}
+"#);
+    assert_eq!(out, "5\n2.5\nhi\ntrue\nown\ntrue false true false\n200\n");
+}

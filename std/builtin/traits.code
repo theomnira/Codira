@@ -191,3 +191,192 @@ public trait Arithmetic: EqualityComparable {
     func div(self, other: Self) -> Self;
     func neg(self) -> Self;
 }
+
+// ---------------------------------------------------------------------------
+// The primitive types implement the comparison and formatting traits
+// ---------------------------------------------------------------------------
+//
+// Generic code bounded by `EqualityComparable`, `Comparable` or `Stringable`
+// (`std.sys.assert_compare`, the tuples) takes the integer and floating-point
+// types, `bool`, `str` and `String` through these. A trait can be implemented
+// for a primitive only in the package that declares it, which is why they
+// are here. Each body is the language's own operator or conversion. (A
+// number's `to_string` is its `debug_string`, the same text; writing
+// `self.to_string()` or `f"{self}"` there would call the impl itself, because
+// a method of the type's own is found before the builtin one.)
+
+extend i8: EqualityComparable {
+    func eq(self, other: i8) -> bool { self == other }
+}
+
+extend i8: Comparable {
+    func lt(self, other: i8) -> bool { self < other }
+}
+
+extend i8: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i16: EqualityComparable {
+    func eq(self, other: i16) -> bool { self == other }
+}
+
+extend i16: Comparable {
+    func lt(self, other: i16) -> bool { self < other }
+}
+
+extend i16: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i32: EqualityComparable {
+    func eq(self, other: i32) -> bool { self == other }
+}
+
+extend i32: Comparable {
+    func lt(self, other: i32) -> bool { self < other }
+}
+
+extend i32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i64: EqualityComparable {
+    func eq(self, other: i64) -> bool { self == other }
+}
+
+extend i64: Comparable {
+    func lt(self, other: i64) -> bool { self < other }
+}
+
+extend i64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend isize: EqualityComparable {
+    func eq(self, other: isize) -> bool { self == other }
+}
+
+extend isize: Comparable {
+    func lt(self, other: isize) -> bool { self < other }
+}
+
+extend isize: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u8: EqualityComparable {
+    func eq(self, other: u8) -> bool { self == other }
+}
+
+extend u8: Comparable {
+    func lt(self, other: u8) -> bool { self < other }
+}
+
+extend u8: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u16: EqualityComparable {
+    func eq(self, other: u16) -> bool { self == other }
+}
+
+extend u16: Comparable {
+    func lt(self, other: u16) -> bool { self < other }
+}
+
+extend u16: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u32: EqualityComparable {
+    func eq(self, other: u32) -> bool { self == other }
+}
+
+extend u32: Comparable {
+    func lt(self, other: u32) -> bool { self < other }
+}
+
+extend u32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u64: EqualityComparable {
+    func eq(self, other: u64) -> bool { self == other }
+}
+
+extend u64: Comparable {
+    func lt(self, other: u64) -> bool { self < other }
+}
+
+extend u64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend usize: EqualityComparable {
+    func eq(self, other: usize) -> bool { self == other }
+}
+
+extend usize: Comparable {
+    func lt(self, other: usize) -> bool { self < other }
+}
+
+extend usize: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend f32: EqualityComparable {
+    func eq(self, other: f32) -> bool { self == other }
+}
+
+extend f32: Comparable {
+    func lt(self, other: f32) -> bool { self < other }
+}
+
+extend f32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend f64: EqualityComparable {
+    func eq(self, other: f64) -> bool { self == other }
+}
+
+extend f64: Comparable {
+    func lt(self, other: f64) -> bool { self < other }
+}
+
+extend f64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend bool: EqualityComparable {
+    func eq(self, other: bool) -> bool { self == other }
+}
+
+extend bool: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend str: EqualityComparable {
+    func eq(self, other: str) -> bool { self == other }
+}
+
+extend str: Comparable {
+    func lt(self, other: str) -> bool { self < other }
+}
+
+extend str: Stringable {
+    func to_string(self) -> String { "" + self }
+}
+
+extend String: EqualityComparable {
+    func eq(self, other: String) -> bool { self == other }
+}
+
+extend String: Comparable {
+    func lt(self, other: String) -> bool { self < other }
+}
+
+extend String: Stringable {
+    func to_string(self) -> String { self }
+}
