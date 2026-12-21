@@ -186,10 +186,21 @@ impl InferenceResultBuilder<'_> {
         end: ExprId,
         expected: &Expectation,
     ) -> Ty {
-        let expected_ty = if expected.ty.is_unknown() {
-            TyKind::Array(self.type_variables.new_type_var()).intern()
-        } else {
-            expected.ty.clone()
+        // An optional expected type (e.g. `[T]?` from `return xs[0..n]`) is
+        // satisfied by wrapping the resulting slice afterwards in
+        // `try_wrap_optional`, not by expecting `base` itself to be optional.
+        let normalized_expected = self.normalize(&expected.ty);
+        let expected_ty = match normalized_expected.interned() {
+            TyKind::Array(_) => normalized_expected,
+            TyKind::Optional(inner) => {
+                let inner = self.normalize(inner);
+                if matches!(inner.interned(), TyKind::Array(_)) {
+                    inner
+                } else {
+                    TyKind::Array(self.type_variables.new_type_var()).intern()
+                }
+            }
+            _ => TyKind::Array(self.type_variables.new_type_var()).intern(),
         };
         let base_ty = self.infer_expr(base, &Expectation::has_type(expected_ty));
         self.infer_index_argument(start);
