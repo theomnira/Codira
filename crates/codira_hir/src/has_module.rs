@@ -8,8 +8,8 @@ use codira_hir_input::ModuleId;
 
 use crate::{
     ids::{
-        AssocItemId, AssocItemLoc, ConstId, EffectId, EnumId, FunctionId, ImplId, ItemContainerId, Lookup,
-        SessionId, StructId, TraitId, TypeAliasId, VariantId,
+        AssocItemId, AssocItemLoc, ConstId, EffectId, EnumId, FunctionId, ImplId, ItemContainerId,
+        Lookup, SessionId, StructId, TraitId, TypeAliasId, VariantId,
     },
     item_tree::ItemTreeNode,
     DefDatabase,

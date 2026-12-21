@@ -5,15 +5,13 @@
 //! Functionality:
 //! - The Codira Semantic Envelope (CSE), version 0: `@envelope(..)` on a
 //!   function declares what it may do, the effect analysis checks the
-//!   declaration against everything the function calls, and
-//!   [`envelope_report`] gives every function's *inferred* envelope as
-//!   data, for `codira envelope`.
+//!   declaration against everything the function calls, and [`envelope_report`]
+//!   gives every function's *inferred* envelope as data, for `codira envelope`.
 //! - Version 1: a package envelope (`[envelope]` in `codira.toml`,
 //!   [`Envelope::from_pairs`]) that every `public` function must fit
 //!   ([`package_envelope_violations`]); each function's inferred values for
-//!   proof certificates ([`inferred_values`]); and the direction a value
-//!   moved in between two versions, for `codira api-diff`
-//!   ([`compare_values`]).
+//!   proof certificates ([`inferred_values`]); and the direction a value moved
+//!   in between two versions, for `codira api-diff` ([`compare_values`]).
 //!
 //! Experimental and opt-in; the limits are below and in the language
 //! guide (`agents/USING_CODIRA.md`, "Semantic envelopes").

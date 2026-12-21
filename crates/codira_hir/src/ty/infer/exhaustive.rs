@@ -116,7 +116,11 @@ impl InferenceResultBuilder<'_> {
             Pat::Literal(Literal::Bool(value)) => DPat::Ctor(Ctor::Bool(value), Vec::new()),
             // `-4` and `4` are different values.
             Pat::Literal(Literal::Int(LiteralInt { value, .. })) => {
-                let sign = if self.body.is_negated_pat(pat) { "-" } else { "" };
+                let sign = if self.body.is_negated_pat(pat) {
+                    "-"
+                } else {
+                    ""
+                };
                 DPat::Ctor(Ctor::Literal(format!("{sign}{value}")), Vec::new())
             }
             Pat::Literal(Literal::Float(LiteralFloat { value, .. })) => {

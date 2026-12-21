@@ -739,9 +739,9 @@ fn fibonacci_loop() {
 
 #[test]
 fn loop_issue_llvm13() {
-    // A bug was surfaced by switching to LLVM13. When using a loop in code an exit
-    // block was generated which didnt have a predecessor (because nobody jumped
-    // to it), this caused LLVM13 to crash.
+    // A bug was surfaced by switching to LLVM13. When using a loop in code an
+    // exit block was generated which didnt have a predecessor (because nobody
+    // jumped to it), this caused LLVM13 to crash.
     test_snapshot(
         "loop_issue_llvm13",
         r#"
@@ -1105,10 +1105,10 @@ fn string_literal() {
     // A literal is `{ ptr, usize }` over a private constant global. Three
     // things this asserts, each load-bearing:
     //
-    //   - the global is `private unnamed_addr constant`, so the linker may merge
-    //     the two identical literals below into one copy;
-    //   - the length is the byte count and excludes the trailing NUL, which exists
-    //     only so the pointer can be handed to C unchanged;
+    //   - the global is `private unnamed_addr constant`, so the linker may
+    //     merge the two identical literals below into one copy;
+    //   - the length is the byte count and excludes the trailing NUL, which
+    //     exists only so the pointer can be handed to C unchanged;
     //   - the value is a constant struct, so a literal costs no instructions.
     test_snapshot_unoptimized(
         "string_literal",

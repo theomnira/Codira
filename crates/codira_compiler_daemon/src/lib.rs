@@ -97,10 +97,11 @@ pub fn compile_and_watch_manifest(
         if let Ok(Ok(event)) = watcher_rx.recv_timeout(Duration::from_millis(1)) {
             match event.kind {
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
-                    // Renaming is done by changing the relative path of the original source file
-                    // but not modifying any text. This ensures that most of the
-                    // cache for the renamed file stays alive. This is
-                    // effectively a rename of the file_id in the database.
+                    // Renaming is done by changing the relative path of the
+                    // original source file but not modifying any text. This
+                    // ensures that most of the cache for the renamed file stays
+                    // alive. This is effectively a rename of the file_id in the
+                    // database.
                     let (from, to) = (&event.paths[0], &event.paths[1]);
                     let from_relative_path = compute_source_relative_path(&source_directory, from)?;
                     let to_relative_path = compute_source_relative_path(&source_directory, to)?;
@@ -118,7 +119,8 @@ pub fn compile_and_watch_manifest(
                         // Simply remove the source file from the source root
                         let relative_path = compute_source_relative_path(&source_directory, path)?;
                         log::info!("Removing {relative_path}");
-                        // TODO: Remove assembly files if there are no files referencing it.
+                        // TODO: Remove assembly files if there are no files
+                        // referencing it.
                         driver.remove_file(relative_path);
                         driver.emit_diagnostics(&mut stderr(), display_color)?;
                     }

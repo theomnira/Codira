@@ -2,20 +2,19 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Rejects constructs the parser accepts but the compiler would not
-//!   compile as written, so that none of them is silently accepted:
-//!   - in-place parameters: the conventions `inout`, `mut` and `out`
-//!     (`func bump(inout s: S)`) and the mutable reference types `mut T`
-//!     and `&mut T` (`func bump(s: mut S)`). Every parameter is passed by
-//!     copy, so a change the callee made through one would never reach the
-//!     caller;
-//!   - module-level bindings (`public let LIMIT: i64 = 10;`, and `var`).
-//!     They are not lowered into anything a name can resolve to, so the
-//!     binding was dropped and every use of it was an undefined name;
-//!   - a `mut self` or `var self` receiver. `mut` on a parameter means in
-//!     place (`mut x: T` is `inout x: T`), but on the receiver it meant a
-//!     mutable copy, whose changes the caller never saw: the receiver in
-//!     place is `inout self`, and a copy to change is `var s = self`.
+//! - Rejects constructs the parser accepts but the compiler would not compile
+//!   as written, so that none of them is silently accepted:
+//!   - in-place parameters: the conventions `inout`, `mut` and `out` (`func
+//!     bump(inout s: S)`) and the mutable reference types `mut T` and `&mut T`
+//!     (`func bump(s: mut S)`). Every parameter is passed by copy, so a change
+//!     the callee made through one would never reach the caller;
+//!   - module-level bindings (`public let LIMIT: i64 = 10;`, and `var`). They
+//!     are not lowered into anything a name can resolve to, so the binding was
+//!     dropped and every use of it was an undefined name;
+//!   - a `mut self` or `var self` receiver. `mut` on a parameter means in place
+//!     (`mut x: T` is `inout x: T`), but on the receiver it meant a mutable
+//!     copy, whose changes the caller never saw: the receiver in place is
+//!     `inout self`, and a copy to change is `var s = self`.
 //!
 //! These are found on the syntax tree, the only place they still exist
 //! (lowering erases them: a parameter's convention and a reference type's
@@ -80,7 +79,11 @@ fn message_for(node: &SyntaxNode) -> Option<String> {
                 .to_owned(),
         ),
         SyntaxKind::SELF_PARAM if has_token(node, T![mut]) || has_token(node, T![var]) => {
-            let word = if has_token(node, T![mut]) { "mut" } else { "var" };
+            let word = if has_token(node, T![mut]) {
+                "mut"
+            } else {
+                "var"
+            };
             Some(format!(
                 "`{word} self` is not supported: `mut` means in place, and this receiver would \
                  be a copy whose changes the caller never sees; declare `inout self` to change \
@@ -170,8 +173,14 @@ mod tests {
     ";
         let found = messages(source, "self` is not supported");
         assert_eq!(found.len(), 2, "{found:#?}");
-        assert!(found[0].contains("`var self` is not supported"), "{found:#?}");
-        assert!(found[1].contains("`mut self` is not supported"), "{found:#?}");
+        assert!(
+            found[0].contains("`var self` is not supported"),
+            "{found:#?}"
+        );
+        assert!(
+            found[1].contains("`mut self` is not supported"),
+            "{found:#?}"
+        );
         assert!(
             found[0].contains("declare `inout self` to change the caller's variable"),
             "{found:#?}"

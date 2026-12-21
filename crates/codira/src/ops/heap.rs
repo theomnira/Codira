@@ -3,10 +3,10 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The heap policy of every runtime the `codira` tool starts (`run`,
-//!   `start`, `test`, `bench` and the launcher of `build --exe`): a finite
-//!   heap limit unless `unlimited` is asked for (with a warning), and the
-//!   collector's growth percentage.
+//! - The heap policy of every runtime the `codira` tool starts (`run`, `start`,
+//!   `test`, `bench` and the launcher of `build --exe`): a finite heap limit
+//!   unless `unlimited` is asked for (with a warning), and the collector's
+//!   growth percentage.
 //! - Where each comes from, in this order: the `--heap-limit`/`--gc-growth`
 //!   flags, then the `CODIRA_HEAP_LIMIT`/`CODIRA_GC_GROWTH` environment
 //!   variables, then the `[runtime]` table of the package's `codira.toml`

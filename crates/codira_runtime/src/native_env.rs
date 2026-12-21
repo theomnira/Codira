@@ -5,8 +5,8 @@
 //! Functionality:
 //! - The process-environment services of `std/env/env.code`: environment
 //!   variables (read live, set, remove, enumerate), the current directory
-//!   (read, change), the path of the running executable, the system's
-//!   temporary directory and the process id.
+//!   (read, change), the path of the running executable, the system's temporary
+//!   directory and the process id.
 //!
 //! All the entry points of the outside-world environment are here, in one
 //! module, so a capability layer can gate them together.

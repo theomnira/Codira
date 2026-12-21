@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Reverse-mode automatic differentiation on a tape ([`Graph`]), the
-//!   variable handle [`Var`], gradient accumulation ([`Gradients`]) and the
+//! - Reverse-mode automatic differentiation on a tape ([`Graph`]), the variable
+//!   handle [`Var`], gradient accumulation ([`Gradients`]) and the
 //!   custom-gradient hook [`Graph::custom`].
-//! - [`check`]: numerical gradient checking by central differences, the
-//!   oracle every rule in [`ops`] is tested against.
+//! - [`check`]: numerical gradient checking by central differences, the oracle
+//!   every rule in [`ops`] is tested against.
 //! - [`dual`]: forward-mode derivatives with dual numbers.
 //!
 //! # The tape

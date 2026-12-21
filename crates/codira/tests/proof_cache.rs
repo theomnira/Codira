@@ -70,7 +70,12 @@ fn counts(o: &Output) -> (u64, u64, u64, u64) {
         .map(|s| s.parse().unwrap())
         .collect();
     let n = numbers.len();
-    (numbers[n - 4], numbers[n - 3], numbers[n - 2], numbers[n - 1])
+    (
+        numbers[n - 4],
+        numbers[n - 3],
+        numbers[n - 2],
+        numbers[n - 1],
+    )
 }
 
 fn entries(cache: &Path) -> Vec<PathBuf> {

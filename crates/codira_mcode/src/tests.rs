@@ -1,7 +1,10 @@
-use crate::aarch64::{Aarch64, Reg as A};
-use crate::profile::{Objective, Profile};
-use crate::x86::{Reg, X86_64};
-use crate::{prove_equivalent, Block, Equivalence, Isa};
+use crate::{
+    aarch64::{Aarch64, Reg as A},
+    profile::{Objective, Profile},
+    prove_equivalent,
+    x86::{Reg, X86_64},
+    Block, Equivalence, Isa,
+};
 
 fn x86(text: &str, live_in: &[Reg], live_out: &[Reg]) -> Block<X86_64> {
     Block::parse(text, live_in.to_vec(), live_out.to_vec()).unwrap()

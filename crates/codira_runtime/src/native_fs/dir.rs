@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - The directory, metadata and temporary-file services of the file module
-//!   (`std/fs/dir.code`): create and remove directories, `stat` a path, list
-//!   a directory one name at a time, and create a uniquely named file that
-//!   did not exist before.
+//!   (`std/fs/dir.code`): create and remove directories, `stat` a path, list a
+//!   directory one name at a time, and create a uniquely named file that did
+//!   not exist before.
 //!
 //! The conventions are those of the parent module: paths are `(addr, len)`
 //! UTF-8, a failure is a negative `FS_ERR_*` code and `codira_fs_last_os_error`

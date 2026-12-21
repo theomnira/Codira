@@ -270,7 +270,11 @@ pub fn certify(args: Args) -> anyhow::Result<ExitStatus> {
                     (true, false) => "cvc5 was",
                     _ => "carcara was",
                 },
-                if cvc5.is_none() && checker.is_none() { "s" } else { "" }
+                if cvc5.is_none() && checker.is_none() {
+                    "s"
+                } else {
+                    ""
+                }
             );
             ok = false;
         }

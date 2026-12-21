@@ -89,8 +89,8 @@ fn classify_name_ref(
 
     path_ctx.kind = kind;
 
-    // If the path has a qualifier, we need to determine if it is a use tree or a
-    // path
+    // If the path has a qualifier, we need to determine if it is a use tree or
+    // a path
     if let Some((qualifier, use_tree_parent)) = path_or_use_tree_qualifier(&path) {
         path_ctx.use_tree_parent = use_tree_parent;
         let qualifier = qualifier

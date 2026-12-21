@@ -108,8 +108,7 @@ pub const FORMAT_V1: &str = "codira-certificate/1";
 
 /// What a recorded envelope is, written into every certificate that carries
 /// envelopes.
-pub const ENVELOPE_BASIS: &str =
-    "source-level effect analysis (Codira Semantic Envelope) \
+pub const ENVELOPE_BASIS: &str = "source-level effect analysis (Codira Semantic Envelope) \
      as computed at build time; codira certify re-derives it from the source with the compiler's \
      front end. It is not a statement about the machine code, and nothing enforces it at run \
      time";

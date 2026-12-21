@@ -28,8 +28,9 @@
 //! keys and secrets, 64-byte signatures, a result of 0 or a negative
 //! `SIGN_ERR_*`.
 
-use crate::{FunctionDefinition, IntoFunctionDefinition};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+
+use crate::{FunctionDefinition, IntoFunctionDefinition};
 
 /// A pointer or length was refused, or a public key is not a valid point.
 pub const SIGN_ERR_INVALID_ARGUMENT: i32 = -1;

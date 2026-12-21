@@ -3,9 +3,9 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of `std.gpu` modules that a program imports and
-//!   runs: each test builds and runs a program with the real `codira` binary
-//!   and compares what it prints.
+//! - End-to-end tests of `std.gpu` modules that a program imports and runs:
+//!   each test builds and runs a program with the real `codira` binary and
+//!   compares what it prints.
 
 use std::{
     path::{Path, PathBuf},
@@ -54,7 +54,8 @@ fn ok_both(source: &str) -> (String, String) {
 
 #[test]
 fn a_profile_block_times_a_block_and_reports_on_stderr() {
-    let (stdout, stderr) = ok_both(r#"
+    let (stdout, stderr) = ok_both(
+        r#"
 import std.gpu.profiler.{ProfileBlock, time_block, perf_counter_ns}
 
 func work() {
@@ -85,7 +86,11 @@ public func main() {
     let start = fixed.start_time()
     println(f"{start}")
 }
-"#);
+"#,
+    );
     assert_eq!(stdout, "demo true\ntime_block true\nmonotonic true\n0\n");
-    assert!(stderr.starts_with("@ demo ") && stderr.trim_end().ends_with(" ns"), "{stderr}");
+    assert!(
+        stderr.starts_with("@ demo ") && stderr.trim_end().ends_with(" ns"),
+        "{stderr}"
+    );
 }

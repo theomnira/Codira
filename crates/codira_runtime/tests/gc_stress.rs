@@ -4,10 +4,9 @@
 //!
 //! Functionality:
 //! - The GC stress gate: seeded random object graphs built and mutated by
-//!   Codira code and through the host API, with collections forced at
-//!   random points -- from inside Codira code, from a host thread, and by a
-//!   heap limit -- while a shadow model in Rust, run on the same seed, is
-//!   the oracle.
+//!   Codira code and through the host API, with collections forced at random
+//!   points -- from inside Codira code, from a host thread, and by a heap limit
+//!   -- while a shadow model in Rust, run on the same seed, is the oracle.
 //!
 //! # The oracle
 //!
@@ -788,9 +787,9 @@ fn host_graph(runtime: &codira_runtime::Runtime, seed: i64, slots_n: usize, ops:
 /// stack -- and others rooted, used with no guard; every object must keep
 /// what was written into it. (Without a guard, an object between its
 /// allocation and its root is unprotected from a collection on another
-/// thread: the runtime documents that the host takes a guard there.) This is the shape of the use-after-free in which a
-/// paced collection started by one host thread freed another host thread's
-/// unrooted object.
+/// thread: the runtime documents that the host takes a guard there.) This is
+/// the shape of the use-after-free in which a paced collection started by one
+/// host thread freed another host thread's unrooted object.
 #[test]
 fn host_threads_allocate_while_codira_code_collects() {
     let _serial = serial();

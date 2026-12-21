@@ -3,8 +3,8 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Lowering of the holes with a format spec (`f"{x:>8.3}"`) and of the
-//!   debug form of every type (`f"{x:?}"`, `f"{x:#?}"`, `x.debug_string()`).
+//! - Lowering of the holes with a format spec (`f"{x:>8.3}"`) and of the debug
+//!   form of every type (`f"{x:?}"`, `f"{x:#?}"`, `x.debug_string()`).
 //!
 //! # Format specs
 //!

@@ -3,15 +3,14 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Tensor services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/ai/runtime.code`), backed by the
-//!   `codira_ai` engine. A deliberately small
-//!   slice: `f32` tensors created from a caller's buffer and shape, matmul,
-//!   broadcasting add, relu, softmax, reading a tensor back, freeing it; and
-//!   one training path, a `Linear` layer (`y = x W + b`) trained by one
-//!   step of plain SGD on the mean squared error, through the engine's
-//!   reverse-mode autodiff. Every function is registered in each runtime's
-//!   dispatch table.
+//! - Tensor services the runtime provides to Codira programs through `extern
+//!   "C"` declarations (`std/ai/runtime.code`), backed by the `codira_ai`
+//!   engine. A deliberately small slice: `f32` tensors created from a caller's
+//!   buffer and shape, matmul, broadcasting add, relu, softmax, reading a
+//!   tensor back, freeing it; and one training path, a `Linear` layer (`y = x W
+//!   + b`) trained by one step of plain SGD on the mean squared error, through
+//!   the engine's reverse-mode autodiff. Every function is registered in each
+//!   runtime's dispatch table.
 //!
 //! The conventions are those of `native_fs` and `native_db`:
 //! addresses and lengths are `usize`, every failure is a return value, never
@@ -407,8 +406,9 @@ fn reduction(
             return i64::from(AI_ERR_INVALID_ARGUMENT);
         }
         publish(
-            tensor_for(tensor)
-                .and_then(|tensor| op(&tensor, axis, keep == 1).map_err(|error| error_code(&error))),
+            tensor_for(tensor).and_then(|tensor| {
+                op(&tensor, axis, keep == 1).map_err(|error| error_code(&error))
+            }),
         )
     })
 }
@@ -418,13 +418,11 @@ fn reduction(
 /// outside the rank, `start > end` or `end` past the extent).
 pub extern "C" fn codira_ai_slice(tensor: i64, axis: usize, start: usize, end: usize) -> i64 {
     guarded(|| {
-        publish(
-            tensor_for(tensor).and_then(|tensor| {
-                tensor
-                    .slice(axis, start, end)
-                    .map_err(|error| error_code(&error))
-            }),
-        )
+        publish(tensor_for(tensor).and_then(|tensor| {
+            tensor
+                .slice(axis, start, end)
+                .map_err(|error| error_code(&error))
+        }))
     })
 }
 
@@ -691,14 +689,8 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
             codira_ai_div as extern "C" fn(i64, i64) -> i64,
             "codira_ai_div",
         ),
-        IntoFunctionDefinition::into(
-            codira_ai_neg as extern "C" fn(i64) -> i64,
-            "codira_ai_neg",
-        ),
-        IntoFunctionDefinition::into(
-            codira_ai_exp as extern "C" fn(i64) -> i64,
-            "codira_ai_exp",
-        ),
+        IntoFunctionDefinition::into(codira_ai_neg as extern "C" fn(i64) -> i64, "codira_ai_neg"),
+        IntoFunctionDefinition::into(codira_ai_exp as extern "C" fn(i64) -> i64, "codira_ai_exp"),
         IntoFunctionDefinition::into(
             codira_ai_sum as extern "C" fn(i64, usize, usize) -> i64,
             "codira_ai_sum",

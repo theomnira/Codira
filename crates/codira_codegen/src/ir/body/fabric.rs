@@ -3,12 +3,12 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - String Fabric: the code generated to build strings. The inline append
-//!   of `s += t` (a capacity check, a copy and a store of the fill, with no
-//!   call), numbers appended straight into the destination's buffer
-//!   (`s += n.to_string()` makes no temporary string), and compiled format
-//!   plans: an `f"..."` literal or an `a + b + c` chain becomes one buffer
-//!   sized for the whole result and one append per piece.
+//! - String Fabric: the code generated to build strings. The inline append of
+//!   `s += t` (a capacity check, a copy and a store of the fill, with no call),
+//!   numbers appended straight into the destination's buffer (`s +=
+//!   n.to_string()` makes no temporary string), and compiled format plans: an
+//!   `f"..."` literal or an `a + b + c` chain becomes one buffer sized for the
+//!   whole result and one append per piece.
 //!
 //! # The inline append
 //!
@@ -37,9 +37,9 @@
 //! # Numbers
 //!
 //! `s += n.to_string()` for an integer of at most 64 bits checks for room
-//! for the longest text an integer of its type has (20 bytes for 64 bits) and writes the
-//! digits in place with `codira.fmt.dec`, a function generated into the
-//! module (two digits per step from a table, the digit count from the
+//! for the longest text an integer of its type has (20 bytes for 64 bits) and
+//! writes the digits in place with `codira.fmt.dec`, a function generated into
+//! the module (two digits per step from a table, the digit count from the
 //! number's bit length); `s += x.to_string()` for a float, a 128-bit
 //! integer, or an append without room calls the runtime, which writes the
 //! text into the destination as well. No temporary `String` is made.
@@ -74,20 +74,20 @@
 //! [`Arena`]s, and each plan uses the one `codira_hir`'s `string_escape`
 //! picks for it:
 //!
-//! - A *temporary* -- a result only read, compared, printed or copied while
-//!   the function runs, or passed to a function that does no more -- starts
-//!   in the temporaries' buffer; when it does not fit, a new one of at least
+//! - A *temporary* -- a result only read, compared, printed or copied while the
+//!   function runs, or passed to a function that does no more -- starts in the
+//!   temporaries' buffer; when it does not fit, a new one of at least
 //!   [`PLAN_CHUNK`] bytes is allocated, so a loop of `f"..."` allocates once
 //!   per few dozen results. These buffers die with the temporaries in them.
 //! - A *kept* result -- returned, stored in an object, an array or a map,
-//!   captured, or passed to a function that keeps it -- starts only after
-//!   other kept results. Its plan counts the digits of each integer of at
-//!   most 64 bits first (inline, as the digit writer does) and sets aside
-//!   exactly the text's length, so the first kept result of a call gets a
-//!   buffer of just its size; when a later one does not fit, the next buffer
-//!   is up to twice the last one, at most [`KEPT_CHUNK`] bytes. A function
-//!   that returns one formatted string allocates what it returns; a loop
-//!   that keeps every result packs them as densely as before.
+//!   captured, or passed to a function that keeps it -- starts only after other
+//!   kept results. Its plan counts the digits of each integer of at most 64
+//!   bits first (inline, as the digit writer does) and sets aside exactly the
+//!   text's length, so the first kept result of a call gets a buffer of just
+//!   its size; when a later one does not fit, the next buffer is up to twice
+//!   the last one, at most [`KEPT_CHUNK`] bytes. A function that returns one
+//!   formatted string allocates what it returns; a loop that keeps every result
+//!   packs them as densely as before.
 //!
 //! A chain that starts with an existing `String` (`s + t + u`) appends to
 //! it, as before.

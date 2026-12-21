@@ -483,8 +483,8 @@ pub extern "C" fn codira_net_udp_send_to(
 
 /// Receives one datagram into `buf_addr..buf_addr + cap` (a longer datagram is
 /// cut). Returns its length; the sender's address as `host:port` text goes to
-/// `from_addr..from_addr + from_cap`, its length to the `i64` at `from_len_addr`
-/// (either may be 0 to ignore the sender).
+/// `from_addr..from_addr + from_cap`, its length to the `i64` at
+/// `from_len_addr` (either may be 0 to ignore the sender).
 pub extern "C" fn codira_net_udp_recv_from(
     handle: i64,
     buf_addr: usize,

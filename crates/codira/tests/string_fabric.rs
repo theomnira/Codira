@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of String Fabric: the inline append, numbers written
-//!   into the destination, compiled format plans, and `lines()`/`split()`
-//!   read lazily. Programs are built and run by the real `codira` binary.
+//! - End-to-end tests of String Fabric: the inline append, numbers written into
+//!   the destination, compiled format plans, and `lines()`/`split()` read
+//!   lazily. Programs are built and run by the real `codira` binary.
 //! - `the_common_append_path_calls_nothing` and
-//!   `a_static_format_plan_parses_nothing_at_run_time` check the optimized
-//!   (`-O 2`) IR: an append with room is a check, a copy and a store, and an
-//!   `f"..."` literal is a sized buffer and one append per piece with the
-//!   spec as constants, the template nowhere in the program.
+//!   `a_static_format_plan_parses_nothing_at_run_time` check the optimized (`-O
+//!   2`) IR: an append with room is a check, a copy and a store, and an
+//!   `f"..."` literal is a sized buffer and one append per piece with the spec
+//!   as constants, the template nowhere in the program.
 //! - The rest compare what programs print with Rust: aliases and views that
 //!   appends must not change, numbers of every type, random texts split and
 //!   read line by line lazily.

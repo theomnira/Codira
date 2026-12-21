@@ -3,9 +3,9 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of lazily initialised module-level `let`s: programs
-//!   built and run by the real `codira` binary read `let`s whose initializers
-//!   call functions or build records and strings, from one task and from many.
+//! - End-to-end tests of lazily initialised module-level `let`s: programs built
+//!   and run by the real `codira` binary read `let`s whose initializers call
+//!   functions or build records and strings, from one task and from many.
 //! - The refusals each have a test in `codira_hir::lazy_derive` (types,
 //!   effects, cycles); here the programs that must be accepted run, and the
 //!   run-time cycle backstop (through a function value) is checked.
@@ -130,7 +130,8 @@ public func main() {
     }
 }
 "#);
-    // 8_999_994 (the sum of i % 7 for i < 3_000_000) plus the label's length, 11.
+    // 8_999_994 (the sum of i % 7 for i < 3_000_000) plus the label's length,
+    // 11.
     assert_eq!(out, "true 9000005\n");
 }
 
@@ -298,7 +299,10 @@ public func main() { println(FAKE.items.len()) }
 "#);
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("`FAKE` is lazily initialised") && err.contains("a shareable type"), "{err}");
+    assert!(
+        err.contains("`FAKE` is lazily initialised") && err.contains("a shareable type"),
+        "{err}"
+    );
 
     // A frozen array of arrays is not shareable either: the inner arrays are
     // mutable objects.
@@ -518,11 +522,14 @@ public func main() {
     println(f"{total} {pairs}")
 }
 "#);
-    assert_eq!(out, "1 3 3
+    assert_eq!(
+        out,
+        "1 3 3
 3 2 30 3
 2
 6 50
-");
+"
+    );
 }
 
 /// What the checks of a function body find in a lazy `let`'s initializer --

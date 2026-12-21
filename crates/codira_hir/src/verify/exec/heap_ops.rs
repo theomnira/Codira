@@ -174,8 +174,12 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// (see `text_part`), so `readable(str_data(s), str_len(s))` is provable
     /// and `readable(str_data(s), str_len(s) + 1)` is not.
     pub(super) fn new_text(&self, hint: &str) -> Sym<'ctx> {
-        let data = self.ctx.bv_var(&self.fresh_name(&format!("{hint}_data")), 64);
-        let len = self.ctx.bv_var(&self.fresh_name(&format!("{hint}_len")), 64);
+        let data = self
+            .ctx
+            .bv_var(&self.fresh_name(&format!("{hint}_data")), 64);
+        let len = self
+            .ctx
+            .bv_var(&self.fresh_name(&format!("{hint}_len")), 64);
         // True in every state, so in every premise (a loop's included): the
         // length is at most `isize::MAX` and the bytes do not wrap the
         // address space.

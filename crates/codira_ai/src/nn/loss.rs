@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - [`cross_entropy`]: mean negative log-likelihood of integer class
-//!   targets under `softmax(logits)`, computed through `log_softmax` so it
-//!   stays finite for any finite logits.
+//! - [`cross_entropy`]: mean negative log-likelihood of integer class targets
+//!   under `softmax(logits)`, computed through `log_softmax` so it stays finite
+//!   for any finite logits.
 //! - [`mse`]: mean squared error.
 
 use crate::{autograd::Var, error::Result, float::Float};

@@ -6,8 +6,8 @@
 //! - End-to-end test of `std.env.env`: a Codira program run by the real
 //!   `codira` binary, in a process of its own with a known environment and
 //!   working directory, reads, sets and removes variables, lists them, reads
-//!   and changes the current directory, and reports the temporary directory
-//!   and its process id.
+//!   and changes the current directory, and reports the temporary directory and
+//!   its process id.
 //! - The error paths: an unset variable and an invalid name, and a directory
 //!   that does not exist.
 

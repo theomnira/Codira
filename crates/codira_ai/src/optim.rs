@@ -8,8 +8,8 @@
 //! - [`Adam`] (Kingma and Ba, ICLR 2015) with bias correction, and its
 //!   decoupled-weight-decay form `AdamW` (Loshchilov and Hutter, ICLR 2019).
 //! - [`CosineWithWarmup`]: linear warmup, then cosine decay to a floor.
-//! - [`clip_grad_norm`]: rescales all gradients together so their global
-//!   L2 norm is at most a bound.
+//! - [`clip_grad_norm`]: rescales all gradients together so their global L2
+//!   norm is at most a bound.
 
 use crate::{
     error::{Result, TensorError},

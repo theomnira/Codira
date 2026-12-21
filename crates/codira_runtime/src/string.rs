@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - The runtime half of `String`: the `codira.string_*` functions compiled
-//!   string operations call, registered in every runtime's dispatch table.
-//!   The compiler side is `codira_codegen::intrinsics::string_functions`;
-//!   names and signatures must match.
+//!   string operations call, registered in every runtime's dispatch table. The
+//!   compiler side is `codira_codegen::intrinsics::string_functions`; names and
+//!   signatures must match.
 //!
 //! # Representation
 //!
@@ -38,12 +38,12 @@
 //! every buffer records, in its first [`OWNER_BYTES`] bytes, which thread
 //! may raise its fill (the *owner word*; a string's bytes start after it):
 //!
-//! - the thread that allocated the buffer, identified by its thread
-//!   pointer ([`thread_token`]: `fs:0` on x86-64 Linux, `TPIDR_EL0` on
-//!   AArch64 Linux), when the platform has one. Only that thread appends in
-//!   place, with plain (relaxed) loads and stores and no read-modify-write;
-//!   any other thread appending to a value on the buffer copies, so it
-//!   never writes the buffer at all;
+//! - the thread that allocated the buffer, identified by its thread pointer
+//!   ([`thread_token`]: `fs:0` on x86-64 Linux, `TPIDR_EL0` on AArch64 Linux),
+//!   when the platform has one. Only that thread appends in place, with plain
+//!   (relaxed) loads and stores and no read-modify-write; any other thread
+//!   appending to a value on the buffer copies, so it never writes the buffer
+//!   at all;
 //! - [`SHARED`] (zero) where no thread pointer is known. Every thread then
 //!   raises the fill with a compare-and-swap, so two appends racing on one
 //!   buffer cannot both win.
@@ -83,10 +83,12 @@
 use std::{
     ffi::c_void,
     mem::ManuallyDrop,
-    sync::{atomic::AtomicUsize, atomic::Ordering, Arc},
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
-
-use std::ptr::NonNull;
 
 use codira_memory::{
     gc::{AllocError, Array as _, GcPtr, HasIndirectionPtr, RawGcPtr},
@@ -1273,8 +1275,9 @@ extern "C" fn string_from_utf8(
 /// has grown): the new string's buffer takes them over -- moved up by
 /// [`OWNER_BYTES`] in place to make room for the owner word every string
 /// buffer starts with -- and the array is left empty, so no program can
-/// change them again, which is what makes them a string's. A small array that never grew is copied, and also left
-/// empty, so the result does not depend on where the bytes lived.
+/// change them again, which is what makes them a string's. A small array that
+/// never grew is copied, and also left empty, so the result does not depend on
+/// where the bytes lived.
 extern "C" fn string_take_utf8(
     array: *const c_void,
     ty: *const c_void,

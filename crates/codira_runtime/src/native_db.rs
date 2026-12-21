@@ -3,13 +3,12 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Database services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/db/db.code`), backed by the `codira_db`
-//!   storage engine (write-ahead log, snapshot-isolation MVCC, checkpoints;
-//!   see its README): open a database directory with an fsync
-//!   policy, begin a transaction, get, put, delete, commit, abort,
-//!   checkpoint and close. Every function is registered in each runtime's
-//!   dispatch table.
+//! - Database services the runtime provides to Codira programs through `extern
+//!   "C"` declarations (`std/db/db.code`), backed by the `codira_db` storage
+//!   engine (write-ahead log, snapshot-isolation MVCC, checkpoints; see its
+//!   README): open a database directory with an fsync policy, begin a
+//!   transaction, get, put, delete, commit, abort, checkpoint and close. Every
+//!   function is registered in each runtime's dispatch table.
 //!
 //! The conventions are those of `native_fs`: addresses and lengths cross the
 //! boundary as `usize`, every failure is a return value, never a panic, and
@@ -21,8 +20,8 @@
 //!   `DB_ERR_*` code otherwise.
 //! * Operations that only succeed or fail return an `i32`: `0`, or a negative
 //!   `DB_ERR_*` code.
-//! * [`codira_db_last_os_error`] returns the raw OS error number of the
-//!   calling thread's last [`DB_ERR_IO`], for messages.
+//! * [`codira_db_last_os_error`] returns the raw OS error number of the calling
+//!   thread's last [`DB_ERR_IO`], for messages.
 //!
 //! Database and transaction handles are generation-checked entries of two
 //! tables with distinct kind tags (`native_handles`), so a closed, stale or

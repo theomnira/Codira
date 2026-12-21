@@ -3,37 +3,35 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - A `loom` model of the stop-the-world handshake in
-//!   `src/gc/safepoint.rs`: mutators that become running, touch the heap,
-//!   park at a safepoint and become idle, against a collector that stops
-//!   the world, touches the heap and resumes it. The heap is a
-//!   `loom::cell::UnsafeCell`, so loom reports any execution in which a
-//!   mutator and the collector touch it without a happens-before edge --
-//!   that is, any interleaving in which the handshake lets them run at
-//!   once.
-//! - `the_model_matches_safepoint_rs` (a normal test) checks that the
-//!   atomic operations the model copies are still in `safepoint.rs` with
-//!   the same orderings, so the model cannot silently drift from the code.
+//! - A `loom` model of the stop-the-world handshake in `src/gc/safepoint.rs`:
+//!   mutators that become running, touch the heap, park at a safepoint and
+//!   become idle, against a collector that stops the world, touches the heap
+//!   and resumes it. The heap is a `loom::cell::UnsafeCell`, so loom reports
+//!   any execution in which a mutator and the collector touch it without a
+//!   happens-before edge -- that is, any interleaving in which the handshake
+//!   lets them run at once.
+//! - `the_model_matches_safepoint_rs` (a normal test) checks that the atomic
+//!   operations the model copies are still in `safepoint.rs` with the same
+//!   orderings, so the model cannot silently drift from the code.
 //!
 //! Run the model with
-//! `RUSTFLAGS="--cfg loom" cargo test -p codira_memory --test safepoint_loom --release`
-//! (the gate runner does). `LOOM_MAX_PREEMPTIONS` bounds the search.
+//! `RUSTFLAGS="--cfg loom" cargo test -p codira_memory --test safepoint_loom
+//! --release` (the gate runner does). `LOOM_MAX_PREEMPTIONS` bounds the search.
 //!
 //! # Model boundaries
 //!
-//! - It is a copy of the protocol's atomics, not the code itself: the
-//!   registry mutex, the condition variable and the timed re-checks are
-//!   replaced by yielding spin loops, which only adds interleavings.
-//! - loom treats `SeqCst` loads and stores as `AcqRel` (loom issue #180),
-//!   which cannot express the Dekker handshake (a store followed by a load
-//!   of another location, on both sides). The model adds a `SeqCst` fence
-//!   between each `SeqCst` store and the `SeqCst` load after it, which is
-//!   the store-load order the C11 total order on `SeqCst` accesses gives
-//!   the real code.
-//! - loom does not explore load-buffering executions, and bounds
-//!   preemptions; passing is evidence for these thread counts, not proof.
-//! - The conservative stack scan, the registry of threads and reentrancy
-//!   (a thread collecting from inside its own stop) are not modelled.
+//! - It is a copy of the protocol's atomics, not the code itself: the registry
+//!   mutex, the condition variable and the timed re-checks are replaced by
+//!   yielding spin loops, which only adds interleavings.
+//! - loom treats `SeqCst` loads and stores as `AcqRel` (loom issue #180), which
+//!   cannot express the Dekker handshake (a store followed by a load of another
+//!   location, on both sides). The model adds a `SeqCst` fence between each
+//!   `SeqCst` store and the `SeqCst` load after it, which is the store-load
+//!   order the C11 total order on `SeqCst` accesses gives the real code.
+//! - loom does not explore load-buffering executions, and bounds preemptions;
+//!   passing is evidence for these thread counts, not proof.
+//! - The conservative stack scan, the registry of threads and reentrancy (a
+//!   thread collecting from inside its own stop) are not modelled.
 
 /// The lines of `safepoint.rs` the model copies, with their orderings.
 const MODELLED: &[&str] = &[

@@ -3,12 +3,12 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the standard library under
-//!   `[capabilities] mode = "enforce"`, with the real `codira` binary: a
-//!   package that imports `std.net.socket`, `std.fs.file`, `std.time.date`,
-//!   `std.env.env` and `std.process.process` checks and builds when its
-//!   functions hold the matching capability (`std.cap.cap`), and `codira
-//!   check` names every call that does not, with the capability it lacks.
+//! - End-to-end tests of the standard library under `[capabilities] mode =
+//!   "enforce"`, with the real `codira` binary: a package that imports
+//!   `std.net.socket`, `std.fs.file`, `std.time.date`, `std.env.env` and
+//!   `std.process.process` checks and builds when its functions hold the
+//!   matching capability (`std.cap.cap`), and `codira check` names every call
+//!   that does not, with the capability it lacks.
 //! - The same source in a package that is not in enforce mode builds without
 //!   any capability: the standard library's signatures are unchanged.
 //! - A capability still cannot be made out of nothing, and a runtime service

@@ -3,15 +3,15 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of the runtime's file and hash services: a Codira
-//!   program built by `codira build` and loaded by the runtime writes a file,
-//!   fsyncs it, reads it back, checks its size, renames and removes it and
-//!   takes the error paths (missing file, closed handle, wrong mode), and it
-//!   hashes the NIST SHA-256/SHA-512 and BLAKE3 known-answer messages and
-//!   compares every digest byte itself.
-//! - The effect analysis: a function calling the hash services under
-//!   `@noalloc @nopanic @noblock` builds (the declarations assert it), and a
-//!   `@noblock` function that writes a file is rejected by `codira check`.
+//! - End-to-end tests of the runtime's file and hash services: a Codira program
+//!   built by `codira build` and loaded by the runtime writes a file, fsyncs
+//!   it, reads it back, checks its size, renames and removes it and takes the
+//!   error paths (missing file, closed handle, wrong mode), and it hashes the
+//!   NIST SHA-256/SHA-512 and BLAKE3 known-answer messages and compares every
+//!   digest byte itself.
+//! - The effect analysis: a function calling the hash services under `@noalloc
+//!   @nopanic @noblock` builds (the declarations assert it), and a `@noblock`
+//!   function that writes a file is rejected by `codira check`.
 //!
 //! Programs cannot import `std` yet, so the program declares the services
 //! itself, exactly as `std/fs/fs.code` and `std/crypto/hash.code` do.

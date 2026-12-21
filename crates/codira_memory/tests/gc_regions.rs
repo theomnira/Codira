@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - Tests of region arenas and root ranges: a heap object referred to only
-//!   from a region object survives collections while the region is open and
-//!   is reclaimed once it closes; the check at close reports a heap object
-//!   that still refers into the region.
+//!   from a region object survives collections while the region is open and is
+//!   reclaimed once it closes; the check at close reports a heap object that
+//!   still refers into the region.
 //!
 //! In a test binary of its own: the safepoint registry is process-wide.
 use std::alloc::Layout;

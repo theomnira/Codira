@@ -354,7 +354,8 @@ impl Assembly {
     ) -> Result<(DispatchTable, TypeTable), LinkError> {
         let mut assemblies: Vec<&'a mut _> = assemblies.collect();
 
-        // Load all types, this creates a new type table that contains the types loaded
+        // Load all types, this creates a new type table that contains the types
+        // loaded
         let (type_table, _) = Type::try_from_abi(
             assemblies
                 .iter()
@@ -484,7 +485,9 @@ impl Assembly {
                 if stalled > assemblies_to_link.len() + 1 {
                     let mut waiting: Vec<String> = dependencies.keys().cloned().collect();
                     waiting.sort();
-                    return Err(LinkError::DependencyCycle { assemblies: waiting });
+                    return Err(LinkError::DependencyCycle {
+                        assemblies: waiting,
+                    });
                 }
                 assemblies_to_link.push_back(entry);
 
@@ -520,8 +523,8 @@ impl Assembly {
                     .map_err(|e| LinkError::LoadType(e.to_string()))?;
             type_table = updated_type_table;
 
-            // Load all types, retrying types that depend on other unloaded types within the
-            // module
+            // Load all types, retrying types that depend on other unloaded
+            // types within the module
             let types_to_link = new_assembly
                 .info_mut()
                 .type_lut
@@ -533,9 +536,9 @@ impl Assembly {
             Assembly::link_all_types(&type_table, types_to_link)
                 .map_err(LinkError::MissingTypes)?;
 
-            // Work out how allocated objects have to be memory mapped. This only
-            // compares the old types to the new ones; the objects themselves are
-            // not touched until all assemblies have linked.
+            // Work out how allocated objects have to be memory mapped. This
+            // only compares the old types to the new ones; the objects
+            // themselves are not touched until all assemblies have linked.
             if let Some((old_assembly, old_types)) = old_types {
                 let mapping = Mapping::new(&old_types, &new_types);
                 memory_mappings.push((old_assembly.allocator.clone(), mapping));
@@ -561,13 +564,14 @@ impl Assembly {
                 // self-referencing functions.
                 .filter(|(ptr, _, _)| ptr.is_null());
 
-            // Update the dispatch tables of the assemblies themselves based on our global
-            // dispatch table. This will effectively link the function
-            // definitions of the assemblies together. It also modifies the
-            // internal state of the assemblies.
+            // Update the dispatch tables of the assemblies themselves based on
+            // our global dispatch table. This will effectively link the
+            // function definitions of the assemblies together. It also modifies
+            // the internal state of the assemblies.
             //
-            // Note that linking may fail because for instance functions remaining unlinked
-            // (missing) or the signature of a function doesnt match.
+            // Note that linking may fail because for instance functions
+            // remaining unlinked (missing) or the signature of a function
+            // doesnt match.
             Assembly::link_all_functions(
                 &dispatch_table,
                 &type_table,
@@ -620,7 +624,8 @@ impl Assembly {
 
     /// Returns the assembly's information.
     pub fn info_mut(&mut self) -> &mut abi::AssemblyInfo<'_> {
-        // HACK: We want to make sure that the assembly info never outlives self.
+        // HACK: We want to make sure that the assembly info never outlives
+        // self.
         unsafe { std::mem::transmute(&mut self.info) }
     }
 

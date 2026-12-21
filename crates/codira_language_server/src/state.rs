@@ -117,8 +117,8 @@ impl LanguageServerState {
         // Construct a task channel
         let (task_sender, task_receiver) = unbounded();
 
-        // Construct the state that will hold all the analysis and apply the initial
-        // state
+        // Construct the state that will hold all the analysis and apply the
+        // initial state
         let mut analysis = Analysis::default();
         let mut change = AnalysisChange::new();
         change.set_packages(PackageSet::default());
@@ -350,8 +350,8 @@ impl LanguageServerState {
         let mut analysis_change = AnalysisChange::new();
         let mut has_created_or_deleted_entries = false;
         for file in changed_files {
-            // If the file was deleted or created we have to remember that so that we update
-            // the source roots as well.
+            // If the file was deleted or created we have to remember that so
+            // that we update the source roots as well.
             if file.is_created_or_deleted() {
                 has_created_or_deleted_entries = true;
             }
@@ -367,7 +367,8 @@ impl LanguageServerState {
             analysis_change.change_file(FileId(file.file_id.0), text);
         }
 
-        // If an entry was created or deleted we have to recreate all source roots
+        // If an entry was created or deleted we have to recreate all source
+        // roots
         if has_created_or_deleted_entries {
             analysis_change.set_roots(self.recompute_source_roots());
         }

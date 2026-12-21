@@ -2,40 +2,38 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests, through the real `codira` binary, of language
-//!   constructs the compiler used to accept without compiling them as
-//!   written:
+//! - End-to-end tests, through the real `codira` binary, of language constructs
+//!   the compiler used to accept without compiling them as written:
 //!   - functions returning `never`: built and run, locally, as `extern "C"`
 //!     declarations and across modules, on the LLVM backend and on the
 //!     Cranelift `--jit` backend;
-//!   - in-place parameters (`inout`, `mut`), which compiled to a copy and
-//!     now change the caller's variable under an aliasing rule, while
-//!     `out`, `mut T` and `&mut T` are rejected;
+//!   - in-place parameters (`inout`, `mut`), which compiled to a copy and now
+//!     change the caller's variable under an aliasing rule, while `out`, `mut
+//!     T` and `&mut T` are rejected;
 //!   - module-level `let` and `var`, which were dropped and are rejected;
 //!   - assignment to a `let` binding, which is rejected, while what a `let`
 //!     refers to but does not hold (a class field, an array element) stays
 //!     assignable;
-//!   - a call of a method or an associated function of another module's
-//!     type, which stopped code generation with "unknown function": method
-//!     calls never reached the dispatch table, and the receiver was left out
-//!     of the boxing on both sides of a call through it;
-//!   - a `()` field or enum payload (`Result[(), E]`), whose type the
-//!     runtime could not load: it was given a structural type id that no
-//!     module exports, instead of the runtime's own `()`.
+//!   - a call of a method or an associated function of another module's type,
+//!     which stopped code generation with "unknown function": method calls
+//!     never reached the dispatch table, and the receiver was left out of the
+//!     boxing on both sides of a call through it;
+//!   - a `()` field or enum payload (`Result[(), E]`), whose type the runtime
+//!     could not load: it was given a structural type id that no module
+//!     exports, instead of the runtime's own `()`.
 //!   - an `if` chain whose last `else if` leaves on both branches, which
 //!     crashed the code generator;
-//!   - non-generic methods of another module's types (value structs,
-//!     classes, enums), which could not be called from outside it;
-//!   - a private function named like a C library function (`error`),
-//!     which the dynamic linker bound to the C library's;
-//!   - an assignment to an element or a field of a number or `bool`
-//!     (`xs[f()] += 1`, `xs[f()] = v`), which evaluated the place's
-//!     operands twice -- once to read the old value, once for the store --
-//!     and crashed the code generator when the instance was a call result
-//!     (`make().n += 1`);
-//!   - a record literal naming its fields in another order than the
-//!     declaration (`P { y: 2.5, x: 1 }`), whose values were stored by
-//!     position, not by name.
+//!   - non-generic methods of another module's types (value structs, classes,
+//!     enums), which could not be called from outside it;
+//!   - a private function named like a C library function (`error`), which the
+//!     dynamic linker bound to the C library's;
+//!   - an assignment to an element or a field of a number or `bool` (`xs[f()]
+//!     += 1`, `xs[f()] = v`), which evaluated the place's operands twice --
+//!     once to read the old value, once for the store -- and crashed the code
+//!     generator when the instance was a call result (`make().n += 1`);
+//!   - a record literal naming its fields in another order than the declaration
+//!     (`P { y: 2.5, x: 1 }`), whose values were stored by position, not by
+//!     name.
 
 use std::{
     path::Path,
@@ -310,13 +308,31 @@ public func main() {
 fn in_place_arguments_must_be_exclusive_mutable_places() {
     let prelude = "struct P { x: i64 }\nclass C { v: i64 }\nfunc bump(inout n: i64) { n += 1 }\nfunc add(inout n: i64, m: i64) { n += m }\nfunc grow(inout s: String) { s = f\"{s}!\" }\n";
     for (body, what) in [
-        ("let n: i64 = 1\n bump(n)", "bound with `let`; declare it with `var n`"),
-        ("bump(1)", "must be a local variable or a field of a value struct"),
-        ("var c = C { v: 1 }\n bump(c.v)", "must be a local variable or a field of a value struct"),
-        ("var xs: [i64] = [1]\n bump(xs[0])", "must be a local variable or a field of a value struct"),
+        (
+            "let n: i64 = 1\n bump(n)",
+            "bound with `let`; declare it with `var n`",
+        ),
+        (
+            "bump(1)",
+            "must be a local variable or a field of a value struct",
+        ),
+        (
+            "var c = C { v: 1 }\n bump(c.v)",
+            "must be a local variable or a field of a value struct",
+        ),
+        (
+            "var xs: [i64] = [1]\n bump(xs[0])",
+            "must be a local variable or a field of a value struct",
+        ),
         ("var n: i64 = 1\n add(n, n)", "`n` is passed in place"),
-        ("var s = \"text\"\n grow(s)", "its type must be exactly the parameter's"),
-        ("var n: i64 = 1\n let f = bump", "cannot be used as a function value"),
+        (
+            "var s = \"text\"\n grow(s)",
+            "its type must be exactly the parameter's",
+        ),
+        (
+            "var n: i64 = 1\n let f = bump",
+            "cannot be used as a function value",
+        ),
         ("var n: i64 = 1\n let g = func() { bump(n) }", "captured"),
     ] {
         let program = format!("{prelude}public func main() {{\n {body}\n}}\n");
@@ -334,8 +350,14 @@ fn in_place_arguments_must_be_exclusive_mutable_places() {
 
     // The aliasing rule holds across modules too.
     let (ok, stderr) = check(&[
-        ("mod.code", "import helper.{add}\npublic func main() {\n var n: i64 = 1\n add(n, n)\n}\n"),
-        ("helper.code", "public func add(inout n: i64, m: i64) { n += m }\n"),
+        (
+            "mod.code",
+            "import helper.{add}\npublic func main() {\n var n: i64 = 1\n add(n, n)\n}\n",
+        ),
+        (
+            "helper.code",
+            "public func add(inout n: i64, m: i64) { n += m }\n",
+        ),
     ]);
     assert!(!ok);
     assert!(stderr.contains("`n` is passed in place"), "{stderr}");
@@ -479,7 +501,9 @@ public func main() {}
     let (ok, stderr) = check(&[("mod.code", lost)]);
     assert!(!ok);
     assert_eq!(
-        stderr.matches("error: this assignment is lost: the receiver of `").count(),
+        stderr
+            .matches("error: this assignment is lost: the receiver of `")
+            .count(),
         4,
         "{stderr}"
     );
@@ -730,7 +754,10 @@ public func main() { println(caller()) }
         ),
         "{stdout}"
     );
-    assert!(stdout.contains("in `caller`: class `Box`: moved to the stack"), "{stdout}");
+    assert!(
+        stdout.contains("in `caller`: class `Box`: moved to the stack"),
+        "{stdout}"
+    );
 }
 
 /// What a copy implements is still accepted: a receiver is a local copy,
@@ -1224,7 +1251,10 @@ public func main() {
         "func total(xs: [i64]) -> i64 { xs.sum() }\npublic func main() {\n let a: [i64] = [1]\n println(total(a^) + total(a))\n}\n",
     )]);
     assert!(!ok);
-    assert!(stderr.contains("`a` is used after `a^` transferred it"), "{stderr}");
+    assert!(
+        stderr.contains("`a` is used after `a^` transferred it"),
+        "{stderr}"
+    );
 }
 
 /// A number literal fits its type wherever it is written. Under `as` it is
@@ -1296,14 +1326,26 @@ fn literal_range_checks_reach_every_position() {
     let positions: [(&str, &str); 10] = [
         ("argument", "take(LIT)"),
         ("cast", "let v = LIT as T\n    take(v)"),
-        ("if branch", "let v: T = if flag { LIT } else { 0 }\n    take(v)"),
-        ("match arm", "let v: T = match flag { true -> LIT, false -> 0 }\n    take(v)"),
+        (
+            "if branch",
+            "let v: T = if flag { LIT } else { 0 }\n    take(v)",
+        ),
+        (
+            "match arm",
+            "let v: T = match flag { true -> LIT, false -> 0 }\n    take(v)",
+        ),
         ("closure body", "let f = func() -> T { LIT }\n    take(f())"),
         ("array element", "let xs: [T] = [0, LIT]\n    take(xs[0])"),
         ("struct field", "let h = Holder { v: LIT }\n    take(h.v)"),
-        ("nested block", "let v: T = { let w: T = LIT; w }\n    take(v)"),
+        (
+            "nested block",
+            "let v: T = { let w: T = LIT; w }\n    take(v)",
+        ),
         ("return", "take(give())"),
-        ("compound assignment", "var v: T = 0\n    v += LIT\n    take(v)"),
+        (
+            "compound assignment",
+            "var v: T = 0\n    v += LIT\n    take(v)",
+        ),
     ];
     for (ty, max) in widths {
         for (position, code) in positions {
@@ -1317,7 +1359,10 @@ fn literal_range_checks_reach_every_position() {
                 let (ok, stderr) = check(&[("mod.code", &program)]);
                 let reported = stderr.contains(&format!("literal out of range for `{ty}`"));
                 if fits {
-                    assert!(ok, "{ty} {value} rejected as {position}:\n{program}\n{stderr}");
+                    assert!(
+                        ok,
+                        "{ty} {value} rejected as {position}:\n{program}\n{stderr}"
+                    );
                 } else {
                     assert!(
                         !ok && reported,
@@ -1482,11 +1527,26 @@ public func main() {
     }
 
     for (function, message) in [
-        ("func a(x: u8) -> i64 { match x { -1 -> 1, _ -> 0 } }", "a negative pattern cannot match an unsigned `u8`"),
-        ("func b(x: i8) -> i64 { match x { -129 -> 1, _ -> 0 } }", "literal out of range for `i8`"),
-        ("func c(x: u8) -> i64 { match x { 300 -> 1, _ -> 0 } }", "literal out of range for `u8`"),
-        ("func d(x: bool) -> i64 { match x { -true -> 1, _ -> 0 } }", "`-` in a pattern applies only to a number literal"),
-        ("func e(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2 } }", "`match` is not exhaustive"),
+        (
+            "func a(x: u8) -> i64 { match x { -1 -> 1, _ -> 0 } }",
+            "a negative pattern cannot match an unsigned `u8`",
+        ),
+        (
+            "func b(x: i8) -> i64 { match x { -129 -> 1, _ -> 0 } }",
+            "literal out of range for `i8`",
+        ),
+        (
+            "func c(x: u8) -> i64 { match x { 300 -> 1, _ -> 0 } }",
+            "literal out of range for `u8`",
+        ),
+        (
+            "func d(x: bool) -> i64 { match x { -true -> 1, _ -> 0 } }",
+            "`-` in a pattern applies only to a number literal",
+        ),
+        (
+            "func e(x: i64) -> i64 { match x { -4 -> 1, 4 -> 2 } }",
+            "`match` is not exhaustive",
+        ),
     ] {
         let program = format!("{function}\npublic func main() {{}}\n");
         let (ok, stderr) = check(&[("mod.code", &program)]);

@@ -2,9 +2,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Clock services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/time/time.code`): the wall clock, a
-//!   monotonic clock in nanoseconds, and sleeping.
+//! - Clock services the runtime provides to Codira programs through `extern
+//!   "C"` declarations (`std/time/time.code`): the wall clock, a monotonic
+//!   clock in nanoseconds, and sleeping.
 //!
 //! Each is the Rust standard library's (`SystemTime`, `Instant`,
 //! `thread::sleep`), which is the platform's clock: `clock_gettime` on

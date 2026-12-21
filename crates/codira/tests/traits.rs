@@ -2,12 +2,12 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of traits and bounded generics: the real `codira`
-//!   binary builds and runs programs whose generic functions call trait
-//!   methods on primitive, struct, class, enum and generic struct types,
-//!   with default methods, supertraits, `where` clauses and traits declared
-//!   in another module, and checks their output; a program that breaks a
-//!   bound, or an effect promise through a bound, does not build.
+//! - End-to-end tests of traits and bounded generics: the real `codira` binary
+//!   builds and runs programs whose generic functions call trait methods on
+//!   primitive, struct, class, enum and generic struct types, with default
+//!   methods, supertraits, `where` clauses and traits declared in another
+//!   module, and checks their output; a program that breaks a bound, or an
+//!   effect promise through a bound, does not build.
 
 use std::{path::Path, process::Command};
 
@@ -859,7 +859,10 @@ public func main() { println("unreachable") }
     ] {
         assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
-    assert!(!stderr.contains("does not match its declaration"), "{stderr}");
+    assert!(
+        !stderr.contains("does not match its declaration"),
+        "{stderr}"
+    );
 }
 
 /// A trait with associated types is a trait object when the object gives

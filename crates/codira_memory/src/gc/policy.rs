@@ -5,8 +5,8 @@
 //! Functionality:
 //! - `GcPolicy`: when the collector runs besides at the heap limit (pacing:
 //!   collect once the heap has grown by a percentage over what the previous
-//!   collection left live), and how long Codira code runs undisturbed
-//!   between collections requested from outside (fairness).
+//!   collection left live), and how long Codira code runs undisturbed between
+//!   collections requested from outside (fairness).
 use std::time::Duration;
 
 /// When the collector runs besides at the heap limit, and how collections

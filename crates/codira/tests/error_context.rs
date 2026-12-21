@@ -6,8 +6,8 @@
 //! - End-to-end tests of `std.error.error`: the `Error` trait, `AnyError`,
 //!   `context` and `with_context`, `?` converting any `Error` through
 //!   `AnyError`'s `@error_conversion`, and what `main` does with an `Err`.
-//!   Programs are built and run by the real `codira` binary against this
-//!   source tree's standard library.
+//!   Programs are built and run by the real `codira` binary against this source
+//!   tree's standard library.
 
 use std::{
     path::{Path, PathBuf},
@@ -424,7 +424,10 @@ public func main() {
 #[test]
 fn any_error_keeps_the_original_and_downcasts() {
     let out = run_ok(ORIGINAL);
-    assert_eq!(out, "checking: 42 is over the limit of 10\n42\ntrue\ntrue\n");
+    assert_eq!(
+        out,
+        "checking: 42 is over the limit of 10\n42\ntrue\ntrue\n"
+    );
 }
 
 const ORIGINAL: &str = r#"

@@ -4,11 +4,11 @@
 //!
 //! Functionality:
 //! - Cascade, the experimental reclamation engine (off by default): deferred
-//!   ownership accounting for objects of a `MarkSweep` heap, an epoch
-//!   protocol that makes deferred releases safe, a retire list, and
-//!   candidate-based concurrent cycle reclamation with a bounded work budget
-//!   per step. The tracing collector stays the backstop and resynchronises
-//!   every count when it runs.
+//!   ownership accounting for objects of a `MarkSweep` heap, an epoch protocol
+//!   that makes deferred releases safe, a retire list, and candidate-based
+//!   concurrent cycle reclamation with a bounded work budget per step. The
+//!   tracing collector stays the backstop and resynchronises every count when
+//!   it runs.
 //!
 //! The design, its invariants and its assumptions are in
 //! `crates/codira_memory/CASCADE.md`; section numbers below refer to it.
@@ -36,10 +36,9 @@ use std::{
     time::Instant,
 };
 
+pub use mutator::Mutator;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
-
-pub use mutator::Mutator;
 pub use word::{OwnershipState, Word};
 
 use self::{
@@ -420,7 +419,11 @@ pub struct Cascade {
 /// `object` must be the header address of an allocated object.
 #[inline]
 pub(crate) unsafe fn word_of(object: usize) -> Word {
-    Word((*(object as *const ObjectHeader)).ownership.load(Ordering::Relaxed))
+    Word(
+        (*(object as *const ObjectHeader))
+            .ownership
+            .load(Ordering::Relaxed),
+    )
 }
 
 /// Stores the ownership word of `object`.
@@ -564,7 +567,9 @@ impl Cascade {
 
     fn report_reclaim(&self, object: usize) {
         if let Some(hook) = &self.config.on_reclaim {
-            hook(handle_of(unsafe { NonNull::new_unchecked(object as *mut ObjectHeader) }));
+            hook(handle_of(unsafe {
+                NonNull::new_unchecked(object as *mut ObjectHeader)
+            }));
         }
     }
 
@@ -611,8 +616,8 @@ impl Cascade {
             report.budget = budget;
             report.pressure = pressure;
             let before = collector.completed;
-            let reclaimed_before = collector.stats.retired_reclaimed
-                + collector.stats.cycle_reclaimed;
+            let reclaimed_before =
+                collector.stats.retired_reclaimed + collector.stats.cycle_reclaimed;
             let mut freed = Vec::new();
             let mut work = 0usize;
 
@@ -626,8 +631,7 @@ impl Cascade {
             collector.stats.reclaimed_bytes += bytes as u64;
             report.work = work;
             report.boundaries = collector.completed - before;
-            report.reclaimed = (collector.stats.retired_reclaimed
-                + collector.stats.cycle_reclaimed
+            report.reclaimed = (collector.stats.retired_reclaimed + collector.stats.cycle_reclaimed
                 - reclaimed_before) as usize;
             self.deferred_bytes.store(
                 collector.retiring_bytes + collector.candidate_bytes,
@@ -793,7 +797,10 @@ impl Cascade {
             return;
         }
         let mut word = word.inc().set(TOUCHED);
-        if matches!(word.state(), OwnershipState::Unique | OwnershipState::Borrowed) {
+        if matches!(
+            word.state(),
+            OwnershipState::Unique | OwnershipState::Borrowed
+        ) {
             word = word.with_state(OwnershipState::Shared);
         }
         unsafe { set_word(object, word) };
@@ -837,12 +844,7 @@ impl Cascade {
     }
 
     fn retire(&self, collector: &mut Collector, object: usize, word: Word) {
-        unsafe {
-            set_word(
-                object,
-                word.set(ZCT).with_state(OwnershipState::Retiring),
-            )
-        };
+        unsafe { set_word(object, word.set(ZCT).with_state(OwnershipState::Retiring)) };
         if word.is(CYCLE) {
             // Queued when its cycle set is released (validation never
             // accepts a zero-count member), so it is never queued twice.
@@ -892,12 +894,7 @@ impl Cascade {
             } else if unsafe { host_roots(object) } > 0 {
                 collector.retiring_bytes -= size;
                 collector.stats.rooted_skips += 1;
-                unsafe {
-                    set_word(
-                        object,
-                        word.clear(ZCT).with_state(OwnershipState::Shared),
-                    )
-                };
+                unsafe { set_word(object, word.clear(ZCT).with_state(OwnershipState::Shared)) };
             } else {
                 collector.retiring_bytes -= size;
                 *work += self.free_published(collector, object, freed, None);
@@ -941,7 +938,12 @@ impl Cascade {
             self.after_dec(collector, child, child_word);
         }
         collector.scratch = children;
-        unsafe { set_word(object, Word::UNTRACKED.with_state(OwnershipState::Reclaimed)) };
+        unsafe {
+            set_word(
+                object,
+                Word::UNTRACKED.with_state(OwnershipState::Reclaimed),
+            )
+        };
         freed.push(object);
         work
     }
@@ -1187,10 +1189,7 @@ impl Cascade {
         let mut collector = self.collector.lock();
         let c = &mut *collector;
         if let Phase::Boundary {
-            incs,
-            decs,
-            checks,
-            ..
+            incs, decs, checks, ..
         } = &mut c.phase
         {
             lists(incs);
@@ -1309,9 +1308,7 @@ impl Cascade {
             let object = header.as_ptr() as usize;
             let word = word_of(object);
             if word.is_tracked() {
-                let mut word = word
-                    .with_count(0)
-                    .clear(ZCT | BUFFERED | CYCLE | TOUCHED);
+                let mut word = word.with_count(0).clear(ZCT | BUFFERED | CYCLE | TOUCHED);
                 if word.state() == OwnershipState::Retiring {
                     word = word.with_state(OwnershipState::Shared);
                 }
@@ -1364,7 +1361,13 @@ impl Cascade {
             self.epochs.push(packet);
         }
         for roots in collector.standing.values_mut() {
-            *roots = Arc::new(roots.iter().copied().filter(|o| survivors.contains(o)).collect());
+            *roots = Arc::new(
+                roots
+                    .iter()
+                    .copied()
+                    .filter(|o| survivors.contains(o))
+                    .collect(),
+            );
         }
 
         // The owners' queues keep their surviving unpublished entries, with

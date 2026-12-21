@@ -5,8 +5,8 @@
 //! Functionality:
 //! - Regression tests for crashes the compiler fuzzer found
 //!   (`crates/codira_compiler/tests/fuzz_compiler.rs`): each program, as the
-//!   fuzzer reduced it, must be rejected with diagnostics instead of
-//!   panicking the type checker.
+//!   fuzzer reduced it, must be rejected with diagnostics instead of panicking
+//!   the type checker.
 use crate::utils::tests::diagnostics;
 
 /// Checks that `source` is rejected with diagnostics (and does not panic).
@@ -72,7 +72,8 @@ fn a_function_without_a_body_outside_an_extern_block() {
 #[test]
 fn a_tuple_index_too_large_for_usize() {
     rejected("func n{p.34028236692093846346");
-    let found = rejected("func f(t: (i64, i64)) -> i64 { t.340282366920938463463374607431768211456 }");
+    let found =
+        rejected("func f(t: (i64, i64)) -> i64 { t.340282366920938463463374607431768211456 }");
     assert!(found.contains("non-existent field"), "{found}");
 }
 
@@ -82,7 +83,6 @@ fn a_tuple_index_too_large_for_usize() {
 fn a_brace_inside_an_import_list() {
     rejected("import x.{{");
 }
-
 
 /// Two programs whose types nothing determines were accepted, and code
 /// generation then met the unknown type ("expected basic type", and a
@@ -97,7 +97,10 @@ fn bindings_and_channels_whose_type_nothing_determines() {
         "func s(n: i32) -> i32 { scope { let r = channel(4); 0 } }",
     ] {
         let found = rejected(source);
-        assert!(found.contains("type annotations needed"), "{source}: {found}");
+        assert!(
+            found.contains("type annotations needed"),
+            "{source}: {found}"
+        );
     }
     // Still fine: a type, or a use that determines it.
     assert_eq!(diagnostics("func s() -> i32 { var x: i32; x = 1; x }"), "");

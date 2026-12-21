@@ -3,13 +3,12 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - End-to-end test of `std.net.socket` (and `std.net.net` under it): a
-//!   Codira program built and run by the real `codira` binary listens on the
-//!   loopback interface, connects to itself, sends a request and a reply
-//!   through TCP with end-of-file in each direction, exchanges UDP datagrams,
-//!   reads the addresses, and takes the error paths: a refused connection, an
-//!   address in use, a name that does not resolve, a read timeout and a
-//!   closed socket.
+//! - End-to-end test of `std.net.socket` (and `std.net.net` under it): a Codira
+//!   program built and run by the real `codira` binary listens on the loopback
+//!   interface, connects to itself, sends a request and a reply through TCP
+//!   with end-of-file in each direction, exchanges UDP datagrams, reads the
+//!   addresses, and takes the error paths: a refused connection, an address in
+//!   use, a name that does not resolve, a read timeout and a closed socket.
 //! - A second test runs a Codira program as a TCP client against a server
 //!   written in Rust in this test, to show the bytes on the wire are the
 //!   program's, not only its own echo.
