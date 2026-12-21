@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 86 | A program's `import std.<module>.*` checks, builds and loads. |
-| checks-but-not-importable | 2 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
-| fails | 32 | The module's own file has diagnostics. |
+| importable | 94 | A program's `import std.<module>.*` checks, builds and loads. |
+| checks-but-not-importable | 1 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
+| fails | 25 | The module's own file has diagnostics. |
 | planned | 48 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 86 importable modules, 80 are run end to end by a program against
+Of the 94 importable modules, 88 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
