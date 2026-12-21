@@ -111,7 +111,7 @@ pub enum BuiltinFn {
 
 impl BuiltinFn {
     /// Every builtin called as a free function, for lookup by name.
-    const FREE_FUNCTIONS: &'static [BuiltinFn] = &[
+    pub const FREE_FUNCTIONS: &'static [BuiltinFn] = &[
         BuiltinFn::Print,
         BuiltinFn::Println,
         BuiltinFn::Declassify,

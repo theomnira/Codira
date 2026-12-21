@@ -7,10 +7,13 @@
 use codira_hir::{
     method_resolution::{AssociationMode, MethodResolutionCtx},
     semantics::PathResolution,
-    AssocItemId, ModuleDef,
+    AssocItemId, BuiltinFn, ModuleDef,
 };
 
-use super::{CompletionContext, Completions, PathCompletionContext, PathExprContext, Qualified};
+use super::{
+    CompletionContext, CompletionItem, CompletionItemKind, Completions, PathCompletionContext,
+    PathExprContext, Qualified,
+};
 
 pub(super) fn complete_expr_path(
     result: &mut Completions,
@@ -45,6 +48,15 @@ pub(super) fn complete_expr_path(
             ctx.scope.visit_all_names(&mut |name, def| {
                 result.add_resolution(ctx, name.to_string(), &def);
             });
+
+            for builtin in BuiltinFn::FREE_FUNCTIONS {
+                let name = builtin.name();
+                if !result.buf.iter().any(|item| item.label == name) {
+                    result.add(
+                        CompletionItem::builder(CompletionItemKind::BuiltinFunction, name).finish(),
+                    );
+                }
+            }
         }
         _ => {}
     }
@@ -53,6 +65,36 @@ pub(super) fn complete_expr_path(
 #[cfg(test)]
 mod tests {
     use crate::completion::test_utils::completion_string;
+
+    #[test]
+    fn builtin_print_completions() {
+        use crate::completion::{completions, test_utils::position, CompletionItemKind};
+
+        let (db, pos) = position("public func main() { pri$0 }");
+        let items = completions(&db, pos).unwrap().buf;
+        for name in ["print", "println"] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.label == name
+                        && item.kind == CompletionItemKind::BuiltinFunction)
+            );
+        }
+    }
+
+    #[test]
+    fn local_name_shadows_builtin() {
+        use crate::completion::{completions, test_utils::position, CompletionItemKind};
+
+        let (db, pos) = position("func main() { let println = 1; pri$0 }");
+        let items = completions(&db, pos).unwrap().buf;
+        let mut matches = items.iter().filter(|item| item.label == "println");
+        assert_ne!(
+            matches.next().unwrap().kind,
+            CompletionItemKind::BuiltinFunction
+        );
+        assert!(matches.next().is_none());
+    }
 
     #[test]
     fn test_local_scope() {

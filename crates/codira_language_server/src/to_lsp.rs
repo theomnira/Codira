@@ -153,6 +153,7 @@ pub(crate) fn completion_item_kind(
 ) -> lsp_types::CompletionItemKind {
     match completion_item_kind {
         CompletionItemKind::Binding => lsp_types::CompletionItemKind::VARIABLE,
+        CompletionItemKind::BuiltinFunction => lsp_types::CompletionItemKind::FUNCTION,
         CompletionItemKind::BuiltinType => lsp_types::CompletionItemKind::STRUCT,
         CompletionItemKind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
         CompletionItemKind::Method => lsp_types::CompletionItemKind::METHOD,
