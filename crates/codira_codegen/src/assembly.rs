@@ -81,6 +81,8 @@ fn build_assembly<'db, 'ink, 'ctx>(
 pub struct TargetAssembly {
     file: Result<NamedTempFile, String>,
     extension: &'static str,
+    /// The directory a library is linked in, removed after the file.
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl PartialEq for TargetAssembly {
@@ -185,6 +187,7 @@ pub(crate) fn build_target_assembly(
         return Arc::new(TargetAssembly {
             file: crate::wasm::build_wasm_module(db, module_group),
             extension: crate::wasm::EXTENSION,
+            _dir: None,
         });
     }
 
@@ -195,6 +198,7 @@ pub(crate) fn build_target_assembly(
         return Arc::new(TargetAssembly {
             file: Err(reason),
             extension: TargetAssembly::EXTENSION,
+            _dir: None,
         });
     }
 
@@ -214,6 +218,7 @@ pub(crate) fn build_target_assembly(
 ",
             )),
             extension: TargetAssembly::EXTENSION,
+            _dir: None,
         });
     }
 
@@ -227,12 +232,20 @@ pub(crate) fn build_target_assembly(
         .expect("unable to create object file")
         .with_symbol_table(db.keep_function_symbols());
 
-    // Construct a temporary file for the assembly
-    let file = temp_file().expect("could not create temp file for shared object");
+    // The library is linked under the name it will have, in a directory of
+    // its own: a Windows DLL records its file name in its export table, so a
+    // random temporary name would make every build of the same program
+    // different bytes, and an update certificate names a library by its hash.
+    let module_partition = db.module_partition();
+    let name = module_partition[module_group]
+        .relative_file_path()
+        .file_name()
+        .unwrap_or("mod")
+        .to_owned();
+    let (dir, file) = temp_library(&name).expect("could not create temp file for shared object");
 
     // Every `@export("C")` function in this group must survive into the
     // assembly's export table; see `linker::Linker::build_shared_object`.
-    let module_partition = db.module_partition();
     let mut exported_symbols: Vec<String> = module_partition[module_group]
         .iter()
         .flat_map(|module| module.all_functions(db))
@@ -262,6 +275,7 @@ pub(crate) fn build_target_assembly(
     Arc::new(TargetAssembly {
         file: Ok(file),
         extension: TargetAssembly::EXTENSION,
+        _dir: Some(dir),
     })
 }
 
@@ -314,6 +328,26 @@ pub(crate) fn build_assembly_ir(
         .expect("could not write to temp file");
 
     Arc::new(AssemblyIr { file })
+}
+
+/// A new directory holding an empty `<name>.codiralib`, for a library to be
+/// linked in.
+fn temp_library(name: &str) -> std::io::Result<(tempfile::TempDir, NamedTempFile)> {
+    let mut attempt = 0;
+    let dir = loop {
+        match tempfile::tempdir() {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 8 => {
+                attempt += 1;
+            }
+            result => break result?,
+        }
+    };
+    let file = tempfile::Builder::new()
+        .prefix(name)
+        .suffix(&format!(".{}", TargetAssembly::EXTENSION))
+        .rand_bytes(0)
+        .tempfile_in(dir.path())?;
+    Ok((dir, file))
 }
 
 /// A new temporary file. On Windows a name another process has just deleted
