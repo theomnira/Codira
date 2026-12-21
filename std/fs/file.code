@@ -26,7 +26,7 @@
 // =============================================================================
 
 import root.error.error.{Error};
-import root.fs.fs.{fs_open, fs_read, fs_write_all, fs_size, fs_close, FS_READ, FS_WRITE,
+import root.fs.fs.{FsPath, fs_open, fs_read, fs_write_all, fs_size, fs_close, FS_READ, FS_WRITE,
                    FS_CREATE, FS_TRUNCATE, FS_ERR_NOT_FOUND, FS_ERR_PERMISSION_DENIED,
                    FS_ERR_IS_A_DIRECTORY, FS_ERR_ALREADY_EXISTS, FS_ERR_NOT_A_DIRECTORY,
                    FS_ERR_DIRECTORY_NOT_EMPTY};
@@ -103,7 +103,7 @@ public func fs_result(code: i64) -> Result[i64, FileError] {
 }
 
 // The bytes of the file at `path`.
-public func read_file(path: str) -> Result[[u8], FileError] {
+public func read_file[P: FsPath](path: P) -> Result[[u8], FileError] {
     let fd = fs_result(fs_open(path, FS_READ()))?
     let bytes = read_open(fd)
     fs_close(fd)
@@ -150,7 +150,7 @@ func copy_prefix(bytes: [u8], n: usize) -> [u8] {
 
 // The text of the file at `path`; FileError.NotUtf8 if its bytes are not
 // UTF-8.
-public func read_to_string(path: str) -> Result[String, FileError] {
+public func read_to_string[P: FsPath](path: P) -> Result[String, FileError] {
     let bytes = read_file(path)?
     if let text = string_from_utf8(bytes) {
         Result.Ok(text)
@@ -163,7 +163,7 @@ public func read_to_string(path: str) -> Result[String, FileError] {
 // number of bytes written. The bytes are written, not made durable: see
 // std/fs/fs.code for fsync, and the replace-by-rename recipe there when a
 // reader must never see half a file.
-public func write_file(path: str, bytes: [u8]) -> Result[i64, FileError] {
+public func write_file[P: FsPath](path: P, bytes: [u8]) -> Result[i64, FileError] {
     let fd = fs_result(fs_open(path, FS_WRITE() | FS_CREATE() | FS_TRUNCATE()))?
     let written = write_bytes(fd, bytes)
     fs_close(fd)
@@ -190,7 +190,7 @@ func write_bytes(fd: i64, bytes: [u8]) -> Result[i64, FileError] {
 
 // Replaces the file at `path` with the bytes of `text`. Returns the number
 // of bytes written.
-public func write_string(path: str, text: String) -> Result[i64, FileError] {
+public func write_string[P: FsPath](path: P, text: String) -> Result[i64, FileError] {
     let fd = fs_result(fs_open(path, FS_WRITE() | FS_CREATE() | FS_TRUNCATE()))?
     let written = fs_result(fs_write_all(fd, string_data(text), text.len()))
     fs_close(fd)
@@ -199,12 +199,12 @@ public func write_string(path: str, text: String) -> Result[i64, FileError] {
 
 // Creates `path` and any missing parents; an existing directory is not an
 // error.
-public func create_dir_all(path: str) -> Result[i64, FileError] {
+public func create_dir_all[P: FsPath](path: P) -> Result[i64, FileError] {
     fs_result(fs_mkdir_all(path) as i64)
 }
 
 // Removes the empty directory at `path`.
-public func remove_dir(path: str) -> Result[i64, FileError] {
+public func remove_dir[P: FsPath](path: P) -> Result[i64, FileError] {
     fs_result(fs_rmdir(path) as i64)
 }
 
@@ -228,16 +228,16 @@ public struct Metadata {
 }
 
 // The metadata of `path`, following a final symbolic link.
-public func metadata(path: str) -> Result[Metadata, FileError] {
+public func metadata[P: FsPath](path: P) -> Result[Metadata, FileError] {
     metadata_of(path, true)
 }
 
 // The metadata of `path` itself: a symbolic link is described, not followed.
-public func symlink_metadata(path: str) -> Result[Metadata, FileError] {
+public func symlink_metadata[P: FsPath](path: P) -> Result[Metadata, FileError] {
     metadata_of(path, false)
 }
 
-func metadata_of(path: str, follow: bool) -> Result[Metadata, FileError] {
+func metadata_of[P: FsPath](path: P, follow: bool) -> Result[Metadata, FileError] {
     let record = stack_alloc(32, 8)
     fs_result(fs_stat(path, follow, record) as i64)?
     let code = stat_kind(record)
@@ -261,7 +261,7 @@ func metadata_of(path: str, follow: bool) -> Result[Metadata, FileError] {
 
 // Whether `path` exists (following symbolic links). An error other than
 // "not found", such as a permission error, also reads as false.
-public func exists(path: str) -> bool {
+public func exists[P: FsPath](path: P) -> bool {
     let record = stack_alloc(32, 8)
     fs_stat(path, true, record) == 0
 }
@@ -269,7 +269,7 @@ public func exists(path: str) -> bool {
 // The names of the entries of the directory `path` (not "." or ".."), in the
 // operating system's order, not sorted. An entry whose name is not UTF-8 is
 // skipped.
-public func list_dir(path: str) -> Result[[String], FileError] {
+public func list_dir[P: FsPath](path: P) -> Result[[String], FileError] {
     let dir = fs_result(fs_dir_open(path))?
     let names: [String] = []
     let cap: usize = 4096
