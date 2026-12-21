@@ -6053,7 +6053,10 @@ anyway: its rejections record why, and no checker admits it.
     declared changed, that callee's contract.
   - Otherwise the relational verifier (`codira_hir::update`) proves it returns
     the same value on every input both versions' `requires` admit. This is
-    partial equivalence, and no division may trap.
+    partial equivalence. A trap (division by zero or `MIN / -1`, an index
+    out of bounds) ends the run: the two versions must trap on the same
+    inputs, and agree wherever neither traps. A trap is compared as an
+    event, not by its message (prover revision 2).
 - **Fragment of the relational verifier:**
   - Supported: integer and `bool` parameters, locals and results; `let`,
     assignment, operators, casts, `if`, `return`; `while` without
@@ -6110,11 +6113,13 @@ anyway: its rejections record why, and no checker admits it.
     assigned field by field on a local (`q.x = p.y`, `p.i.a += 1`),
     compared field by field, and passed to shared callees as their fields.
     A struct parameter or result whose layout changed is a changed type.
-    Strings are passed on and compared as their address and length (one
-    constant per literal content); no string operation is supported, so
-    `s == t` is refused. A value-struct or string loop local is not paired.
-  - Not supported: a value struct holding a reference, `..` spreads, string
-    operations, `match`, methods, closures, `for`, builtins other than `len`, a heap
+    Strings are values by content: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`
+    (also `+=` on a `String`) and `len()` are supported. Equal strings and
+    strings of different lengths are decided; otherwise `==` and `<` are
+    functions of the two that both versions share, so `s == t` vs `t == s`
+    and `s < t` vs `t > s` prove, while `s + t` vs `t + s` does not.
+    Value-struct and string loop locals are paired scalar by scalar.
+  - Not supported: a value struct holding a reference, `match`, methods, closures, `for`, builtins other than `len`, a heap
     call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
