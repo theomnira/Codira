@@ -14,9 +14,9 @@
 //   std/fs/file.code has the `Result` layer (`list_dir`, `metadata`, ...).
 //
 // Conventions are those of std/fs/fs.code: a call returns a value or a
-// negative FS_ERR_* code, nothing panics, paths are `str` (UTF-8, at most
-// 4096 bytes, not empty, without NUL), and every call may block, so none is
-// `@noblock`.
+// negative FS_ERR_* code, nothing panics, paths are `str` or `String` (`FsPath`:
+// UTF-8, at most 4096 bytes, not empty, without NUL), and every call may
+// block, so none is `@noblock`.
 //
 // Metadata. `fs_stat` writes a 32-byte record to memory the caller owns
 // (`stack_alloc(32, 8)` will do), read with the `stat_*` accessors: the kind
@@ -38,6 +38,8 @@
 // =============================================================================
 
 
+import root.fs.fs.{FsPath};
+
 extern "C" {
     func codira_fs_mkdir(path_addr: usize, path_len: usize, recursive: u32) -> i32;
     func codira_fs_rmdir(path_addr: usize, path_len: usize) -> i32;
@@ -51,8 +53,6 @@ extern "C" {
 
 extern "codira-intrinsic" {
     func readable(base: usize, len: usize) -> bool;
-    func str_data(s: str) -> usize;
-    func str_len(s: str) -> usize;
     func load_u64(addr: usize) -> u64;
 }
 
@@ -66,26 +66,26 @@ public func FS_KIND_OTHER() -> u64 { return 4; }
 public func FS_STAT_LEN() -> usize { return 32; }
 
 // Creates a directory. Returns 0 or a negative FS_ERR_* code.
-public func fs_mkdir(path: str) -> i32 {
-    return codira_fs_mkdir(str_data(path), str_len(path), 0);
+public func fs_mkdir[P: FsPath](path: P) -> i32 {
+    return codira_fs_mkdir(path.fs_path_data(), path.fs_path_len(), 0);
 }
 
 // Creates a directory and any missing parents; an existing directory is not
 // an error.
-public func fs_mkdir_all(path: str) -> i32 {
-    return codira_fs_mkdir(str_data(path), str_len(path), 1);
+public func fs_mkdir_all[P: FsPath](path: P) -> i32 {
+    return codira_fs_mkdir(path.fs_path_data(), path.fs_path_len(), 1);
 }
 
 // Removes an empty directory.
-public func fs_rmdir(path: str) -> i32 {
-    return codira_fs_rmdir(str_data(path), str_len(path));
+public func fs_rmdir[P: FsPath](path: P) -> i32 {
+    return codira_fs_rmdir(path.fs_path_data(), path.fs_path_len());
 }
 
 // Writes the 32-byte metadata record of `path` to `dst`. `follow` chooses
 // stat (true) or lstat (false). Returns 0 or a negative FS_ERR_* code.
-public func fs_stat(path: str, follow: bool, dst: usize) -> i32 {
+public func fs_stat[P: FsPath](path: P, follow: bool, dst: usize) -> i32 {
     let flag: u32 = if follow { 1 } else { 0 };
-    return codira_fs_stat(str_data(path), str_len(path), flag, dst);
+    return codira_fs_stat(path.fs_path_data(), path.fs_path_len(), flag, dst);
 }
 
 // Accessors for a record `fs_stat` wrote.
@@ -111,8 +111,8 @@ public func stat_readonly(record: usize) -> bool
 { return (load_u64(record + 24) & 1) == 1; }
 
 // Opens a directory for listing: a positive handle or a negative FS_ERR_*.
-public func fs_dir_open(path: str) -> i64 {
-    return codira_fs_dir_open(str_data(path), str_len(path));
+public func fs_dir_open[P: FsPath](path: P) -> i64 {
+    return codira_fs_dir_open(path.fs_path_data(), path.fs_path_len());
 }
 
 // The next entry's name copied to [buf, buf + cap): its length, 0 at the end,
@@ -130,6 +130,6 @@ public func fs_dir_close(dir: i64) -> i32 {
 // directory when `dir` is empty). Returns its open read-write handle, with
 // the path written to [path_buf, path_buf + path_cap) and its length to the
 // u64 at `len_addr`; or a negative FS_ERR_* code.
-public func fs_temp_file(dir: str, path_buf: usize, path_cap: usize, len_addr: usize) -> i64 {
-    return codira_fs_temp_file(str_data(dir), str_len(dir), path_buf, path_cap, len_addr);
+public func fs_temp_file[P: FsPath](dir: P, path_buf: usize, path_cap: usize, len_addr: usize) -> i64 {
+    return codira_fs_temp_file(dir.fs_path_data(), dir.fs_path_len(), path_buf, path_cap, len_addr);
 }

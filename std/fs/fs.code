@@ -24,7 +24,8 @@
 // panics. `fs_last_os_error` gives the raw OS error (errno, GetLastError) of
 // the calling thread's last failure, for messages.
 //
-// Paths are `str` values: UTF-8, at most 4096 bytes, not empty, without NUL.
+// Paths are `str` or `String` values (`FsPath`): UTF-8, at most 4096 bytes,
+// not empty, without NUL.
 // Buffers are raw memory (addresses as usize, like region memory and the
 // load_*/store_* intrinsics): the runtime checks the length and that the
 // address is not null, and trusts the caller for the rest.
@@ -62,6 +63,42 @@ extern "C" {
 extern "codira-intrinsic" {
     func str_data(s: str) -> usize;
     func str_len(s: str) -> usize;
+    func string_data(s: String) -> usize;
+}
+
+// A filesystem path: either a `str` slice/literal (zero allocation) or an
+// owned `String` (such as a command-line argument from `std.sys.arg.argv`).
+public trait FsPath {
+    func fs_path_data(self) -> usize;
+    func fs_path_len(self) -> usize;
+}
+
+extend str: FsPath {
+    @inline
+    func fs_path_data(self) -> usize {
+        return str_data(self);
+    }
+
+    @inline
+    func fs_path_len(self) -> usize {
+        return str_len(self);
+    }
+}
+
+extend String: FsPath {
+    @inline
+    func fs_path_data(self) -> usize {
+        // An empty `String` may have no backing buffer, so do not call `string_data`.
+        if self.len() == 0 {
+            return 0;
+        }
+        return string_data(self);
+    }
+
+    @inline
+    func fs_path_len(self) -> usize {
+        return self.len();
+    }
 }
 
 // Open flags, combined with `|`. At least one of READ, WRITE or APPEND.
@@ -107,8 +144,8 @@ public func FS_ERR_WRONG_MODE() -> i64 { return -18; }
 
 // Open the file at `path` with `flags`. Returns a handle (positive) or an
 // FS_ERR_* code (negative).
-public func fs_open(path: str, flags: u32) -> i64 {
-    return codira_fs_open(str_data(path), str_len(path), flags);
+public func fs_open[P: FsPath](path: P, flags: u32) -> i64 {
+    return codira_fs_open(path.fs_path_data(), path.fs_path_len(), flags);
 }
 
 // Whether a result is a success (a handle, a count, a position or 0), not an
@@ -192,20 +229,21 @@ public func fs_close(fd: i64) -> i32 {
 }
 
 // Remove the file at `path`. Returns 0 or an FS_ERR_* code.
-public func fs_remove(path: str) -> i32 {
-    return codira_fs_remove(str_data(path), str_len(path));
+public func fs_remove[P: FsPath](path: P) -> i32 {
+    return codira_fs_remove(path.fs_path_data(), path.fs_path_len());
 }
 
 // Rename `from` to `to`, replacing `to` if it is a file (atomically within
 // one file system on POSIX). Returns 0 or an FS_ERR_* code.
-public func fs_rename(from: str, to: str) -> i32 {
-    return codira_fs_rename(str_data(from), str_len(from), str_data(to), str_len(to));
+public func fs_rename[A: FsPath, B: FsPath](from: A, to: B) -> i32 {
+    return codira_fs_rename(from.fs_path_data(), from.fs_path_len(),
+                            to.fs_path_data(), to.fs_path_len());
 }
 
 // Make the names in directory `path` durable (Unix). Returns 0, an FS_ERR_*
 // code, or FS_ERR_UNSUPPORTED on Windows.
-public func fs_sync_dir(path: str) -> i32 {
-    return codira_fs_sync_dir(str_data(path), str_len(path));
+public func fs_sync_dir[P: FsPath](path: P) -> i32 {
+    return codira_fs_sync_dir(path.fs_path_data(), path.fs_path_len());
 }
 
 // The raw OS error number of this thread's last failed call, or 0 if the
