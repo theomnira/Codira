@@ -16,9 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - os: "ubuntu-latest"
+          # install-llvm.sh has an apt.llvm.org mapping for Ubuntu 24.04
+          # (noble), but not Ubuntu 26.04. Keep releases on a supported image
+          # until LLVM's 26.04 packages and the installer mapping are ready.
+          - os: "ubuntu-24.04"
             dir: linux-x86_64
-            artifacts: "codira libcodira_runtime.so"
+            artifacts: "codira codira-launcher libcodira_runtime.so"
             RUSTFLAGS: "-Dwarnings"
           - os: "windows-latest"
             dir: windows-x86_64
