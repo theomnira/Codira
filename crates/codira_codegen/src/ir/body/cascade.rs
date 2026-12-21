@@ -6,25 +6,24 @@
 //! - Cascade's ownership operations in generated code (`--cascade`): the
 //!   allocation sites whose objects the uniqueness analysis
 //!   (`codira_hir::uniqueness`) proves unique allocate through
-//!   `codira.cascade.new` / `codira.cascade.new_array`, and each such
-//!   object is released through `codira.cascade.release_unique` right
-//!   after the last statement that mentions its binding.
+//!   `codira.cascade.new` / `codira.cascade.new_array`, and each such object is
+//!   released through `codira.cascade.release_unique` right after the last
+//!   statement that mentions its binding.
 //!
 //! # What is emitted, and what is not
 //!
-//! - Only the sites the analysis lists, and only when they stay on the GC
-//!   heap: a site placed in the frame (`--frame-alloc`) or in a `@region`
-//!   arena is freed by its function already and is never released.
-//! - A release is emitted where the analysis says, on the fall-through
-//!   path of the declaring block. A path that leaves the block early skips
-//!   it, and the object is left to tracing.
-//! - Nothing in a function that declares `@noalloc` or `@realtime` (a
-//!   release takes the heap's lock), nothing in an instance of a generic
-//!   function (the analysis reads the declaration), and nothing for a
-//!   function built without `--cascade`. Every other object is allocated
-//!   with `new` / `new_array` exactly as without `--cascade`, and no write
-//!   barrier is emitted: the release is shallow (see
-//!   `codira_memory::gc::cascade::compiled`).
+//! - Only the sites the analysis lists, and only when they stay on the GC heap:
+//!   a site placed in the frame (`--frame-alloc`) or in a `@region` arena is
+//!   freed by its function already and is never released.
+//! - A release is emitted where the analysis says, on the fall-through path of
+//!   the declaring block. A path that leaves the block early skips it, and the
+//!   object is left to tracing.
+//! - Nothing in a function that declares `@noalloc` or `@realtime` (a release
+//!   takes the heap's lock), nothing in an instance of a generic function (the
+//!   analysis reads the declaration), and nothing for a function built without
+//!   `--cascade`. Every other object is allocated with `new` / `new_array`
+//!   exactly as without `--cascade`, and no write barrier is emitted: the
+//!   release is shallow (see `codira_memory::gc::cascade::compiled`).
 
 use std::sync::Arc;
 

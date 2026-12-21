@@ -3,10 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - `codira_ai`: the native tensor and automatic-differentiation engine
-//!   that the Codira runtime is to expose to `std.ai`. Pure Rust, `std`
-//!   only: no BLAS, no external array library, no Python, no inference
-//!   service.
+//! - `codira_ai`: the native tensor and automatic-differentiation engine that
+//!   the Codira runtime is to expose to `std.ai`. Pure Rust, `std` only: no
+//!   BLAS, no external array library, no Python, no inference service.
 //!
 //! # Modules
 //!

@@ -6,8 +6,8 @@
 //! - Writes the proof certificate of a linked library (`codira build
 //!   --certify`): every function's source and code hashes, its verified
 //!   obligations as SMT-LIB2 queries, and its inferred semantic envelope
-//!   (`codira_hir::realtime::inferred_values`). The format and the checker are in
-//!   `codira_certificate`.
+//!   (`codira_hir::realtime::inferred_values`). The format and the checker are
+//!   in `codira_certificate`.
 
 use std::path::Path;
 

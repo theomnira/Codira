@@ -4,12 +4,12 @@
 //!
 //! Functionality:
 //! - What Cascade's ownership operations (`--cascade`) cost and save on
-//!   allocation-heavy code: small temporary objects, a temporary array
-//!   literal, and run-time-length scratch arrays, each built with Cascade
-//!   off and on, timed with no heap limit (allocation and release only) and
-//!   with a heap limit (allocation, release and collection).
-//! - Reports, per iteration, the median time, and per run the collections,
-//!   the peak GC heap and the objects Cascade released.
+//!   allocation-heavy code: small temporary objects, a temporary array literal,
+//!   and run-time-length scratch arrays, each built with Cascade off and on,
+//!   timed with no heap limit (allocation and release only) and with a heap
+//!   limit (allocation, release and collection).
+//! - Reports, per iteration, the median time, and per run the collections, the
+//!   peak GC heap and the objects Cascade released.
 //!
 //! Run with `cargo bench -p codira_runtime --bench cascade`. Samples
 //! alternate between the builds; every build must return the same

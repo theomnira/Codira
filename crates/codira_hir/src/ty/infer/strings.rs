@@ -8,8 +8,8 @@
 //!
 //! * A method's text arguments take a `String` or a `str`, so a literal is
 //!   passed as it is: `s.find("x")` allocates nothing.
-//! * `a + b` is a new `String` when each side is a `String` or a `str`
-//!   (`"a" + "b"` included).
+//! * `a + b` is a new `String` when each side is a `String` or a `str` (`"a" +
+//!   "b"` included).
 //! * `s += t` appends to a `String` place; `t` is a `String` or a `str`.
 //! * `==`, `!=`, `<`, `<=`, `>`, `>=` compare two `String`s or `str`s, in any
 //!   mix, by their bytes (which for UTF-8 is code-point order).

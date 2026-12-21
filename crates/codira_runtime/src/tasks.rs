@@ -1977,7 +1977,11 @@ mod tests {
                 std::ptr::from_ref(&checker) as usize,
                 std::mem::size_of::<(usize, usize)>(),
             );
-            assert_eq!(receive(report), 0, "elements arrived out of order or changed");
+            assert_eq!(
+                receive(report),
+                0,
+                "elements arrived out of order or changed"
+            );
             scope_end(scope);
             let after = stats();
             assert_eq!(after.fibers - before.fibers, 4);

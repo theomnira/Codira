@@ -49,8 +49,8 @@ use rustls::{
 };
 
 use crate::{
-    native_handles::HandleTable, native_net::clone_stream, tasks::blocking_io,
-    FunctionDefinition, IntoFunctionDefinition,
+    native_handles::HandleTable, native_net::clone_stream, tasks::blocking_io, FunctionDefinition,
+    IntoFunctionDefinition,
 };
 
 /// An address, length or option was refused.
@@ -185,7 +185,12 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn alpn_list(text: &[u8]) -> Vec<Vec<u8>> {
     text.split(|b| *b == b',')
-        .map(|p| p.iter().copied().filter(|b| *b != b' ').collect::<Vec<u8>>())
+        .map(|p| {
+            p.iter()
+                .copied()
+                .filter(|b| *b != b' ')
+                .collect::<Vec<u8>>()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -230,7 +235,10 @@ pub extern "C" fn codira_tls_client_config(
     let mut given = 0;
     for cert in CertificateDer::pem_slice_iter(extra) {
         let Ok(cert) = cert else {
-            return i64::from(refuse(TLS_ERR_CONFIG, "the extra trust anchors are not valid PEM"));
+            return i64::from(refuse(
+                TLS_ERR_CONFIG,
+                "the extra trust anchors are not valid PEM",
+            ));
         };
         if let Err(error) = roots.add(cert) {
             return i64::from(refuse(
@@ -241,7 +249,10 @@ pub extern "C" fn codira_tls_client_config(
         given += 1;
     }
     if roots.is_empty() || (mode == TLS_ROOTS_ONLY_GIVEN && given == 0) {
-        return i64::from(refuse(TLS_ERR_CONFIG, "no trust anchors: every server would be refused"));
+        return i64::from(refuse(
+            TLS_ERR_CONFIG,
+            "no trust anchors: every server would be refused",
+        ));
     }
     let builder = match ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -251,7 +262,10 @@ pub extern "C" fn codira_tls_client_config(
     };
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     config.alpn_protocols = alpn_list(alpn);
-    match CONFIGS.lock().insert(Arc::new(Config::Client(Arc::new(config)))) {
+    match CONFIGS
+        .lock()
+        .insert(Arc::new(Config::Client(Arc::new(config))))
+    {
         Ok(handle) => handle,
         Err(_) => i64::from(refuse(TLS_ERR_LIMIT, "too many configurations")),
     }
@@ -303,7 +317,10 @@ pub extern "C" fn codira_tls_server_config(
         }
     };
     config.alpn_protocols = alpn_list(alpn);
-    match CONFIGS.lock().insert(Arc::new(Config::Server(Arc::new(config)))) {
+    match CONFIGS
+        .lock()
+        .insert(Arc::new(Config::Server(Arc::new(config))))
+    {
         Ok(handle) => handle,
         Err(_) => i64::from(refuse(TLS_ERR_LIMIT, "too many configurations")),
     }
@@ -320,7 +337,10 @@ pub extern "C" fn codira_tls_free_config(config: i64) -> i32 {
 
 /// The error code and message for an I/O error from a session.
 fn classify(error: &io::Error, handshaking: bool) -> i32 {
-    if let Some(inner) = error.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+    if let Some(inner) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
         note(inner);
         return match inner {
             rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
@@ -384,9 +404,13 @@ pub extern "C" fn codira_tls_connect(
     name_len: usize,
 ) -> i64 {
     // Safety: the program passes memory it owns (module docs).
-    let Some(name) = (unsafe { bytes(name_addr, name_len) }).and_then(|b| std::str::from_utf8(b).ok())
+    let Some(name) =
+        (unsafe { bytes(name_addr, name_len) }).and_then(|b| std::str::from_utf8(b).ok())
     else {
-        return i64::from(refuse(TLS_ERR_INVALID_ARGUMENT, "the server name is not text"));
+        return i64::from(refuse(
+            TLS_ERR_INVALID_ARGUMENT,
+            "the server name is not text",
+        ));
     };
     let config = CONFIGS.lock().get(config).cloned();
     let Some(Config::Client(client)) = config.as_deref() else {
@@ -398,7 +422,9 @@ pub extern "C" fn codira_tls_connect(
     };
     let stream = match clone_stream(socket) {
         Ok(stream) => stream,
-        Err(code) => return i64::from(refuse(TLS_ERR_LIMIT, &format!("not a connection ({code})"))),
+        Err(code) => {
+            return i64::from(refuse(TLS_ERR_LIMIT, &format!("not a connection ({code})")))
+        }
     };
     let mut conn = match ClientConnection::new(client, server_name) {
         Ok(conn) => Conn::Client(StreamOwned::new(conn, stream)),
@@ -420,7 +446,9 @@ pub extern "C" fn codira_tls_accept(socket: i64, config: i64) -> i64 {
     let server = Arc::clone(server);
     let stream = match clone_stream(socket) {
         Ok(stream) => stream,
-        Err(code) => return i64::from(refuse(TLS_ERR_LIMIT, &format!("not a connection ({code})"))),
+        Err(code) => {
+            return i64::from(refuse(TLS_ERR_LIMIT, &format!("not a connection ({code})")))
+        }
     };
     let mut conn = match ServerConnection::new(server) {
         Ok(conn) => Conn::Server(StreamOwned::new(conn, stream)),
@@ -621,13 +649,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
 
 #[cfg(test)]
 mod tests {
+    use rcgen::{
+        date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair,
+    };
+
     use super::*;
     use crate::native_net::{
         codira_net_close, codira_net_local_port, codira_net_read, codira_net_set_timeout,
         codira_net_tcp_accept, codira_net_tcp_connect, codira_net_tcp_listen, codira_net_write,
-    };
-    use rcgen::{
-        date_time_ymd, BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair,
     };
 
     /// A certificate authority and what it signs.
@@ -648,11 +677,13 @@ mod tests {
         }
     }
 
-    /// A certificate for `names` (DNS names and IP addresses), valid between the
-    /// given years, signed by the authority; returns (certificate PEM, key PEM).
+    /// A certificate for `names` (DNS names and IP addresses), valid between
+    /// the given years, signed by the authority; returns (certificate PEM, key
+    /// PEM).
     fn leaf(pki: &Pki, names: &[&str], from: i32, to: i32) -> (String, String) {
         let mut params =
-            CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+            CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+                .unwrap();
         params.not_before = date_time_ymd(from, 1, 1);
         params.not_after = date_time_ymd(to, 1, 1);
         let key = KeyPair::generate().unwrap();
@@ -766,7 +797,11 @@ mod tests {
         let socket = tcp_connect(port);
         let session = codira_tls_connect(socket, config, "localhost".as_ptr() as usize, 9);
         assert!(session > 0, "{session}: {}", last_error());
-        assert_eq!(codira_tls_version(session), 0x0304, "TLS 1.3 is the default");
+        assert_eq!(
+            codira_tls_version(session),
+            0x0304,
+            "TLS 1.3 is the default"
+        );
         let mut buf = [0u8; 16];
         let n = codira_tls_alpn(session, buf.as_mut_ptr() as usize, 16);
         assert_eq!(&buf[..n as usize], b"http/1.1");
@@ -804,7 +839,12 @@ mod tests {
         };
         let config = client_config(TLS_ROOTS_ONLY_GIVEN, trusted, "");
         let socket = tcp_connect(port);
-        let session = codira_tls_connect(socket, config, connect_to.as_ptr() as usize, connect_to.len());
+        let session = codira_tls_connect(
+            socket,
+            config,
+            connect_to.as_ptr() as usize,
+            connect_to.len(),
+        );
         let message = last_error();
         codira_net_close(socket);
         let _ = server.join();
@@ -894,8 +934,8 @@ mod tests {
 
     #[test]
     fn the_default_roots_do_not_trust_a_private_authority() {
-        // Platform roots, or the bundled ones, never contain this CA: verification
-        // is on by default and nothing here turns it off.
+        // Platform roots, or the bundled ones, never contain this CA:
+        // verification is on by default and nothing here turns it off.
         let pki = pki("Private CA");
         let (cert, key) = leaf(&pki, &["localhost"], 2020, 2040);
         let (listener, port) = listen();
@@ -922,13 +962,8 @@ mod tests {
     #[test]
     fn bad_configuration_is_refused_and_never_weakens_verification() {
         let pem = "not a pem";
-        let handle = codira_tls_client_config(
-            TLS_ROOTS_ONLY_GIVEN,
-            pem.as_ptr() as usize,
-            pem.len(),
-            0,
-            0,
-        );
+        let handle =
+            codira_tls_client_config(TLS_ROOTS_ONLY_GIVEN, pem.as_ptr() as usize, pem.len(), 0, 0);
         // Text that is not PEM yields no anchors, and a configuration with none
         // would refuse every server: it is refused, not accepted.
         assert_eq!(handle, i64::from(TLS_ERR_CONFIG), "{}", last_error());
@@ -952,7 +987,10 @@ mod tests {
             0,
         );
         assert_eq!(mismatched, i64::from(TLS_ERR_CONFIG), "{}", last_error());
-        assert_eq!(codira_tls_server_config(0, 0, 0, 0, 0, 0), i64::from(TLS_ERR_CONFIG));
+        assert_eq!(
+            codira_tls_server_config(0, 0, 0, 0, 0, 0),
+            i64::from(TLS_ERR_CONFIG)
+        );
         assert_eq!(codira_tls_free_config(123_456), TLS_ERR_BAD_HANDLE);
         // A server configuration is not a client configuration.
         let (cert, key) = leaf(&pki, &["localhost"], 2020, 2040);

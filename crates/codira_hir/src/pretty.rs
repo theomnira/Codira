@@ -109,8 +109,8 @@ pub(crate) fn print_path(_db: &dyn DefDatabase, path: &Path, buf: &mut dyn Write
     }
     .map(Either::Left);
 
-    // Chain the segments of the path to the prefix iterator to get an iterator that
-    // yields the individual segments of the path.
+    // Chain the segments of the path to the prefix iterator to get an iterator
+    // that yields the individual segments of the path.
     let segments = prefix_iter.chain(path.segments.iter().map(either::Right));
 
     // Format the segments of the path seperated by '::'.

@@ -86,25 +86,25 @@
 pub mod api;
 #[cfg(test)]
 mod corpus_timing;
+pub(crate) mod domains;
 pub(crate) mod exec;
 pub(crate) mod flow;
-pub(crate) mod side_effects;
-mod ghost;
 pub(crate) mod frame_infer;
+mod ghost;
 pub(crate) mod heap;
 #[cfg(test)]
 mod heap_tests;
 pub mod infer;
+#[cfg(test)]
+mod infer_tests;
 pub mod query;
 pub(crate) mod refinement;
+pub(crate) mod shapes;
+pub(crate) mod side_effects;
 pub mod synth;
 pub mod testgen;
 #[cfg(test)]
-mod infer_tests;
-#[cfg(test)]
 mod tests;
-pub(crate) mod domains;
-pub(crate) mod shapes;
 pub(crate) mod units;
 
 use std::{fmt, sync::Arc};

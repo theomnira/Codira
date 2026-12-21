@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - `String` and the runtime: strings passed to and from the host
-//!   (`StringRef`), read from fields, kept alive by the collector under a
-//!   small heap cap, carried through a heap snapshot and
-//!   through a hot reload that changes the layout around them. Collections
-//!   from a host thread are in `strings_host_gc.rs`.
+//!   (`StringRef`), read from fields, kept alive by the collector under a small
+//!   heap cap, carried through a heap snapshot and through a hot reload that
+//!   changes the layout around them. Collections from a host thread are in
+//!   `strings_host_gc.rs`.
 use codira_runtime::{ArrayRef, StringRef, StructRef};
 use codira_test::CompileAndRunTestDriver;
 

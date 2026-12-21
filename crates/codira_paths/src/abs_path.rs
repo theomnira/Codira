@@ -114,8 +114,8 @@ impl AbsPath {
     /// Constructs a new `AbsPath` from a `Path`.
     pub fn assert_new(path: &Path) -> &AbsPath {
         assert!(path.is_absolute());
-        // This is a safe operation because `AbsPath` is a transparent wrapper around
-        // `Path`
+        // This is a safe operation because `AbsPath` is a transparent wrapper
+        // around `Path`
         unsafe { &*(path as *const Path as *const AbsPath) }
     }
 

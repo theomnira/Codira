@@ -4,22 +4,23 @@
 //!
 //! Functionality:
 //! - Independent checking of a recorded query's `unsat`: cvc5 re-proves the
-//!   query and writes an Alethe proof, and a separate proof checker
-//!   (Carcara) validates that proof against the same text. When both agree,
-//!   the claim no longer rests on a solver's say-so -- only on the small
-//!   checker.
+//!   query and writes an Alethe proof, and a separate proof checker (Carcara)
+//!   validates that proof against the same text. When both agree, the claim no
+//!   longer rests on a solver's say-so -- only on the small checker.
 //! - Every outcome says exactly what was and was not established. A missing
 //!   cvc5 or checker, a solver that answers anything but `unsat`, a proof the
-//!   checker calls `holey` (it skipped steps it does not know) or `invalid`,
-//!   or any output that is not recognised, is *not* independent coverage.
+//!   checker calls `holey` (it skipped steps it does not know) or `invalid`, or
+//!   any output that is not recognised, is *not* independent coverage.
 //!
 //! What a covered query still trusts: the checker, that the query text is a
 //! faithful encoding of the obligation (the same trust as a Z3 re-check), and
 //! that the checker's reading of SMT-LIB2 equals the solvers'.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 use crate::portfolio::{self, Installed, Kind};
 
@@ -177,9 +178,10 @@ pub fn find_cvc5() -> Option<Installed> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::Context;
-    use std::os::unix::fs::PermissionsExt;
 
     fn query(valid: bool) -> String {
         let ctx = Context::new();

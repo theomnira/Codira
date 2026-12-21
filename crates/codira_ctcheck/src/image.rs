@@ -4,8 +4,7 @@
 //!
 //! Functionality:
 //! - Reads a built library or object file: where each function symbol's code
-//!   is, and which function a call target (a symbol or an ELF PLT stub)
-//!   names.
+//!   is, and which function a call target (a symbol or an ELF PLT stub) names.
 
 use std::collections::HashMap;
 

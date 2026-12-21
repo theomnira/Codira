@@ -295,10 +295,10 @@ extern "C" {
         args: *const Z3_ast,
     ) -> Z3_ast;
 
-
-    // ---- constrained Horn clauses (Spacer) -----------------------------------
-    // What invariant inference is made of: a loop becomes an unknown
-    // predicate plus clauses, and the fixedpoint engine solves for it.
+    // ---- constrained Horn clauses (Spacer)
+    // ----------------------------------- What invariant inference is made of:
+    // a loop becomes an unknown predicate plus clauses, and the fixedpoint
+    // engine solves for it.
     pub fn Z3_mk_fixedpoint(c: Z3_context) -> Z3_fixedpoint;
     pub fn Z3_fixedpoint_inc_ref(c: Z3_context, d: Z3_fixedpoint);
     pub fn Z3_fixedpoint_dec_ref(c: Z3_context, d: Z3_fixedpoint);
@@ -312,7 +312,11 @@ extern "C" {
         pred: Z3_func_decl,
     ) -> Z3_ast;
     pub fn Z3_fixedpoint_get_reason_unknown(c: Z3_context, d: Z3_fixedpoint) -> Z3_string;
-    pub fn Z3_fixedpoint_from_string(c: Z3_context, d: Z3_fixedpoint, s: Z3_string) -> Z3_ast_vector;
+    pub fn Z3_fixedpoint_from_string(
+        c: Z3_context,
+        d: Z3_fixedpoint,
+        s: Z3_string,
+    ) -> Z3_ast_vector;
     pub fn Z3_fixedpoint_set_params(c: Z3_context, d: Z3_fixedpoint, p: Z3_params);
     pub fn Z3_params_set_symbol(c: Z3_context, p: Z3_params, k: Z3_symbol, v: Z3_symbol);
     pub fn Z3_params_set_bool(c: Z3_context, p: Z3_params, k: Z3_symbol, v: bool);
@@ -363,9 +367,16 @@ extern "C" {
     pub fn Z3_get_symbol_string(c: Z3_context, s: Z3_symbol) -> Z3_string;
     pub fn Z3_get_index_value(c: Z3_context, a: Z3_ast) -> std::ffi::c_uint;
     pub fn Z3_get_decl_num_parameters(c: Z3_context, d: Z3_func_decl) -> std::ffi::c_uint;
-    pub fn Z3_get_decl_parameter_kind(c: Z3_context, d: Z3_func_decl, idx: std::ffi::c_uint) -> c_int;
-    pub fn Z3_get_decl_int_parameter(c: Z3_context, d: Z3_func_decl, idx: std::ffi::c_uint)
-        -> c_int;
+    pub fn Z3_get_decl_parameter_kind(
+        c: Z3_context,
+        d: Z3_func_decl,
+        idx: std::ffi::c_uint,
+    ) -> c_int;
+    pub fn Z3_get_decl_int_parameter(
+        c: Z3_context,
+        d: Z3_func_decl,
+        idx: std::ffi::c_uint,
+    ) -> c_int;
 
     // ---- errors and versions ------------------------------------------------
     pub fn Z3_set_error_handler(c: Z3_context, h: Z3_error_handler);

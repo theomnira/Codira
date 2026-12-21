@@ -6,36 +6,35 @@
 //!
 //! `expr?` has two forms, chosen by the operand's type:
 //!
-//! - On a `Result[T, E]` it is the `T` inside `Ok`, or it returns `Err(e)`
-//!   from the enclosing function (or closure), whose result type must be a
-//!   `Result[_, F]` of the same `Result` declaration. Either `F` is `E`, or
-//!   `F` is an enum with exactly one variant whose one payload is an `E`,
-//!   and the error is wrapped in it on the way out: with
-//!   `enum Problem { Io(FileError), Parse(ParseError) }`, a `FileError`
-//!   leaves a `-> Result[_, Problem]` function as `Problem.Io(e)`. This
-//!   is what Rust's `From` implementations are written for, read off the
-//!   declaration instead; it is decided statically and is never ambiguous
-//!   (two variants holding an `E` are an error).
+//! - On a `Result[T, E]` it is the `T` inside `Ok`, or it returns `Err(e)` from
+//!   the enclosing function (or closure), whose result type must be a
+//!   `Result[_, F]` of the same `Result` declaration. Either `F` is `E`, or `F`
+//!   is an enum with exactly one variant whose one payload is an `E`, and the
+//!   error is wrapped in it on the way out: with `enum Problem { Io(FileError),
+//!   Parse(ParseError) }`, a `FileError` leaves a `-> Result[_, Problem]`
+//!   function as `Problem.Io(e)`. This is what Rust's `From` implementations
+//!   are written for, read off the declaration instead; it is decided
+//!   statically and is never ambiguous (two variants holding an `E` are an
+//!   error).
 //! - Otherwise, when `F` declares an *error conversion* -- an associated
-//!   function marked `@error_conversion` that takes one parameter and
-//!   returns an `F` -- and an `E` can be passed to it, the error leaves as
-//!   `F.conversion(e)`. `std.error.error`'s `AnyError` declares
-//!   `from_error[E: Error](error: E) -> AnyError`, so in a function returning
-//!   `Result[_, AnyError]`, `?` passes on an error of any type implementing
-//!   `Error`. The conversion is an ordinary generic call, instantiated per
-//!   error type and resolved statically; a type the conversion's bounds
-//!   rule out is an error at the `?` naming the bound.
-//! - On a `T?` it is the `T`, or it returns `nil`; the enclosing result
-//!   type must be an optional (of any payload).
+//!   function marked `@error_conversion` that takes one parameter and returns
+//!   an `F` -- and an `E` can be passed to it, the error leaves as
+//!   `F.conversion(e)`. `std.error.error`'s `AnyError` declares `from_error[E:
+//!   Error](error: E) -> AnyError`, so in a function returning `Result[_,
+//!   AnyError]`, `?` passes on an error of any type implementing `Error`. The
+//!   conversion is an ordinary generic call, instantiated per error type and
+//!   resolved statically; a type the conversion's bounds rule out is an error
+//!   at the `?` naming the bound.
+//! - On a `T?` it is the `T`, or it returns `nil`; the enclosing result type
+//!   must be an optional (of any payload).
 //!
 //! - Before all of these, when `F` implements `From[E]` -- a trait declared
 //!   `From` with one parameter and `func from(value: T) -> Self`, such as
-//!   `std.convert.convert`'s -- the error leaves as `F.from(e)`, through
-//!   that implementation. An explicit implementation is the most specific
-//!   statement of how an `E` becomes an `F`, so it wins over a wrapping
-//!   variant and over an `@error_conversion`, which keep working as
-//!   before. Inside a generic body `F` may be a parameter bounded by
-//!   `From[E]`.
+//!   `std.convert.convert`'s -- the error leaves as `F.from(e)`, through that
+//!   implementation. An explicit implementation is the most specific statement
+//!   of how an `E` becomes an `F`, so it wins over a wrapping variant and over
+//!   an `@error_conversion`, which keep working as before. Inside a generic
+//!   body `F` may be a parameter bounded by `From[E]`.
 //!
 //! The conversion is found by its attribute rather than by its name or by
 //! where it is declared, so the compiler knows no standard-library path:
@@ -485,8 +484,10 @@ impl InferenceResultBuilder<'_> {
             let Some(from) = trait_.method(self.db, &crate::name![from]) else {
                 continue;
             };
-            self.instantiations
-                .insert(id, (from, [outer.clone(), inner.clone()].into_iter().collect()));
+            self.instantiations.insert(
+                id,
+                (from, [outer.clone(), inner.clone()].into_iter().collect()),
+            );
             self.method_resolution.insert(id, from.id);
             return true;
         }
@@ -603,6 +604,9 @@ mod tests {
     "#,
         );
         assert_eq!(diags.lines().count(), 1, "{diags}");
-        assert!(diags.contains("the error types must be the same"), "{diags}");
+        assert!(
+            diags.contains("the error types must be the same"),
+            "{diags}"
+        );
     }
 }

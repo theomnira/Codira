@@ -4,13 +4,13 @@
 //!
 //! Functionality:
 //! - Uniqueness analysis on typed HIR, on top of the escape analysis
-//!   (`crate::escape`): the local bindings that hold the *only* reference
-//!   to a freshly allocated heap object, and the program point after which
-//!   the object is dead.
-//! - The release points code generation follows under `--cascade`: after
-//!   the last statement of the declaring block that mentions the binding,
-//!   the object is handed to the runtime's `release_unique`, which reclaims
-//!   it at once with no reference counting at all.
+//!   (`crate::escape`): the local bindings that hold the *only* reference to a
+//!   freshly allocated heap object, and the program point after which the
+//!   object is dead.
+//! - The release points code generation follows under `--cascade`: after the
+//!   last statement of the declaring block that mentions the binding, the
+//!   object is handed to the runtime's `release_unique`, which reclaims it at
+//!   once with no reference counting at all.
 //!
 //! # What the analysis promises (the correctness contract)
 //!
@@ -20,28 +20,28 @@
 //! binding holds is referenced by nothing at all after `point`:
 //!
 //! 1. **The object is fresh.** The binding is a `let` (or `var`) of a plain
-//!    name whose initializer is itself a heap allocation site of the body
-//!    (a class instance, an array literal, an array built by `array_filled`,
-//!    `copy`, `map`, `filter` or a slice), or a call of a runtime function
-//!    that returns a new array every time (`split`, `lines`, `chars`,
-//!    `bytes`; [`UniqueRelease::runtime_built`]). Every evaluation of the
-//!    `let` binds a new object that nothing else refers to yet.
+//!    name whose initializer is itself a heap allocation site of the body (a
+//!    class instance, an array literal, an array built by `array_filled`,
+//!    `copy`, `map`, `filter` or a slice), or a call of a runtime function that
+//!    returns a new array every time (`split`, `lines`, `chars`, `bytes`;
+//!    [`UniqueRelease::runtime_built`]). Every evaluation of the `let` binds a
+//!    new object that nothing else refers to yet.
 //! 2. **It is an ordinary heap object of this function's own code.** Not a
 //!    frame or region object (code generation leaves those alone), not a
-//!    closure's function value object, and not allocated inside a closure
-//!    body, a `handle` or a `spawn`.
-//! 3. **Nothing else ever refers to it.** Every mention of the binding is
-//!    one of these *non-copying uses*, so no second reference -- in a
-//!    local, a field, an element, a closure, a task, the host or the
-//!    runtime -- can be made:
-//!    - the base of a field access (`x.f`, `x.f = v`) or of an index
-//!      (`x[i]`, `x[i] = v`);
+//!    closure's function value object, and not allocated inside a closure body,
+//!    a `handle` or a `spawn`.
+//! 3. **Nothing else ever refers to it.** Every mention of the binding is one
+//!    of these *non-copying uses*, so no second reference -- in a local, a
+//!    field, an element, a closure, a task, the host or the runtime -- can be
+//!    made:
+//!    - the base of a field access (`x.f`, `x.f = v`) or of an index (`x[i]`,
+//!      `x[i] = v`);
 //!    - the receiver of a builtin array method (`x.push(v)`, `x.len()`,
 //!      `x.map(f)`, ...): none returns or keeps its receiver;
 //!    - the iterable of a `for` loop over an array;
-//!    - an argument of a direct call to a function of the same module
-//!      (not `extern`, not a trait method) whose escape summary says the
-//!      parameter does not escape and is not returned
+//!    - an argument of a direct call to a function of the same module (not
+//!      `extern`, not a trait method) whose escape summary says the parameter
+//!      does not escape and is not returned
 //!      ([`crate::escape::ParamEscape::NoEscape`]): the callee neither keeps
 //!      nor returns anything reachable from it.
 //!
@@ -52,16 +52,16 @@
 //!    it. This rule alone rules out every escape, so the escape analysis's
 //!    verdict is not needed for it; that is what admits arrays the runtime
 //!    grows (`push`), which the escape analysis keeps out of the frame.
-//! 4. **The point comes after every mention.** It is the last statement
-//!    of the declaring block that mentions the binding (or the block's tail
+//! 4. **The point comes after every mention.** It is the last statement of the
+//!    declaring block that mentions the binding (or the block's tail
 //!    expression). A path that leaves the block early -- `return`, `break`,
 //!    `continue`, `?`, an abandoned effect handler, a panic -- skips the
 //!    release, and the object is left to the tracing collector. That is a
 //!    missed optimisation, never a premature release.
-//! 5. **It runs once per allocation.** The release follows the `let` in
-//!    the same block, so every execution that reaches it executed the `let`
-//!    since the block was entered: exactly one release per object. Effect
-//!    handlers are one-shot, so no continuation re-enters the block's tail.
+//! 5. **It runs once per allocation.** The release follows the `let` in the
+//!    same block, so every execution that reaches it executed the `let` since
+//!    the block was entered: exactly one release per object. Effect handlers
+//!    are one-shot, so no continuation re-enters the block's tail.
 //!
 //! What the analysis does *not* claim: the objects the released object
 //! refers to are not released. A unique release is shallow; its children

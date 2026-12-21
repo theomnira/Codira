@@ -2,9 +2,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Traits with static dispatch: which traits a generic parameter is bound
-//!   by, which implementations exist, whether a type implements a trait, and
-//!   which function a trait-method call reaches once its `Self` is known.
+//! - Traits with static dispatch: which traits a generic parameter is bound by,
+//!   which implementations exist, whether a type implements a trait, and which
+//!   function a trait-method call reaches once its `Self` is known.
 //!
 //! # The model
 //!
@@ -67,10 +67,11 @@
 //! (`ty::infer::improve_call_from_impls`). Such a trait cannot yet be a trait
 //! object, a supertrait, or a bound on an `extend` block's parameters.
 //!
-//! Each reported where it is written: contracts on trait methods, bounds on a struct's or a trait's own parameters, and a
-//! `where` clause on a trait. Trait objects
-//! (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which traits
-//! can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a type parameter go through a bound's `eq` and
+//! Each reported where it is written: contracts on trait methods, bounds on a
+//! struct's or a trait's own parameters, and a `where` clause on a trait. Trait
+//! objects (`dyn Trait`, `TyKind::Dyn`) call through a vtable instead; which
+//! traits can be one is [`dyn_methods`]'s object-safety rule. Comparisons on a
+//! type parameter go through a bound's `eq` and
 //! `lt` (`ty::infer::OperatorCall`); other operators are not resolved
 //! through traits.
 use std::sync::Arc;
@@ -1132,15 +1133,19 @@ pub fn dyn_methods(db: &dyn HirDatabase, trait_ref: &TraitRef) -> Result<Vec<Dyn
                 ));
             }
             let sig = db.callable_sig(method.into());
-            let mentions_self = sig.params().iter().chain(std::iter::once(sig.ret())).any(|ty| {
-                let mut found = false;
-                crate::ty::TypeWalk::walk(ty, &mut |inner| {
-                    if let TyKind::TypeParam(p, _) = inner.interned() {
-                        found |= matches!(p.owner, GenericDefId::TraitId(_)) && p.index == 0;
-                    }
+            let mentions_self = sig
+                .params()
+                .iter()
+                .chain(std::iter::once(sig.ret()))
+                .any(|ty| {
+                    let mut found = false;
+                    crate::ty::TypeWalk::walk(ty, &mut |inner| {
+                        if let TyKind::TypeParam(p, _) = inner.interned() {
+                            found |= matches!(p.owner, GenericDefId::TraitId(_)) && p.index == 0;
+                        }
+                    });
+                    found
                 });
-                found
-            });
             if mentions_self {
                 return Err(format!(
                     "`{name}` of `{trait_name}` mentions `Self` in its parameters or result, which \
@@ -1389,7 +1394,11 @@ fn signature_mismatch(
         index: index as u32,
     };
     let mut environment = trait_.environment(db);
-    let mut args: Vec<Ty> = trait_ref.environment_args(self_ty).iter().cloned().collect();
+    let mut args: Vec<Ty> = trait_ref
+        .environment_args(self_ty)
+        .iter()
+        .cloned()
+        .collect();
     for (index, name) in implementation.data(db).generic_params().iter().enumerate() {
         environment.push(own_param(declaration, index));
         args.push(TyKind::TypeParam(own_param(implementation, index), name.clone()).intern());
@@ -1504,7 +1513,11 @@ fn assoc_type_diagnostics(
             continue;
         }
         if seen.contains(&name) {
-            error(sink, node, format!("the associated type `{name}` is given twice"));
+            error(
+                sink,
+                node,
+                format!("the associated type `{name}` is given twice"),
+            );
             continue;
         }
         seen.push(name.clone());
@@ -1512,19 +1525,30 @@ fn assoc_type_diagnostics(
             .iter()
             .any(|t| t.data(db).assoc_types.contains(&name))
         {
-            let list: Vec<String> = resolved.iter().map(|t| format!("`{}`", t.name(db))).collect();
+            let list: Vec<String> = resolved
+                .iter()
+                .map(|t| format!("`{}`", t.name(db)))
+                .collect();
             error(
                 sink,
                 node,
                 format!(
                     "`{name}` is not an associated type of {}",
-                    if list.is_empty() { "the trait".to_owned() } else { list.join(" or ") }
+                    if list.is_empty() {
+                        "the trait".to_owned()
+                    } else {
+                        list.join(" or ")
+                    }
                 ),
             );
             continue;
         }
         if item.type_ref().is_none() {
-            error(sink, node, format!("the associated type `{name}` needs a type: `type {name} = T`"));
+            error(
+                sink,
+                node,
+                format!("the associated type `{name}` needs a type: `type {name} = T`"),
+            );
         }
     }
     for (type_ref, trait_ref) in traits {

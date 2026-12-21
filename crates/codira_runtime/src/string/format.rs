@@ -5,8 +5,8 @@
 //! Functionality:
 //! - The runtime half of format specs (`f"{x:>8.3}"`) and of the debug form
 //!   (`f"{x:?}"`): the `codira.string_format_*` functions a hole with a spec
-//!   calls, and the `codira.debug_*` functions the code generated for a
-//!   type's debug form calls.
+//!   calls, and the `codira.debug_*` functions the code generated for a type's
+//!   debug form calls.
 //!
 //! # Format specs
 //!
@@ -17,8 +17,8 @@
 //! here parses a format string. The formatted text is appended to the
 //! `String` being built -- in its buffer when it has room, as `+=` does --
 //! so a hole makes no string of its own: the digits are made on the stack
-//! ([`Small`]) and copied once, into the destination. What the spec means is what it
-//! means in Rust's `std::fmt`, and the digits are Rust's own: a float's
+//! ([`Small`]) and copied once, into the destination. What the spec means is
+//! what it means in Rust's `std::fmt`, and the digits are Rust's own: a float's
 //! `{:.3}` is `format!("{:.3}")` of its magnitude, so rounding is Rust's
 //! (correctly rounded, ties to even on the exact binary value). The sign,
 //! the `0x` prefix and the padding are applied here, by the rules of Rust's

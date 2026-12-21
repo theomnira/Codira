@@ -3,10 +3,9 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Heap programs on the Cranelift JIT: classes, methods, arrays, `for`
-//!   loops; a run under a small heap limit, where allocations collect while
-//!   JIT frames hold the only references to live objects; and the precise
-//!   stack-map hook.
+//! - Heap programs on the Cranelift JIT: classes, methods, arrays, `for` loops;
+//!   a run under a small heap limit, where allocations collect while JIT frames
+//!   hold the only references to live objects; and the precise stack-map hook.
 
 use codira_compiler::{Config, Driver, PathOrInline, RelativePathBuf};
 use codira_cranelift::{compile, compile_with, Options, Returned};

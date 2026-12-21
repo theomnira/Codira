@@ -4,11 +4,11 @@
 //!
 //! Functionality:
 //! - Objects allocated outside any Cascade mutator stay untracked, and the
-//!   tracing collector frees them like any other garbage. In a binary of
-//!   its own: a collection scans conservatively the stack of every thread
-//!   of the process parked in an allocation, and in the `cascade` binary
-//!   other tests' mutator threads could hold a stale word that keeps the
-//!   object alive (about one run in 60 of that binary).
+//!   tracing collector frees them like any other garbage. In a binary of its
+//!   own: a collection scans conservatively the stack of every thread of the
+//!   process parked in an allocation, and in the `cascade` binary other tests'
+//!   mutator threads could hold a stale word that keeps the object alive (about
+//!   one run in 60 of that binary).
 
 use std::sync::Arc;
 

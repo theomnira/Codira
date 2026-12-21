@@ -122,8 +122,8 @@ impl Mapping {
             }
         }
 
-        // These candidates are used to collect a list of `new_index -> old_index`
-        // mappings for identical types.
+        // These candidates are used to collect a list of `new_index ->
+        // old_index` mappings for identical types.
         let mut new_candidates: HashSet<_> = new
             .iter()
             // Filter non-struct types
@@ -152,8 +152,8 @@ impl Mapping {
             .cloned()
             .collect();
 
-        // Remove moved types from the candidates, since we already know they are
-        // identical
+        // Remove moved types from the candidates, since we already know they
+        // are identical
         for (old_ty, new_ty) in identical.iter() {
             old_candidates.remove(old_ty);
             new_candidates.remove(new_ty);
@@ -228,8 +228,8 @@ pub unsafe fn field_mapping(old_ty: &Type, new_ty: &Type, diff: &[FieldDiff]) ->
         })
         .collect();
 
-    // Sort elements in ascending order of their insertion indices to guarantee that
-    // insertions don't offset "later" insertions.
+    // Sort elements in ascending order of their insertion indices to guarantee
+    // that insertions don't offset "later" insertions.
     let mut additions: Vec<(usize, Action)> = diff
         .iter()
         .filter_map(|diff| match diff {
@@ -383,7 +383,8 @@ fn resolve_struct_edit(old_ty: &Type, new_ty: &Type, old_offset: usize) -> Actio
 }
 
 pub fn resolve_struct_to_struct_edit(old_ty: &Type, new_ty: &Type, old_offset: usize) -> Action {
-    // Early opt-out for when we are recursively resolving types (e.g. for arrays)
+    // Early opt-out for when we are recursively resolving types (e.g. for
+    // arrays)
     if *old_ty == *new_ty {
         return Action::Copy {
             old_offset,
@@ -391,8 +392,8 @@ pub fn resolve_struct_to_struct_edit(old_ty: &Type, new_ty: &Type, old_offset: u
         };
     }
 
-    // ASSUMPTION: When the name is the same, we are dealing with the same struct,
-    // but different internals
+    // ASSUMPTION: When the name is the same, we are dealing with the same
+    // struct, but different internals
     let is_same_struct = old_ty.name() == new_ty.name();
 
     if old_ty.is_value_type() && new_ty.is_value_type() {

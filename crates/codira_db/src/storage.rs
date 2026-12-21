@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The `Storage` trait: the only way the engine touches persistent
-//!   state. It is a flat directory of named files with explicit `sync`
-//!   (file data) and `sync_dir` (directory entries) barriers.
+//! - The `Storage` trait: the only way the engine touches persistent state. It
+//!   is a flat directory of named files with explicit `sync` (file data) and
+//!   `sync_dir` (directory entries) barriers.
 //! - `FsStorage`, the implementation over a real directory with `std::fs`.
 //!
 //! The trait is deliberately small so that `fault::FaultStorage` can model

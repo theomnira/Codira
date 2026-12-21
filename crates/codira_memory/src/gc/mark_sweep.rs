@@ -26,11 +26,11 @@ use crate::{
         array::ArrayHeader,
         cascade::{Cascade, CascadeConfig, CascadeHost, Mutator, StepReport},
         frames,
-        parallel_mark::{mark_parallel, PARALLEL_MIN_LIVE_BYTES},
         heap::{
             array_payload_layout, handle_of, header_of, AllocError, Heap, HeapInner, ObjectHeader,
             PayloadMigration, SweepOutcome, COLOR_BLACK, COLOR_WHITE, FLAG_OLD,
         },
+        parallel_mark::{mark_parallel, PARALLEL_MIN_LIVE_BYTES},
         policy::GcPolicy,
         safepoint,
         stats::{CollectionCounts, CollectionReport, GcStats, PauseHistogram, Trigger},
@@ -221,14 +221,14 @@ impl TypeTrace for Type {
 ///
 /// A collection starts in one of four ways (see [`Trigger`]):
 ///
-/// - **pacing**: the heap grew by the [`GcPolicy`]'s percentage over what
-///   the previous collection left live; the next allocation by a thread
-///   running Codira code collects;
-/// - **the heap limit**: an allocation would exceed it; it collects and
-///   retries once, and fails with [`AllocError::LimitExceeded`] if the
-///   memory is still not there;
-/// - [`MarkSweep::request_collection`]: returns at once; the collection runs
-///   on a thread of the collector's own;
+/// - **pacing**: the heap grew by the [`GcPolicy`]'s percentage over what the
+///   previous collection left live; the next allocation by a thread running
+///   Codira code collects;
+/// - **the heap limit**: an allocation would exceed it; it collects and retries
+///   once, and fails with [`AllocError::LimitExceeded`] if the memory is still
+///   not there;
+/// - [`MarkSweep::request_collection`]: returns at once; the collection runs on
+///   a thread of the collector's own;
 /// - [`MarkSweep::collect_blocking`]: returns when the collection is done.
 ///
 /// The last two are requests from outside. They wait until Codira code has
@@ -806,7 +806,8 @@ where
         self.core.compaction.store(on, Ordering::Relaxed);
     }
 
-    /// Returns whether collections relocate (see [`MarkSweep::set_compaction`]).
+    /// Returns whether collections relocate (see
+    /// [`MarkSweep::set_compaction`]).
     pub fn compaction(&self) -> bool {
         self.core.compaction.load(Ordering::Relaxed)
     }
@@ -864,7 +865,9 @@ where
         make: impl FnOnce() -> Result<GcPtr, AllocError>,
     ) -> Result<GcPtr, AllocError> {
         let find = |list: &[(usize, GcPtr)]| {
-            list.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)
+            list.iter()
+                .find(|&&(k, _)| k == key)
+                .map(|&(_, object)| object)
         };
         if let Some(object) = find(&self.core.permanent.read()) {
             return Ok(object);
@@ -1197,8 +1200,8 @@ where
     /// full collection.
     fn minor_due(&self, trigger: Trigger) -> bool {
         let mode = minor_mode();
-        let requested = trigger == Trigger::Explicit
-            && self.minor_requested.swap(false, Ordering::AcqRel);
+        let requested =
+            trigger == Trigger::Explicit && self.minor_requested.swap(false, Ordering::AcqRel);
         let wanted = (trigger == Trigger::Pacing && mode == MinorMode::Paced)
             || (requested && mode != MinorMode::Never);
         if !wanted || self.force_full.load(Ordering::Acquire) {
@@ -1246,7 +1249,8 @@ where
         let verify = minor && minor_verify();
         // Safety: the world is stopped and the heap's lock held.
         unsafe {
-            self.heap.rooted_objects(&inner, |object| push_root(&mut stack, object));
+            self.heap
+                .rooted_objects(&inner, |object| push_root(&mut stack, object));
         }
 
         // With Cascade attached, the objects its API mutators hold are
@@ -1358,8 +1362,9 @@ where
             unsafe { verify_minor_marks(&inner, &all_roots) };
         }
 
-        let swept =
-            inner.sweep(minor, |handle| self.observer.event(Event::Deallocation(handle)));
+        let swept = inner.sweep(minor, |handle| {
+            self.observer.event(Event::Deallocation(handle))
+        });
         if minor {
             self.minor_collections.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -1514,9 +1519,7 @@ fn marker_threads() -> usize {
         std::env::var("CODIRA_GC_MARKERS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
-            })
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
             .max(1)
     })
 }
@@ -2211,11 +2214,12 @@ where
                         new_ty = new_ty.array_type();
                     }
 
-                    // Only arrays containing structs need to be mapped, as an array of
-                    // arrays merely contains `GcPtr`s.
+                    // Only arrays containing structs need to be mapped, as an
+                    // array of arrays merely contains `GcPtr`s.
                     let new_element_ty = new_ty.as_array().unwrap().element_type();
                     if new_element_ty.is_struct() {
-                        // Conversion between ADTs are already handled in struct mappings
+                        // Conversion between ADTs are already handled in struct
+                        // mappings
                         assert!(element_ty.is_struct());
                         let element_action =
                             resolve_struct_to_struct_edit(&element_ty, &new_element_ty, 0);

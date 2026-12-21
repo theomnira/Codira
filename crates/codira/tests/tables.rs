@@ -4,13 +4,13 @@
 //!
 //! Functionality:
 //! - End-to-end tests of `table` declarations: a Codira program declares a
-//!   table, creates it, inserts, reads by key, scans by key range, queries
-//!   by index, upserts and deletes in a transaction, commits, reopens the
-//!   database and reads the rows back; two transactions see snapshot
-//!   isolation and a write-write conflict; a program whose declaration
-//!   differs from the stored table is refused.
-//! - `codira check` rejects a malformed declaration and a query of the
-//!   wrong type, each at the line it is on.
+//!   table, creates it, inserts, reads by key, scans by key range, queries by
+//!   index, upserts and deletes in a transaction, commits, reopens the database
+//!   and reads the rows back; two transactions see snapshot isolation and a
+//!   write-write conflict; a program whose declaration differs from the stored
+//!   table is refused.
+//! - `codira check` rejects a malformed declaration and a query of the wrong
+//!   type, each at the line it is on.
 
 use std::{
     ffi::OsString,
@@ -572,7 +572,8 @@ fn a_table_is_evolved_when_a_later_declaration_adds_columns_and_indexes() {
     let both = format!("{ITEMS_V2}");
     assert_eq!(step(DECLARATIONS, &both, "items_v2"), 0);
     assert_eq!(step(DECLARATIONS, &both, "items_v2_again"), 0);
-    // A type change is refused (DB_ERR_SCHEMA, -16), and the table is as it was.
+    // A type change is refused (DB_ERR_SCHEMA, -16), and the table is as it
+    // was.
     assert_eq!(step(DECLARATIONS, ITEMS_RETYPED, "items_retyped"), -16);
     assert_eq!(step(DECLARATIONS, &both, "items_v2_again"), 0);
 }
@@ -642,7 +643,10 @@ public func wrong(txn: i64) -> i64 {{
         .skip_while(|l| !l.contains("table `NoKey` has no primary key"))
         .nth(1)
         .unwrap();
-    assert!(at_name.contains("mod.code:") && !at_name.contains("mod.code:1:"), "{out}");
+    assert!(
+        at_name.contains("mod.code:") && !at_name.contains("mod.code:1:"),
+        "{out}"
+    );
     assert_eq!(build(project.path()), codira::ExitStatus::Error);
 }
 

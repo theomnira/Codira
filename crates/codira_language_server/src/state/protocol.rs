@@ -84,7 +84,8 @@ impl LanguageServerState {
     ) -> anyhow::Result<()> {
         self.register_request(&request, request_received);
 
-        // If a shutdown was requested earlier, immediately respond with an error
+        // If a shutdown was requested earlier, immediately respond with an
+        // error
         if self.shutdown_requested {
             self.respond(lsp_server::Response::new_err(
                 request.id,

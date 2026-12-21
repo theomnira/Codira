@@ -115,10 +115,9 @@ impl AsName for ast::FieldKind {
             // reported as an unknown field instead of panicking here.
             ast::FieldKind::Index(idx) => {
                 let digits = &idx.text()[1..];
-                digits.parse().map_or_else(
-                    |_| Name::new_text(digits.into()),
-                    Name::new_tuple_field,
-                )
+                digits
+                    .parse()
+                    .map_or_else(|_| Name::new_text(digits.into()), Name::new_tuple_field)
             }
         }
     }

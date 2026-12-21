@@ -2,8 +2,8 @@
 //! Date: November 5, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of growable arrays and the collections built on them:
-//!   the real `codira` binary builds a package and runs it, and its output is
+//! - End-to-end tests of growable arrays and the collections built on them: the
+//!   real `codira` binary builds a package and runs it, and its output is
 //!   checked. `random_operation_sequences_match_rust_vec` replays random
 //!   sequences of operations against Rust's `Vec` as the oracle.
 

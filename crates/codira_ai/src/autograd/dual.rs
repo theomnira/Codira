@@ -5,8 +5,8 @@
 //! Functionality:
 //! - [`Dual`]: dual numbers `a + b*eps` with `eps^2 = 0`, for forward-mode
 //!   derivatives. `Dual` implements [`Float`], so every tensor kernel in the
-//!   crate also runs on `Tensor<Dual>` and yields a Jacobian-vector product
-//!   in one forward pass ([`jvp`]).
+//!   crate also runs on `Tensor<Dual>` and yields a Jacobian-vector product in
+//!   one forward pass ([`jvp`]).
 //! - [`derivative`]: `f(x)` and `f'(x)` of a scalar function.
 //!
 //! Comparisons (`<`, `max`, the `relu` test) look at the real part only,

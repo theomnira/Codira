@@ -32,7 +32,8 @@ fn test_abi_compatibility() {
     ));
 
     // Assert that all library functions are exposed
-    // Safety: We compiled the code ourselves, therefor loading the library is safe
+    // Safety: We compiled the code ourselves, therefor loading the library is
+    // safe
     let lib = unsafe { CodiraLibrary::new(driver.lib_path()) }
         .expect("Failed to load generated Codira library.");
 

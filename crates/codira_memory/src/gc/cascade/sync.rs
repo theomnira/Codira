@@ -7,13 +7,14 @@
 //!   normally, `loom`'s model-checked versions when built with
 //!   `RUSTFLAGS="--cfg loom"`.
 
-#[cfg(loom)]
-pub(crate) use loom::sync::{
+#[cfg(not(loom))]
+pub(crate) use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
-#[cfg(not(loom))]
-pub(crate) use std::sync::{
+
+#[cfg(loom)]
+pub(crate) use loom::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };

@@ -93,7 +93,8 @@ pub fn is_frozen_container(db: &dyn HirDatabase, strukt: crate::Struct) -> bool 
         .attribute_list()
         .is_some_and(|list| {
             list.attributes().any(|attr| {
-                attr.path().is_some_and(|p| p.syntax().text().to_string() == "frozen_container")
+                attr.path()
+                    .is_some_and(|p| p.syntax().text().to_string() == "frozen_container")
             })
         })
 }
@@ -482,20 +483,22 @@ impl Judge<'_> {
         if is_frozen_container(self.db, strukt) {
             if let TyKind::Struct(_, args) = ty.interned() {
                 for arg in args.interned() {
-                    self.crossing(arg).and_then(|crossing| {
-                        if crossing.copies {
-                            Err("it holds an array".to_owned())
-                        } else {
-                            Ok(())
-                        }
-                    }).map_err(|why| {
-                        format!(
-                            "`{}` is a frozen container, whose type argument `{}` cannot be \
+                    self.crossing(arg)
+                        .and_then(|crossing| {
+                            if crossing.copies {
+                                Err("it holds an array".to_owned())
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(|why| {
+                            format!(
+                                "`{}` is a frozen container, whose type argument `{}` cannot be \
                              shared: {why}",
-                            self.show(ty),
-                            self.show(arg)
-                        )
-                    })?;
+                                self.show(ty),
+                                self.show(arg)
+                            )
+                        })?;
                 }
             }
             return Ok(());

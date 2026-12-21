@@ -31,17 +31,17 @@
 //!   (including `print`/`println`), bound by a `let` declared with a non-secret
 //!   type, stored through a field or index, or sent on a channel (plain or in a
 //!   `select` arm);
-//! * what runs only under a condition on a secret (an `if`/`while`
-//!   condition, a `match` scrutinee, the left operand of `&&`/`||`) may
-//!   change locals -- they are tainted, as is a local whose value-struct
-//!   field is assigned -- but nothing observable outside them: a store
-//!   through a class field or an array element, an in-place array change,
-//!   printing, a send, `perform`, a call through a function value or a trait
-//!   object, or a call of a function with a public side effect anywhere
-//!   below it (`verify::side_effects`). An early exit (`return`, `break`,
-//!   `continue`, `?`, a call returning `never`) under such a condition puts
-//!   the whole body under it. Termination is not modelled: a panic or a
-//!   loop that does not end under a secret condition is not reported;
+//! * what runs only under a condition on a secret (an `if`/`while` condition, a
+//!   `match` scrutinee, the left operand of `&&`/`||`) may change locals --
+//!   they are tainted, as is a local whose value-struct field is assigned --
+//!   but nothing observable outside them: a store through a class field or an
+//!   array element, an in-place array change, printing, a send, `perform`, a
+//!   call through a function value or a trait object, or a call of a function
+//!   with a public side effect anywhere below it (`verify::side_effects`). An
+//!   early exit (`return`, `break`, `continue`, `?`, a call returning `never`)
+//!   under such a condition puts the whole body under it. Termination is not
+//!   modelled: a panic or a loop that does not end under a secret condition is
+//!   not reported;
 //!
 //! and in a `@constant_time`/`oblivious` function, where the time taken must
 //! not depend on secrets:
@@ -403,9 +403,9 @@ impl Checker<'_> {
                     lhs,
                     op: Some(BinaryOp::Assignment { .. }),
                     ..
-                } if value_place_root(self.db, &self.frame, *lhs).is_none() => Some(
-                    "a store through a class field or an array element".to_owned(),
-                ),
+                } if value_place_root(self.db, &self.frame, *lhs).is_none() => {
+                    Some("a store through a class field or an array element".to_owned())
+                }
                 Expr::ChannelSend { .. } | Expr::Offer { .. } => {
                     Some("a send on a channel".to_owned())
                 }
@@ -481,12 +481,7 @@ impl Checker<'_> {
             crate::ids::Lookup::lookup(&f.id, self.db).container,
             crate::ids::ItemContainerId::TraitId(_)
         ) && infer.method_resolution(call).is_some()
-            && crate::traits::concrete_target(
-                self.db,
-                f,
-                infer.instantiation(call),
-            )
-            .is_none()
+            && crate::traits::concrete_target(self.db, f, infer.instantiation(call)).is_none()
         {
             return Some("a trait method on a generic type".to_owned());
         }
@@ -871,7 +866,11 @@ impl Checker<'_> {
             // A comparison on a type parameter is a call of its bound's
             // `eq` or `lt`, checked like one.
             Expr::BinaryOp { lhs, rhs, .. } if self.frame.infer.operator_call(id).is_some() => {
-                let swapped = self.frame.infer.operator_call(id).is_some_and(|c| c.swapped);
+                let swapped = self
+                    .frame
+                    .infer
+                    .operator_call(id)
+                    .is_some_and(|c| c.swapped);
                 let (receiver, other) = if swapped { (*rhs, *lhs) } else { (*lhs, *rhs) };
                 self.check_call(id, &[other], Some(receiver));
             }

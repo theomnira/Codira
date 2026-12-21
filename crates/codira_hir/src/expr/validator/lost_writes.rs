@@ -3,10 +3,10 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - Rejects a method whose assignments to its receiver are lost: the
-//!   receiver of a method on a value type (a struct that is not a class, a
-//!   tuple, a number, an enum) is a copy of the caller's value, so
-//!   `func reset(self) { self.x = 0 }` changes the copy and nothing else.
+//! - Rejects a method whose assignments to its receiver are lost: the receiver
+//!   of a method on a value type (a struct that is not a class, a tuple, a
+//!   number, an enum) is a copy of the caller's value, so `func reset(self) {
+//!   self.x = 0 }` changes the copy and nothing else.
 //!
 //! An assignment is *to the receiver* when its target is `self`, or a field
 //! of `self` reached through value structs and tuples only (a field of a
@@ -14,13 +14,13 @@
 //! caller does see). Such assignments are lost when nothing reads the copy
 //! afterwards:
 //!
-//! - a read of `self` that only computes a new value for the receiver
-//!   (`self.n = self.n + 1`: through fields and operators, with no call on
-//!   the way, into the right-hand side of an assignment to the receiver) is
-//!   not an observation;
+//! - a read of `self` that only computes a new value for the receiver (`self.n
+//!   = self.n + 1`: through fields and operators, with no call on the way, into
+//!   the right-hand side of an assignment to the receiver) is not an
+//!   observation;
 //! - every other read is (returning `self`, passing it or a field to a
-//!   function, binding it, a condition), if it comes after the first
-//!   assignment in the source or sits in a loop that also assigns.
+//!   function, binding it, a condition), if it comes after the first assignment
+//!   in the source or sits in a loop that also assigns.
 //!
 //! A read that comes before every assignment, outside any loop that
 //! assigns, cannot see one: closures capture copies, and there is no
@@ -36,9 +36,10 @@ use super::ExprValidator;
 use crate::{
     code_model::StructMemoryKind,
     diagnostics::ExprError,
+    display::HirDisplay,
     expr::{BinaryOp, Expr, ExprId, PatId},
     resolve::{resolver_for_expr, ValueNs},
-    display::HirDisplay, DiagnosticSink, HasSource, TyKind,
+    DiagnosticSink, HasSource, TyKind,
 };
 
 impl ExprValidator<'_> {
@@ -54,9 +55,7 @@ impl ExprValidator<'_> {
         // receiver whose type is not known here (a trait's default method)
         // may be one.
         match self.infer[receiver].interned() {
-            TyKind::Struct(s, _) if s.data(self.db).memory_kind == StructMemoryKind::Gc => {
-                return
-            }
+            TyKind::Struct(s, _) if s.data(self.db).memory_kind == StructMemoryKind::Gc => return,
             TyKind::Struct(..)
             | TyKind::Tuple(..)
             | TyKind::Enum(..)
@@ -132,9 +131,7 @@ impl ExprValidator<'_> {
                 let Some(&up) = parent.get(&at) else { break };
                 let pure = match &self.body[up] {
                     Expr::Field { .. } | Expr::UnaryOp { .. } | Expr::Cast { .. } => true,
-                    Expr::BinaryOp { op, .. } => {
-                        !matches!(op, Some(BinaryOp::Assignment { .. }))
-                    }
+                    Expr::BinaryOp { op, .. } => !matches!(op, Some(BinaryOp::Assignment { .. })),
                     _ => false,
                 };
                 if !pure {

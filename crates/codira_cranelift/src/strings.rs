@@ -5,10 +5,9 @@
 //! Functionality:
 //! - `str` and `String` in JIT-compiled code: literals, the conversion of a
 //!   `str` to a `String`, printing, `+`, `+=`, the comparisons, `to_string()`
-//!   of numbers, `bool`s and text, and the builtin methods that read a
-//!   string or make a new one (`len`, `is_empty`, `char_count`, `hash`,
-//!   `contains`, `starts_with`, `ends_with`, `to_upper`, `to_lower`,
-//!   `replace`, `repeat`).
+//!   of numbers, `bool`s and text, and the builtin methods that read a string
+//!   or make a new one (`len`, `is_empty`, `char_count`, `hash`, `contains`,
+//!   `starts_with`, `ends_with`, `to_upper`, `to_lower`, `replace`, `repeat`).
 //!
 //! As on the LLVM backend (`codira_codegen`'s `ir::body::strings`), a `str` is
 //! `{ data, len }` and a `String` `{ buf, start, len }`, `buf` the handle of a

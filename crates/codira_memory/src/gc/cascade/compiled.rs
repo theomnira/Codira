@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - The entry points of Cascade that compiled code calls (`CASCADE.md`,
-//!   section 9): adopting a fresh object as `UNIQUE`, and releasing it at
-//!   the last use the compiler's uniqueness analysis proved
+//!   section 9): adopting a fresh object as `UNIQUE`, and releasing it at the
+//!   last use the compiler's uniqueness analysis proved
 //!   (`codira_hir::uniqueness`).
 //!
 //! # The contract
@@ -14,20 +14,20 @@
 //! Cascade does not see between collections, so compiled code may only ask
 //! for what needs no knowledge of them:
 //!
-//! - [`Cascade::adopt_compiled`] marks an object the calling thread has
-//!   just allocated, and that nothing refers to yet, `UNIQUE`. Only the
-//!   allocation sites whose objects the compiler may later release are
-//!   adopted; every other object stays untracked and belongs to tracing.
+//! - [`Cascade::adopt_compiled`] marks an object the calling thread has just
+//!   allocated, and that nothing refers to yet, `UNIQUE`. Only the allocation
+//!   sites whose objects the compiler may later release are adopted; every
+//!   other object stays untracked and belongs to tracing.
 //! - [`Cascade::release_compiled`] is called once per adopted object, at a
-//!   point after which the compiler proved nothing refers to it: no local
-//!   (the binding is the only one, and dead), no heap object (it never
-//!   escaped), no other thread (it was never sent anywhere). The runtime
-//!   does not trust the proof blindly. It reclaims only if the word is
-//!   exactly that of a fresh unique object -- `UNIQUE`, unpublished, no
-//!   count, no borrow, no queue flag -- the object is allocated, and the
-//!   host does not root it. Otherwise nothing happens and tracing reclaims
-//!   the object when it is garbage. A wrong proof that the checks catch
-//!   costs a deferred reclamation, never a premature one.
+//!   point after which the compiler proved nothing refers to it: no local (the
+//!   binding is the only one, and dead), no heap object (it never escaped), no
+//!   other thread (it was never sent anywhere). The runtime does not trust the
+//!   proof blindly. It reclaims only if the word is exactly that of a fresh
+//!   unique object -- `UNIQUE`, unpublished, no count, no borrow, no queue flag
+//!   -- the object is allocated, and the host does not root it. Otherwise
+//!   nothing happens and tracing reclaims the object when it is garbage. A
+//!   wrong proof that the checks catch costs a deferred reclamation, never a
+//!   premature one.
 //!
 //! A release is *shallow*: the objects the released one refers to are not
 //! touched. Compiled code emits no write barrier, so their reference

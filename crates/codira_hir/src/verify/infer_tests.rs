@@ -3,9 +3,9 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of invariant inference: a source without loop
-//!   invariants goes in, the inferred clauses are spliced into the text, and
-//!   the ordinary checker has to prove the result.
+//! - End-to-end tests of invariant inference: a source without loop invariants
+//!   goes in, the inferred clauses are spliced into the text, and the ordinary
+//!   checker has to prove the result.
 
 use codira_hir_input::{SourceDatabase, WithFixture};
 
@@ -91,7 +91,11 @@ fn a_counting_loop_gets_its_bound() {
 
 fn assert_proved_by_inference(source: &str, name: &str, expect: &[&str]) {
     let r = run(source, name);
-    assert!(!proven(&r.before), "{name} needed no invariant: {:?}", r.before);
+    assert!(
+        !proven(&r.before),
+        "{name} needed no invariant: {:?}",
+        r.before
+    );
     assert!(
         proven(&r.after),
         "{name}: inferred {:?}\n{}\nstill failing {:?}",
@@ -336,7 +340,11 @@ fn an_oracle_clause_that_is_inductive_closes_the_proof() {
     let r = run_with_oracle(ODD_SUM, "odd_sum", &mut ask);
     assert!(proven(&r.after), "{}\n{:?}", r.text, r.outcome);
     assert!(r.outcome.oracle_used > 0);
-    assert!(r.text.contains("s == (i * i)") || r.text.contains("(i * i)"), "{}", r.text);
+    assert!(
+        r.text.contains("s == (i * i)") || r.text.contains("(i * i)"),
+        "{}",
+        r.text
+    );
 }
 
 #[test]
@@ -423,11 +431,13 @@ fn a_field_that_counts_in_step_with_the_loop() {
         "inferred {:?}\n{}\n{:?}",
         r.outcome,
         r.text,
-        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.verdict))
+            .collect::<Vec<_>>()
     );
     assert!(r.text.contains("c.n"), "{}", r.text);
 }
-
 
 #[test]
 fn a_field_relative_to_its_value_on_entry() {
@@ -477,7 +487,10 @@ fn an_oracle_can_name_heap_facts() {
         }
     }"#;
     let mut ask = |request: &super::infer::OracleRequest| {
-        assert!(request.loops[0].variables.iter().any(|(n, _)| n == "old(c.n)"));
+        assert!(request.loops[0]
+            .variables
+            .iter()
+            .any(|(n, _)| n == "old(c.n)"));
         vec!["c.n == old(c.n) + 2 * i".to_string()]
     };
     let r = run_with_oracle(src, "twice", &mut ask);
@@ -682,7 +695,10 @@ fn a_reverse_loop_is_proved_by_a_suffix_invariant() {
         "inferred {:?}\n{}\n{:?}",
         r.outcome,
         r.text,
-        r.after.failures().map(|o| (&o.kind, &o.verdict)).collect::<Vec<_>>()
+        r.after
+            .failures()
+            .map(|o| (&o.kind, &o.verdict))
+            .collect::<Vec<_>>()
     );
     assert!(r.text.contains("forall k in i..a.len()"), "{}", r.text);
 }
@@ -749,7 +765,8 @@ fn a_usize_and_a_u64_are_never_compared_in_an_inferred_clause() {
     }
 }
 
-// ---- nested quantifiers -------------------------------------------------------
+// ---- nested quantifiers
+// -------------------------------------------------------
 
 #[test]
 fn a_loop_whose_postcondition_has_two_binders_gets_a_prefix_of_the_outer() {

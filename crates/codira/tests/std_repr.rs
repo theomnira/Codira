@@ -7,8 +7,7 @@
 //!   values: a program built and run by the real `codira` binary prints the
 //!   repr of every primitive type, of strings with each kind of escape and
 //!   non-ASCII text, of an array whose elements have different types, of
-//!   optionals, and of a struct of the program's own that implements the
-//!   trait.
+//!   optionals, and of a struct of the program's own that implements the trait.
 
 use std::{
     path::{Path, PathBuf},

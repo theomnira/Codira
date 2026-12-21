@@ -127,7 +127,10 @@ public func main() {
     println(f"zero point {zp}")
 }
 "#);
-    assert!(out.starts_with("codes 127 -127 0\nround trip close true\ndot close true\n"), "{out}");
+    assert!(
+        out.starts_with("codes 127 -127 0\nround trip close true\ndot close true\n"),
+        "{out}"
+    );
 }
 
 #[test]

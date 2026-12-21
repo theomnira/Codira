@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - End-to-end tests of the path modules of `std` (`std.os.path`,
-//!   `std.pathlib.path`): programs built and run by the real `codira`
-//!   binary split, join and normalise paths and ask the file system about
-//!   a directory, a file and a link the test created.
+//!   `std.pathlib.path`): programs built and run by the real `codira` binary
+//!   split, join and normalise paths and ask the file system about a directory,
+//!   a file and a link the test created.
 
 use std::{
     path::{Path, PathBuf},
@@ -106,7 +106,11 @@ public func main() {{
         root = root.display()
     );
     let out = ok(&source);
-    let expected_link = if cfg!(unix) { "true false" } else { "false false" };
+    let expected_link = if cfg!(unix) {
+        "true false"
+    } else {
+        "false false"
+    };
     assert_eq!(
         out,
         format!(

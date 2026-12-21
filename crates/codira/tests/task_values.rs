@@ -593,8 +593,7 @@ public func main() {
 "#);
     assert_ne!(code, Some(0));
     assert!(
-        stderr.contains("`__intrinsic_store` at `String`")
-            && stderr.contains("garbage-collected"),
+        stderr.contains("`__intrinsic_store` at `String`") && stderr.contains("garbage-collected"),
         "{stderr}"
     );
 }

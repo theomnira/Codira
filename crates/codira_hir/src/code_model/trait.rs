@@ -2,9 +2,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The code model of a trait declaration (`trait Name { .. }`): its
-//!   methods, its supertraits, its type parameter `Self` and its own
-//!   parameters (`T` of `trait Conv[T]`).
+//! - The code model of a trait declaration (`trait Name { .. }`): its methods,
+//!   its supertraits, its type parameter `Self` and its own parameters (`T` of
+//!   `trait Conv[T]`).
 //!
 //! A trait is a set of method signatures, some with a default body. It has
 //! no runtime representation: every call of a trait method is resolved to
@@ -261,8 +261,8 @@ impl Trait {
             .into_iter()
             .flat_map(|list| list.bounds())
             .map(|type_ref| {
-                let resolved = crate::traits::resolve_trait_ref(db, &resolver, &type_ref).map(
-                    |r| {
+                let resolved =
+                    crate::traits::resolve_trait_ref(db, &resolver, &type_ref).map(|r| {
                         r.and_then(|t| {
                             if t.trait_.data(db).assoc_types.is_empty() {
                                 Ok(t)
@@ -273,8 +273,7 @@ impl Trait {
                                 ))
                             }
                         })
-                    },
-                );
+                    });
                 (type_ref, resolved)
             })
             .collect()
@@ -360,7 +359,8 @@ impl Trait {
                         format!(
                             "an associated type of a trait has no default yet: write `type {};` \
                              and give the type in each implementation",
-                            codira_syntax::ast::NameOwner::name(&alias).map_or_else(String::new, |n| n.text().to_string())
+                            codira_syntax::ast::NameOwner::name(&alias)
+                                .map_or_else(String::new, |n| n.text().to_string())
                         ),
                     );
                 }

@@ -24,16 +24,16 @@
 //! is located and linked.
 
 pub mod cache;
-pub mod independent;
-pub mod portfolio;
 mod cores;
 mod ffi;
 mod horn;
+pub mod independent;
+pub mod portfolio;
 pub mod stability;
 
-pub use horn::{Definition, Horn, HornVerdict, View};
-
 use std::ffi::{c_int, CStr, CString};
+
+pub use horn::{Definition, Horn, HornVerdict, View};
 
 /// An owned Z3 context: the arena every expression, sort, and solver
 /// created through this crate's API lives in. Expressions and solvers

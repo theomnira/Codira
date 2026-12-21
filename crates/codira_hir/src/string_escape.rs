@@ -3,15 +3,15 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Where a function's `String` values go: whether a value is only used
-//!   while the function runs (read, compared, printed, copied into another
-//!   string) or may be *kept* -- returned, stored in an object, an array or
-//!   a map, captured by a closure -- and so outlive the call. Code
-//!   generation asks this of every format plan (`codira_codegen`'s
-//!   `ir::body::fabric`): a plan whose result is kept gets a buffer of its
-//!   own, sized for it, while a temporary continues in the function's shared
-//!   plan buffer. A `String` is a view of a buffer, so a kept view of a
-//!   shared buffer would keep every other result in it alive.
+//! - Where a function's `String` values go: whether a value is only used while
+//!   the function runs (read, compared, printed, copied into another string) or
+//!   may be *kept* -- returned, stored in an object, an array or a map,
+//!   captured by a closure -- and so outlive the call. Code generation asks
+//!   this of every format plan (`codira_codegen`'s `ir::body::fabric`): a plan
+//!   whose result is kept gets a buffer of its own, sized for it, while a
+//!   temporary continues in the function's shared plan buffer. A `String` is a
+//!   view of a buffer, so a kept view of a shared buffer would keep every other
+//!   result in it alive.
 //!
 //! # The analysis
 //!
@@ -28,11 +28,11 @@
 //!
 //! - the value of the body (the result) and of `return` and `break`;
 //! - a field of a record literal, an element of an array or tuple literal, a
-//!   value assigned to a field or an element (`a.f = v`, `xs[i] = v`), a
-//!   value sent on a channel or performed as an effect;
-//! - the arguments of `push`, `insert`, `append` and every other array
-//!   method that stores or calls (only `contains`, `index_of` and
-//!   `binary_search` merely read), and of `array_filled`;
+//!   value assigned to a field or an element (`a.f = v`, `xs[i] = v`), a value
+//!   sent on a channel or performed as an effect;
+//! - the arguments of `push`, `insert`, `append` and every other array method
+//!   that stores or calls (only `contains`, `index_of` and `binary_search`
+//!   merely read), and of `array_filled`;
 //! - a local a closure captures, and the value of a closure's body;
 //! - a parameter whose function keeps it, by the same rules; an `extern`
 //!   function, a call through a function value, and a call more than

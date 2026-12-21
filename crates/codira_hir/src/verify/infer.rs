@@ -47,7 +47,6 @@
 //! it never reports a wrong one.
 
 use codira_smt::{BoolExpr, BvExpr, Context, FuncDecl, Horn, HornVerdict, Sort, Term, View};
-
 use codira_syntax::SyntaxNodePtr;
 
 use super::exec::Sym;
@@ -93,13 +92,19 @@ pub(crate) struct Column<'ctx> {
 pub(crate) enum ColumnTy {
     /// `tag`: a pointer-sized type (`usize`, `isize`), which is not the
     /// fixed-width type of the same width as far as source is concerned.
-    Int { signed: bool, width: u32, tag: bool },
+    Int {
+        signed: bool,
+        width: u32,
+        tag: bool,
+    },
     Bool,
     /// The identity of an array.
     Ref,
     /// The element store of arrays whose elements are `leaf_width` bits wide
     /// (0 for booleans).
-    Elems { leaf_width: u32 },
+    Elems {
+        leaf_width: u32,
+    },
 }
 
 impl ColumnTy {
@@ -290,9 +295,7 @@ impl<'ctx> Problem<'ctx> {
             Err(first) if first == "UNSAFE" => {
                 // Reachable under *every* interpretation of the loops:
                 // some obligation is false, and no invariant can prove it.
-                notes.push(
-                    "an obligation fails however the loops are summarised".to_string(),
-                );
+                notes.push("an obligation fails however the loops are summarised".to_string());
             }
             Err(first) if self.goals.len() == 1 => {
                 // One goal: the retry would be the same query.
@@ -362,9 +365,7 @@ impl<'ctx> Problem<'ctx> {
                                 variables: l
                                     .columns
                                     .iter()
-                                    .filter_map(|c| {
-                                        Some((c.name.clone()?, format!("{:?}", c.ty)))
-                                    })
+                                    .filter_map(|c| Some((c.name.clone()?, format!("{:?}", c.ty))))
                                     .collect(),
                             })
                             .collect(),
@@ -389,7 +390,9 @@ impl<'ctx> Problem<'ctx> {
                             }
                         }
                         if !parsed_anywhere {
-                            rejected.push(format!("{text} (not a boolean expression over the listed variables)"));
+                            rejected.push(format!(
+                                "{text} (not a boolean expression over the listed variables)"
+                            ));
                         }
                     }
                     let (kept, now_solved) = self.houdini(&extra);
@@ -435,7 +438,11 @@ impl<'ctx> Problem<'ctx> {
             .map(|(l, formulas)| {
                 let mut clauses = Vec::new();
                 for conjunct in formulas {
-                    if let Some(t) = l.templated.iter().find(|t| t.formula.is_identical(conjunct)) {
+                    if let Some(t) = l
+                        .templated
+                        .iter()
+                        .find(|t| t.formula.is_identical(conjunct))
+                    {
                         if !clauses.contains(&t.text) {
                             clauses.push(t.text.clone());
                         }
@@ -658,8 +665,11 @@ fn translate<'ctx>(term: Term<'ctx>, columns: &[Column<'ctx>]) -> Option<Tx> {
                         }
                     }
                 }
-                ("=" | "distinct" | "bvsle" | "bvslt" | "bvsge" | "bvsgt" | "bvule" | "bvult"
-                | "bvuge" | "bvugt", 2) => compare(name.as_str(), &kids(&args)?),
+                (
+                    "=" | "distinct" | "bvsle" | "bvslt" | "bvsge" | "bvsgt" | "bvule" | "bvult"
+                    | "bvuge" | "bvugt",
+                    2,
+                ) => compare(name.as_str(), &kids(&args)?),
                 ("bvadd" | "bvmul" | "bvand" | "bvor" | "bvxor", n) if n >= 2 => {
                     let k = kids(&args)?;
                     let (s, w) = common_type(&k)?;
@@ -687,7 +697,11 @@ fn translate<'ctx>(term: Term<'ctx>, columns: &[Column<'ctx>]) -> Option<Tx> {
                     if !s {
                         return None;
                     }
-                    Some(Tx::Int(format!("(-{})", typed(k.into_iter().next()?, s, w)?), s, w))
+                    Some(Tx::Int(
+                        format!("(-{})", typed(k.into_iter().next()?, s, w)?),
+                        s,
+                        w,
+                    ))
                 }
                 _ => {
                     let _ = params;
@@ -924,7 +938,11 @@ impl<'ctx> Problem<'ctx> {
         for column in &l.columns {
             if let ColumnTy::Int { width, .. } = column.ty {
                 for &value in &self.constants {
-                    let masked = if width >= 128 { value } else { value & ((1u128 << width) - 1) };
+                    let masked = if width >= 128 {
+                        value
+                    } else {
+                        value & ((1u128 << width) - 1)
+                    };
                     numbers.push((masked, width));
                 }
             }
@@ -1135,7 +1153,10 @@ impl<'ctx> Problem<'ctx> {
     /// The largest conjunction of candidates that is inductive for the
     /// clause system (Houdini), and how many of the goals it discharges.
     /// `extra` are candidates from elsewhere (an oracle), one list per loop.
-    pub(crate) fn houdini(&self, extra: &[Vec<BoolExpr<'ctx>>]) -> (Vec<Vec<BoolExpr<'ctx>>>, usize) {
+    pub(crate) fn houdini(
+        &self,
+        extra: &[Vec<BoolExpr<'ctx>>],
+    ) -> (Vec<Vec<BoolExpr<'ctx>>>, usize) {
         let ctx = self.ctx;
         let mut survivors: Vec<Vec<BoolExpr<'ctx>>> = (0..self.loops.len())
             .map(|k| {
@@ -1193,7 +1214,12 @@ impl<'ctx> Problem<'ctx> {
                 .loops
                 .iter()
                 .zip(&closures)
-                .map(|(l, c)| (&l.rel, c.as_ref() as &dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx>))
+                .map(|(l, c)| {
+                    (
+                        &l.rel,
+                        c.as_ref() as &dyn Fn(&[Term<'ctx>]) -> BoolExpr<'ctx>,
+                    )
+                })
                 .collect();
             f.replace_relations(&defs)
         };
@@ -1204,7 +1230,10 @@ impl<'ctx> Problem<'ctx> {
             let mut changed = false;
             for (idx, (body, head)) in self.rules.iter().enumerate() {
                 let Some(k) = heads[idx] else { continue };
-                let View::App { args: head_terms, .. } = head.view() else {
+                let View::App {
+                    args: head_terms, ..
+                } = head.view()
+                else {
                     continue;
                 };
                 let body = with_interpretations(&survivors, *body);
@@ -1227,8 +1256,7 @@ impl<'ctx> Problem<'ctx> {
                             Some(model) => (0..survivors[k].len())
                                 .filter(|&j| {
                                     j == i || {
-                                        let c =
-                                            self.instantiate(k, survivors[k][j], &head_terms);
+                                        let c = self.instantiate(k, survivors[k][j], &head_terms);
                                         self.pending.borrow_mut().clear();
                                         model.eval_bool(c) == Some(false)
                                     }
@@ -1360,7 +1388,11 @@ pub(crate) fn parse_clause<'ctx>(
 ) -> Option<BoolExpr<'ctx>> {
     // Names like `a.len()` or `old(c.n)` are one token: swap each for a
     // plain identifier first, longest name first.
-    let mut text = text.trim().trim_start_matches("invariant").trim().to_string();
+    let mut text = text
+        .trim()
+        .trim_start_matches("invariant")
+        .trim()
+        .to_string();
     let mut order: Vec<usize> = (0..columns.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(columns[i].name.as_ref().map_or(0, String::len)));
     for i in order {
@@ -1435,7 +1467,11 @@ impl<'a, 'ctx> Parser<'a, 'ctx> {
     }
 
     fn lit(&self, v: i128, width: u32) -> BvExpr<'ctx> {
-        let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+        let mask = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
         self.ctx.bv_lit((v as u128) & mask, width)
     }
 

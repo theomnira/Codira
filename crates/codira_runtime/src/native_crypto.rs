@@ -3,11 +3,11 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Keyed and streaming cryptographic services the runtime provides to
-//!   Codira programs through `extern "C"` declarations
-//!   (`std/crypto/stream.code`, `std/crypto/mac.code`, `std/crypto/kdf.code`):
-//!   incremental SHA-256, SHA-512 and BLAKE3, HMAC (RFC 2104) over SHA-256
-//!   and SHA-512, and HKDF (RFC 5869) over the same two hashes.
+//! - Keyed and streaming cryptographic services the runtime provides to Codira
+//!   programs through `extern "C"` declarations (`std/crypto/stream.code`,
+//!   `std/crypto/mac.code`, `std/crypto/kdf.code`): incremental SHA-256,
+//!   SHA-512 and BLAKE3, HMAC (RFC 2104) over SHA-256 and SHA-512, and HKDF
+//!   (RFC 5869) over the same two hashes.
 //!
 //! Nothing here implements a primitive. The hashes are the `sha2` crate of
 //! the `RustCrypto` project and the `blake3` crate of the BLAKE3 authors;
@@ -30,11 +30,11 @@
 //! `hmac` crate's `verify_slice`, which uses `subtle`), so a program need not
 //! compare tags itself. The outcome is public by nature.
 
+use hmac::{Hmac, KeyInit, Mac};
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::{native_handles::HandleTable, FunctionDefinition, IntoFunctionDefinition};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256, Sha512};
 
 /// `alg`: SHA-256.
 pub const ALG_SHA256: u32 = 1;

@@ -227,7 +227,12 @@ fn macos_libraries_carry_an_ad_hoc_code_signature() {
         .expect("a library in target/");
     let bytes = std::fs::read(&library).unwrap();
     let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    assert_eq!(word(0), MH_MAGIC_64, "{} is not a 64-bit Mach-O file", library.display());
+    assert_eq!(
+        word(0),
+        MH_MAGIC_64,
+        "{} is not a 64-bit Mach-O file",
+        library.display()
+    );
     let commands = word(16);
     let mut at = 32; // sizeof(mach_header_64)
     let mut signed = false;

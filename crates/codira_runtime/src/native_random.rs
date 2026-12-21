@@ -4,9 +4,10 @@
 //!
 //! Functionality:
 //! - The entropy service the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/random/rng.code`, `std/hashlib/hash.code`):
-//!   bytes from the operating system's cryptographically secure generator,
-//!   and fresh secret keys for keyed hash tables.
+//!   `extern "C"` declarations (`std/random/rng.code`,
+//!   `std/hashlib/hash.code`): bytes from the operating system's
+//!   cryptographically secure generator, and fresh secret keys for keyed hash
+//!   tables.
 //!
 //! Nothing here generates randomness. [`codira_random_fill`] is the
 //! `getrandom` crate, which is the operating system's generator: the
@@ -97,7 +98,8 @@ fn secret() -> Option<(u64, u64)> {
 }
 
 /// SipHash-2-4 of `message` under the 128-bit `key`.
-#[allow(deprecated)] // `SipHasher` is deprecated as a `Hasher` for tables, not as SipHash-2-4.
+#[allow(deprecated)] // `SipHasher` is deprecated as a `Hasher` for tables, not
+                     // as SipHash-2-4.
 fn prf(key: (u64, u64), message: u64) -> u64 {
     let mut hasher = std::hash::SipHasher::new_with_keys(key.0, key.1);
     hasher.write_u64(message);
