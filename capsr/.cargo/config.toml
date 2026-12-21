@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Cargo settings for the self-contained CAPSR workspace.
+#
+# Cargo joins the `rustflags` of every config file that applies, including
+# those of enclosing directories. An enclosing checkout may pass lint names
+# that newer toolchains renamed or removed. rustc only honours an allow that
+# comes before those names, and cargo places triple-keyed flags ahead of
+# cfg-keyed ones, so the allow is keyed by the host triple here.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Arenamed_and_removed_lints"]
