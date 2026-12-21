@@ -49,6 +49,17 @@ fn ok(source: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// `dir`, resolved, as a Codira string literal's contents: without the
+/// `\\?\` prefix `canonicalize` gives a path on Windows (such a path takes no
+/// `/` separators, which the programs write), and with each `\` escaped.
+fn literal_path(dir: &std::path::Path) -> String {
+    let dir = dir.canonicalize().unwrap();
+    let dir = dir.to_str().unwrap();
+    dir.strip_prefix(r"\\?\")
+        .unwrap_or(dir)
+        .replace('\\', "\\\\")
+}
+
 #[test]
 fn os_path_splits_joins_normalises_and_asks_the_file_system() {
     let scratch = tempfile::tempdir().unwrap();
@@ -131,7 +142,7 @@ public func main() {{
 #[test]
 fn a_pathlib_path_names_reads_writes_lists_and_removes_files() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let root = literal_path(scratch.path());
     let source = format!(
         r#"
 import std.pathlib.path.{{path_new, path_to_string, path_join, path_join_path, path_name, path_stem, path_suffix, path_suffixes, path_parent, path_exists, path_is_dir, path_is_file, path_absolute, path_cwd, path_home, path_stat, path_read_text, path_read_bytes, path_write_text, path_write_bytes, path_mkdir, path_rmdir, path_unlink, path_rename, path_iterdir, path_with_suffix, path_with_name}}
@@ -204,7 +215,7 @@ public func main() {{
     println(f"{{none}} {{no_stat}}")
 }}
 "#,
-        root = root.display()
+        root = root
     );
     let out = ok(&source);
     assert_eq!(
@@ -216,10 +227,11 @@ public func main() {{
 #[test]
 fn os_lists_creates_renames_and_removes_and_reports_what_failed() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
-    std::fs::write(root.join("seed.txt"), "x").unwrap();
+    let dir = scratch.path().canonicalize().unwrap();
+    std::fs::write(dir.join("seed.txt"), "x").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join("seed.txt"), root.join("link")).unwrap();
+    std::os::unix::fs::symlink(dir.join("seed.txt"), dir.join("link")).unwrap();
+    let root = literal_path(scratch.path());
     let source = format!(
         r#"
 import std.os.os.{{listdir, mkdir, mkdir_exist_ok, makedirs, rmdir, remove, rename, getcwd, chdir}}
@@ -258,11 +270,11 @@ public func main() {{
     println(f"{{bad_list}}")
     let entered = chdir(root + "/a").is_ok()
     let here = getcwd()
-    let ends = here.ends_with("/a")
+    let ends = here.ends_with("/a") || here.ends_with("\\a")
     println(f"{{entered}} {{ends}}")
 }}
 "#,
-        root = root.display()
+        root = root
     );
     let out = ok(&source);
     // The seed file and the link, `one` (made), `a` (made): 2 directories,
