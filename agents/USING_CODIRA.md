@@ -4240,6 +4240,13 @@ func sum_to(n: i64) -> i64
   caller); the verifier trusts it for as long as the value exists and does
   **not** check that the memory stays allocated: freeing it while a value
   still points into it is not caught.
+  `std.ai.tensor.buffer`'s views (`TensorF32`, `TensorF64`, `TensorI8`) keep
+  such an invariant: the bytes of `d0 * d1 * d2 * d3` elements at `data` are
+  theirs, aligned, with a byte count that does not wrap. Their fields are
+  read outside the module through `data()` and `shape()`, and their
+  constructors (`tensor_f32_1d`, `tensor_f32_2d`, `tensor_f32`, `tensor_f64`,
+  `tensor_i8`) require that memory of the caller. The element accessors
+  (`get`, `set`, ...) do not check their index yet.
 - **Calls of one-expression functions.** A call, in code, of a function
   whose whole body is one expression (`self.n`, an `if`/`else` expression, a
   record literal; not generic, not `extern`) has that expression's value, so

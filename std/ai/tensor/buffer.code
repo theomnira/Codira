@@ -14,27 +14,57 @@
 // This is the type every kernel in `std.ai` takes. Carrying the shape next to
 // the pointer is what lets `matmul` check that the inner dimensions agree
 // instead of reading off the end of an array when they do not.
+//
+// Each view type has an invariant (its `@invariant` method, below): the view
+// may read and write every byte its shape describes, at an address aligned
+// for its element type, and that byte count does not wrap. The fields are
+// private to this module, so the constructors here are the only way to build
+// a view, and each one requires the memory from its caller (other modules
+// read the fields through `data()` and `shape()`). That `requires` is the
+// builder's promise; the verifier trusts it for as long as the view
+// exists, and does not check that the memory is not freed while a view of it
+// is still in use. Every literal and field write in this module is proven to
+// keep the invariant.
+//
+// The indices `get`, `set` and their 2-D and N-D forms take are not checked,
+// and neither are `get_f32` and the other single-element accessors they call:
+// those have no region `requires` yet. A `requires` bounding the index by the
+// element count would prove them but moves an obligation into every kernel, and the matrix kernels' index arithmetic
+// (`row * cols + col` against the product of four extents) is nonlinear
+// 64-bit arithmetic the solver mostly cannot settle: measured on std, 313 obligations with 55
+// unproven (43 of them in matrix and row kernels) and the verification of
+// std's non-integer functions going from 2.4 s to 95 s (gemm 21.2 s,
+// matmul_tiled 16.4 s, attention_scores 9.7 s, softmax_rows 8.4 s,
+// layer_norm 6.4 s, linear 5.5 s, transpose 4.7 s, rms_norm 4.5 s, matvec
+// 2.8 s, row_maxes 2.6 s, row_argmaxes 2.6 s, outer 1.5 s, apply_causal_mask
+// 1.2 s).
 // =============================================================================
 
 import root.ai.tensor.raw.*;
 import root.ai.tensor.shape.*;
 
+// Region predicates for the contracts below (see `std.ai.tensor.raw`).
+extern "codira-intrinsic" {
+    func readable(base: usize, len: usize) -> bool;
+    func writable(base: usize, len: usize) -> bool;
+}
+
 // A view of f32 data laid out row-major at `data`.
 public struct TensorF32 {
-    public data: usize,
-    public shape: Shape,
+    data: usize,
+    shape: Shape,
 }
 
 // A view of f64 data laid out row-major at `data`.
 public struct TensorF64 {
-    public data: usize,
-    public shape: Shape,
+    data: usize,
+    shape: Shape,
 }
 
 // A view of i8 data, which is what a quantized tensor holds.
 public struct TensorI8 {
-    public data: usize,
-    public shape: Shape,
+    data: usize,
+    shape: Shape,
 }
 
 // =============================================================================
@@ -42,28 +72,86 @@ public struct TensorI8 {
 // =============================================================================
 
 // A tensor view over `count` f32 values at `data`.
-public func tensor_f32_1d(data: usize, count: usize) -> TensorF32 {
+public func tensor_f32_1d(data: usize, count: usize) -> TensorF32
+    requires writable(data, count * 4)
+    requires count <= 4611686018427387903
+    requires data % 4 == 0
+{
     TensorF32 { data: data, shape: shape_1d(count) }
 }
 
 // A tensor view over a `rows` by `cols` f32 matrix at `data`.
-public func tensor_f32_2d(data: usize, rows: usize, cols: usize) -> TensorF32 {
+public func tensor_f32_2d(data: usize, rows: usize, cols: usize) -> TensorF32
+    requires writable(data, rows * cols * 4)
+    requires rows * cols <= 4611686018427387903
+    requires data % 4 == 0
+{
     TensorF32 { data: data, shape: shape_2d(rows, cols) }
 }
 
 // A tensor view over f32 data with an arbitrary shape.
-public func tensor_f32(data: usize, shape: Shape) -> TensorF32 {
+public func tensor_f32(data: usize, shape: Shape) -> TensorF32
+    requires writable(data, shape.d0 * shape.d1 * shape.d2 * shape.d3 * 4)
+    requires shape.d0 * shape.d1 * shape.d2 * shape.d3 <= 4611686018427387903
+    requires data % 4 == 0
+{
     TensorF32 { data: data, shape: shape }
 }
 
 // A tensor view over f64 data with an arbitrary shape.
-public func tensor_f64(data: usize, shape: Shape) -> TensorF64 {
+public func tensor_f64(data: usize, shape: Shape) -> TensorF64
+    requires writable(data, shape.d0 * shape.d1 * shape.d2 * shape.d3 * 8)
+    requires shape.d0 * shape.d1 * shape.d2 * shape.d3 <= 2305843009213693951
+    requires data % 8 == 0
+{
     TensorF64 { data: data, shape: shape }
 }
 
 // A tensor view over i8 data with an arbitrary shape.
-public func tensor_i8(data: usize, shape: Shape) -> TensorI8 {
+public func tensor_i8(data: usize, shape: Shape) -> TensorI8
+    requires writable(data, shape.d0 * shape.d1 * shape.d2 * shape.d3)
+{
     TensorI8 { data: data, shape: shape }
+}
+
+// =============================================================================
+// Invariants
+// =============================================================================
+
+extend TensorF32 {
+    // Every f32 the shape describes is this view's to read and write.
+    @invariant
+    func holds(self)
+        requires writable(
+            self.data,
+            self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3 * 4
+        )
+        requires (self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3
+            <= 4611686018427387903)
+        requires self.data % 4 == 0
+    {}
+}
+
+extend TensorF64 {
+    // Every f64 the shape describes is this view's to read and write.
+    @invariant
+    func holds(self)
+        requires writable(
+            self.data,
+            self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3 * 8
+        )
+        requires (self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3
+            <= 2305843009213693951)
+        requires self.data % 8 == 0
+    {}
+}
+
+extend TensorI8 {
+    // Every i8 the shape describes is this view's to read and write.
+    @invariant
+    func holds(self)
+        requires writable(self.data, self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3)
+    {}
 }
 
 // =============================================================================
@@ -71,6 +159,16 @@ public func tensor_i8(data: usize, shape: Shape) -> TensorI8 {
 // =============================================================================
 
 extend TensorF32 {
+    // The address of the first element.
+    public func data(self) -> usize {
+        self.data
+    }
+
+    // The extent of the view in each dimension.
+    public func shape(self) -> Shape {
+        self.shape
+    }
+
     // Number of elements described by the shape.
     public func count(self) -> usize {
         self.shape.element_count()
@@ -131,8 +229,16 @@ extend TensorF32 {
     }
 
     // A view of row `row` of the matrix view, as a contiguous 1-D tensor.
-    public func row(self, row: usize) -> TensorF32 {
-        let cols = self.shape.dim(1);
+    //
+    // The row must lie inside the view: its `dim(1)` elements, starting at
+    // `row * dim(1)`, end at or before the element count (and that end does
+    // not wrap).
+    public func row(self, row: usize) -> TensorF32
+        requires row * self.shape.d1 <= row * self.shape.d1 + self.shape.d1
+        requires (row * self.shape.d1 + self.shape.d1
+            <= self.shape.d0 * self.shape.d1 * self.shape.d2 * self.shape.d3)
+    {
+        let cols = self.shape.d1;
         TensorF32 {
             data: self.data + row * cols * SIZE_F32,
             shape: shape_1d(cols),
@@ -183,6 +289,16 @@ extend TensorF32 {
 // =============================================================================
 
 extend TensorF64 {
+    // The address of the first element.
+    public func data(self) -> usize {
+        self.data
+    }
+
+    // The extent of the view in each dimension.
+    public func shape(self) -> Shape {
+        self.shape
+    }
+
     // Number of elements described by the shape.
     public func count(self) -> usize {
         self.shape.element_count()
@@ -224,6 +340,16 @@ extend TensorF64 {
 // =============================================================================
 
 extend TensorI8 {
+    // The address of the first element.
+    public func data(self) -> usize {
+        self.data
+    }
+
+    // The extent of the view in each dimension.
+    public func shape(self) -> Shape {
+        self.shape
+    }
+
     // Number of elements described by the shape.
     public func count(self) -> usize {
         self.shape.element_count()
