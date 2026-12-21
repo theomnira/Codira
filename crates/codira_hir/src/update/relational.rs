@@ -524,7 +524,7 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
     }
     // `break`, `continue`, `return` inside a `while` are not paired.
     for (_, expr) in frame.body.exprs() {
-        if let Expr::While { condition, body } = expr {
+        if let Expr::While { body, .. } = expr {
             if contains_exit(&frame, *body) {
                 return Some("a `return` inside a `while` loop".to_string());
             }
