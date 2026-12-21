@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod protocol;
+mod std_sources;
 mod utils;
 mod workspace;
 
@@ -86,6 +87,8 @@ pub(crate) struct LanguageServerState {
     /// All the packages known to the server
     pub packages: Arc<Vec<codira_project::Package>>,
 
+    std_sources: std_sources::StdSources,
+
     /// True if the client requested that we shut down
     pub shutdown_requested: bool,
 }
@@ -138,6 +141,7 @@ impl LanguageServerState {
             task_receiver,
             analysis,
             packages: Arc::new(Vec::new()),
+            std_sources: Default::default(),
             shutdown_requested: false,
         }
     }
@@ -337,13 +341,20 @@ impl LanguageServerState {
     /// are changes. True is returned if things changed, otherwise false.
     pub fn process_vfs_changes(&mut self) -> bool {
         // Get all the changes since the last time we processed
-        let changed_files = {
+        let (changed_files, std_changed) = {
             let mut vfs = self.vfs.write();
-            vfs.take_changes()
+            let mut changes = vfs.take_changes();
+            if changes.is_empty() {
+                return false;
+            }
+            let changed = self.std_sources.refresh(
+                &mut vfs,
+                &self.packages,
+                changes.iter().map(|change| change.file_id),
+            );
+            changes.extend(vfs.take_changes());
+            (changes, changed)
         };
-        if changed_files.is_empty() {
-            return false;
-        }
 
         // Construct an AnalysisChange to apply to the analysis
         let vfs = self.vfs.read();
@@ -368,7 +379,11 @@ impl LanguageServerState {
         }
 
         // If an entry was created or deleted we have to recreate all source roots
-        if has_created_or_deleted_entries {
+        drop(vfs);
+        if std_changed {
+            analysis_change.set_packages(self.package_set());
+        }
+        if has_created_or_deleted_entries || std_changed {
             analysis_change.set_roots(self.recompute_source_roots());
         }
 

@@ -1055,6 +1055,7 @@ name = "codira_language_server"
 version = "0.6.0-dev"
 dependencies = [
  "anyhow",
+ "codira_compiler",
  "codira_diagnostics",
  "codira_hir",
  "codira_hir_input",

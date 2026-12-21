@@ -164,7 +164,7 @@ pub(crate) fn mentions_prelude_name(text: &str) -> bool {
 /// The standard-library files a program needs, relative to `std_dir`, with
 /// their contents: the closure of `roots` (the module paths the program
 /// imports) under the imports of the files themselves.
-pub(crate) fn std_closure(
+pub fn std_closure(
     std_dir: &Path,
     roots: impl IntoIterator<Item = Vec<String>>,
 ) -> Result<BTreeMap<String, String>, anyhow::Error> {
