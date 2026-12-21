@@ -59,7 +59,7 @@ impl ObjectFile {
     /// the first time it is needed.
     fn on_disk(&self) -> Result<&Path, anyhow::Error> {
         if self.obj_file.get().is_none() {
-            let mut file = tempfile::NamedTempFile::new()
+            let mut file = crate::assembly::temp_file()
                 .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
             file.write_all(&self.obj)
                 .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;

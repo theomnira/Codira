@@ -354,7 +354,7 @@ fn temp_library(name: &str) -> std::io::Result<(tempfile::TempDir, NamedTempFile
 /// is refused with access denied until the deletion completes, and tempfile
 /// retries only names that exist, so a refused name is tried again under a
 /// new one.
-fn temp_file() -> std::io::Result<NamedTempFile> {
+pub(crate) fn temp_file() -> std::io::Result<NamedTempFile> {
     let mut attempt = 0;
     loop {
         match NamedTempFile::new() {
