@@ -65,11 +65,27 @@ fn c_is_inlined_into_codira_callers() {
         ir.contains("define") && ir.contains("@c_scale("),
         "the C function was not linked into the module:\n{ir}"
     );
+    // Where it is not, what decides it: both functions' attributes (the
+    // target CPU and features most of all) and the module's target.
+    let c_scale = ir
+        .split("\ndefine ")
+        .filter_map(|function| function.lines().next())
+        .find(|signature| signature.contains("@c_scale("))
+        .unwrap_or("(no definition)");
+    let context: Vec<&str> = ir
+        .lines()
+        .filter(|line| {
+            line.starts_with("attributes #")
+                || line.starts_with("target ")
+                || (line.starts_with("declare ") && line.contains("@c_scale("))
+        })
+        .collect();
     assert!(
         !body
             .lines()
             .any(|line| line.contains("call") && line.contains("@c_scale(")),
-        "`c_scale` was not inlined into `scaled`:\n{body}"
+        "`c_scale` was not inlined into `scaled`:\n{body}\n\ndefine {c_scale}\n{}",
+        context.join("\n")
     );
 }
 
