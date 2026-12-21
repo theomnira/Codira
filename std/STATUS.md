@@ -147,7 +147,7 @@ path is given.
 
 | module | status | what works (test) | blocked by | safety | platforms |
 |---|---|---|---|---|---|
-| `std.sys.assert_compare` | checks-but-not-importable | — | its import `std.builtin.traits` fails (undefined type `Hasher`); its own `==`/`<` on a type parameter now go through `eq`/`lt` | — | — |
+| `std.sys.assert_compare` | importable | `assert_eq`, `assert_ne`, `assert_lt`, `assert_le` over any `EqualityComparable` / `Comparable` + `Stringable` type, printing both sides when they fail (`std_builtin_core.rs`: `comparing_assertions_pass_silently_and_print_both_sides_when_they_fail`) | — | Aborts with `panic: assertion failed: .. (left: .., right: ..)`. | CI |
 | `std.ai.quantize` | importable | symmetric and asymmetric `i8` quantization, `dequantize`, `quantized_dot`, `quantization_error` (`std_ai_kernels.rs`: `quantization_round_trips_within_half_a_step`) | — | — | CI |
 | `std.ai.linalg.vector` | importable | BLAS level 1: `dot`, `axpy`, `scale`, norms, distances (`std_ai_kernels.rs`: `vector_kernels_dot_norm_and_scale`) | — | Raw addresses. | CI |
 | `std.builtin.string_literal` | importable | `StringLiteral` (address and length of static bytes): `string_literal_from_raw`, `_len`, `_byte`, `_eq`, `_cmp` (`std_builtin_modules.rs`: `string_literal_describes_static_bytes_by_address_and_length`) | — | The compiler does not yet produce one from a `"..."` token; superseded by the planned `std.string`. | CI |
