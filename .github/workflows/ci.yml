@@ -295,6 +295,14 @@ jobs:
           foreach ($config in "release", "debug") {
             $exe = Get-ChildItem -Path $config -Recurse -Filter CodiraRuntimeTests.exe | Select-Object -First 1
             Write-Output "== $config $($exe.FullName)"
+            foreach ($dll in Get-ChildItem -Path $exe.DirectoryName -Filter *.dll) {
+              try {
+                [void][System.Runtime.InteropServices.NativeLibrary]::Load($dll.FullName)
+                Write-Output "loads: $($dll.Name)"
+              } catch {
+                Write-Output "does not load: $($dll.Name): $($_.Exception.Message)"
+              }
+            }
             $p = Start-Process -FilePath $exe.FullName -ArgumentList '"runtime can be constructed"', '-s', '-d', 'yes' -NoNewWindow -PassThru -RedirectStandardOutput "$config-out.txt" -RedirectStandardError "$config-err.txt"
             if (-not $p.WaitForExit(90000)) {
               Write-Output "still running after 90 s; its windows and threads:"
