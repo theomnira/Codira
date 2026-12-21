@@ -182,6 +182,10 @@ pub struct SchedulerStats {
     pub fibers: usize,
     /// Waits in which a fiber suspended (and its worker ran other work).
     pub fiber_suspends: usize,
+    /// Ready fibers an idle worker took from another's ready queue.
+    pub fiber_steals: usize,
+    /// Fibers moved to another worker by `CODIRA_FIBER_MIGRATE=always`.
+    pub fiber_migrations: usize,
 }
 
 #[derive(Default)]
@@ -196,6 +200,8 @@ pub(super) struct Counters {
     started: [AtomicUsize; 3],
     pub(super) fibers: AtomicUsize,
     pub(super) fiber_suspends: AtomicUsize,
+    pub(super) fiber_steals: AtomicUsize,
+    pub(super) fiber_migrations: AtomicUsize,
 }
 
 /// What the sleep lock protects.
@@ -267,9 +273,28 @@ fn target_workers() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+// The accessors of this module's thread-locals are never inlined: code on
+// a fiber may suspend between two accesses and resume on another thread
+// (see `fiber`).
+
+#[inline(never)]
+fn with_priority_cell<R>(f: impl FnOnce(&Cell<Priority>) -> R) -> R {
+    PRIORITY.with(f)
+}
+
+#[inline(never)]
+fn with_local<R>(f: impl FnOnce(&RefCell<Option<Local>>) -> R) -> R {
+    LOCAL.with(f)
+}
+
+#[inline(never)]
+fn with_is_worker<R>(f: impl FnOnce(&Cell<bool>) -> R) -> R {
+    IS_WORKER.with(f)
+}
+
 /// The priority the current thread's spawns get.
 pub(super) fn current_priority() -> Priority {
-    PRIORITY.with(Cell::get)
+    with_priority_cell(Cell::get)
 }
 
 /// Runs `f` with the tasks it spawns (directly, or through the Codira code
@@ -279,16 +304,16 @@ pub fn with_priority<R>(priority: Priority, f: impl FnOnce() -> R) -> R {
     struct Restore(Priority);
     impl Drop for Restore {
         fn drop(&mut self) {
-            PRIORITY.with(|p| p.set(self.0));
+            with_priority_cell(|p| p.set(self.0));
         }
     }
-    let _restore = Restore(PRIORITY.with(|p| p.replace(priority)));
+    let _restore = Restore(with_priority_cell(|p| p.replace(priority)));
     f()
 }
 
 /// Sets the current thread's priority while a task runs on it.
 pub(super) fn set_current_priority(priority: Priority) -> Priority {
-    PRIORITY.with(|p| p.replace(priority))
+    with_priority_cell(|p| p.replace(priority))
 }
 
 /// The scheduler's counters.
@@ -312,6 +337,8 @@ pub fn stats() -> SchedulerStats {
         ],
         fibers: c.fibers.load(Ordering::Relaxed),
         fiber_suspends: c.fiber_suspends.load(Ordering::Relaxed),
+        fiber_steals: c.fiber_steals.load(Ordering::Relaxed),
+        fiber_migrations: c.fiber_migrations.load(Ordering::Relaxed),
     }
 }
 
@@ -338,7 +365,7 @@ impl Scheduler {
     pub(super) fn push(&'static self, job: Job) {
         self.counters.spawned.fetch_add(1, Ordering::Relaxed);
         let class = job.priority.index();
-        let job = LOCAL.with(|local| match &*local.borrow() {
+        let job = with_local(|local| match &*local.borrow() {
             Some(local) => {
                 local.deques[class].push(job);
                 None
@@ -412,8 +439,8 @@ impl Scheduler {
             }
         };
         drop(all);
-        IS_WORKER.with(|w| w.set(true));
-        LOCAL.with(|local| {
+        with_is_worker(|w| w.set(true));
+        with_local(|local| {
             *local.borrow_mut() = Some(Local {
                 deques,
                 slot,
@@ -427,10 +454,10 @@ impl Scheduler {
     /// Unregisters the current worker, handing what is left in its deques
     /// to the injectors.
     fn unregister(&self) {
-        let Some(local) = LOCAL.with(|local| local.borrow_mut().take()) else {
+        let Some(local) = with_local(|local| local.borrow_mut().take()) else {
             return;
         };
-        IS_WORKER.with(|w| w.set(false));
+        with_is_worker(|w| w.set(false));
         self.stealers.write()[local.slot] = None;
         for (class, deque) in local.deques.iter().enumerate() {
             while let Some(job) = deque.pop() {
@@ -473,15 +500,22 @@ impl Scheduler {
                     self.execute(job);
                 }
                 // Back from a wait with the cooperative set full: retire --
-                // unless fibers pinned here still have to finish.
-                if self.active.load(Ordering::SeqCst) > self.target && super::fiber::live() == 0 {
+                // unless fibers this worker owns still have to finish.
+                if self.active.load(Ordering::SeqCst) > self.target {
                     let mut sleep = self.sleep.lock();
-                    if self.active.load(Ordering::SeqCst) > self.target {
+                    if self.active.load(Ordering::SeqCst) > self.target && super::fiber::retire() {
                         self.retire(&mut sleep);
                         return;
                     }
                 }
                 continue;
+            }
+            // Nothing new to start: run a fiber another worker has ready.
+            if fibers {
+                if let Some(fiber) = super::fiber::steal() {
+                    super::fiber::resume(&fiber);
+                    continue;
+                }
             }
             if !self.sleep_until_work() {
                 return;
@@ -530,7 +564,7 @@ impl Scheduler {
         self.active.fetch_sub(1, Ordering::SeqCst);
         if sleep.threads > self.target
             && self.queued.load(Ordering::SeqCst) == 0
-            && super::fiber::live() == 0
+            && super::fiber::retire()
         {
             sleep.threads -= 1;
             self.unregister();
@@ -550,8 +584,17 @@ impl Scheduler {
         true
     }
 
-    /// Wakes every sleeping worker: a fiber pinned to one of them became
-    /// ready (the pinned worker finds it; the others sleep again).
+    /// Wakes one sleeping worker, if any sleeps: a busy worker has a fiber
+    /// ready that it will not run next, which the woken one may steal.
+    pub(super) fn wake_one_sleeper(&self) {
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _sleep = self.sleep.lock();
+            self.wake.notify_one();
+        }
+    }
+
+    /// Wakes every sleeping worker: a fiber was queued on one of them (it
+    /// finds it; the others may steal or sleep again).
     pub(super) fn wake_sleepers(&self) {
         let _sleep = self.sleep.lock();
         self.wake.notify_all();
@@ -559,7 +602,7 @@ impl Scheduler {
 
     /// Takes a task, by the weighted round robin.
     fn find_job(&self) -> Option<Job> {
-        LOCAL.with(|local| {
+        with_local(|local| {
             let mut local = local.borrow_mut();
             let local = local.as_mut().expect("only workers look for work");
             let first = SCHEDULE[local.tick % SCHEDULE.len()];
@@ -631,10 +674,10 @@ impl Scheduler {
     /// `owner` names, takes it so the joining task can run it. Only the
     /// current worker's deque is looked at.
     pub(super) fn take_own_child(&self, owner: usize) -> Option<Job> {
-        if !IS_WORKER.with(Cell::get) {
+        if !with_is_worker(Cell::get) {
             return None;
         }
-        LOCAL.with(|local| {
+        with_local(|local| {
             let local = local.borrow();
             let local = local.as_ref()?;
             for deque in &local.deques {
@@ -657,7 +700,7 @@ impl Scheduler {
     /// The current thread is about to wait. A worker stops counting as
     /// active, and is replaced if work would otherwise sit in a queue.
     pub(super) fn block_begin(&'static self) {
-        if !IS_WORKER.with(Cell::get) {
+        if !with_is_worker(Cell::get) {
             return;
         }
         self.counters.blocked.fetch_add(1, Ordering::Relaxed);
@@ -669,7 +712,7 @@ impl Scheduler {
 
     /// The current thread has stopped waiting.
     pub(super) fn block_end(&'static self) {
-        if IS_WORKER.with(Cell::get) {
+        if with_is_worker(Cell::get) {
             self.active.fetch_add(1, Ordering::SeqCst);
         }
     }

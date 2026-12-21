@@ -146,14 +146,23 @@ thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_last_error<R>(f: impl FnOnce(&RefCell<String>) -> R) -> R {
+    LAST_ERROR.with(f)
+}
+
 /// Exchanges the thread's last error with `state`: a switch to or from a
 /// fiber (`tasks::fiber`), whose error is its own.
 pub(crate) fn swap_fiber_last_error(state: &mut String) {
-    LAST_ERROR.with(|last| std::mem::swap(&mut *last.borrow_mut(), state));
+    with_last_error(|last| std::mem::swap(&mut *last.borrow_mut(), state));
 }
 
 fn note(message: impl std::fmt::Display) {
-    LAST_ERROR.with(|last| *last.borrow_mut() = message.to_string());
+    with_last_error(|last| *last.borrow_mut() = message.to_string());
 }
 
 fn refuse(code: i32, message: &str) -> i32 {
@@ -581,7 +590,7 @@ pub extern "C" fn codira_tls_close(session: i64) -> i32 {
 /// What went wrong in this thread's last failed TLS call, as text: its length,
 /// copied (cut at `cap`) to `buf_addr`.
 pub extern "C" fn codira_tls_last_error(buf_addr: usize, cap: usize) -> i64 {
-    LAST_ERROR.with(|last| {
+    with_last_error(|last| {
         let text = last.borrow();
         if buf_addr != 0 && cap != 0 {
             let n = text.len().min(cap);

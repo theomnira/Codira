@@ -142,17 +142,26 @@ thread_local! {
     static LAST_SCHEMA_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_last_schema_error<R>(f: impl FnOnce(&std::cell::RefCell<String>) -> R) -> R {
+    LAST_SCHEMA_ERROR.with(f)
+}
+
 /// Exchanges the thread's last schema error with `state`: a switch to or
 /// from a fiber (`tasks::fiber`), whose error is its own.
 pub(crate) fn swap_fiber_schema_error(state: &mut String) {
-    LAST_SCHEMA_ERROR.with(|last| std::mem::swap(&mut *last.borrow_mut(), state));
+    with_last_schema_error(|last| std::mem::swap(&mut *last.borrow_mut(), state));
 }
 
 /// Reports why a stored table was refused: to standard error, where the
 /// program's author sees it, and as this thread's last schema error.
 fn report_schema_error(message: &str) {
     eprintln!("error: {message}");
-    LAST_SCHEMA_ERROR.with(|last| *last.borrow_mut() = message.to_string());
+    with_last_schema_error(|last| *last.borrow_mut() = message.to_string());
 }
 
 /// Parses a schema descriptor (see the module docs).
@@ -1490,7 +1499,7 @@ mod tests {
             codira_dbt_migrate_plan(txn, other_addr, other_len, steps_addr, steps_len),
             i64::from(DB_ERR_SCHEMA)
         );
-        let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+        let last = with_last_schema_error(|last| last.borrow().clone());
         assert!(last.contains("migrate { retype name: String via"), "{last}");
         // Malformed steps.
         for bad in ["rename:a", "frob:a", "rename"] {
@@ -1659,7 +1668,7 @@ mod tests {
         assert_eq!(codira_dbt_ensure(txn, addr, len), 0);
         // The old declaration is now the one that differs.
         assert_eq!(codira_dbt_ensure(txn, schema, schema_len), DB_ERR_SCHEMA);
-        let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+        let last = with_last_schema_error(|last| last.borrow().clone());
         assert!(
             last.contains("column `rank` is in the database but not in the declaration"),
             "{last}"
@@ -1698,7 +1707,7 @@ mod tests {
         ] {
             let (addr, len) = text(bad);
             assert_eq!(codira_dbt_ensure(txn, addr, len), DB_ERR_SCHEMA, "{bad}");
-            let last = LAST_SCHEMA_ERROR.with(|last| last.borrow().clone());
+            let last = with_last_schema_error(|last| last.borrow().clone());
             assert!(last.contains(needle), "{bad}: {last}");
         }
         codira_db_abort(txn);
