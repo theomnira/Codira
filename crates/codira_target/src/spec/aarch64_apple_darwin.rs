@@ -19,7 +19,11 @@ pub fn target() -> Target {
         arch: arch.target_arch()    ,
         data_layout: "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32".into(),
         options: TargetOptions {
-            cpu: "apple-a14".into(),
+            // The first Apple silicon Mac, and Clang's default for macOS: C
+            // compiled for the same CPU is inlined into Codira callers, which
+            // LLVM refuses for a callee built for more features than its
+            // caller (Clang's apple-m1 has v8.5 features apple-a14 lacks).
+            cpu: "apple-m1".into(),
             .. super::apple_base::opts("macos", arch)
         },
     }
