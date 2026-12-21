@@ -37,7 +37,12 @@ pub(crate) fn completion_list(code: &str) -> Vec<CompletionItem> {
     completions
         .buf
         .into_iter()
-        .filter(|item| item.kind != CompletionItemKind::BuiltinType)
+        .filter(|item| {
+            !matches!(
+                item.kind,
+                CompletionItemKind::BuiltinType | CompletionItemKind::BuiltinFunction
+            )
+        })
         .sorted_by_key(|it| (it.kind, it.label.clone()))
         .collect()
 }
