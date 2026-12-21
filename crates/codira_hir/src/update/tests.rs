@@ -278,14 +278,84 @@ fn a_contract_callee_is_known_only_by_its_ensures() {
 
 #[test]
 fn what_is_outside_the_fragment_is_unsupported_and_named() {
-    let old = "struct P { x: i64 }\npub func f(p: P) -> i64 { p.x }";
+    // A value struct holding a reference is not a value of the fragment:
+    // the reference would be shared by every copy.
+    let old = "class C { n: i64 }\nstruct P { c: C }\npub func f(p: P) -> i64 { 0 }";
     let outcome = prove(old, old, "f");
     let Equivalence::Unsupported { construct } = outcome else {
         panic!("{outcome:?}")
     };
     assert!(construct.contains("parameter of type `P`"), "{construct}");
 
-    let old = "pub func f(x: i64) -> i64 { let s = \"a\"; x }";
+    let old = "pub func f(x: i64) -> i64 { match x { 0 => 1, _ => x } }";
+    assert!(matches!(
+        prove(old, old, "f"),
+        Equivalence::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn value_structs_are_inputs_and_results_field_by_field() {
+    let p = "struct P { x: i64, y: i64 }";
+    let old = format!("{p}\npub func swap(p: P) -> P {{ P {{ x: p.y, y: p.x }} }}");
+    let new = format!("{p}\npub func swap(p: P) -> P {{ var q = p; q.x = p.y; q.y = p.x; q }}");
+    let outcome = prove(&old, &new, "swap");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // A field left alone is a difference, shown field by field.
+    let wrong = format!("{p}\npub func swap(p: P) -> P {{ var q = p; q.x = p.y; q }}");
+    let Equivalence::Refuted { counterexample } = prove(&old, &wrong, "swap") else {
+        panic!("not refuted")
+    };
+    assert!(counterexample.contains("p: { x: "), "{counterexample}");
+    // Compound assignment to a field, and a nested struct.
+    let q = "struct In { a: i64 }\nstruct Out { i: In, b: bool }";
+    let old = format!("{q}\npub func f(o: Out) -> i64 {{ var p = o; p.i.a += 1; if p.b {{ p.i.a }} else {{ 0 }} }}");
+    let new = format!("{q}\npub func f(o: Out) -> i64 {{ if o.b {{ o.i.a + 1 }} else {{ 0 }} }}");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    // Passed to a shared callee: its fields are the callee's arguments.
+    let old =
+        format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ g(p) + 1 }}");
+    let new =
+        format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ 1 + g(p) }}");
+    let outcome = prove(&old, &new, "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    let other = format!("{p}\nfunc g(p: P) -> i64 {{ p.x * 2 }}\npub func f(p: P) -> i64 {{ 1 + g(P {{ x: p.y, y: p.x }}) }}");
+    assert!(!prove(&old, &other, "f").is_proven());
+    // A struct whose layout changed is a changed parameter type.
+    let old = format!("{p}\npub func f(p: P) -> i64 {{ p.x }}");
+    let new = "struct P { y: i64, x: i64 }\npub func f(p: P) -> i64 { p.x }";
+    let Equivalence::Unsupported { construct } = prove(&old, new, "f") else {
+        panic!("not unsupported")
+    };
+    assert!(construct.contains("changed its type"), "{construct}");
+}
+
+#[test]
+fn strings_are_passed_through_and_compared_as_the_same_string() {
+    let outcome = prove(
+        "pub func f(s: str) -> str { s }",
+        "pub func f(s: str) -> str { let t = s; t }",
+        "f",
+    );
+    assert!(outcome.is_proven(), "{outcome:?}");
+    redecided(&outcome);
+    // Equal literals are one string; different ones are not proven equal.
+    let lit =
+        |s: &str| format!("pub func f(b: bool) -> str {{ if b {{ \"{s}\" }} else {{ \"x\" }} }}");
+    assert!(prove(&lit("a"), &lit("a"), "f").is_proven());
+    assert!(!prove(&lit("a"), &lit("b"), "f").is_proven());
+    // A string passed to a shared callee.
+    let call = |arg: &str| {
+        format!("func g(s: str) -> i64 {{ 1 }}\npub func f(s: str) -> i64 {{ g({arg}) }}")
+    };
+    let outcome = prove(&call("s"), &call("s"), "f");
+    assert!(outcome.is_proven(), "{outcome:?}");
+    assert!(!prove(&call("s"), &call("\"y\""), "f").is_proven());
+    // An operation on strings is outside the fragment.
+    let old = "pub func f(s: str, t: str) -> bool { s == t }";
     assert!(matches!(
         prove(old, old, "f"),
         Equivalence::Unsupported { .. }
