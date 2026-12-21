@@ -21,20 +21,20 @@ import root.ai.tensor.shape.*;
 
 // A view of f32 data laid out row-major at `data`.
 public struct TensorF32 {
-    data: usize,
-    shape: Shape,
+    public data: usize,
+    public shape: Shape,
 }
 
 // A view of f64 data laid out row-major at `data`.
 public struct TensorF64 {
-    data: usize,
-    shape: Shape,
+    public data: usize,
+    public shape: Shape,
 }
 
 // A view of i8 data, which is what a quantized tensor holds.
 public struct TensorI8 {
-    data: usize,
-    shape: Shape,
+    public data: usize,
+    public shape: Shape,
 }
 
 // =============================================================================
