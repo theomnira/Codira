@@ -204,7 +204,7 @@ path is given.
 | `std.sys.info` | fails | — | undefined value `__intrinsic_target_os` (its module-level `let`s would call it, so they are not constants either) | — | — |
 | `std.sys.intrinsics` | fails | — | undefined trait `StringLiteral` | Unsafe by design. | — |
 | `std.testing.suite` | importable | `TestSuite`: `test_suite_new`, `_add_test`, `_run` (results in order, timed with `std.time.time`), `_run_and_print`, `_run_and_exit`; `SuiteResults` with `suite_results_all_passed`, `_failures`, `_report` (`std_testing.rs`: `a_suite_runs_its_tests_in_order_and_reports_each_outcome`) | — | A test returns `nil` (pass) or a message (fail); a panic is not caught, because the language cannot recover from one. | CI |
-| `std.testing.testing` | fails | — | undefined type `String` | — | — |
+| `std.testing.testing` | importable | Aborting assertions with a message you give (`assert_true`, `assert_false`, `assert_equal`, `assert_not_equal`, `assert_almost_equal`, `assert_is_none`, `assert_is_some`, `assert_greater`, `assert_greater_equal`, `assert_less`, `assert_contains`) and the `expect_*` forms with a default message (`std_testing.rs`: `assertions_pass_silently_and_a_failed_one_prints_what_differed_and_aborts`) | — | A failed assertion prints `panic: ..` to standard error and aborts: panics cannot be caught, so there is no `assert_raises`; `std.testing.suite` tests return their failure instead. | CI |
 
 ## Planned
 
