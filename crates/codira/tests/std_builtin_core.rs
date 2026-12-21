@@ -139,3 +139,68 @@ public func main() {
 "#);
     assert_eq!(out, "false true false true\ntrue true Bool(false) 1\nfalse true\n10 false\n");
 }
+
+
+#[test]
+fn ranges_count_contain_step_and_collect() {
+    let out = ok(r#"
+import std.builtin.range.{Range, RangeInclusive, SteppedRange, range, range_to, stepped_range}
+
+public func main() {
+    let r = Range.new(2, 7)
+    let n = r.len()
+    let c1 = r.contains(2)
+    let c2 = r.contains(7)
+    let e = r.is_empty()
+    println(f"{n} {c1} {c2} {e}")
+    var it = range(0, 3)
+    var sum = 0
+    var step = it.next()
+    while step.has_value {
+        sum += step.value
+        step = it.next()
+    }
+    println(f"sum {sum}")
+    var back = range_to(4)
+    let last = back.next_back()
+    let after = back.len()
+    println(f"{last.value} {after}")
+    let arr = Range.new(5, 8).to_array()
+    let an = arr.len()
+    let a2 = arr[2]
+    println(f"{an} {a2}")
+    let eq = Range.new(1, 2).eq(Range.new(1, 2))
+    let s = Range.new(1, 4).to_string()
+    println(f"{eq} {s}")
+    var inc = RangeInclusive.new(3, 5)
+    let il = inc.len()
+    var total = 0
+    var st = inc.next()
+    while st.has_value {
+        total += st.value
+        st = inc.next()
+    }
+    println(f"{il} {total}")
+    let ic = RangeInclusive.new(1, 3).contains(3)
+    println(f"{ic}")
+    var sr = stepped_range(10, 0, -3)
+    let sl = sr.len()
+    let sc = sr.contains(7)
+    let sn = sr.contains(8)
+    println(f"{sl} {sc} {sn}")
+    var vals = 0
+    var s1 = sr.next()
+    while s1.has_value {
+        vals = vals * 10 + s1.value
+        s1 = sr.next()
+    }
+    println(f"{vals}")
+    let ss = stepped_range(0, 10, 4).to_string()
+    println(ss)
+}
+"#);
+    assert_eq!(
+        out,
+        "5 true false false\nsum 3\n3 3\n3 7\ntrue 1..4\n3 12\ntrue\n4 true false\n10741\n0..10 step 4\n"
+    );
+}

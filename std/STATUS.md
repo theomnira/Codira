@@ -167,7 +167,7 @@ path is given.
 | `std.builtin.dtype` | fails | — | 231 diagnostics (`!` on a method call; a Mojo-style `DType`) | — | — |
 | `std.builtin.error` | fails | — | undefined type `String` | Superseded by `std.error.error`. `eq` uses `&` for `&&` (see Defects). | — |
 | `std.builtin.int` | fails | — | undefined `__panic` (a prelude name not imported) | Duplicates the primitive integers. | — |
-| `std.builtin.range` | fails | — | mismatched types: `&` where `&&` is meant (see Defects) | — | — |
+| `std.builtin.range` | importable | `Range`, `RangeInclusive`, `SteppedRange` (`len`, `contains`, `next`, `next_back`, `to_array`, `eq`, `to_string`), `range`, `range_to`, `stepped_range` (`std_builtin_core.rs`: `ranges_count_contain_step_and_collect`) | — | `next` takes `inout self` and returns a `RangeStep`; `for` loops over `0..n` are the language's own. | CI |
 | `std.builtin.simd` | fails | — | undefined `__simd_storage[T, N]` (const generics, SIMD storage) | — | — |
 | `std.builtin.slice` | fails | — | `Pointer[T]` and `&T` references | Unchecked views. | — |
 | `std.builtin.sort` | fails | — | undefined `__intrinsic_ilog2` | Several algorithm defects (see Defects). | — |
@@ -308,7 +308,7 @@ Line numbers are as of this page's commit.
 | `std/builtin/sort.code:288` | Insertion sort's loop condition `j >= 0 & cmp(data.get(j as usize), key) > 0` uses non-short-circuit `&`: at `j == -1` it reads index `usize::MAX`. |
 | `std/builtin/sort.code:210,241,329` | The same `&`/`|` for `&&`/`||` in `_merge`, `partial_sort` and `_sift_down` (`_sift_down` reads `child + 1` past the end). |
 | `std/builtin/sort.code:374` | `nth_element` calls `_partition` on ranges of one or two elements, where `last - 1` and `j - 1` underflow (now documented). |
-| `std/builtin/error.code:140`, `std/builtin/tuple.code:86,139,189,246,312` (every `eq` there), `std/builtin/range.code:87,126,170,248,251`, `std/memory/alloc.code:128` | `&` where `&&` is meant, in equality and range tests. A systematic substitution; every `&` between comparisons in `std/` should be reviewed. |
+| `std/builtin/error.code:140`, `std/builtin/tuple.code:86,139,189,246,312` (every `eq` there), `std/memory/alloc.code:128` | `&` where `&&` is meant, in equality and range tests. A systematic substitution; every `&` between comparisons in `std/` should be reviewed. |
 | `std/collections/dict.code:145` | `set` inserts at the first tombstone without looking further along the probe sequence, so a key removed and re-set while another copy sits later in the chain is stored twice. |
 | `std/collections/dict.code:164` | Tombstones are not counted toward the load factor, so after enough insert/remove cycles no empty bucket remains and `get` of a missing key loops forever. Same in `get_or_default`, `get_optional`, `remove`, `contains_key`. |
 | `std/random/random.code:130` | `randint(I64_MIN, I64_MAX)`: the range count wraps to 0 and the modulo by 0 panics. `std.random.rng.rng_range_i64` handles this. |
