@@ -58,31 +58,6 @@ const KNOWN_BLOCKERS: &[(&str, &str)] = &[
         "builtin.types",
         "the `f16` and `bf16` types, and sizeof/alignof intrinsics it does not declare",
     ),
-    (
-        "collections.list",
-        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
-         data only); superseded by the growable `[T]`, whose `push`, `pop`, `insert`, \
-         `sort`, `map`, .. are builtin methods",
-    ),
-    (
-        "collections.span",
-        "a raw-memory view of any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
-         data only)",
-    ),
-    (
-        "collections.linked_list",
-        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
-         data only)",
-    ),
-    (
-        "collections.bitset",
-        "an import of `Pointer` (std.memory.pointer), and its own fixes",
-    ),
-    (
-        "collections.dict",
-        "a raw-memory store for any `T` (`Pointer[T]`, std.memory.pointer, holds plain \
-         data only); superseded by `Map` (std.collections.map)",
-    ),
 ];
 
 /// The repository root, derived from this crate's manifest directory.
