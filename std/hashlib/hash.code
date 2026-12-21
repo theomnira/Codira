@@ -284,6 +284,7 @@ extend HashKey {
     // The key `(k0, k1)`. A fixed key gives the same hashes (and the same
     // `Map` iteration order) on every run, which tests want; a table filled
     // by an adversary needs a key the adversary cannot learn: `random()`.
+    @inline
     public func new(k0: u64, k1: u64) -> HashKey {
         HashKey { k0: k0, k1: k1 }
     }
