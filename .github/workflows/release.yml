@@ -22,19 +22,21 @@ jobs:
       fail-fast: false
       matrix:
         config:
+          # codira-launcher ships next to codira, which looks for it there
+          # when it builds an executable (crates/codira/src/ops/exe.rs).
           # ubuntu-22.04 as in CI: scripts/install-llvm.sh has no LLVM 22
           # packages for ubuntu-latest (26.04).
           - os: "ubuntu-22.04"
             dir: linux-x86_64
-            artifacts: "codira libcodira_runtime.so"
+            artifacts: "codira codira-launcher libcodira_runtime.so"
             RUSTFLAGS: "-Dwarnings"
           - os: "windows-latest"
             dir: windows-x86_64
-            artifacts: "codira.exe codira_runtime.dll codira_runtime.dll.lib"
+            artifacts: "codira.exe codira-launcher.exe codira_runtime.dll codira_runtime.dll.lib"
             RUSTFLAGS: "-Dwarnings -Ctarget-feature=+crt-static -Lnative=C:\\winsdk-um-x64"
           - os: "macOS-latest"
             dir: macos-x86_64
-            artifacts: "codira libcodira_runtime.dylib"
+            artifacts: "codira codira-launcher libcodira_runtime.dylib"
             RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@v4
