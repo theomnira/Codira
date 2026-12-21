@@ -128,6 +128,19 @@ jobs:
       - name: Install latest nextest release
         uses: taiki-e/install-action@nextest
 
+      # The funis Mach-O tests call nm, cc and the rest through xcrun, many
+      # at once. The first scripts to run, and only those, hung until their
+      # timeout at a first call of nm, cc or the simulator: xcrun finding
+      # its tools for the first time. It finds them once here instead.
+      - name: Find the Xcode tools once (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for tool in cc c++ clang nm otool ar as ld lipo strip codesign dsymutil libtool size simctl; do
+            xcrun --find "$tool"
+          done
+          echo 'int main(void) { return 0; }' | xcrun cc -x c - -o "$RUNNER_TEMP/xcrun-warm"
+          xcrun nm "$RUNNER_TEMP/xcrun-warm" > /dev/null
+
       - name: Test with latest nextest release
         uses: actions-rs/cargo@v1
         with:
@@ -200,6 +213,7 @@ jobs:
   test-cpp:
     name: Test C++ Runtime
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     needs: check
     strategy:
       fail-fast: false
@@ -268,13 +282,48 @@ jobs:
         working-directory: ${{ runner.workspace }}/build/release
         run: cmake --build . --config Release
 
-      - name: Test (debug)
-        working-directory: ${{ runner.workspace }}/build/debug
-        run: ctest -C Debug
+      # On Windows every test has hung, printing nothing. One test is run on
+      # its own first, in each build, with Catch2 reporting as it goes, so a
+      # hang shows where it is and whether the Debug C runtime is involved.
+      - name: Run one test on its own (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ${{ runner.workspace }}/build
+        run: |
+          foreach ($config in "release", "debug") {
+            $exe = Get-ChildItem -Path $config -Recurse -Filter CodiraRuntimeTests.exe | Select-Object -First 1
+            Write-Output "== $config $($exe.FullName)"
+            foreach ($dll in Get-ChildItem -Path $exe.DirectoryName -Filter *.dll) {
+              try {
+                [void][System.Runtime.InteropServices.NativeLibrary]::Load($dll.FullName)
+                Write-Output "loads: $($dll.Name)"
+              } catch {
+                Write-Output "does not load: $($dll.Name): $($_.Exception.Message)"
+              }
+            }
+            $p = Start-Process -FilePath $exe.FullName -ArgumentList '"runtime can be constructed"', '-s', '-d', 'yes' -NoNewWindow -PassThru -RedirectStandardOutput "$config-out.txt" -RedirectStandardError "$config-err.txt"
+            if (-not $p.WaitForExit(90000)) {
+              Write-Output "still running after 90 s; its windows and threads:"
+              Get-Process -Id $p.Id | Select-Object MainWindowTitle, Responding, @{n='Threads';e={$_.Threads.Count}} | Format-List
+              Stop-Process -Id $p.Id -Force
+            } else {
+              Write-Output "exit code $($p.ExitCode)"
+            }
+            Get-Content "$config-out.txt", "$config-err.txt" -ErrorAction SilentlyContinue
+          }
 
+      # Release first: it finishes quickly where it passes.
       - name: Test (release)
         working-directory: ${{ runner.workspace }}/build/release
-        run: ctest -C Release
+        # A test that hangs is stopped after 2 minutes with its output shown,
+        # not after ctest's 25 minute default with nothing.
+        run: ctest -C Release --timeout 120 --output-on-failure
+
+      - name: Test (debug)
+        working-directory: ${{ runner.workspace }}/build/debug
+        run: ctest -C Debug --timeout 120 --output-on-failure
 
   style:
     name: Check Style

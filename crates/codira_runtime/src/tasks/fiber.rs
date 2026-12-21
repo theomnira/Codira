@@ -5,9 +5,9 @@
 //! Functionality:
 //! - Tasks as fibers (`CODIRA_TASK_FIBERS=1`; off by default): each task a
 //!   stack of its own, switched in user space, so a task that waits gives its
-//!   worker to another task instead of parking an OS thread, and a task
-//!   readied by a send runs next on the sender's worker -- moving there if it
-//!   last ran on another (a *migration*). Idle workers steal ready fibers.
+//!   worker to another task instead of parking an OS thread, and a task readied
+//!   by a send runs next on the sender's worker -- moving there if it last ran
+//!   on another (a *migration*). Idle workers steal ready fibers.
 //! - [`WaitQueue`], the wait primitive of channels, `select` and joins in both
 //!   modes: a fiber suspends on it, a thread waits on its condition variable.
 //! - The fiber's guard page, which turns a stack overflow into the same error

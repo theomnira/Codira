@@ -139,6 +139,36 @@ fn exports_are_sorted_and_carry_the_dll_name() {
     assert_eq!(info.exports[0].1, 0x1000 + 48);
 }
 
+/// LLVM writes `/EXPORT:name` into `.drectve` for every `dllexport`
+/// function. `lld-link` exports those as if the command line named them, and
+/// so does the writer: one the request already names is the same export.
+#[test]
+fn directive_exports_join_the_requested_ones() {
+    let (mut b, _text) = minimal();
+    b.symbol("a_extra", 48, 1, EXTERNAL);
+    b.symbol("odd name", 52, 1, EXTERNAL);
+    b.section(
+        ".drectve",
+        0x0010_0A00,
+        b" /EXPORT:get_info /EXPORT:a_extra -export:\"odd name\"",
+    );
+    let image = link(&b);
+    let info = peinfo::validate(&image).unwrap();
+    let names: Vec<&str> = info.exports.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "a_extra",
+            "get_info",
+            "get_version",
+            "odd name",
+            "set_allocator_handle"
+        ]
+    );
+    assert_eq!(info.exports[0].1, 0x1000 + 48);
+    assert_eq!(info.exports[3].1, 0x1000 + 52);
+}
+
 #[test]
 fn unreferenced_comdat_sections_are_dropped_and_referenced_ones_kept() {
     let (mut b, text) = minimal();
@@ -240,10 +270,32 @@ fn refuses_what_it_does_not_model() {
         Outcome::Declined(d) if d.kind == DeclineKind::DebugInfo
     ));
 
-    // Linker directives.
+    // Linker directives other than a function export.
+    for directive in [
+        &b"/DEFAULTLIB:msvcrt"[..],
+        b" /EXPORT:get_info,DATA",
+        b"/EXPORT:alias=get_info",
+        b"/EXPORT:get_info,PRIVATE",
+        b"-exclude-symbols:get_info",
+        b"/EXPORT:\"get_info",
+    ] {
+        let (mut b, _) = minimal();
+        b.section(".drectve", 0x0010_0A00, directive);
+        let kind = declined(&b);
+        assert!(
+            matches!(kind, DeclineKind::UnknownSection | DeclineKind::Malformed),
+            "{}: {kind:?}",
+            String::from_utf8_lossy(directive)
+        );
+    }
+    // An informational section that is not `.drectve`.
+    let (mut b, _) = minimal();
+    b.section(".info", 0x0010_0A00, b"/EXPORT:get_info");
+    assert_eq!(declined(&b), DeclineKind::UnknownSection);
+    // A directive export of a symbol the object does not define.
     let (mut b, _) = minimal();
     b.section(".drectve", 0x0010_0A00, b"/EXPORT:foo");
-    assert_eq!(declined(&b), DeclineKind::UnknownSection);
+    assert_eq!(declined(&b), DeclineKind::MissingExport);
 
     // A call to something the object does not define: an import.
     let (mut b, text) = minimal();

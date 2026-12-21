@@ -491,7 +491,9 @@ fn slot_of(class: SectionClass) -> Option<usize> {
         SectionClass::RelroData => Some(RELRO),
         SectionClass::Data => Some(DATA),
         SectionClass::ZeroData => Some(BSS),
-        SectionClass::UnwindInfo | SectionClass::ExceptionTable => None,
+        SectionClass::UnwindInfo
+        | SectionClass::ExceptionTable
+        | SectionClass::LinkerDirectives => None,
     }
 }
 

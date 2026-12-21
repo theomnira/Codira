@@ -30,6 +30,9 @@ pub enum SectionClass {
     EhFrame,
     /// The function table that locates unwind information (`.pdata`).
     ExceptionTable,
+    /// Linker directives (`.drectve`): read for the exports they name, never
+    /// placed in the image.
+    LinkerDirectives,
 }
 
 /// How a relocation computes the value it stores.
@@ -122,6 +125,11 @@ pub struct Object<'a> {
     pub sections: Vec<Section<'a>>,
     pub symbols: Vec<Symbol<'a>>,
     pub relocs: Vec<Reloc>,
+    /// Symbols the object's linker directives export (`/EXPORT:name` in a
+    /// COFF `.drectve` section, which LLVM writes for every `dllexport`
+    /// function). The linker exports them as if the command line had named
+    /// them.
+    pub directive_exports: Vec<&'a [u8]>,
 }
 
 impl Object<'_> {

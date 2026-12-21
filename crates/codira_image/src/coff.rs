@@ -129,6 +129,7 @@ pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
         sections: Vec::with_capacity(section_count),
         symbols: Vec::with_capacity(symbol_count),
         relocs: Vec::new(),
+        directive_exports: Vec::new(),
     };
 
     // Sections.
@@ -157,10 +158,39 @@ pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
             ));
         }
         if characteristics & (SCN_LNK_REMOVE | SCN_LNK_INFO) != 0 {
-            return Err(Decline::new(
-                DeclineKind::UnknownSection,
-                format!("directive section `{}`", String::from_utf8_lossy(name)),
-            ));
+            // `.drectve` with nothing but exports is modelled; any other
+            // directive, or another informational section, is declined.
+            if name != b".drectve"
+                || characteristics & !SCN_ALIGN_MASK != SCN_LNK_REMOVE | SCN_LNK_INFO
+                || reloc_count != 0
+            {
+                return Err(Decline::new(
+                    DeclineKind::UnknownSection,
+                    format!("directive section `{}`", String::from_utf8_lossy(name)),
+                ));
+            }
+            let data = if raw_size == 0 {
+                &[][..]
+            } else {
+                let end = raw_ptr
+                    .checked_add(raw_size as usize)
+                    .ok_or_else(|| malformed("section offset overflows"))?;
+                bytes
+                    .get(raw_ptr..end)
+                    .ok_or_else(|| malformed("section contents outside the file"))?
+            };
+            object.directive_exports.extend(directive_exports(data)?);
+            let first = object.relocs.len() as u32;
+            object.sections.push(Section {
+                name,
+                class: SectionClass::LinkerDirectives,
+                align: 1,
+                data,
+                size: raw_size,
+                relocs: first..first,
+                comdat: false,
+            });
+            continue;
         }
         if characteristics & SCN_LNK_NRELOC_OVFL != 0 {
             return Err(Decline::new(
@@ -339,6 +369,59 @@ pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
         }
     }
     Ok(object)
+}
+
+/// The symbols a `.drectve` section exports, or a decline for any directive
+/// other than a plain function export: `/EXPORT:name` or `/EXPORT:"name"`,
+/// as LLVM writes it for a `dllexport` function (`-export:` for MinGW).
+/// Data exports (`,DATA`) and every other option are not modelled.
+fn directive_exports(data: &[u8]) -> Result<Vec<&[u8]>, Decline> {
+    let directive = |what: &[u8]| {
+        Decline::new(
+            DeclineKind::UnknownSection,
+            format!("linker directive `{}`", String::from_utf8_lossy(what)),
+        )
+    };
+    let mut exports = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        if data[at].is_ascii_whitespace() || data[at] == 0 {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut quoted = false;
+        while at < data.len() {
+            match data[at] {
+                b'"' => quoted = !quoted,
+                b if !quoted && (b.is_ascii_whitespace() || b == 0) => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        if quoted {
+            return Err(malformed("an unterminated quote in a linker directive"));
+        }
+        let token = &data[start..at];
+        let prefix = b"/export:".len();
+        let is_export = token.len() > prefix
+            && (token[0] == b'/' || token[0] == b'-')
+            && token[1..prefix].eq_ignore_ascii_case(b"export:");
+        if !is_export {
+            return Err(directive(token));
+        }
+        let name = &token[prefix..];
+        let name = match name {
+            [b'"', inner @ .., b'"'] if !inner.is_empty() && !inner.contains(&b'"') => inner,
+            _ if !name.is_empty() && !name.contains(&b'"') && !name.contains(&b',') => name,
+            _ => return Err(directive(token)),
+        };
+        if name.contains(&b'=') {
+            return Err(directive(token));
+        }
+        exports.push(name);
+    }
+    Ok(exports)
 }
 
 /// Turns a COFF relocation into the neutral form, reading the addend that

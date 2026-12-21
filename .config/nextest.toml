@@ -6,3 +6,13 @@ fail-fast = false
 # result. (The slowest test, the iOS simulator conformance run, takes
 # about 16 minutes on macOS.)
 slow-timeout = { period = "60s", terminate-after = 20 }
+
+# The funis simulator run boots an iOS simulator, which takes the macOS
+# runner's few cores for minutes: the funis scripts that ran beside the
+# boot, and the run's own first scripts, went past their time limit. It
+# runs on its own instead, and its scripts get three times the usual time
+# (funis_tests::job_timeout), so the run as a whole gets 30 minutes.
+[[profile.ci.overrides]]
+filter = 'package(funis) & test(/-simulator::/)'
+threads-required = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 30 }

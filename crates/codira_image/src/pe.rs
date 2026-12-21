@@ -111,6 +111,8 @@ fn group_of(class: SectionClass) -> Group {
         | SectionClass::EhFrame => Group::Rdata,
         SectionClass::Data | SectionClass::ZeroData => Group::Data,
         SectionClass::ExceptionTable => Group::Pdata,
+        // Never live, so never placed; the arm only keeps this exhaustive.
+        SectionClass::LinkerDirectives => Group::Rdata,
     }
 }
 
@@ -118,14 +120,25 @@ fn group_of(class: SectionClass) -> Group {
 /// does only if a live section, or an export, refers to it -- what the
 /// linker's `/OPT:REF` does, and the reason an unused constant is dropped.
 fn live_sections(object: &Object<'_>, export_symbols: &[usize]) -> Result<Vec<bool>, Decline> {
-    let mut live: Vec<bool> = object.sections.iter().map(|s| !s.comdat).collect();
-    if live.iter().all(|&l| l) {
-        return Ok(live);
-    }
+    // Linker directives are never part of the image: nothing may point into
+    // them.
+    let directives = |index: usize| object.sections[index].class == SectionClass::LinkerDirectives;
+    let into_directives = || {
+        Decline::new(
+            DeclineKind::Unmodelled,
+            "a reference into the linker directives",
+        )
+    };
+    let mut live: Vec<bool> = (0..object.sections.len())
+        .map(|i| !object.sections[i].comdat && !directives(i))
+        .collect();
     let mut work: Vec<usize> = (0..live.len()).filter(|&i| live[i]).collect();
     for &symbol in export_symbols {
         if let SymbolSection::Section(index) = object.symbols[symbol].section {
             let index = index as usize;
+            if directives(index) {
+                return Err(into_directives());
+            }
             if !live[index] {
                 live[index] = true;
                 work.push(index);
@@ -142,6 +155,9 @@ fn live_sections(object: &Object<'_>, export_symbols: &[usize]) -> Result<Vec<bo
             })?;
             if let SymbolSection::Section(target) = symbol.section {
                 let target = target as usize;
+                if directives(target) {
+                    return Err(into_directives());
+                }
                 if !live[target] {
                     live[target] = true;
                     work.push(target);
@@ -327,6 +343,16 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
             DeclineKind::MissingExport,
             "a symbol is exported twice",
         ));
+    }
+    // A `/EXPORT` in the object's directives adds to the request, as
+    // `lld-link` takes it; one the request already names is the same export.
+    for &name in &object.directive_exports {
+        let name = std::str::from_utf8(name).map_err(|_| {
+            Decline::new(DeclineKind::Unmodelled, "an export name that is not UTF-8")
+        })?;
+        if let Err(at) = wanted.binary_search(&name) {
+            wanted.insert(at, name);
+        }
     }
     let mut export_symbols: Vec<usize> = vec![usize::MAX; wanted.len()];
     for (index, symbol) in object.symbols.iter().enumerate() {

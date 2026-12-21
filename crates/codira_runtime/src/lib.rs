@@ -340,7 +340,30 @@ pub(crate) fn heap_exhausted(
         "{}",
         exhaustion_message(ty.name(), bytes, err, note.as_deref())
     );
-    std::process::exit(HEAP_EXHAUSTED_EXIT_STATUS)
+    exit_now(HEAP_EXHAUSTED_EXIT_STATUS)
+}
+
+/// Ends the process with `code`, from any thread.
+///
+/// On Windows, `exit` from a worker thread stops the other threads wherever
+/// they are and then runs every DLL's detach code, which can wait forever on
+/// a lock one of the stopped threads held (the allocator's, say): a run out
+/// of memory on a worker thread then hung instead of exiting. Output is
+/// already flushed, so the process is ended without that cleanup.
+fn exit_now(code: i32) -> ! {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        }
+        // Safety: the pseudo-handle of the current process is always valid.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+    }
+    std::process::exit(code)
 }
 
 extern "C" fn new_array(
