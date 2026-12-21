@@ -6,7 +6,7 @@
 //! - Part of the Codira compiler and runtime toolchain.
 use super::{
     expressions, name, paths, CompletedMarker, Parser, TokenSet, BIND_PAT, IDENT, LITERAL_PAT,
-    PAREN_PAT, PATH_PAT, PLACEHOLDER_PAT, TUPLE_PAT, TUPLE_STRUCT_PAT,
+    PAREN_PAT, PATH_PAT, PLACEHOLDER_PAT, RANGE_PAT, TUPLE_PAT, TUPLE_STRUCT_PAT,
 };
 
 pub(super) const PATTERN_FIRST: TokenSet = expressions::LITERAL_FIRST
@@ -24,7 +24,18 @@ pub(super) fn pattern_r(p: &mut Parser<'_>, recovery_set: TokenSet) -> Option<Co
 
 fn atom_pat(p: &mut Parser<'_>, recovery_set: TokenSet) -> Option<CompletedMarker> {
     if p.at_ts(expressions::LITERAL_FIRST) || p.at(T![-]) {
-        return Some(literal_pat(p));
+        let start = literal_pat(p);
+        if p.at(T![..=]) {
+            let m = start.precede(p);
+            p.bump(T![..=]);
+            if p.at_ts(expressions::LITERAL_FIRST) || p.at(T![-]) {
+                literal_pat(p);
+            } else {
+                p.error("expected literal pattern after `..=`");
+            }
+            return Some(m.complete(p, RANGE_PAT));
+        }
+        return Some(start);
     }
 
     if paths::is_path_start(p) {

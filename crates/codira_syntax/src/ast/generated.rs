@@ -2183,6 +2183,34 @@ impl LiteralPat {
     }
 }
 
+// RangePat
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangePat {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for RangePat {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, RANGE_PAT)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(RangePat { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl RangePat {
+    pub fn bounds(&self) -> impl Iterator<Item = LiteralPat> {
+        super::children(self)
+    }
+}
+
 // LoopExpr
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2851,6 +2879,7 @@ impl AstNode for Pat {
             BIND_PAT
                 | PLACEHOLDER_PAT
                 | LITERAL_PAT
+                | RANGE_PAT
                 | PATH_PAT
                 | TUPLE_STRUCT_PAT
                 | TUPLE_PAT
@@ -2873,6 +2902,7 @@ pub enum PatKind {
     BindPat(BindPat),
     PlaceholderPat(PlaceholderPat),
     LiteralPat(LiteralPat),
+    RangePat(RangePat),
     PathPat(PathPat),
     TupleStructPat(TupleStructPat),
     TuplePat(TuplePat),
@@ -2890,6 +2920,11 @@ impl From<PlaceholderPat> for Pat {
 }
 impl From<LiteralPat> for Pat {
     fn from(n: LiteralPat) -> Pat {
+        Pat { syntax: n.syntax }
+    }
+}
+impl From<RangePat> for Pat {
+    fn from(n: RangePat) -> Pat {
         Pat { syntax: n.syntax }
     }
 }
@@ -2922,6 +2957,7 @@ impl Pat {
                 PatKind::PlaceholderPat(PlaceholderPat::cast(self.syntax.clone()).unwrap())
             }
             LITERAL_PAT => PatKind::LiteralPat(LiteralPat::cast(self.syntax.clone()).unwrap()),
+            RANGE_PAT => PatKind::RangePat(RangePat::cast(self.syntax.clone()).unwrap()),
             PATH_PAT => PatKind::PathPat(PathPat::cast(self.syntax.clone()).unwrap()),
             TUPLE_STRUCT_PAT => {
                 PatKind::TupleStructPat(TupleStructPat::cast(self.syntax.clone()).unwrap())
