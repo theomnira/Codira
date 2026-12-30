@@ -491,12 +491,12 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
         // must survive the connection being closed with that data unread.
         ("413 while the body is still arriving", {
             let mut r = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n".to_vec();
-            r.extend(std::iter::repeat(b'z').take(900_000));
+            r.extend(std::iter::repeat_n(b'z', 900_000));
             r
         }, 413),
         ("head over the limit", {
             let mut r = b"GET /hello HTTP/1.1\r\nHost: x\r\nX: ".to_vec();
-            r.extend(std::iter::repeat(b'a').take(70_000));
+            r.extend(std::iter::repeat_n(b'a', 70_000));
             r.extend_from_slice(b"\r\n\r\n");
             r
         }, 431),
@@ -963,8 +963,11 @@ fn a_codira_server_with_a_task_per_connection_serves_many_clients_at_once() {
         .map(|i| {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
-                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let stream = TcpStream::connect(("127.0.0.1", port));
+                // A client that failed before this would leave the others
+                // waiting for ever, and its error unseen.
                 barrier.wait();
+                let mut stream = stream.unwrap();
                 // Two requests on the connection: a slow one and a fast one.
                 stream
                     .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -1045,8 +1048,11 @@ fn serve_concurrently_serves_many_clients_at_once() {
         .map(|i| {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
-                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let stream = TcpStream::connect(("127.0.0.1", port));
+                // A client that failed before this would leave the others
+                // waiting for ever, and its error unseen.
                 barrier.wait();
+                let mut stream = stream.unwrap();
                 // Two requests on the connection: a slow one and a fast one.
                 stream
                     .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
