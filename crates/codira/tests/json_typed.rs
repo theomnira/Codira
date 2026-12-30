@@ -5,21 +5,20 @@
 //! Functionality:
 //! - Typed decoding and encoding with `std.json.json`, through the real
 //!   `codira` binary: a program decodes records into its own structs with
-//!   `JsonReader`'s `begin_object`/`next_key`/`read_*` methods (no tree)
-//!   and encodes them back with `JsonWriter`.
+//!   `JsonReader`'s `begin_object`/`next_key`/`read_*` methods (no tree) and
+//!   encodes them back with `JsonWriter`.
 //! - Round trips against `serde_json`: seeded random records, with unknown
-//!   members, `null` optionals and members in random order, decode and
-//!   encode to the same value `serde_json` holds (unknown members dropped).
-//! - Exact error locations: a value of the wrong kind, a number out of
-//!   range, a missing member and a syntax error injected at a random place
-//!   of a random record are reported with the JSONPath of the value and the
-//!   byte offset (and line and column) the test computed while writing the
-//!   text.
-//! - The streaming writer refuses misplaced calls (a value where a key
-//!   must come, a key outside an object, a mismatched end, a second
-//!   document, a duplicate key, too deep a nesting, an unfinished document)
-//!   with the call's position and the bytes written before it, and writes
-//!   through `std.fs` to a file in 64 KiB pieces.
+//!   members, `null` optionals and members in random order, decode and encode
+//!   to the same value `serde_json` holds (unknown members dropped).
+//! - Exact error locations: a value of the wrong kind, a number out of range, a
+//!   missing member and a syntax error injected at a random place of a random
+//!   record are reported with the JSONPath of the value and the byte offset
+//!   (and line and column) the test computed while writing the text.
+//! - The streaming writer refuses misplaced calls (a value where a key must
+//!   come, a key outside an object, a mismatched end, a second document, a
+//!   duplicate key, too deep a nesting, an unfinished document) with the call's
+//!   position and the bytes written before it, and writes through `std.fs` to a
+//!   file in 64 KiB pieces.
 
 use std::{fmt::Write as _, path::Path, process::Command};
 
@@ -238,7 +237,9 @@ impl Rng {
     }
 
     fn text(&mut self) -> String {
-        const PIECES: &[&str] = &["a", "word", " ", "é", "\"", "\\", "\n", "😀", "東京", "\t", "/"];
+        const PIECES: &[&str] = &[
+            "a", "word", " ", "é", "\"", "\\", "\n", "😀", "東京", "\t", "/",
+        ];
         (0..self.below(8))
             .map(|_| PIECES[self.below(PIECES.len() as u64) as usize])
             .collect()
@@ -255,7 +256,9 @@ impl Rng {
     }
 
     fn status(&mut self) -> Value {
-        let tags: Vec<Value> = (0..self.below(4)).map(|_| Value::from(self.text())).collect();
+        let tags: Vec<Value> = (0..self.below(4))
+            .map(|_| Value::from(self.text()))
+            .collect();
         let score = (self.below(100_000) as f64) / 1000.0;
         json!({
             "id": self.next() as i64 >> 1,
@@ -353,7 +356,8 @@ fn random_records_decode_and_encode_like_serde_json() {
     // The text is JSON, and reads as the records (unknown members aside).
     assert!(serde_json::from_str::<Value>(&text).is_ok());
     let stdout = run(ROUND_TRIP_MAIN, &[("records.json", text.as_bytes())]);
-    let ours: Value = serde_json::from_str(stdout.trim_end()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let ours: Value =
+        serde_json::from_str(stdout.trim_end()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     let expected = Value::Array(records);
     assert_eq!(ours, expected);
 }
@@ -380,7 +384,9 @@ fn broken(rng: &mut Rng) -> Broken {
             text.push_str(", ");
         }
         let status = rng.status();
-        let Value::Object(map) = status else { unreachable!() };
+        let Value::Object(map) = status else {
+            unreachable!()
+        };
         text.push('{');
         let mut first = true;
         for (key, value) in &map {
@@ -405,13 +411,21 @@ fn broken(rng: &mut Rng) -> Broken {
                     text.push_str("{\"id\":1,\"name\":");
                     let at = text.len();
                     text.push_str("12.5}");
-                    found = Some(("type:a string:a float".to_string(), format!("{path}.name"), at));
+                    found = Some((
+                        "type:a string:a float".to_string(),
+                        format!("{path}.name"),
+                        at,
+                    ));
                 }
                 (true, 2, "tags") => {
                     text.push_str("[\"a\",\"b\",");
                     let at = text.len();
                     text.push_str("true]");
-                    found = Some(("type:a string:a boolean".to_string(), format!("{path}[2]"), at));
+                    found = Some((
+                        "type:a string:a boolean".to_string(),
+                        format!("{path}[2]"),
+                        at,
+                    ));
                 }
                 (true, 3, "level") => {
                     text.push_str("256");
@@ -439,7 +453,12 @@ fn broken(rng: &mut Rng) -> Broken {
     }
     text.push(']');
     let (kind, path, offset) = found.expect("the generator broke the target record");
-    Broken { text, kind, path, offset }
+    Broken {
+        text,
+        kind,
+        path,
+        offset,
+    }
 }
 
 #[test]

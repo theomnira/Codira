@@ -17,9 +17,9 @@ pub use codira_hir_input::ModuleId;
 pub use salsa;
 
 pub use self::code_model::{
-    Const, Effect, EffectData, EffectOpSig, Enum, EnumLayout, EnumSlot, EnumVariant, Field, Function,
-    FunctionData, HasSource, Module, ModuleDef, Package, PrimitiveType, Protocol, ProtocolStep,
-    Session, Struct, StructKind, StructMemoryKind, Trait, TypeAlias, VariantKind,
+    Const, Effect, EffectData, EffectOpSig, Enum, EnumLayout, EnumSlot, EnumVariant, Field,
+    Function, FunctionData, HasSource, Module, ModuleDef, Package, PrimitiveType, Protocol,
+    ProtocolStep, Session, Struct, StructKind, StructMemoryKind, Trait, TypeAlias, VariantKind,
 };
 pub use crate::{
     builtin::{
@@ -50,8 +50,8 @@ pub use crate::{
         error_conversions, group_shape,
         lower::CallableDef,
         main_result, result_variants, ClosureInfo, FloatTy, FnSig, GroupShape, InferenceResult,
-        OperatorCall,
-        IntTy, MainResult, ResolveBitness, Substitution, Ty, TyKind, TypableDef, TypeWalk,
+        IntTy, MainResult, OperatorCall, ResolveBitness, Substitution, Ty, TyKind, TypableDef,
+        TypeWalk,
     },
     visibility::{HasVisibility, Visibility},
 };
@@ -60,6 +60,7 @@ use crate::{name::AsName, source_id::AstIdMap};
 #[macro_use]
 mod macros;
 mod builtin;
+pub mod capability;
 mod code_model;
 mod comptime_fold;
 mod data_derive;
@@ -74,6 +75,7 @@ mod ids;
 mod in_file;
 mod item_tree;
 pub mod layout;
+mod lazy_derive;
 mod mir_lower;
 pub mod mono;
 pub mod moves;
@@ -86,15 +88,13 @@ mod refinement_check;
 mod resolve;
 mod source_id;
 mod supervisor_validator;
-mod lazy_derive;
 mod table_derive;
-pub mod capability;
 pub mod traits;
 mod ty;
 mod type_ref;
 mod unsupported_syntax;
-mod utils;
 pub mod update;
+mod utils;
 pub mod verify;
 
 mod has_module;
@@ -109,9 +109,9 @@ mod package_defs;
 mod pretty;
 pub mod semantics;
 pub mod send;
-pub mod string_escape;
-pub mod uniqueness;
 mod source_analyzer;
+pub mod string_escape;
 #[cfg(test)]
 mod tests;
+pub mod uniqueness;
 mod visibility;

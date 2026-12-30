@@ -2,8 +2,8 @@
 //! Date: November 5, 2026
 //!
 //! Functionality:
-//! - Code generation for postfix `?` (error propagation; see
-//!   `codira_hir`'s `ty::infer::propagate` for the typing rules).
+//! - Code generation for postfix `?` (error propagation; see `codira_hir`'s
+//!   `ty::infer::propagate` for the typing rules).
 //!
 //! `r?` on a `Result` is a test of the tag and a branch, nothing else:
 //!
@@ -39,14 +39,13 @@
 //! same with the present flag, returning the all-zero `nil`.
 
 use codira_hir::{mono, ExprId, TyKind};
-
-use crate::intrinsics;
 use inkwell::{
     values::{AggregateValueEnum, BasicValueEnum, IntValue},
     IntPredicate,
 };
 
 use super::BodyIrGenerator;
+use crate::intrinsics;
 
 impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
     /// Generates `operand?`, the expression `expr`.

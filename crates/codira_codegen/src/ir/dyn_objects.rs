@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Trait objects (`dyn Trait`): the layout of the objects made from each
-//!   value type, their runtime type information, the identity tag a
-//!   downcast compares, and the signature of each vtable slot.
+//!   value type, their runtime type information, the identity tag a downcast
+//!   compares, and the signature of each vtable slot.
 //!
 //! # Representation
 //!
@@ -16,16 +16,16 @@
 //! ```
 //!
 //! * `cell_i` is the address of a runtime-owned *code cell*, exactly as in a
-//!   function value (see `ir::closures`): one word holding the address of
-//!   the code of method `i` (in `traits::dyn_methods` order) for `T`. Each
-//!   method of each value type is a function-value target of its own
-//!   (`TargetKind::DynMethod`), so the cells are listed in the dispatch
-//!   table, linked by the runtime, and repointed by a hot reload like every
-//!   other cell: an object made before a reload calls the new code after
-//!   it. A vtable is therefore not a table in the image but these cells,
-//!   copied into each object when it is made.
-//! * `tag` is the identity of `T` (the MD5 of its guid string, as the
-//!   runtime's type GUIDs are), which a downcast compares.
+//!   function value (see `ir::closures`): one word holding the address of the
+//!   code of method `i` (in `traits::dyn_methods` order) for `T`. Each method
+//!   of each value type is a function-value target of its own
+//!   (`TargetKind::DynMethod`), so the cells are listed in the dispatch table,
+//!   linked by the runtime, and repointed by a hot reload like every other
+//!   cell: an object made before a reload calls the new code after it. A vtable
+//!   is therefore not a table in the image but these cells, copied into each
+//!   object when it is made.
+//! * `tag` is the identity of `T` (the MD5 of its guid string, as the runtime's
+//!   type GUIDs are), which a downcast compares.
 //! * `value` is the value the object was made from, copied in.
 //!
 //! The code of slot `i` is `(ptr object, params..) -> ret`, like a function

@@ -106,7 +106,7 @@ impl InferenceResultBuilder<'_> {
     pub(super) fn infer_group(&mut self, group: ExprId, body: ExprId) -> Ty {
         self.infer_expr(body, &Expectation::none());
         let mut result: Option<Ty> = None;
-        for spawn in direct_spawns(&self.body, group) {
+        for spawn in direct_spawns(self.body, group) {
             let Expr::Spawn { call } = self.body[spawn] else {
                 continue;
             };

@@ -4,22 +4,22 @@
 //!
 //! Functionality:
 //! - Typed tables over the key-value engine: a [`Schema`] (name, columns of
-//!   scalar types, a single-column primary key, a version number) stored in
-//!   a catalog key, and rows encoded into keys ordered by primary key.
+//!   scalar types, a single-column primary key, a version number) stored in a
+//!   catalog key, and rows encoded into keys ordered by primary key.
 //! - An explicit migration hook, [`Table::open_migrated`], that upgrades a
 //!   stored schema version by version. The only migration step is
 //!   [`Migration::AddColumn`] with a default.
 //!
 //! Key layout (keys starting with byte `0xFF` are reserved for this layer):
 //! - catalog: `0xFF "codira_db/catalog/" name` -> `version u32 | schema`
-//! - rows: `0xFF "codira_db/rows/" len(name) u16 BE | name | pk` ->
-//!   `row version u32 | column count u16 | values`
+//! - rows: `0xFF "codira_db/rows/" len(name) u16 BE | name | pk` -> `row
+//!   version u32 | column count u16 | values`
 //!
 //! - secondary index entries: `0xFF "codira_db/idx/" len(table) u16 | table |
-//!   len(index) u16 | index | value | row key` -> the row's key. `value` is
-//!   the indexed column's value in an order-preserving, self-delimiting
-//!   encoding, so a scan of the entries of one value, or of a range of
-//!   values, is a scan of consecutive keys.
+//!   len(index) u16 | index | value | row key` -> the row's key. `value` is the
+//!   indexed column's value in an order-preserving, self-delimiting encoding,
+//!   so a scan of the entries of one value, or of a range of values, is a scan
+//!   of consecutive keys.
 //!
 //! The primary key is encoded so that byte order equals value order:
 //! `I64` as big-endian with the sign bit flipped, `Bool` as one byte,
@@ -39,6 +39,13 @@ use crate::{
     db::prefix_end,
     Error, Result, Txn,
 };
+
+/// A range of encoded keys: its start and end bounds.
+type KeyBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// A column being converted by a `Step::Retype`: the stored column, the
+/// declared column, and the converted value of every row once set.
+type Retype = (usize, usize, Vec<Option<Value>>);
 
 /// The scalar column types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +123,8 @@ impl Value {
 
     /// A short name of the value's type, for messages.
     fn describe(&self) -> String {
-        self.ty().map_or_else(|| "NULL".to_string(), |t| format!("{t:?}"))
+        self.ty()
+            .map_or_else(|| "NULL".to_string(), |t| format!("{t:?}"))
     }
 
     fn encode(&self, w: &mut Writer) {
@@ -161,7 +169,11 @@ impl Value {
             Value::I64(v) => ((*v as u64) ^ (1 << 63)).to_be_bytes().to_vec(),
             Value::F64(v) => {
                 let bits = v.to_bits();
-                let ordered = if bits >> 63 == 1 { !bits } else { bits ^ (1 << 63) };
+                let ordered = if bits >> 63 == 1 {
+                    !bits
+                } else {
+                    bits ^ (1 << 63)
+                };
                 ordered.to_be_bytes().to_vec()
             }
             Value::Bool(v) => vec![u8::from(*v)],
@@ -405,14 +417,14 @@ impl Schema {
                 return Err(Error::Schema(format!("duplicate index `{name}`")));
             }
             if columns.is_empty() || columns.len() > 16 {
-                return Err(Error::Schema(format!(
-                    "index `{name}` has 1 to 16 columns"
-                )));
+                return Err(Error::Schema(format!("index `{name}` has 1 to 16 columns")));
             }
             let mut resolved = Vec::new();
             for column in columns {
                 let c = self.column_index(column).ok_or_else(|| {
-                    Error::Schema(format!("index `{name}` is on the unknown column `{column}`"))
+                    Error::Schema(format!(
+                        "index `{name}` is on the unknown column `{column}`"
+                    ))
                 })?;
                 if self.primary_key.contains(&c) {
                     return Err(Error::Schema(format!(
@@ -669,7 +681,7 @@ pub struct Rewrite {
     /// Per `Step::Retype` in step order: `None` when nothing needs converting
     /// (the types already agree), else the stored column, the declared
     /// column, and the converted value of every row once set.
-    active: Vec<Option<(usize, usize, Vec<Option<Value>>)>>,
+    active: Vec<Option<Retype>>,
     added: Vec<String>,
 }
 
@@ -753,7 +765,11 @@ impl Rewrite {
         }
         for index in &self.stored.indexes {
             let prefix = index_prefix(&name, &index.name);
-            let entries: Vec<Vec<u8>> = txn.scan_prefix(&prefix).into_iter().map(|(k, _)| k).collect();
+            let entries: Vec<Vec<u8>> = txn
+                .scan_prefix(&prefix)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
             for entry in entries {
                 txn.delete(&entry)?;
             }
@@ -814,7 +830,10 @@ pub struct ScanOrder {
 
 impl Default for ScanOrder {
     fn default() -> Self {
-        Self { reverse: false, limit: usize::MAX }
+        Self {
+            reverse: false,
+            limit: usize::MAX,
+        }
     }
 }
 
@@ -942,7 +961,11 @@ impl Table {
     /// already is the declared one. Anything else the declaration changes is
     /// refused as [`Table::evolve`] refuses it, with the same pointer at
     /// the `migrate` syntax.
-    pub fn plan_rewrite(txn: &Txn<'_>, declared: &Schema, steps: &[Step]) -> Result<Option<Rewrite>> {
+    pub fn plan_rewrite(
+        txn: &Txn<'_>,
+        declared: &Schema,
+        steps: &[Step],
+    ) -> Result<Option<Rewrite>> {
         let name = declared.name.as_str();
         let table = Table::open(txn, name)?;
         let stored = table.schema.clone();
@@ -971,9 +994,13 @@ impl Table {
                 )));
             }
         }
-        let dropped = |column: &str| steps.iter().any(|s| matches!(s, Step::Drop { column: c } if c == column));
+        let dropped = |column: &str| {
+            steps
+                .iter()
+                .any(|s| matches!(s, Step::Drop { column: c } if c == column))
+        };
         let mut sources: Vec<Option<Source>> = vec![None; declared.columns.len()];
-        let mut active: Vec<Option<(usize, usize, Vec<Option<Value>>)>> = Vec::new();
+        let mut active: Vec<Option<Retype>> = Vec::new();
         let mut retype_of: Vec<Option<usize>> = vec![None; declared.columns.len()];
         let mut rewrite = false;
         for step in steps {
@@ -983,7 +1010,9 @@ impl Table {
                 if let Some(j) = declared.column_index(column) {
                     retype_of[j] = Some(k);
                 } else {
-                    return Err(refuse(format!("`retype {column}`: the declaration has no such column")));
+                    return Err(refuse(format!(
+                        "`retype {column}`: the declaration has no such column"
+                    )));
                 }
             }
         }
@@ -994,7 +1023,10 @@ impl Table {
             let Some(j) = declared.column_index(&mapped[i]) else {
                 if dropped(&old.name) || dropped(&mapped[i]) {
                     if stored.primary_key.contains(&i) {
-                        return Err(refuse(format!("the key column `{}` cannot be dropped", old.name)));
+                        return Err(refuse(format!(
+                            "the key column `{}` cannot be dropped",
+                            old.name
+                        )));
                     }
                     rewrite = true;
                     continue;
@@ -1138,7 +1170,10 @@ impl Table {
         let refuse = |why: String| Error::Schema(format!("table `{name}`: {why}"));
 
         let keys = |s: &Schema| -> Vec<String> {
-            s.primary_key.iter().map(|&k| s.columns[k].name.clone()).collect()
+            s.primary_key
+                .iter()
+                .map(|&k| s.columns[k].name.clone())
+                .collect()
         };
         if keys(&stored) != keys(declared) {
             return Err(refuse(format!(
@@ -1232,7 +1267,11 @@ impl Table {
 
         for index in &dropped {
             let prefix = index_prefix(name, &index.name);
-            let entries: Vec<Vec<u8>> = txn.scan_prefix(&prefix).into_iter().map(|(k, _)| k).collect();
+            let entries: Vec<Vec<u8>> = txn
+                .scan_prefix(&prefix)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
             for entry in entries {
                 txn.delete(&entry)?;
             }
@@ -1415,13 +1454,7 @@ impl Table {
 
     /// Writes the row stored at `key`, replacing the old one (if any) and
     /// keeping every index entry in step with it.
-    fn write_row(
-        &self,
-        txn: &mut Txn<'_>,
-        key: &[u8],
-        value: &[u8],
-        row: &[Value],
-    ) -> Result<()> {
+    fn write_row(&self, txn: &mut Txn<'_>, key: &[u8], value: &[u8], row: &[Value]) -> Result<()> {
         if !self.schema.indexes.is_empty() {
             if let Some(old) = txn.get(key) {
                 let old = self.decode_row(&old)?;
@@ -1566,11 +1599,10 @@ impl Table {
         index: &str,
         start: Bound<&[Value]>,
         end: Bound<&[Value]>,
-    ) -> Result<Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)>> {
-        let def = self
-            .schema
-            .index(index)
-            .ok_or_else(|| Error::Schema(format!("no index `{index}` on `{}`", self.schema.name)))?;
+    ) -> Result<Option<KeyBounds>> {
+        let def = self.schema.index(index).ok_or_else(|| {
+            Error::Schema(format!("no index `{index}` on `{}`", self.schema.name))
+        })?;
         let base = index_prefix(&self.schema.name, index);
         let at = |values: &[Value]| -> Result<Vec<u8>> {
             if values.is_empty() || values.len() > def.columns.len() {
@@ -1620,7 +1652,12 @@ impl Table {
 
     /// The rows whose value in the column of index `index` is `value`, in
     /// primary-key order.
-    pub fn index_lookup(&self, txn: &Txn<'_>, index: &str, value: &Value) -> Result<Vec<Vec<Value>>> {
+    pub fn index_lookup(
+        &self,
+        txn: &Txn<'_>,
+        index: &str,
+        value: &Value,
+    ) -> Result<Vec<Vec<Value>>> {
         self.index_scan(txn, index, Bound::Included(value), Bound::Included(value))
     }
 
@@ -1662,7 +1699,7 @@ impl Table {
     }
 
     /// The key range of the rows whose first key columns are `prefix`.
-    fn prefix_bounds(&self, prefix: &[Value]) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    fn prefix_bounds(&self, prefix: &[Value]) -> Result<KeyBounds> {
         let columns = &self.schema.primary_key;
         if prefix.len() > columns.len() {
             return Err(Error::Schema(format!(
@@ -1689,7 +1726,8 @@ impl Table {
     }
 
     /// Aggregates over the rows whose first key columns are `prefix` (all of
-    /// them when it is empty), in the order of the key. See [`Table::aggregate`].
+    /// them when it is empty), in the order of the key. See
+    /// [`Table::aggregate`].
     pub fn aggregate_prefix(
         &self,
         txn: &Txn<'_>,
@@ -1756,13 +1794,19 @@ impl Table {
             (Agg::Count, Some(_)) => Err(Error::Schema("count takes no column".into())),
             (_, None) => Err(Error::Schema(format!("{agg:?} needs a column"))),
             (_, Some(c)) => match self.schema.columns.get(c) {
-                Some(Column { ty: ColumnType::I64 | ColumnType::F64, .. }) => Ok(()),
+                Some(Column {
+                    ty: ColumnType::I64 | ColumnType::F64,
+                    ..
+                }) => Ok(()),
                 Some(column) => Err(Error::Schema(format!(
                     "{agg:?} is over `i64` and `f64` columns; `{}` is {}",
                     column.name,
                     ty_name(column)
                 ))),
-                None => Err(Error::Schema(format!("table `{}` has no column {c}", self.schema.name))),
+                None => Err(Error::Schema(format!(
+                    "table `{}` has no column {c}",
+                    self.schema.name
+                ))),
             },
         }
     }
@@ -1840,10 +1884,22 @@ impl Table {
                     (Value::F64(v), _) => match agg {
                         Agg::Sum => sum_f += *v,
                         Agg::Min => {
-                            float_acc = Some(float_acc.map_or(*v, |a| if v.total_cmp(&a).is_lt() { *v } else { a }))
+                            float_acc = Some(float_acc.map_or(*v, |a| {
+                                if v.total_cmp(&a).is_lt() {
+                                    *v
+                                } else {
+                                    a
+                                }
+                            }))
                         }
                         Agg::Max => {
-                            float_acc = Some(float_acc.map_or(*v, |a| if v.total_cmp(&a).is_gt() { *v } else { a }))
+                            float_acc = Some(float_acc.map_or(*v, |a| {
+                                if v.total_cmp(&a).is_gt() {
+                                    *v
+                                } else {
+                                    a
+                                }
+                            }))
                         }
                         Agg::Count => {}
                     },
@@ -1897,11 +1953,7 @@ impl Table {
     }
 
     /// The key range of the rows whose primary key is within the bounds.
-    fn key_bounds(
-        &self,
-        start: Bound<&Value>,
-        end: Bound<&Value>,
-    ) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    fn key_bounds(&self, start: Bound<&Value>, end: Bound<&Value>) -> Result<KeyBounds> {
         let map = |b: Bound<&Value>| -> Result<Bound<Vec<u8>>> {
             Ok(match b {
                 Bound::Included(v) => Bound::Included(self.row_key(v)?),
@@ -1922,5 +1974,4 @@ impl Table {
         };
         Ok((start, end))
     }
-
 }

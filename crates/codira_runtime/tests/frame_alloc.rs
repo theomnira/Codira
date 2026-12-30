@@ -3,14 +3,13 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - GC stress tests of frame allocation (`--frame-alloc`): objects in a
-//!   stack frame whose fields are the only references to heap objects, while
-//!   the heap limit forces collections on this thread and on task threads.
-//!   If the collector missed a reference held by a frame object, the heap
-//!   object's cell would be swept and reused, and the values read back would
-//!   change.
-//! - Every program runs with frame allocation off and on and must give the
-//!   same result.
+//! - GC stress tests of frame allocation (`--frame-alloc`): objects in a stack
+//!   frame whose fields are the only references to heap objects, while the heap
+//!   limit forces collections on this thread and on task threads. If the
+//!   collector missed a reference held by a frame object, the heap object's
+//!   cell would be swept and reused, and the values read back would change.
+//! - Every program runs with frame allocation off and on and must give the same
+//!   result.
 
 use codira_test::CompileAndRunTestDriver;
 

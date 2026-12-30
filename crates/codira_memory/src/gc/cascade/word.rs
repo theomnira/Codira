@@ -5,8 +5,8 @@
 //! Functionality:
 //! - The 32-bit Cascade ownership word stored in every object header: the
 //!   ownership state (unique, borrowed, shared, retiring, reclaimed), the
-//!   publication flag, queue flags, the borrow count and the reference count
-//!   of owning heap references, with saturating (sticky) arithmetic.
+//!   publication flag, queue flags, the borrow count and the reference count of
+//!   owning heap references, with saturating (sticky) arithmetic.
 //!
 //! The word is a plain value type here; who may load and store it is decided
 //! by publication (see `CASCADE.md`, section 2): the owner thread while the

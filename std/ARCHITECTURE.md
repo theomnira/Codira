@@ -332,9 +332,9 @@ name is the only one that survives.
 | environment variables | `std.os.env`, `std.sys.arg` (`env_get`) | `std.env.var`, `std.env.vars` |
 | paths | `std.os.path` (string functions), `std.pathlib.path` (`Path` class) | `std.path` (`Path` and the same operations as functions) |
 | filesystem | `std.fs.fs`, `std.os.os` (`listdir`, `mkdir`), `std.pathlib.path` (`read_text`, `mkdir`) | `std.fs` |
-| non-cryptographic hashing | `std.hashlib.hash` (`Hashable.hash_value`), `std.builtin.traits` (`Hashable.hash(hasher)`, a different trait of the same name), `std.hashlib.hasher` | `std.hash` (`Hash` trait feeding a `Hasher`; `hash_bytes` etc.) |
+| non-cryptographic hashing | `std.hashlib.hash` (`Hashable.hash_value`), `std.hashlib.hasher` | `std.hash` (`Hash` trait feeding a `Hasher`; `hash_bytes` etc.) |
 | cryptographic hashing | `std.crypto.hash` | `std.crypto.hash` (unchanged); `std.hashlib` is renamed so the two are never confused |
-| formatting | `std.format.format`, `std.format.repr` (`Representable`), `std.builtin.traits` (`Stringable`, `Representable`, `Formattable`) | `std.fmt` (`Display`, `Debug`) |
+| formatting | `std.format.format`, `std.format.repr` (`Representable`), `std.builtin.traits` (`Stringable`) | `std.fmt` (`Display`, `Debug`) |
 | errors | `std.builtin.error` (`Error`), `std.os.os` (`OsError`, `OsResult[T]`), `std.testing.testing` (`AssertionError`), negative codes in `std.fs.fs`/`std.db.db` | `std.error.Error` trait; one error enum per module (`fs.Error`); `Result[T, E]` everywhere |
 | random numbers | `std.random.rng` (explicit `Rng`), `std.random.random` (global, different seeding) | `std.random` on the `Rng` of `rng.code`; a default generator seeded from OS entropy |
 | integer limits | `std.math.constants` (`I8_MAX()`), `std.builtin.types` (`INT8_MAX()`) | `std.num` (`i8_max()` until associated constants, then `i8.MAX`) |

@@ -2,13 +2,13 @@
 
 What a task run as a fiber (`CODIRA_TASK_FIBERS=1`; see "Tasks as fibers"
 in `USING_CODIRA.md`) may find in thread-local storage, and whether each
-piece stays right if a suspended fiber resumes on another worker (a
-*migration*, which the runtime does not do yet). It covers every
+piece stays right when a suspended fiber resumes on another worker (a
+*migration*: a fiber readied by a send runs next on the sender's worker,
+and idle workers steal ready fibers). It covers every
 `thread_local!` in codira_runtime, codira_memory, codira_runtime_capi and
 codira_healing, what generated code reaches, and the OS and standard-library
-state a migration would carry across. Today fibers are *pinned* to the worker
-that started them, and every switch exchanges the task-level state
-(`tasks::fiber::TaskTls`, `codira_memory::gc::safepoint::FiberMutator`).
+state a migration carries across. Every switch exchanges the task-level
+state (`tasks::fiber::TaskTls`, `codira_memory::gc::safepoint::FiberMutator`).
 
 Verdicts:
 - OK-M: correct under migration as is.
@@ -16,8 +16,8 @@ Verdicts:
   the fiber. Correct under migration.
 - FIXED: state the first version of fiber mode left per thread, with the
   consequence described; now swapped (or, for `lazy`, keyed by the fiber).
-- NEEDS-MIGRATION: correct pinned, wrong after a migration unless changed
-  (section 6).
+- MIGRATED: was correct only while fibers were pinned; changed for
+  migration (section 6).
 
 ## 1. Generated code
 
@@ -37,7 +37,7 @@ Generated code reads no TLS, so the hazard is entirely in the Rust runtime
 |---|---|---|
 | `safepoint::MODE`, `DEPTH`, `CURRENT` | mutator state of the running code | SWAP (`MutatorState` via `FiberMutator::switch_in/out`) |
 | `safepoint::HOLDER` | owns the *thread's* record | OK-M: per thread by design; fiber records are separate |
-| `Record::thread` (field, not TLS) | preemption handle captured when the `FiberMutator` is created | NEEDS-MIGRATION: after a migration SIGURG would go to the old thread. `switch_in` must store the current thread's handle (an atomic store) |
+| `Record::thread` (field, not TLS) | preemption handle of the thread running the record | MIGRATED: an atomic, stored by `switch_in` before the fiber runs, so a preemption signal goes to the thread the fiber runs on now |
 | `Record::high` / `chain` | fiber stack base, fiber head cell | OK-M (the fiber's own) |
 | `frames::CHAIN` | the thread's own head | OK-M |
 | `frames::SLOT` | the override pointing at the running fiber's head | SWAP (part of `MutatorState`) |
@@ -52,7 +52,7 @@ Generated code reads no TLS, so the hazard is entirely in the Rust runtime
 | `tasks::CURRENT` | running task (cancellation tree) | SWAP |
 | `scheduler::PRIORITY` | running task's class | SWAP |
 | `scheduler::LOCAL`, `IS_WORKER` | the worker's deques | OK-M: per thread by design, read fresh by each call |
-| `fiber::WORKER`, `RUNNING_FIBER`, `YIELDER`, `GUARD_PAGE` | the worker's fiber queues; the running fiber, its yielder and guard page | OK-M for `WORKER` (per thread). The other three are set by the worker around each resume; under migration they must be set by the *resuming* worker, which they already are |
+| `fiber::WORKER`, `RUNNING_FIBER`, `YIELDER`, `GUARD_PAGE` | the worker's fiber side; the running fiber, its yielder and guard page | OK-M: `WORKER` is per thread (its ready queue is shared, for stealing); the other three are set by the resuming worker around each resume. Accessors are `#[inline(never)]` (section 5) |
 | `fuel::BUDGETS` | open `@budget` frames | SWAP |
 | `native_db::SCOPES` | open `transact` scopes | SWAP |
 | `native_db::OPEN_TXNS` | transactions begun, not finished | FIXED (was: fiber A begins a transaction and suspends; fiber B on the same worker saw it among "this thread's", which probation's `ThreadMark` counts): swapped like `SCOPES` |
@@ -88,12 +88,20 @@ Generated code reads no TLS, so the hazard is entirely in the Rust runtime
     that touches TLS after the wait (`scheduler().block_end` is not TLS;
     `channel.try_*` is not TLS).
 
-  Fix for migration: suspension stays `#[inline(never)]`. Every TLS access
-  *after* a suspension goes through `#[inline(never)]` accessor functions
-  that compute the address afresh. A test runs the suite under
-  `-C opt-level=3` with migration forced (a debug switch that moves every
-  resumed fiber to another worker). The safepoint code needs the most care:
-  `blocking`'s `Resume` drop reads `MODE`.
+  Also `tasks::run`, which sets `CURRENT` and the priority before a task's
+  code and puts them back after it (the code suspends in between), and the
+  error cells written after an offloaded `blocking_io`.
+
+  Done: suspension (`suspend`, `WaitQueue::wait`, `yield_now`) is
+  `#[inline(never)]`, and every thread-local of codira_runtime that code on
+  a fiber reads or writes -- `tasks::CURRENT`, `OPEN`, the scheduler's
+  `PRIORITY`, `LOCAL`, `IS_WORKER`, `fuel::BUDGETS`, `native_db::SCOPES`,
+  `OPEN_TXNS`, the last-error cells, `fiber`'s own -- is reached only
+  through `#[inline(never)]` accessors, which compute the address afresh.
+  In codira_memory, `safepoint::make_running` (what `blocking`'s `Resume`
+  drop calls after `f`) and `MutatorGuard::drop` are `#[inline(never)]`;
+  nothing public there that touches TLS is `#[inline]`, so the runtime's
+  calls into it compute addresses afresh.
 - **parking_lot.** A `MutexGuard` is never held across a suspension:
   `WaitQueue::wait` unlocks first (`MutexGuard::unlocked`). parking_lot's
   raw mutexes may be unlocked from another thread (no `deadlock_detection`
@@ -109,19 +117,30 @@ Generated code reads no TLS, so the hazard is entirely in the Rust runtime
   `Send`, but `Coroutine` itself is `!Send`, so migration needs
   `unsafe impl Send` on a wrapper, justified by this audit.
 
-## 6. What migration needs beyond the above
+## 6. What migration needed, and where it is
 
-1. `Record::thread` updated in `switch_in`.
-2. TLS-after-suspend accessors made `#[inline(never)]` (section 5), and a
-   debug mode that forces every resumed fiber onto another worker, run over
-   the whole suite at `-O3`: that run is the gate for migration.
-3. Where a woken fiber runs: wake it into the *waker's* worker (run-next
-   there). The fiber's `Inbox` owner and the worker's `live` count move with
-   it.
-4. A `Send` wrapper for corosensei's `Coroutine` (its closure captures a
-   `Send` job), justified by this audit.
+1. `Record::thread` updated in `switch_in` (section 2).
+2. TLS accessors never inlined (section 5), and a debug mode,
+   `CODIRA_FIBER_MIGRATE=always`, that moves every readied fiber to another
+   worker than the one it last ran on. The whole workspace suite, built at
+   `-O3` (`cargo test --release`), passes with fibers on, four workers and
+   migration forced; that run is the gate. `tasks::tests::migration_*`
+   check that tasks do resume on other threads and see their own task,
+   priority and fiber identity after every resume.
+3. Where a woken fiber runs: in the run-next slot of the worker whose send
+   or receive woke it; from a thread that is not a fiber worker, on its
+   owner's ready queue. Each worker's ready queue is shared, so an idle
+   worker steals from it, and a worker that has more ready than it runs
+   next wakes one sleeper. The fiber's owner and the owner's `live` count
+   move with it; a worker retires only under its ready queue's lock, with
+   no fiber owned, and nothing is queued on it after.
+4. `Fiber` is `Send` and `Sync` (`unsafe impl`, justified there by this
+   audit), which carries the `!Send` coroutine across threads; its closure
+   runs a `Send` job.
 5. Cascade: compiled code holds no borrows or epoch slots across a call
-   into the runtime, so a suspension needs no quiescence change; assert
-   that no host `Mutator` is live inside a fiber.
-6. Healing and probation: assert that no checkpoint or guarded call is
-   active on a worker when a fiber suspends.
+   into the runtime, so a suspension needs no quiescence change. Host
+   `Mutator` guards (`capi::thread::GUARDS`) are taken only by the host
+   API, which a fiber does not call.
+6. Probation: a fiber asserts (debug builds) that it is not inside a
+   guarded call when it suspends. Healing checkpoints are taken only by
+   the host tools around host calls, never on a worker (section 4).

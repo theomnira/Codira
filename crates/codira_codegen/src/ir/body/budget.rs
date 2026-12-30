@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Run-time enforcement of `@budget(.., check: runtime)` (builds with
-//!   `--enforce-budgets`): a function with a limit the analysis could not
-//!   prove opens a budget on entry and closes it before every return.
+//!   `--enforce-budgets`): a function with a limit the analysis could not prove
+//!   opens a budget on entry and closes it before every return.
 //!
 //! The fuel limit is enforced through the fuel counter instrumented code
 //! already decrements: on entry the counter is capped at the limit (`min` of
@@ -52,7 +52,9 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let value = builder
             .build_load(self.context.i64_type(), counter, "budget.fuel")
             .expect("failed to load the fuel counter");
-        let load = value.as_instruction_value().expect("a load is an instruction");
+        let load = value
+            .as_instruction_value()
+            .expect("a load is an instruction");
         load.set_alignment(8).expect("8 is a valid alignment");
         load.set_atomic_ordering(inkwell::AtomicOrdering::Monotonic)
             .expect("a load can be atomic");

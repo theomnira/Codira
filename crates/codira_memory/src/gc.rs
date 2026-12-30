@@ -7,11 +7,11 @@
 mod array;
 pub mod cascade;
 pub mod frames;
-pub mod preempt;
 mod heap;
 mod mark_sweep;
 mod parallel_mark;
 mod policy;
+pub mod preempt;
 mod ptr;
 mod region;
 mod root_ptr;
@@ -24,9 +24,8 @@ mod stats;
 use std::{marker::PhantomData, ptr::NonNull};
 
 pub use heap::AllocError;
-pub use mark_sweep::{CollectRefused, MarkSweep};
+pub use mark_sweep::{CollectRefused, MarkSweep, RelocationReport};
 pub use policy::GcPolicy;
-pub use mark_sweep::RelocationReport;
 pub use ptr::{GcPtr, HasIndirectionPtr, RawGcPtr};
 pub use region::{Region, RegionLeak, RegionStats};
 pub use root_ptr::GcRootPtr;

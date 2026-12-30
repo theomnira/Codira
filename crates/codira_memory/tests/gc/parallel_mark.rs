@@ -5,9 +5,9 @@
 //! Functionality:
 //! - Parallel marking (`gc::parallel_mark`) against a reachability oracle:
 //!   random graphs larger than the parallel threshold, with cycles, shared
-//!   nodes and unreachable parts, collected several times; every reachable
-//!   node must survive with its contents, and what the heap keeps must be
-//!   the reachable set (up to what the conservative stack scan may retain).
+//!   nodes and unreachable parts, collected several times; every reachable node
+//!   must survive with its contents, and what the heap keeps must be the
+//!   reachable set (up to what the conservative stack scan may retain).
 
 use std::collections::VecDeque;
 

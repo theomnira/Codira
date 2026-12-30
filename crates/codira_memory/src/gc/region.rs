@@ -3,16 +3,15 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Region arenas for `@region` functions: objects with the heap's layout
-//!   (a header whose first word points to the payload) bump-allocated in
-//!   chunks outside the GC heap, all freed together when the region closes.
-//! - Every chunk is a registered root span (`gc::root_region::RootSpan`)
-//!   while the region is open, so the GC references region objects hold keep their heap
-//!   objects alive.
-//! - An optional check at close ([`MarkSweep::set_region_checks`], on in
-//!   debug builds and with `CODIRA_CHECK_REGIONS=1`): with the world stopped,
-//!   no heap object and no other open region refers into the closing
-//!   region's chunks.
+//! - Region arenas for `@region` functions: objects with the heap's layout (a
+//!   header whose first word points to the payload) bump-allocated in chunks
+//!   outside the GC heap, all freed together when the region closes.
+//! - Every chunk is a registered root span (`gc::root_region::RootSpan`) while
+//!   the region is open, so the GC references region objects hold keep their
+//!   heap objects alive.
+//! - An optional check at close ([`MarkSweep::set_region_checks`], on in debug
+//!   builds and with `CODIRA_CHECK_REGIONS=1`): with the world stopped, no heap
+//!   object and no other open region refers into the closing region's chunks.
 //!
 //! # What makes a region sound
 //!

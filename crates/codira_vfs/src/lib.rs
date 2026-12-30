@@ -179,8 +179,8 @@ mod tests {
         // Get the contents of the file
         assert!(vfs.file_contents(file_id).is_some());
 
-        // Modify the file contents, but dont actually modify it, should not trigger a
-        // change
+        // Modify the file contents, but dont actually modify it, should not
+        // trigger a change
         assert!(!vfs.set_file_contents(&test_path, Some(vec![])));
 
         // Actually modify the contents
@@ -189,7 +189,8 @@ mod tests {
         // Remove the file contents, should also trigger a change
         assert!(vfs.set_file_contents(&test_path, None));
 
-        // We should now no longer have a file id because the contents was removed
+        // We should now no longer have a file id because the contents was
+        // removed
         assert_eq!(vfs.file_id(&test_path), None);
 
         // Get the changes

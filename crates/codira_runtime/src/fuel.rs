@@ -121,6 +121,15 @@ thread_local! {
     static BUDGETS: RefCell<Vec<BudgetFrame>> = const { RefCell::new(Vec::new()) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_budgets<R>(f: impl FnOnce(&RefCell<Vec<BudgetFrame>>) -> R) -> R {
+    BUDGETS.with(f)
+}
+
 /// The open budgets of one task run as a fiber (`tasks::fiber`), kept
 /// while another fiber runs on the thread.
 #[derive(Default)]
@@ -129,13 +138,13 @@ pub(crate) struct FiberBudgets(Vec<BudgetFrame>);
 /// Exchanges the thread's open budgets with `state`: a switch to or from a
 /// fiber, whose budgets are its own.
 pub(crate) fn swap_fiber_budgets(state: &mut FiberBudgets) {
-    BUDGETS.with(|budgets| std::mem::swap(&mut *budgets.borrow_mut(), &mut state.0));
+    with_budgets(|budgets| std::mem::swap(&mut *budgets.borrow_mut(), &mut state.0));
 }
 
 /// The names of the open budgets of this thread, innermost first, for a
 /// message.
 fn open_budgets() -> String {
-    BUDGETS.with(|budgets| {
+    with_budgets(|budgets| {
         let names: Vec<String> = budgets
             .borrow()
             .iter()
@@ -151,20 +160,20 @@ fn open_budgets() -> String {
 /// How many `@budget` frames this thread is inside.
 #[cfg(unix)]
 pub(crate) fn budget_depth() -> usize {
-    BUDGETS.with(|budgets| budgets.borrow().len())
+    with_budgets(|budgets| budgets.borrow().len())
 }
 
 /// Drops the `@budget` frames entered after `depth`: their functions were
 /// abandoned by a probation fault (see `probation`) and never exit.
 #[cfg(unix)]
 pub(crate) fn truncate_budgets(depth: usize) {
-    BUDGETS.with(|budgets| budgets.borrow_mut().truncate(depth));
+    with_budgets(|budgets| budgets.borrow_mut().truncate(depth));
 }
 
 pub(crate) extern "C" fn budget_enter(name: *const u8, name_len: usize, alloc_limit: i64) {
     // Safety: the generated code passes the bytes of a string literal.
     let name = unsafe { std::slice::from_raw_parts(name, name_len) };
-    BUDGETS.with(|budgets| {
+    with_budgets(|budgets| {
         budgets.borrow_mut().push(BudgetFrame {
             name: String::from_utf8_lossy(name).into_owned(),
             alloc_limit: u64::try_from(alloc_limit).ok(),
@@ -175,7 +184,7 @@ pub(crate) extern "C" fn budget_enter(name: *const u8, name_len: usize, alloc_li
 
 /// Closes the innermost budget.
 pub(crate) extern "C" fn budget_exit() {
-    BUDGETS.with(|budgets| {
+    with_budgets(|budgets| {
         budgets.borrow_mut().pop();
     });
 }
@@ -183,7 +192,7 @@ pub(crate) extern "C" fn budget_exit() {
 /// Charges one allocating operation to every open budget; ends the call
 /// when one is over its limit.
 pub(crate) extern "C" fn budget_alloc() {
-    let over = BUDGETS.with(|budgets| {
+    let over = with_budgets(|budgets| {
         let mut over = None;
         for frame in budgets.borrow_mut().iter_mut() {
             frame.alloc_used = frame.alloc_used.saturating_add(1);
@@ -209,5 +218,5 @@ pub(crate) extern "C" fn budget_alloc() {
 /// a handler caught the exhaustion that ended it).
 #[allow(dead_code)]
 pub(crate) fn reset_budgets() {
-    BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+    with_budgets(|budgets| budgets.borrow_mut().clear());
 }

@@ -975,7 +975,8 @@ mod memory {
 
     #[test]
     fn a_loop_fills_an_array_through_offsets_and_sums_it() {
-        // a = alloc [i64; 4]; for i in 0..4 { a[i] = i * i }; a[0]+a[1]+a[2]+a[3]
+        // a = alloc [i64; 4]; for i in 0..4 { a[i] = i * i };
+        // a[0]+a[1]+a[2]+a[3]
         let mut body = Body::new();
         let m0 = mem(&mut body, MemOp::Entry, &[], TypeId::MEM);
         let m1 = mem(&mut body, array(0, 4), &[m0], TypeId::MEM);

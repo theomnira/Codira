@@ -3,9 +3,9 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Postfix `^` (transfer): `x^` hands the value of the local binding `x`
-//!   on, and `x` is dead afterwards. This checks that nothing reads `x`
-//!   once it may have been transferred.
+//! - Postfix `^` (transfer): `x^` hands the value of the local binding `x` on,
+//!   and `x` is dead afterwards. This checks that nothing reads `x` once it may
+//!   have been transferred.
 //!
 //! # The rule
 //!
@@ -13,12 +13,12 @@
 //! the function, not a field, an element or a call). After `x^`, `x` may
 //! not be read again:
 //!
-//! - no reference to `x` (a read, a capture, another `x^`) may come after
-//!   the transfer in the source, except as the target of a plain
-//!   assignment `x = ..` (an assignment writes, it does not read);
-//! - a transfer inside a loop must name a binding declared inside that
-//!   loop (one that is fresh on every iteration): otherwise the second
-//!   iteration would transfer a value already handed off.
+//! - no reference to `x` (a read, a capture, another `x^`) may come after the
+//!   transfer in the source, except as the target of a plain assignment `x =
+//!   ..` (an assignment writes, it does not read);
+//! - a transfer inside a loop must name a binding declared inside that loop
+//!   (one that is fresh on every iteration): otherwise the second iteration
+//!   would transfer a value already handed off.
 //!
 //! The rule is flow-insensitive, so it is sound and conservative: a read in
 //! the `else` of an `if` whose `then` transfers, and a read after a

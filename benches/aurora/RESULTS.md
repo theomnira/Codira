@@ -99,6 +99,88 @@ Later commits of main were measured against the stored baseline:
   allocations of the map, its control words and its slots, and follows the
   allocation path (below).
 
+- **The allocation path** (same machine, 20M class instances of two words
+  that escape into a 1024-slot ring, so each is a heap allocation and dies
+  soon after; 15 interleaved runs, medians with the 2nd and 14th value).
+  Before: 578 ms [538, 760] = 28.9 ns per object, against 8.6 ns for a
+  Rust `Box::new` and drop; of that about 7 ns is the paced collections and
+  22 ns the allocation, 2.5x `Box`. Instructions per object (callgrind, 2M
+  objects): about 320 for the allocation, against about 60 for malloc:
+  `Heap::alloc` 104, `memset` for the payload 11, `alloc_payload` 47,
+  `codira_runtime::new` 26, `Type::is_concrete` 21, the stress check 27,
+  `alloc_or_collect` 20, `Type::from_raw` 17. `from_raw` took a strong count
+  of the type store with an atomic add on every allocation, from every
+  thread, and never gave it back. After borrowing the type instead, a
+  one-load stress check, a direct `is_concrete` and word stores for small
+  payloads: 441 ms [392, 543] = 22.1 ns per object (-24%, about 1.9x
+  `Box`), 12% fewer instructions: the time gain is larger than the
+  instruction gain because the removed atomic was the cost. What is left
+  is the layers of `Heap::alloc` and `alloc_payload` (the thread-cache
+  lookup, the safepoint and fault checks, the header initialisation), which
+  would be a rewrite of the safepoint path.
+
+- **The `AnyError` path** (same machine, 11 runs). `result.converted_err`
+  (1M failures converted by `?`) was 204.91 ms [190.98, 229.47], 6.63x
+  Rust's time; it is 88.72 ms [86.36, 101.89], 2.96x, after the change
+  below. `result.context_err` went from 444.54 [417.30, 485.19] (8.44x) to
+  339.20 [331.18, 348.58] (6.50x); the rest of it is the context array's
+  growth and the collections (74 for the 1M errors, 118 ms of the 347).
+  Cause: a function of the standard library that is not generic and not
+  `@inline` is called through the dispatch table, and a call across it
+  passes each struct argument and returns each `String` in a heap object
+  made for the call. `AnyError.new(message)` followed by `root_cause()`
+  allocated six objects (236 bytes) where the same code written inline
+  allocates two; `root_cause()` alone, called on an existing error,
+  allocated two objects per call. Marking the small non-generic
+  `AnyError` methods (`new`, `wrap`, `with_text`, `root_cause`,
+  `error_type`, `chain`, `to_string`) and `ParseError.message` `@inline`
+  compiles them into the caller: `AnyError.new` now allocates two objects,
+  `into_any` three (it was seven), 148 ms to 52 ms and 187 ms to 82 ms per
+  million. The same boxing applies to every other non-generic standard
+  library function that takes or returns a struct or a `String`; the
+  gain there is available wherever a hot loop calls one, and a general
+  fix would be to compile small standard library functions into the
+  caller, or to pass aggregates by value across the table.
+
+- **Map construction** (same machine). `HashKey.new(0, 0)`, which every
+  `Map.new()` and `Map.unkeyed()` calls for the field it stores, is a
+  non-generic standard library function, so it was called through the
+  dispatch table and its two-word result boxed in a heap object: a map of
+  five keys allocated four objects instead of three, and the extra one was
+  that. Marked `@inline`, a map of five keys allocates three objects
+  (800,001 for 200,000 maps became 600,001). `hashmap.small_build_fast` went
+  from 40.95 ms [38.47, 44.92] (2.09x Rust) to 27.08 [26.40, 31.19]
+  (1.39x), `small_build_secure` from 44.31 [42.08, 51.68] (1.89x) to 32.27
+  [31.21, 33.73] (1.42x). The 1K, 100K and 1M insert kernels moved by -2% to
+  -12% (not outside their intervals), and `small_get` and the lookups did not
+  move (A/B on the same binary: 4.34 [4.33, 4.37] and 4.37 [4.33, 5.03]).
+  What keeps the large insertions at 1.1-1.7x Rust is table growth, which
+  allocates a new control array and slot array at each doubling.
+
+- **Where the frame-record cost is** (`graph.binary_trees`, same machine, 9
+  runs, medians; the record's parts switched off one at a time in the pass
+  to measure them, which is not sound and was not kept). Full records:
+  757 ms [746, 813]. Without the records at all (`CODIRA_GC_FRAMES=0`):
+  587 [560, 608]. Not zeroing the spill words at entry: 702 [691, 726]
+  (-55 ms). Not storing the stack pointer `lo`: 728 [682, 809] (-30, inside
+  the interval). Not storing the frame top `hi`: 780 [721, 828] (no change).
+  Not storing the spills: 656 [574, 933] (-100, wide). Not linking the
+  record into the chain (which lets LLVM delete the whole record): 596
+  [573, 625]. So the cost is the record's existence in memory: about 55 ms
+  to clear its words, about 100 to fill them, little for the link and the
+  header words, and none for the chain-head call (a thread-pointer variant
+  that removed it changed nothing, above). The words are cleared because a
+  collection may read any of them at the first safepoint call, before the
+  value that belongs there is defined; a word whose definition dominates
+  every safepoint call, such as a spilled argument, needs no clearing, but
+  `bottom_up`'s spilled values are call results, defined by the safepoint
+  itself, so that elision does not apply to it. What would remove the cost
+  is a frame walk by return address and a table of live slots per call site
+  (stack maps), which costs nothing per call and needs a table section and
+  an unwinder in the runtime; or, for functions with few spills, leaving
+  the frame to the conservative scan, which is sound and costs the
+  precision the relocation needs.
+
 **The gate's baseline** (`baseline/ci.json`) is now that run on
 `2a5b6bc118`: 42 CI kernels, 11 rounds, the heap floor, measured on this
 suite's VM: **Intel(R) Xeon(R) Processor @ 2.10GHz, 4 logical CPUs,

@@ -61,8 +61,12 @@ jobs:
           - RUSTFLAGS: "-Dwarnings"
             CARGO_INCREMENTAL: 1
             CARGO_TARGET_DIR: "target"
+          # /DEBUG:NONE: rustc always links MSVC binaries with /DEBUG, and
+          # with LLVM linked in statically the coverage-instrumented test
+          # binaries' PDBs passed link.exe's size limit (LNK1140) and filled
+          # the runner's disk (LNK1180). Coverage does not need them.
           - os: "windows-latest"
-            RUSTFLAGS: "-Dwarnings -Ctarget-feature=+crt-static -Lnative=C:\\winsdk-um-x64"
+            RUSTFLAGS: "-Dwarnings -Ctarget-feature=+crt-static -Lnative=C:\\winsdk-um-x64 -Clink-arg=/DEBUG:NONE"
             CARGO_INCREMENTAL: 0
             CARGO_TARGET_DIR: "C:\\cargo-target-dir"
     env:

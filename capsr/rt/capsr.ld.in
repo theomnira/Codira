@@ -1,0 +1,54 @@
+/*
+ * Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Linker script for CAPSR shim images. Places the immutable core in its own read+exec PT_LOAD at the same page-aligned vaddr and file offset in every image, padded with int3 to a page boundary.
+ *
+ * @PAGE@ is substituted by build.sh (4096 on x86_64; an ARM64 build with
+ * 16 KiB or 64 KiB pages uses 0x4000 / 0x10000 so the core stays aligned to
+ * the largest page the kernel may use).
+ */
+PHDRS
+{
+    hdr     PT_LOAD FILEHDR PHDRS FLAGS(4);   /* R   : ELF + program headers + build-id */
+    core    PT_LOAD FLAGS(5);                 /* R X : .capsr_core only                 */
+    text    PT_LOAD FLAGS(5);                 /* R X : shim code                        */
+    meta    PT_LOAD FLAGS(4);                 /* R   : dynsym, dynstr, hash, rela, rodata */
+    data    PT_LOAD FLAGS(6);                 /* RW  : tables, dynamic, data, bss       */
+    dynamic PT_DYNAMIC FLAGS(6);
+    note    PT_NOTE FLAGS(4);
+    stack   PT_GNU_STACK FLAGS(6);
+}
+
+SECTIONS
+{
+    . = SIZEOF_HEADERS;
+    .note.gnu.build-id : { *(.note.gnu.build-id) } :hdr :note
+
+    . = @PAGE@;
+    .capsr_core @PAGE@ : ALIGN(@PAGE@)
+    {
+        __capsr_core_start = .;
+        KEEP(*(.capsr_core.cjt))
+        KEEP(*(.capsr_core.text))
+        . = ALIGN(@PAGE@);
+        __capsr_core_end = .;
+    } :core =0xcccccccc
+
+    . = ALIGN(@PAGE@);
+    .text : ALIGN(@PAGE@) { *(.text .text.*) } :text =0xcccccccc
+
+    . = ALIGN(@PAGE@);
+    .gnu.hash : ALIGN(@PAGE@) { *(.gnu.hash) } :meta
+    .hash     : { *(.hash) } :meta
+    .dynsym   : { *(.dynsym) } :meta
+    .dynstr   : { *(.dynstr) } :meta
+    .rela.dyn : { *(.rela.*) } :meta
+    .rodata   : { *(.rodata .rodata.*) } :meta
+
+    . = ALIGN(@PAGE@);
+    .data.rel.ro : ALIGN(@PAGE@) { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :data
+    .dynamic  : { *(.dynamic) } :data :dynamic
+    .got      : { *(.got) *(.got.plt) *(.igot.plt) } :data
+    .data     : { *(.data .data.*) } :data
+    .bss      : { *(.dynbss) *(.bss .bss.*) *(COMMON) } :data
+
+    /DISCARD/ : { *(.comment) *(.note.GNU-stack) *(.note.gnu.property) *(.eh_frame) *(.eh_frame_hdr) *(.interp) }
+}

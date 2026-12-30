@@ -30,8 +30,9 @@
 //! of secret-dependent branches and table lookups by design, which this
 //! module does not re-establish at the machine-code level.
 
-use crate::{FunctionDefinition, IntoFunctionDefinition};
 use sha2::Digest;
+
+use crate::{FunctionDefinition, IntoFunctionDefinition};
 
 /// The digest length of [`codira_hash_sha256`] in bytes.
 pub const SHA256_LEN: usize = 32;

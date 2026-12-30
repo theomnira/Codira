@@ -44,9 +44,12 @@ impl Project<'_> {
     /// Instantiates a language server for this project.
     pub fn server(self) -> Server {
         // Get or create a temporary directory
-        let tmp_dir = self
-            .tmp_dir
-            .unwrap_or_else(|| tempfile::Builder::new().prefix("testdir").tempdir().unwrap());
+        let tmp_dir = self.tmp_dir.unwrap_or_else(|| {
+            tempfile::Builder::new()
+                .prefix("testdir")
+                .tempdir()
+                .unwrap()
+        });
 
         // Write all fixtures to a folder
         for entry in Fixture::parse(self.fixture) {
@@ -227,7 +230,8 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Send the proper shutdown sequence to ensure the main loop terminates properly
+        // Send the proper shutdown sequence to ensure the main loop terminates
+        // properly
         self.assert_request_returns_value::<Shutdown>((), Value::Null);
         self.notification::<Exit>(());
 

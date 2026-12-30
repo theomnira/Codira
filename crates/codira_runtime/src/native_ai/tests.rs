@@ -537,7 +537,13 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     // sum/mean: the axis is dropped (keep = 0) or kept with extent 1
     // (keep = 1); it must be within the rank.
     for (from, axis, drop, keep, ok) in [
-        (&[2usize, 3][..], 0usize, &[3usize][..], &[1usize, 3][..], true),
+        (
+            &[2usize, 3][..],
+            0usize,
+            &[3usize][..],
+            &[1usize, 3][..],
+            true,
+        ),
         (&[2, 3], 1, &[2], &[2, 1], true),
         (&[5, 2, 3], 1, &[5, 3], &[5, 1, 3], true),
         (&[4], 0, &[], &[1], true),
@@ -555,7 +561,10 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
             }
         }
     }
-    assert_eq!(codira_ai_sum(t(&[2, 3]), 0, 2), i64::from(AI_ERR_INVALID_ARGUMENT));
+    assert_eq!(
+        codira_ai_sum(t(&[2, 3]), 0, 2),
+        i64::from(AI_ERR_INVALID_ARGUMENT)
+    );
     let m = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     assert_eq!(read(codira_ai_sum(m, 0, 0)), [4.0, 6.0]);
     assert_eq!(read(codira_ai_mean(m, 1, 0)), [1.5, 3.5]);
@@ -567,7 +576,13 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
 
     // slice: the extent becomes end - start; the range must fit the axis.
     for (from, axis, start, end, want) in [
-        (&[5usize, 3][..], 0usize, 0usize, 2usize, Some(&[2usize, 3][..])),
+        (
+            &[5usize, 3][..],
+            0usize,
+            0usize,
+            2usize,
+            Some(&[2usize, 3][..]),
+        ),
         (&[5, 3], 0, 3, 5, Some(&[2, 3])),
         (&[5, 3], 1, 2, 3, Some(&[5, 1])),
         (&[5, 3], 0, 2, 2, Some(&[0, 3])),
@@ -594,11 +609,23 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
     assert_eq!(read(codira_ai_slice(m, 1, 1, 2)), [2.0, 4.0, 6.0]);
     let flat = [2usize];
     let col = codira_ai_slice(m, 1, 0, 1);
-    assert_eq!(read(codira_ai_reshape(codira_ai_slice(col, 0, 1, 3), flat.as_ptr() as usize, 1)), [3.0, 5.0]);
+    assert_eq!(
+        read(codira_ai_reshape(
+            codira_ai_slice(col, 0, 1, 3),
+            flat.as_ptr() as usize,
+            1
+        )),
+        [3.0, 5.0]
+    );
 
     // concat: the other dimensions must agree; the axis extents add.
     for (a, b, axis, want) in [
-        (&[2usize, 3][..], &[4usize, 3][..], 0usize, Some(&[6usize, 3][..])),
+        (
+            &[2usize, 3][..],
+            &[4usize, 3][..],
+            0usize,
+            Some(&[6usize, 3][..]),
+        ),
         (&[2, 3], &[2, 5], 1, Some(&[2, 8])),
         (&[5, 2, 3], &[5, 2, 1], 2, Some(&[5, 2, 4])),
         (&[3], &[2], 0, Some(&[5])),
@@ -615,12 +642,21 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
             None => assert_eq!(r, i64::from(AI_ERR_SHAPE), "concat {a:?} {b:?} axis {axis}"),
         }
     }
-    assert_eq!(codira_ai_concat(t(&[2, 3]), t(&[2, 3]), 2), i64::from(AI_ERR_OUT_OF_RANGE));
+    assert_eq!(
+        codira_ai_concat(t(&[2, 3]), t(&[2, 3]), 2),
+        i64::from(AI_ERR_OUT_OF_RANGE)
+    );
     // The values land where the row-major layout puts them.
     let l = tensor(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     let r = tensor(&[5.0, 6.0], &[2, 1]);
-    assert_eq!(read(codira_ai_concat(l, r, 1)), [1.0, 2.0, 5.0, 3.0, 4.0, 6.0]);
-    assert_eq!(read(codira_ai_concat(l, l, 0)), [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        read(codira_ai_concat(l, r, 1)),
+        [1.0, 2.0, 5.0, 3.0, 4.0, 6.0]
+    );
+    assert_eq!(
+        read(codira_ai_concat(l, l, 0)),
+        [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+    );
 
     // transpose: swaps the dimensions at two axes that must be in range.
     for (from, a, b, want) in [

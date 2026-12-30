@@ -46,13 +46,13 @@ public let BLOCK: usize = 64;
 // caller's buffer, and these are called across an FFI boundary where the
 // caller's shapes are not something the compiler ever saw.
 public func matmul_dims_agree(a: TensorF32, b: TensorF32, c: TensorF32) -> bool {
-    let m = a.shape.dim(0);
-    let k = a.shape.dim(1);
-    if b.shape.dim(0) != k {
+    let m = a.shape().dim(0);
+    let k = a.shape().dim(1);
+    if b.shape().dim(0) != k {
         return false;
     }
-    let n = b.shape.dim(1);
-    if c.shape.dim(0) != m || c.shape.dim(1) != n {
+    let n = b.shape().dim(1);
+    if c.shape().dim(0) != m || c.shape().dim(1) != n {
         return false;
     }
     if a.count() < m * k || b.count() < k * n || c.count() < m * n {
@@ -75,9 +75,9 @@ public func gemm(alpha: f32, a: TensorF32, b: TensorF32, beta: f32, c: TensorF32
         return;
     }
 
-    let m = a.shape.dim(0);
-    let k = a.shape.dim(1);
-    let n = b.shape.dim(1);
+    let m = a.shape().dim(0);
+    let k = a.shape().dim(1);
+    let n = b.shape().dim(1);
 
     // Apply beta first so the accumulation below is a plain `+=`. Zero is
     // special-cased because `0 * C` must clear C even where it holds inf or
@@ -144,9 +144,9 @@ public func matmul_tiled(a: TensorF32, b: TensorF32, c: TensorF32) {
         return;
     }
 
-    let m = a.shape.dim(0);
-    let k = a.shape.dim(1);
-    let n = b.shape.dim(1);
+    let m = a.shape().dim(0);
+    let k = a.shape().dim(1);
+    let n = b.shape().dim(1);
 
     let mut i: usize = 0;
     while i < m * n {
@@ -212,8 +212,8 @@ public func block_end(start: usize, limit: usize) -> usize {
 
 // `dst = src^T` for the matrix view.
 public func transpose(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     if dst.count() < rows * cols {
         return;
     }
@@ -234,8 +234,8 @@ public func transpose(src: TensorF32, dst: TensorF32) {
 // column, which is the degenerate case the loop order was chosen to avoid.
 // Written directly, each row of `A` is read contiguously.
 public func matvec(a: TensorF32, x: TensorF32, y: TensorF32) {
-    let m = a.shape.dim(0);
-    let k = a.shape.dim(1);
+    let m = a.shape().dim(0);
+    let k = a.shape().dim(1);
     if x.count() < k || y.count() < m {
         return;
     }

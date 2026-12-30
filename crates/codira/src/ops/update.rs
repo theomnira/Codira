@@ -543,6 +543,24 @@ fn prove(args: ProveArgs) -> anyhow::Result<ExitStatus> {
             Some(_) => {}
         }
     }
+    // A live value of an enum holds the position of its variant, so an enum
+    // whose variants changed would be read as something else.
+    let old_enums = prover::enum_variants(old.db(), |p| in_workspace(old.db(), p));
+    let new_enums = prover::enum_variants(new.db(), |p| in_workspace(new.db(), p));
+    for (name, variants) in &old_enums {
+        if new_enums.get(name) != Some(variants) {
+            out.reject(
+                ObligationKind::Migration,
+                name,
+                RejectionReason::Policy {
+                    reason: format!(
+                        "the variants of the enum `{name}` changed, and live values of it cannot \
+                         be converted"
+                    ),
+                },
+            );
+        }
+    }
     let changed_types: BTreeSet<String> = changes.iter().map(|c| c.type_name.clone()).collect();
 
     let old_db = old.db();

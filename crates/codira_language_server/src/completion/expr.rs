@@ -41,7 +41,8 @@ pub(super) fn complete_expr_path(
             }
         }
         Qualified::No => {
-            // Iterate over all items in the current scope and add completions for them
+            // Iterate over all items in the current scope and add completions
+            // for them
             ctx.scope.visit_all_names(&mut |name, def| {
                 result.add_resolution(ctx, name.to_string(), &def);
             });

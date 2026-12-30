@@ -186,6 +186,45 @@ impl LldDriver {
     }
 }
 
+/// Links `object` and the static library `runtime` into an ELF executable
+/// that needs no dynamic loader and starts at `_start`.
+///
+/// It is position-independent, so the kernel loads it at a random address;
+/// `_start` applies the relocations. Only what is reachable from `_start` is
+/// kept, and no symbol table.
+pub(crate) fn link_static_executable(
+    object: &Path,
+    runtime: &Path,
+    output: &Path,
+) -> Result<(), LinkerError> {
+    let path = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| LinkerError::PathError(path.to_owned()))
+    };
+    let mut args: Vec<String> = [
+        "-m",
+        "elf_x86_64",
+        "-pie",
+        "--no-dynamic-linker",
+        "-z",
+        "text",
+        "-z",
+        "norelro",
+        "--gc-sections",
+        "--icf=all",
+        "--strip-all",
+        "--build-id=none",
+        "--entry=_start",
+        "-o",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend([path(output)?, path(object)?, path(runtime)?]);
+    run_lld(LldDriver::Elf, &args).map_err(LinkerError::LinkError)
+}
+
 /// Links with LLD, either in this process or by spawning the linker.
 ///
 /// # Two ways to run the same linker
@@ -623,7 +662,8 @@ impl Ld64Linker {
         let mut undefined = std::collections::BTreeSet::new();
         for path in &self.objects {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let file = object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file =
+                object::File::parse(&*data).map_err(|e| format!("{}: {e}", path.display()))?;
             for symbol in file.symbols() {
                 if symbol.is_undefined() && symbol.is_global() {
                     if let Ok(name) = symbol.name() {
@@ -703,8 +743,8 @@ impl Linker for Ld64Linker {
         self.args.push("-o".to_owned());
         self.args.push(path_str.to_owned());
 
-        // Ensure that the `install_name` is not a full path as it is used as a unique
-        // identifier on MacOS
+        // Ensure that the `install_name` is not a full path as it is used as a
+        // unique identifier on MacOS
         self.args.push("-install_name".to_owned());
         self.args.push(filename_str.to_owned());
 
@@ -874,6 +914,10 @@ impl Linker for MsvcLinker {
         // the DLL then overwrote it. That was a file written purely to be
         // destroyed, at about a millisecond per link.
         self.args.push("/NOIMPLIB".to_owned());
+        // A timestamp made from the contents instead of the clock, so the
+        // same program links to the same bytes: an update certificate names
+        // the old library by its hash.
+        self.args.push("/Brepro".to_owned());
         self.args.push(format!("/OUT:{dll_path_str}"));
         Ok(())
     }

@@ -2774,3 +2774,49 @@ fn a_field_write_into_an_invariant_struct_in_an_array_is_unproven() {
     assert_eq!(verdicts.len(), 1, "{:#?}", r.obligations);
     assert_ne!(verdicts[0], Verdict::Proven);
 }
+
+/// A nonlinear goal that needs a product only as one value is proven with
+/// the product abstracted, and one that needs what multiplication means
+/// still goes to the real query: both are proven, and a false one is not.
+#[test]
+fn a_nonlinear_goal_is_tried_with_its_products_abstracted() {
+    let bound = report(
+        r#"
+    func inside(a: u64, b: u64, x: u64) -> bool
+        requires x < x + 1
+        requires x + 1 <= a * b
+        ensures result
+    {
+        x < b * a
+    }"#,
+        "inside",
+    );
+    assert!(all_proven(&bound), "{bound:#?}");
+
+    let meaning = report(
+        r#"
+    func six(a: u64, b: u64) -> u64
+        requires a == 2 && b == 3
+        ensures result == 6
+    {
+        a * b
+    }"#,
+        "six",
+    );
+    assert!(all_proven(&meaning), "{meaning:#?}");
+
+    let wrong = report(
+        r#"
+    func seven(a: u64, b: u64) -> u64
+        requires a == 2 && b == 3
+        ensures result == 7
+    {
+        a * b
+    }"#,
+        "seven",
+    );
+    assert!(
+        refuted(&wrong, &ObligationKind::Postcondition).is_some(),
+        "{wrong:#?}"
+    );
+}

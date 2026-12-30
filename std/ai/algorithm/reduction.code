@@ -203,8 +203,8 @@ public func argmin(t: TensorF32) -> usize {
 
 // `dst[r] = sum(src[r, :])` for every row of the matrix view.
 public func row_sums(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     let mut r: usize = 0;
     while r < rows && r < dst.count() {
         dst.set(r, sum_range(src, r * cols, cols));
@@ -214,8 +214,8 @@ public func row_sums(src: TensorF32, dst: TensorF32) {
 
 // `dst[r] = mean(src[r, :])` for every row of the matrix view.
 public func row_means(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     if cols == 0 {
         return;
     }
@@ -228,8 +228,8 @@ public func row_means(src: TensorF32, dst: TensorF32) {
 
 // `dst[r] = max(src[r, :])` for every row of the matrix view.
 public func row_maxes(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     let mut r: usize = 0;
     while r < rows && r < dst.count() {
         if cols == 0 {
@@ -258,8 +258,8 @@ public func row_maxes(src: TensorF32, dst: TensorF32) {
 // below 2^24, which is past the point where a single row this wide is
 // plausible.
 public func row_argmaxes(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     let mut r: usize = 0;
     while r < rows && r < dst.count() {
         if cols == 0 {

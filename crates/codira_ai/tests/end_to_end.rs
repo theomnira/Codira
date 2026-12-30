@@ -3,11 +3,10 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - End-to-end tests: an MLP trained to a loss threshold on two
-//!   deterministic synthetic tasks (XOR, two interleaved spirals), and a
-//!   tiny causal transformer whose whole forward/backward pass is
-//!   gradient-checked, checked for causality, and trained to fit a
-//!   sequence.
+//! - End-to-end tests: an MLP trained to a loss threshold on two deterministic
+//!   synthetic tasks (XOR, two interleaved spirals), and a tiny causal
+//!   transformer whose whole forward/backward pass is gradient-checked, checked
+//!   for causality, and trained to fit a sequence.
 
 use codira_ai::{
     autograd::check::check_gradients,

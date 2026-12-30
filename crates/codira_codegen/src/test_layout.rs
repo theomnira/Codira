@@ -3,10 +3,10 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Checks that `codira_hir::layout`, the backend-independent value layout
-//!   the Cranelift backend reads, places every scalar where LLVM places it in
-//!   the type this backend gives the value, and agrees on size and alignment:
-//!   a value stored by one backend's code reads back in the other's, and the
+//! - Checks that `codira_hir::layout`, the backend-independent value layout the
+//!   Cranelift backend reads, places every scalar where LLVM places it in the
+//!   type this backend gives the value, and agrees on size and alignment: a
+//!   value stored by one backend's code reads back in the other's, and the
 //!   collector traces both at the same offsets.
 
 use codira_hir::{

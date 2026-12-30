@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - Lazily initialised module-level `let`s across hot reloads: the value is
-//!   kept while the initializer and everything it reaches is unchanged, and
-//!   the next read computes it again when any of them changed, however many
-//!   calls below the initializer. The tests watch the collector's allocated
-//!   memory, which holds a large `String` exactly while the cell holds it.
+//!   kept while the initializer and everything it reaches is unchanged, and the
+//!   next read computes it again when any of them changed, however many calls
+//!   below the initializer. The tests watch the collector's allocated memory,
+//!   which holds a large `String` exactly while the cell holds it.
 
 use codira_test::CompileAndRunTestDriver;
 

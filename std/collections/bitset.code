@@ -1,287 +1,229 @@
 // std/collections/bitset.code
-// BitSet — a compact set of non-negative integers stored as a bit vector.
-// Each bit in the backing storage represents whether a number is in the set.
-// Extremely memory-efficient: stores 64 elements per u64 word.
+// BitSet: a set of the integers in `0..capacity`, one bit each.
+//
+//     import std.collections.bitset.{BitSet}
+//
+//     let seen = BitSet.new(1000)
+//     seen.insert(42)
+//     println(seen.contains(42), " ", seen.count())
+//
+// 64 members per `u64` word, in a growable array. Operations between two
+// sets (`union`, `intersection`, ..) need equal capacities and panic
+// otherwise; an index at or past the capacity panics. A `BitSet` is a
+// class: assigning or passing it shares the one set.
+//
+// This file used to keep its words in raw memory through `Pointer[u64]`;
+// its free functions (`set(bs, i) -> BitSet`, `bitset_union(a, b)`, ..)
+// are now methods.
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BitSet
-// ─────────────────────────────────────────────────────────────────────────────
-
-let BITS_PER_WORD: usize = 64;
+import root.bit.bit.{pop_count, count_trailing_zeros};
+import root.sys.terminate.{panic};
 
 public class BitSet {
-    words:     Pointer[u64],
-    num_words: usize,
-    capacity:  usize,  // max bit index + 1
+    words: [u64],
+    // Members are `0..capacity`.
+    capacity: usize,
 }
 
-// ── Construction ─────────────────────────────────────────────────────────────
-
-/// Creates a BitSet that can represent integers in [0, capacity).
-public func bitset_new(capacity: usize) -> BitSet {
-    let nw = (capacity + BITS_PER_WORD - 1) / BITS_PER_WORD;
-    let words = heap_alloc(nw);
-    // Zero all words
-    var i: usize = 0;
-    while i < nw {
-        raw_store(words, i, 0 as u64);
-        i = i + 1;
-    }
-    return BitSet { words: words, num_words: nw, capacity: capacity };
-}
-
-/// Creates a BitSet with all bits in [0, capacity) set to 1.
-public func bitset_full(capacity: usize) -> BitSet {
-    let bs = bitset_new(capacity);
-    var i: usize = 0;
-    while i < bs.num_words {
-        raw_store(bs.words, i, 0xFFFFFFFFFFFFFFFF as u64);
-        i = i + 1;
-    }
-    // Mask off trailing bits in the last word
-    let trailing = capacity % BITS_PER_WORD;
-    if trailing > 0 && bs.num_words > 0 {
-        let mask = (1 as u64 << (trailing as u64)) - 1;
-        raw_store(bs.words, bs.num_words - 1, mask);
-    }
-    return bs;
-}
-
-// ── Internal ─────────────────────────────────────────────────────────────────
-
-func word_index(bit: usize) -> usize {
-    return bit / BITS_PER_WORD;
-}
-
-func bit_mask(bit: usize) -> u64 {
-    return 1 as u64 << ((bit % BITS_PER_WORD) as u64);
-}
-
-// ── Core API ─────────────────────────────────────────────────────────────────
-
-/// Returns the maximum number of bits (capacity) of the bitset.
-public func capacity(this: BitSet) -> usize {
-    return this.capacity;
-}
-
-/// Sets bit `index` to 1. Panics if out of range.
-public func set(this: BitSet, index: usize) -> BitSet {
-    if index >= this.capacity {
-        panic("BitSet.set: index out of range");
-    }
-    let wi = word_index(index);
-    let w = raw_load(this.words, wi);
-    raw_store(this.words, wi, w | bit_mask(index));
-    return this;
-}
-
-/// Clears bit `index` to 0. Panics if out of range.
-public func clear_bit(this: BitSet, index: usize) -> BitSet {
-    if index >= this.capacity {
-        panic("BitSet.clear_bit: index out of range");
-    }
-    let wi = word_index(index);
-    let w = raw_load(this.words, wi);
-    raw_store(this.words, wi, w & ~bit_mask(index));
-    return this;
-}
-
-/// Returns the value of bit `index` (true = set, false = clear).
-public func get(this: BitSet, index: usize) -> bool {
-    if index >= this.capacity {
-        panic("BitSet.get: index out of range");
-    }
-    let wi = word_index(index);
-    let w = raw_load(this.words, wi);
-    return (w & bit_mask(index)) != 0;
-}
-
-/// Toggles bit `index`.
-public func toggle(this: BitSet, index: usize) -> BitSet {
-    if index >= this.capacity {
-        panic("BitSet.toggle: index out of range");
-    }
-    let wi = word_index(index);
-    let w = raw_load(this.words, wi);
-    raw_store(this.words, wi, w ^ bit_mask(index));
-    return this;
-}
-
-/// Sets all bits to 0.
-public func clear(this: BitSet) -> BitSet {
-    var i: usize = 0;
-    while i < this.num_words {
-        raw_store(this.words, i, 0 as u64);
-        i = i + 1;
-    }
-    return this;
-}
-
-// ── Counting ─────────────────────────────────────────────────────────────────
-
-/// Returns the number of bits that are set (popcount).
-public func count(this: BitSet) -> usize {
-    var total: usize = 0;
-    var i: usize = 0;
-    while i < this.num_words {
-        total = total + popcount64(raw_load(this.words, i));
-        i = i + 1;
-    }
-    return total;
-}
-
-/// Hardware-assisted population count for a 64-bit word.
-func popcount64(x: u64) -> usize {
-    // Kernighan's bit-counting algorithm
-    var v = x;
-    var c: usize = 0;
-    while v != 0 {
-        v = v & (v - 1);
-        c = c + 1;
-    }
-    return c;
-}
-
-/// Returns true if at least one bit is set.
-public func any(this: BitSet) -> bool {
-    var i: usize = 0;
-    while i < this.num_words {
-        if raw_load(this.words, i) != 0 {
-            return true;
+extend BitSet {
+    // An empty set of the integers in `0..capacity`.
+    public func new(capacity: usize) -> BitSet {
+        let words: [u64] = []
+        var i: usize = 0
+        while i < (capacity + 63) / 64 {
+            words.push(0)
+            i += 1
         }
-        i = i + 1;
+        BitSet { words: words, capacity: capacity }
     }
-    return false;
-}
 
-/// Returns true if every bit in [0, capacity) is set.
-public func all(this: BitSet) -> bool {
-    return count(this) == this.capacity;
-}
-
-/// Returns true if no bits are set.
-public func none_set(this: BitSet) -> bool {
-    return !any(this);
-}
-
-// ── Bitwise set operations ───────────────────────────────────────────────────
-// Both operands must have the same capacity.
-
-/// Bitwise OR — union of two bitsets.
-public func bitset_union(a: BitSet, b: BitSet) -> BitSet {
-    if a.capacity != b.capacity {
-        panic("BitSet.union: capacity mismatch");
-    }
-    let out = bitset_new(a.capacity);
-    var i: usize = 0;
-    while i < a.num_words {
-        raw_store(out.words, i, raw_load(a.words, i) | raw_load(b.words, i));
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Bitwise AND — intersection of two bitsets.
-public func bitset_intersection(a: BitSet, b: BitSet) -> BitSet {
-    if a.capacity != b.capacity {
-        panic("BitSet.intersection: capacity mismatch");
-    }
-    let out = bitset_new(a.capacity);
-    var i: usize = 0;
-    while i < a.num_words {
-        raw_store(out.words, i, raw_load(a.words, i) & raw_load(b.words, i));
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Bitwise AND-NOT — difference (a \ b).
-public func bitset_difference(a: BitSet, b: BitSet) -> BitSet {
-    if a.capacity != b.capacity {
-        panic("BitSet.difference: capacity mismatch");
-    }
-    let out = bitset_new(a.capacity);
-    var i: usize = 0;
-    while i < a.num_words {
-        raw_store(out.words, i, raw_load(a.words, i) & ~raw_load(b.words, i));
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Bitwise XOR — symmetric difference.
-public func bitset_symmetric_difference(a: BitSet, b: BitSet) -> BitSet {
-    if a.capacity != b.capacity {
-        panic("BitSet.symmetric_difference: capacity mismatch");
-    }
-    let out = bitset_new(a.capacity);
-    var i: usize = 0;
-    while i < a.num_words {
-        raw_store(out.words, i, raw_load(a.words, i) ^ raw_load(b.words, i));
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Bitwise NOT — complement of the bitset.
-public func bitset_complement(this: BitSet) -> BitSet {
-    let out = bitset_new(this.capacity);
-    var i: usize = 0;
-    while i < this.num_words {
-        raw_store(out.words, i, ~raw_load(this.words, i));
-        i = i + 1;
-    }
-    // Mask off trailing bits
-    let trailing = this.capacity % BITS_PER_WORD;
-    if trailing > 0 && out.num_words > 0 {
-        let mask = (1 as u64 << (trailing as u64)) - 1;
-        let last = raw_load(out.words, out.num_words - 1);
-        raw_store(out.words, out.num_words - 1, last & mask);
-    }
-    return out;
-}
-
-/// Returns true if `a` is a subset of `b`.
-public func bitset_is_subset(a: BitSet, b: BitSet) -> bool {
-    if a.capacity != b.capacity {
-        panic("BitSet.is_subset: capacity mismatch");
-    }
-    var i: usize = 0;
-    while i < a.num_words {
-        let wa = raw_load(a.words, i);
-        let wb = raw_load(b.words, i);
-        if (wa & wb) != wa {
-            return false;
+    // The set of every integer in `0..capacity`.
+    public func full(capacity: usize) -> BitSet {
+        let set = BitSet.new(capacity)
+        var i: usize = 0
+        while i < set.words.len() {
+            set.words[i] = 0xFFFF_FFFF_FFFF_FFFF
+            i += 1
         }
-        i = i + 1;
+        set.trim()
+        set
     }
-    return true;
-}
 
-/// Returns true if `a` is a superset of `b`.
-public func bitset_is_superset(a: BitSet, b: BitSet) -> bool {
-    return bitset_is_subset(b, a);
-}
+    public func capacity(self) -> usize {
+        self.capacity
+    }
 
-// ── Iteration ────────────────────────────────────────────────────────────────
+    // Adds `index`; returns whether it was new.
+    public func insert(self, index: usize) -> bool {
+        let (word, mask) = self.locate(index)
+        let was = self.words[word] & mask != 0
+        self.words[word] = self.words[word] | mask
+        return !was
+    }
 
-/// Returns a List of all set bit indices.
-public func to_indices(this: BitSet) -> List[usize] {
-    var out = list_new();
-    var i: usize = 0;
-    while i < this.capacity {
-        if get(this, i) {
-            out = push(out, i);
+    // Removes `index`; returns whether it was there.
+    public func remove(self, index: usize) -> bool {
+        let (word, mask) = self.locate(index)
+        let was = self.words[word] & mask != 0
+        self.words[word] = self.words[word] & ~mask
+        was
+    }
+
+    public func contains(self, index: usize) -> bool {
+        let (word, mask) = self.locate(index)
+        self.words[word] & mask != 0
+    }
+
+    // Adds `index` if it is absent, removes it if present; returns whether
+    // it is in the set now.
+    public func toggle(self, index: usize) -> bool {
+        let (word, mask) = self.locate(index)
+        self.words[word] = self.words[word] ^ mask
+        self.words[word] & mask != 0
+    }
+
+    // Removes every member.
+    public func clear(self) {
+        var i: usize = 0
+        while i < self.words.len() {
+            self.words[i] = 0
+            i += 1
         }
-        i = i + 1;
     }
-    return out;
-}
 
-// ── Cleanup ──────────────────────────────────────────────────────────────────
+    // The number of members.
+    public func count(self) -> usize {
+        var total: usize = 0
+        for word in self.words {
+            total += pop_count(word) as usize
+        }
+        total
+    }
 
-public func drop(this: BitSet) {
-    if this.num_words > 0 {
-        heap_free(this.words);
+    public func is_empty(self) -> bool {
+        for word in self.words {
+            if word != 0 {
+                return false
+            }
+        }
+        true
+    }
+
+    // Whether every integer in `0..capacity` is a member.
+    public func is_full(self) -> bool {
+        self.count() == self.capacity
+    }
+
+    // A new set of the members of either.
+    public func union(self, other: BitSet) -> BitSet {
+        let out = self.same_capacity(other)
+        var i: usize = 0
+        while i < out.words.len() {
+            out.words[i] = self.words[i] | other.words[i]
+            i += 1
+        }
+        out
+    }
+
+    // A new set of the members of both.
+    public func intersection(self, other: BitSet) -> BitSet {
+        let out = self.same_capacity(other)
+        var i: usize = 0
+        while i < out.words.len() {
+            out.words[i] = self.words[i] & other.words[i]
+            i += 1
+        }
+        out
+    }
+
+    // A new set of the members of `self` that are not in `other`.
+    public func difference(self, other: BitSet) -> BitSet {
+        let out = self.same_capacity(other)
+        var i: usize = 0
+        while i < out.words.len() {
+            out.words[i] = self.words[i] & ~other.words[i]
+            i += 1
+        }
+        out
+    }
+
+    // A new set of the members of exactly one.
+    public func symmetric_difference(self, other: BitSet) -> BitSet {
+        let out = self.same_capacity(other)
+        var i: usize = 0
+        while i < out.words.len() {
+            out.words[i] = self.words[i] ^ other.words[i]
+            i += 1
+        }
+        out
+    }
+
+    // A new set of the integers in `0..capacity` that are not members.
+    public func complement(self) -> BitSet {
+        let out = BitSet.new(self.capacity)
+        var i: usize = 0
+        while i < out.words.len() {
+            out.words[i] = ~self.words[i]
+            i += 1
+        }
+        out.trim()
+        out
+    }
+
+    // Whether every member is also in `other`.
+    public func is_subset(self, other: BitSet) -> bool {
+        let _ = self.same_capacity(other)
+        var i: usize = 0
+        while i < self.words.len() {
+            if self.words[i] & ~other.words[i] != 0 {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    public func is_superset(self, other: BitSet) -> bool {
+        other.is_subset(self)
+    }
+
+    // The members, smallest first.
+    public func to_indices(self) -> [usize] {
+        let out: [usize] = []
+        var i: usize = 0
+        while i < self.words.len() {
+            var word = self.words[i]
+            while word != 0 {
+                out.push(i * 64 + count_trailing_zeros(word) as usize)
+                word = word & (word - 1)
+            }
+            i += 1
+        }
+        out
+    }
+
+    // The word and bit of `index`; panics past the capacity.
+    func locate(self, index: usize) -> (usize, u64) {
+        if index >= self.capacity {
+            panic("BitSet: index out of range")
+        }
+        (index / 64, (1 as u64) << ((index % 64) as u64))
+    }
+
+    // An empty set of the same capacity; panics if `other`'s differs.
+    func same_capacity(self, other: BitSet) -> BitSet {
+        if self.capacity != other.capacity {
+            panic("BitSet: the two sets have different capacities")
+        }
+        BitSet.new(self.capacity)
+    }
+
+    // Clears the bits of the last word past the capacity.
+    func trim(self) {
+        let used = self.capacity % 64
+        if used != 0 && !self.words.is_empty() {
+            let last = self.words.len() - 1
+            self.words[last] = self.words[last] & (((1 as u64) << (used as u64)) - 1)
+        }
     }
 }

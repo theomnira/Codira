@@ -3,11 +3,10 @@
 //! Date: August 6, 2026
 //!
 //! Functionality:
-//! - Reports a number literal that does not fit its type: an integer above
-//!   the type's maximum (or, directly under unary minus, below its
-//!   minimum), and a finite float literal typed `f32` that rounds to
-//!   infinity there.
-//!   Every literal of the body is checked, wherever it is nested.
+//! - Reports a number literal that does not fit its type: an integer above the
+//!   type's maximum (or, directly under unary minus, below its minimum), and a
+//!   finite float literal typed `f32` that rounds to infinity there. Every
+//!   literal of the body is checked, wherever it is nested.
 use rustc_hash::FxHashSet;
 
 use super::ExprValidator;

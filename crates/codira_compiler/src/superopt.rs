@@ -3,14 +3,13 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Runs the experimental superoptimiser (`codira build --superoptimize`,
-//!   see `codira_superopt::library`) on a linked library: the straight-line
-//!   integer tail of each of the module group's functions is replaced by a
-//!   cheaper sequence Z3 proves equal, in place. Functions that must run in
-//!   constant time (`oblivious`, `@constant_time`) are never touched.
+//! - Runs the experimental superoptimiser (`codira build --superoptimize`, see
+//!   `codira_superopt::library`) on a linked library: the straight-line integer
+//!   tail of each of the module group's functions is replaced by a cheaper
+//!   sequence Z3 proves equal, in place. Functions that must run in constant
+//!   time (`oblivious`, `@constant_time`) are never touched.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use anyhow::Context as _;
 use codira_codegen::{CodeGenDatabase, ModuleGroupId};

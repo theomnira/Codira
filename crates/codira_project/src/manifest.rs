@@ -491,14 +491,18 @@ mod tests {
                 .parse()
                 .unwrap();
         assert!(on.capabilities().enforce);
-        let off: Manifest = "[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\nmode = \"off\"\n"
+        let off: Manifest =
+            "[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\nmode = \"off\"\n"
+                .parse()
+                .unwrap();
+        assert!(!off.capabilities().enforce);
+        let none: Manifest = "[package]\nname=\"test\"\nversion=\"0.2.0\"\n"
             .parse()
             .unwrap();
-        assert!(!off.capabilities().enforce);
-        let none: Manifest = "[package]\nname=\"test\"\nversion=\"0.2.0\"\n".parse().unwrap();
         assert!(!none.capabilities().enforce);
         for bad in ["mode = \"strict\"", "enforce = true", "mode = true"] {
-            let text = format!("[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\n{bad}\n");
+            let text =
+                format!("[package]\nname=\"test\"\nversion=\"0.2.0\"\n\n[capabilities]\n{bad}\n");
             assert!(text.parse::<Manifest>().is_err(), "{bad}");
         }
     }

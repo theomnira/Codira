@@ -4,9 +4,10 @@
 //!
 //! Functionality:
 //! - Tasks as fibers (`CODIRA_TASK_FIBERS=1`; off by default): each task a
-//!   stack of its own, switched in user space on the worker it started on, so a
-//!   task that waits gives its worker to another task instead of parking an OS
-//!   thread, and a task readied by a send runs next on the sender's worker.
+//!   stack of its own, switched in user space, so a task that waits gives its
+//!   worker to another task instead of parking an OS thread, and a task
+//!   readied by a send runs next on the sender's worker -- moving there if it
+//!   last ran on another (a *migration*). Idle workers steal ready fibers.
 //! - [`WaitQueue`], the wait primitive of channels, `select` and joins in both
 //!   modes: a fiber suspends on it, a thread waits on its condition variable.
 //! - The fiber's guard page, which turns a stack overflow into the same error
@@ -14,31 +15,49 @@
 //!
 //! # Model
 //!
-//! A task still runs to completion on one OS thread: a fiber is created by
-//! the worker that starts its task and is only ever resumed there (it is
-//! *pinned*). The runtime keeps state in thread-local storage that is the
-//! running task's -- the collector's mutator record (`FiberMutator`), the
-//! current task, the scopes and groups it has open, its priority, its
-//! run-time budgets, database scopes and transactions, and the last errors
-//! of its file, network, TLS and database calls -- and a switch exchanges
-//! all of it, so code on a fiber sees its own. Code that tracks *who* does
-//! something (a lazy global's initialisation) uses the fiber's
+//! A fiber is created by the worker that starts its task. Each time it is
+//! readied it may resume on another worker: the one whose send or receive
+//! readied it, or one that stole it from a busy worker's ready queue. The
+//! worker a fiber is queued on, or last ran on, is its *owner*, which counts
+//! it among its live fibers (a worker does not retire while it has any).
+//!
+//! The runtime keeps state in thread-local storage that is the running
+//! task's -- the collector's mutator record (`FiberMutator`), the current
+//! task, the scopes and groups it has open, its priority, its run-time
+//! budgets, database scopes and transactions, and the last errors of its
+//! file, network, TLS and database calls -- and a switch exchanges all of it,
+//! so code on a fiber sees its own wherever it runs. Code that tracks *who*
+//! does something (a lazy global's initialisation) uses the fiber's
 //! [`identity`], not the thread's. `agents/FIBERS_TLS_AUDIT.md` lists every
 //! thread-local and why each is swapped or left per thread.
-//! Moving a suspended fiber to another thread would need every such access
-//! re-read after a switch; that is not done.
+//!
+//! The compiler may compute the address of a thread-local once and reuse it
+//! within a function, across calls; after a suspension that resumed on
+//! another thread that address is the previous thread's. So every
+//! thread-local the runtime reads or writes in a function that can suspend
+//! (here, `tasks`, `safepoint::blocking`) goes through an accessor that is
+//! never inlined, which computes the address afresh. Suspension itself is
+//! never inlined either.
+//!
+//! `CODIRA_FIBER_MIGRATE=always` (a debug switch) moves every fiber, each
+//! time it is readied, to another worker than the one it last ran on, when
+//! there is one: run over the test suite, it exercises every suspension
+//! point resuming on a new thread.
 //!
 //! A worker runs, in order: the fiber in its *run-next* slot, the fibers in
-//! its ready queue, then new tasks (its deque, the injectors, stealing).
-//! Every 61st pick takes a new task first, so tasks waiting to start are
-//! never starved by a worker's own fibers.
+//! its ready queue, then new tasks (its deque, the injectors, stealing),
+//! then fibers stolen from other workers' ready queues. Every 61st pick
+//! takes a new task first, so tasks waiting to start are never starved by a
+//! worker's own fibers.
 //!
 //! # Run-next and its bound
 //!
-//! A send or receive that readies a fiber suspended on the same worker
-//! puts it in the run-next slot (a fiber already there moves to the back
-//! of the ready queue); one suspended on another worker goes to that
-//! worker's inbox, which wakes it if it sleeps. A ping-pong pair -- two
+//! A send or receive on a worker that readies a fiber puts it in that
+//! worker's run-next slot (a fiber already there moves to the back of the
+//! ready queue), wherever the fiber last ran; if other workers sleep, one is
+//! woken to steal. A fiber readied by a thread that is not a fiber worker
+//! (an I/O thread, the host) goes to its owner's ready queue, which wakes
+//! the owner if it sleeps. A ping-pong pair -- two
 //! fibers that keep readying each other -- would otherwise keep a worker to
 //! itself: after [`RUN_NEXT_STREAK`] picks from the slot in a row, or
 //! [`RUN_NEXT_SLICE`] of them, the next pick comes from the ready queue.
@@ -55,10 +74,15 @@
 //! the switch. Every wait re-checks its condition, so an early or spurious
 //! wake-up only costs a look.
 //!
+//! A fiber's body (its coroutine, mutator and saved state) is touched only
+//! by the thread that runs it. Hand-offs go through the ready queues' locks
+//! and the fiber's state (`wake`), so the thread that resumes it next sees
+//! everything the previous one wrote.
+//!
 //! # Blocking calls
 //!
-//! A fiber that blocked its OS thread would block every fiber pinned to
-//! it, and a fiber waiting for one of those would deadlock. So
+//! A fiber that blocked its OS thread would block every fiber queued on
+//! it, and a fiber waiting for one of those could deadlock. So
 //! `blocking_io` on a fiber runs its function on an I/O thread and suspends
 //! the fiber until it returns (the function touches neither the GC heap
 //! nor Codira values, which is what makes moving it sound). Foreign code
@@ -136,18 +160,39 @@ pub(super) struct Fiber {
     /// (`identity`).
     id: u64,
     state: AtomicU8,
-    /// The worker it is pinned to.
-    owner: Arc<Inbox>,
-    /// Touched only by the owner's thread, while the fiber is not running
-    /// or by the switch itself.
+    /// The worker it is queued on or last ran on, which counts it live.
+    owner: Mutex<Arc<Inbox>>,
+    /// Touched only by the thread that runs the fiber, while it switches to
+    /// and from it (see `resume`).
     body: UnsafeCell<Option<Body>>,
 }
 
-// SAFETY: `body` is only touched on the owner's thread (see `resume`);
-// everything else is atomic or locked.
+// SAFETY: `body` is only touched by the thread running the fiber, which got
+// it through a ready queue's lock or the state's `AcqRel` exchange from the
+// thread that ran it before (see the module's "Waiting"). The coroutine in
+// it is `!Send` only because a closure it runs might hold thread-bound
+// values: ours runs a `Job`, which is `Send`, and the thread-locals the
+// task's code uses are exchanged at every switch or re-read after it
+// (`agents/FIBERS_TLS_AUDIT.md`). Everything else is atomic or locked.
 unsafe impl Send for Fiber {}
 // SAFETY: as above.
 unsafe impl Sync for Fiber {}
+
+impl Fiber {
+    /// Makes `to` the fiber's owner, moving its count of live fibers there.
+    fn move_to(&self, to: &Arc<Inbox>) {
+        let mut owner = self.owner.lock();
+        if !Arc::ptr_eq(&owner, to) {
+            to.live.fetch_add(1, Ordering::SeqCst);
+            owner.live.fetch_sub(1, Ordering::SeqCst);
+            *owner = Arc::clone(to);
+        }
+    }
+
+    fn owner(&self) -> Arc<Inbox> {
+        Arc::clone(&self.owner.lock())
+    }
+}
 
 struct Body {
     coroutine: Coroutine<(), (), (), DefaultStack>,
@@ -197,25 +242,70 @@ impl TaskTls {
     }
 }
 
-/// A worker's inbox: fibers readied by other threads.
+/// A worker's ready queue, which other threads push to and steal from.
 pub(super) struct Inbox {
-    queue: Mutex<VecDeque<Arc<Fiber>>>,
+    queue: Mutex<Ready>,
+    /// `queue`'s length, read without the lock.
     pending: AtomicUsize,
     /// The worker is asleep (or about to be) and must be woken for a push.
     asleep: AtomicBool,
+    /// Fibers this worker owns: queued on it, running or suspended there.
+    live: AtomicUsize,
+}
+
+pub(super) struct Ready {
+    fibers: VecDeque<Arc<Fiber>>,
+    /// The worker has retired: nothing may be queued on it any more.
+    retired: bool,
+}
+
+impl Inbox {
+    /// Queues `fiber` here, making this its owner; gives it back if the
+    /// worker has retired.
+    fn push(self: &Arc<Self>, fiber: Arc<Fiber>) -> Result<(), Arc<Fiber>> {
+        let mut ready = self.queue.lock();
+        if ready.retired {
+            return Err(fiber);
+        }
+        fiber.move_to(self);
+        ready.fibers.push_back(fiber);
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<Arc<Fiber>> {
+        if self.pending.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut ready = self.queue.lock();
+        let fiber = ready.fibers.pop_front()?;
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+        Some(fiber)
+    }
+}
+
+/// The ready queues of the fiber workers that have not retired, for
+/// stealing and forced migration.
+static INBOXES: Mutex<Vec<Arc<Inbox>>> = parking_lot::const_mutex(Vec::new());
+
+/// Whether `CODIRA_FIBER_MIGRATE=always`: every readied fiber moves to
+/// another worker (see the module's documentation).
+fn migrate_always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS
+        .get_or_init(|| std::env::var("CODIRA_FIBER_MIGRATE").is_ok_and(|value| value == "always"))
 }
 
 /// The fiber side of a worker.
 struct FiberWorker {
     inbox: Arc<Inbox>,
-    ready: VecDeque<Arc<Fiber>>,
     run_next: Option<Arc<Fiber>>,
     streak: u32,
     streak_started: Instant,
     picks: u32,
-    /// Fibers created here and not yet finished.
-    live: usize,
     stacks: Vec<DefaultStack>,
+    /// Where the next forced migration looks first.
+    rotor: usize,
 }
 
 thread_local! {
@@ -229,8 +319,12 @@ thread_local! {
     static GUARD_PAGE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
+// Every accessor of these thread-locals is `#[inline(never)]`: code on a
+// fiber calls them before and after suspending (see the module's
+// documentation).
+
 /// Whether code is running on a fiber on this thread.
-#[inline]
+#[inline(never)]
 pub(super) fn on_fiber() -> bool {
     !RUNNING_FIBER.with(Cell::get).is_null()
 }
@@ -238,6 +332,7 @@ pub(super) fn on_fiber() -> bool {
 /// The identity of the fiber running on this thread, if any: what code
 /// that tracks *who* is doing something (a lazy global's initialisation)
 /// must use instead of the thread, which runs other fibers meanwhile.
+#[inline(never)]
 pub(crate) fn identity() -> Option<u64> {
     let fiber = RUNNING_FIBER.with(Cell::get);
     // SAFETY: the worker holds an `Arc` of the running fiber while it runs.
@@ -245,6 +340,7 @@ pub(crate) fn identity() -> Option<u64> {
 }
 
 /// The fiber running on this thread.
+#[inline(never)]
 fn current() -> Arc<Fiber> {
     let fiber = RUNNING_FIBER.with(Cell::get);
     assert!(!fiber.is_null(), "not on a fiber");
@@ -260,47 +356,83 @@ fn current() -> Arc<Fiber> {
 pub(super) fn register_worker() {
     install_fault_handler();
     ensure_alternate_signal_stack();
+    let inbox = Arc::new(Inbox {
+        queue: Mutex::new(Ready {
+            fibers: VecDeque::new(),
+            retired: false,
+        }),
+        pending: AtomicUsize::new(0),
+        asleep: AtomicBool::new(false),
+        live: AtomicUsize::new(0),
+    });
+    INBOXES.lock().push(Arc::clone(&inbox));
     WORKER.with(|worker| {
         *worker.borrow_mut() = Some(FiberWorker {
-            inbox: Arc::new(Inbox {
-                queue: Mutex::new(VecDeque::new()),
-                pending: AtomicUsize::new(0),
-                asleep: AtomicBool::new(false),
-            }),
-            ready: VecDeque::new(),
+            inbox,
             run_next: None,
             streak: 0,
             streak_started: Instant::now(),
             picks: 0,
-            live: 0,
             stacks: Vec::new(),
+            rotor: 0,
         });
     });
 }
 
-/// Fibers created on this worker and not yet finished.
-pub(super) fn live() -> usize {
-    WORKER.with(|worker| worker.borrow().as_ref().map_or(0, |worker| worker.live))
+/// This worker's ready queue.
+fn local_inbox() -> Option<Arc<Inbox>> {
+    WORKER.with(|worker| worker.borrow().as_ref().map(|w| Arc::clone(&w.inbox)))
 }
 
-/// Whether this worker has a fiber to run (or one waiting in its inbox).
+/// Retires this worker's fiber side if it owns no fiber: nothing can be
+/// queued on it afterwards. Returns whether it did; a worker may only exit
+/// once it has.
+pub(super) fn retire() -> bool {
+    let Some(inbox) = local_inbox() else {
+        return true;
+    };
+    {
+        let mut ready = inbox.queue.lock();
+        if inbox.live.load(Ordering::SeqCst) != 0 || !ready.fibers.is_empty() {
+            return false;
+        }
+        ready.retired = true;
+    }
+    INBOXES.lock().retain(|other| !Arc::ptr_eq(other, &inbox));
+    WORKER.with(|worker| worker.borrow_mut().take());
+    true
+}
+
+/// Whether this worker has a fiber to run, or another worker has one
+/// ready to steal.
+#[inline(never)]
 pub(super) fn has_work() -> bool {
-    WORKER.with(|worker| {
-        worker.borrow().as_ref().is_some_and(|worker| {
-            worker.run_next.is_some()
-                || !worker.ready.is_empty()
-                || worker.inbox.pending.load(Ordering::SeqCst) > 0
+    let local = WORKER.with(|worker| {
+        worker.borrow().as_ref().map(|worker| {
+            worker.run_next.is_some() || worker.inbox.pending.load(Ordering::SeqCst) > 0
         })
-    })
+    });
+    match local {
+        Some(true) => true,
+        Some(false) => stealable(),
+        None => false,
+    }
+}
+
+/// Whether some worker's ready queue holds a fiber.
+fn stealable() -> bool {
+    INBOXES
+        .lock()
+        .iter()
+        .any(|inbox| inbox.pending.load(Ordering::SeqCst) > 0)
 }
 
 /// Whether this worker has another fiber ready besides the running one.
+#[inline(never)]
 pub(super) fn others_ready() -> bool {
     WORKER.with(|worker| {
         worker.borrow().as_ref().is_some_and(|worker| {
-            worker.run_next.is_some()
-                || !worker.ready.is_empty()
-                || worker.inbox.pending.load(Ordering::Relaxed) > 0
+            worker.run_next.is_some() || worker.inbox.pending.load(Ordering::Relaxed) > 0
         })
     })
 }
@@ -322,14 +454,6 @@ pub(super) fn next() -> Option<Arc<Fiber>> {
     WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let worker = worker.as_mut()?;
-        if worker.inbox.pending.load(Ordering::SeqCst) > 0 {
-            let mut inbox = worker.inbox.queue.lock();
-            worker
-                .inbox
-                .pending
-                .fetch_sub(inbox.len(), Ordering::SeqCst);
-            worker.ready.extend(inbox.drain(..));
-        }
         worker.picks = worker.picks.wrapping_add(1);
         if worker.picks % NEW_TASK_EVERY == 0 {
             return None;
@@ -343,11 +467,41 @@ pub(super) fn next() -> Option<Arc<Fiber>> {
                 return Some(fiber);
             }
             // The streak is used up: the ready queue goes first.
-            worker.ready.push_back(fiber);
+            enqueue_local(&worker.inbox, fiber);
         }
         worker.streak = 0;
-        worker.ready.pop_front()
+        worker.inbox.pop()
     })
+}
+
+/// Queues `fiber` on this worker's own ready queue (which cannot have
+/// retired: the worker is running).
+fn enqueue_local(inbox: &Arc<Inbox>, fiber: Arc<Fiber>) {
+    if inbox.push(fiber).is_err() {
+        unreachable!("a running worker's ready queue retired");
+    }
+}
+
+/// A fiber taken from another worker's ready queue, for this idle worker.
+pub(super) fn steal() -> Option<Arc<Fiber>> {
+    let own = local_inbox()?;
+    let others: Vec<Arc<Inbox>> = INBOXES
+        .lock()
+        .iter()
+        .filter(|inbox| !Arc::ptr_eq(inbox, &own) && inbox.pending.load(Ordering::SeqCst) > 0)
+        .cloned()
+        .collect();
+    for victim in others {
+        if let Some(fiber) = victim.pop() {
+            fiber.move_to(&own);
+            scheduler::scheduler()
+                .counters()
+                .fiber_steals
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(fiber);
+        }
+    }
+    None
 }
 
 /// Starts `job` as a fiber on this worker and runs it until it first
@@ -356,7 +510,7 @@ pub(super) fn start(job: Job) {
     let (stack, owner) = WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         let worker = worker.as_mut().expect("fibers start on fiber workers");
-        worker.live += 1;
+        worker.inbox.live.fetch_add(1, Ordering::SeqCst);
         scheduler::scheduler()
             .counters()
             .fibers
@@ -381,7 +535,7 @@ pub(super) fn start(job: Job) {
     let fiber = Arc::new(Fiber {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         state: AtomicU8::new(RUNNING),
-        owner,
+        owner: Mutex::new(owner),
         body: UnsafeCell::new(Some(Body {
             coroutine,
             mutator,
@@ -395,11 +549,13 @@ pub(super) fn start(job: Job) {
     resume(&fiber);
 }
 
-/// Runs `fiber` (pinned to this worker, ready) until it suspends or
+/// Runs `fiber` (ready, owned by this worker) until it suspends or
 /// finishes, and files it accordingly.
 pub(super) fn resume(fiber: &Arc<Fiber>) {
-    // SAFETY: only the owner's thread touches the body, and the fiber is
-    // not running (it is ready, and this thread is in its scheduler loop).
+    // SAFETY: this thread took the fiber off a ready queue (or the run-next
+    // slot, or started it), so no other thread touches the body until it is
+    // queued again; it is not running (this thread is in its scheduler
+    // loop).
     let body = unsafe { &mut *fiber.body.get() }
         .as_mut()
         .expect("a finished fiber was resumed");
@@ -429,11 +585,18 @@ pub(super) fn resume(fiber: &Arc<Fiber>) {
                 // Woken while it was parking, or yielding: ready again.
                 Err(_) => {
                     fiber.state.store(RUNNING, Ordering::Release);
-                    WORKER.with(|worker| {
-                        if let Some(worker) = worker.borrow_mut().as_mut() {
-                            worker.ready.push_back(Arc::clone(fiber));
+                    let fiber = Arc::clone(fiber);
+                    let fiber = if migrate_always() {
+                        match migrate(fiber) {
+                            Ok(()) => return,
+                            Err(fiber) => fiber,
                         }
-                    });
+                    } else {
+                        fiber
+                    };
+                    if let Some(inbox) = local_inbox() {
+                        enqueue_local(&inbox, fiber);
+                    }
                 }
             }
         }
@@ -452,9 +615,9 @@ fn finish(fiber: &Arc<Fiber>) {
     } = body;
     drop(mutator);
     let stack = coroutine.into_stack();
+    fiber.owner().live.fetch_sub(1, Ordering::SeqCst);
     WORKER.with(|worker| {
         if let Some(worker) = worker.borrow_mut().as_mut() {
-            worker.live -= 1;
             if worker.stacks.len() < STACK_POOL {
                 worker.stacks.push(stack);
             }
@@ -491,36 +654,116 @@ fn wake(fiber: Arc<Fiber>) {
     }
 }
 
-/// Puts a readied fiber where its worker runs it: this worker's run-next
-/// slot when it is pinned here, its own worker's inbox otherwise.
+/// Puts a readied fiber where it runs next: in the run-next slot of the
+/// worker that readied it (moving it there), or, readied by a thread that is
+/// not a fiber worker, on its owner's ready queue. Under forced migration,
+/// on another worker than the one it last ran on.
+#[inline(never)]
 fn schedule(fiber: Arc<Fiber>) {
+    let fiber = if migrate_always() {
+        match migrate(fiber) {
+            Ok(()) => return,
+            Err(fiber) => fiber,
+        }
+    } else {
+        fiber
+    };
     let local = WORKER.with(|worker| {
         let mut worker = worker.borrow_mut();
         match worker.as_mut() {
-            Some(worker) if Arc::ptr_eq(&worker.inbox, &fiber.owner) => {
+            Some(worker) => {
+                fiber.move_to(&worker.inbox);
                 if let Some(previous) = worker.run_next.replace(fiber) {
-                    worker.ready.push_back(previous);
+                    enqueue_local(&worker.inbox, previous);
                 }
-                None
+                Ok(worker.inbox.pending.load(Ordering::SeqCst) > 0)
             }
-            _ => Some(fiber),
+            None => Err(fiber),
         }
     });
-    let Some(fiber) = local else {
-        return;
-    };
-    let owner = Arc::clone(&fiber.owner);
-    owner.queue.lock().push_back(fiber);
-    owner.pending.fetch_add(1, Ordering::SeqCst);
-    if owner.asleep.load(Ordering::SeqCst) {
-        scheduler::scheduler().wake_sleepers();
+    match local {
+        // More is ready here than this worker runs next: let a sleeping
+        // worker steal it.
+        Ok(surplus) => {
+            if surplus {
+                scheduler::scheduler().wake_one_sleeper();
+            }
+        }
+        Err(fiber) => {
+            let owner = fiber.owner();
+            if let Err(fiber) = owner.push(fiber) {
+                // Unreachable: a worker that owns a fiber does not retire.
+                // Should it happen, any other worker will do.
+                place_anywhere(fiber);
+                return;
+            }
+            if owner.asleep.load(Ordering::SeqCst) {
+                scheduler::scheduler().wake_sleepers();
+            }
+        }
     }
+}
+
+/// Queues `fiber` on a worker other than its owner, if there is one
+/// (forced migration); gives it back otherwise.
+fn migrate(fiber: Arc<Fiber>) -> Result<(), Arc<Fiber>> {
+    let from = fiber.owner();
+    let start = WORKER.with(|worker| {
+        worker.borrow_mut().as_mut().map_or(0, |worker| {
+            worker.rotor = worker.rotor.wrapping_add(1);
+            worker.rotor
+        })
+    });
+    let targets: Vec<Arc<Inbox>> = INBOXES.lock().clone();
+    let count = targets.len();
+    let mut fiber = fiber;
+    for offset in 0..count {
+        let target = &targets[(start + offset) % count];
+        if Arc::ptr_eq(target, &from) {
+            continue;
+        }
+        match target.push(fiber) {
+            Ok(()) => {
+                scheduler::scheduler()
+                    .counters()
+                    .fiber_migrations
+                    .fetch_add(1, Ordering::Relaxed);
+                if target.asleep.load(Ordering::SeqCst) {
+                    scheduler::scheduler().wake_sleepers();
+                }
+                return Ok(());
+            }
+            Err(back) => fiber = back,
+        }
+    }
+    Err(fiber)
+}
+
+/// Queues `fiber` on any worker that has not retired.
+fn place_anywhere(fiber: Arc<Fiber>) {
+    let targets: Vec<Arc<Inbox>> = INBOXES.lock().clone();
+    let mut fiber = fiber;
+    for target in targets {
+        match target.push(fiber) {
+            Ok(()) => {
+                scheduler::scheduler().wake_sleepers();
+                return;
+            }
+            Err(back) => fiber = back,
+        }
+    }
+    super::fatal("a ready task has no worker to run on");
 }
 
 /// Suspends the running fiber, which has marked itself parking (or not, to
 /// just let others run), inside a blocking region so the collector scans
-/// it while it is away.
+/// it while it is away. It may resume on another thread.
+#[inline(never)]
 fn suspend() {
+    debug_assert!(
+        !crate::probation::in_guarded_call(),
+        "a fiber suspended inside a guarded call"
+    );
     let yielder = YIELDER.with(Cell::get);
     assert!(!yielder.is_null(), "a fiber without a yielder suspended");
     safepoint::blocking(|| {
@@ -534,6 +777,7 @@ fn suspend() {
 /// run before the current one goes on: for loops that wait by polling
 /// (`select` with `default`, `cancelled()`), which would otherwise keep a
 /// worker from the tasks they wait for.
+#[inline(never)]
 pub(super) fn yield_now() {
     if on_fiber() && (others_ready() || scheduler::scheduler().has_queued()) {
         suspend();
@@ -583,7 +827,9 @@ impl WaitQueue {
     /// suspends (inside a blocking region), a thread waits on the
     /// condition variable -- inside the blocking region the caller holds,
     /// as the scheduler's compensation (`block_begin`) is the caller's.
-    /// Returns with the lock held again. Wake-ups may be spurious.
+    /// Returns with the lock held again, on a fiber possibly on another
+    /// thread. Wake-ups may be spurious.
+    #[inline(never)]
     pub(crate) fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
         if on_fiber() {
             let fiber = current();

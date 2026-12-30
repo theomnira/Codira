@@ -505,8 +505,8 @@ fn marshal_struct() {
         .unwrap();
     test_struct(&mut qux, c1, c2);
 
-    // Verify the dispatch table works when a marshallable wrapper function exists
-    // alongside the original function.
+    // Verify the dispatch table works when a marshallable wrapper function
+    // exists alongside the original function.
     let mut baz2: StructRef<'_> = driver
         .runtime
         .invoke("baz_new_transitive", (int_data.0, bool_data.0))

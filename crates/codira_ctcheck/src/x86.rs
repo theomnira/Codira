@@ -572,7 +572,8 @@ impl Analysis<'_, '_> {
                                 .sp
                                 .map_or(state.stack_wild || !state.stack.is_empty(), |sp| {
                                     // The callee's offsets are from its entry,
-                                    // below which the return address was pushed.
+                                    // below which the return address was
+                                    // pushed.
                                     state.stack_tainted(sp - 8 + offset, *len)
                                 })
                         }

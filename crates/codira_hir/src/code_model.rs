@@ -26,12 +26,12 @@ pub(crate) use self::{
     session::{lower_session_query, session_protocol_query},
 };
 pub use self::{
-    r#const::Const,
     effect::{Effect, EffectData, EffectOpSig},
     function::{Function, FunctionData},
     module::{Module, ModuleDef},
     package::Package,
     primitive_type::PrimitiveType,
+    r#const::Const,
     r#enum::{Enum, EnumData, EnumLayout, EnumSlot, EnumVariant, VariantKind},
     r#impl::{AssocItem, Impl, ImplData},
     r#struct::{Field, Struct, StructData, StructKind, StructMemoryKind},

@@ -5,10 +5,9 @@
 //! Functionality:
 //! - `str` and `String` in JIT-compiled code: literals, the conversion of a
 //!   `str` to a `String`, printing, `+`, `+=`, the comparisons, `to_string()`
-//!   of numbers, `bool`s and text, and the builtin methods that read a
-//!   string or make a new one (`len`, `is_empty`, `char_count`, `hash`,
-//!   `contains`, `starts_with`, `ends_with`, `to_upper`, `to_lower`,
-//!   `replace`, `repeat`).
+//!   of numbers, `bool`s and text, and the builtin methods that read a string
+//!   or make a new one (`len`, `is_empty`, `char_count`, `hash`, `contains`,
+//!   `starts_with`, `ends_with`, `to_upper`, `to_lower`, `replace`, `repeat`).
 //!
 //! As on the LLVM backend (`codira_codegen`'s `ir::body::strings`), a `str` is
 //! `{ data, len }` and a `String` `{ buf, start, len }`, `buf` the handle of a
@@ -44,7 +43,7 @@ impl Translator<'_, '_> {
                     self.state.db,
                     &TyKind::Int(IntTy::u8()).intern(),
                 )
-                .ok_or_else(|| ())
+                .ok_or(())
                 .or_else(|()| self.unsupported("a string buffer without a layout"))?;
                 let payload =
                     self.builder
@@ -100,6 +99,7 @@ impl Translator<'_, '_> {
     }
 
     /// `x.to_string()` for an `x` of type `ty`.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_string_of(&mut self, ty: &Ty, value: &[Value]) -> Lowered {
         match ty.interned() {
             // Immutable, so the value itself is its own copy.

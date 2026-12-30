@@ -67,7 +67,11 @@ pub const FORMAT: &str = "codira-update-certificate/1";
 ///   a `requires` that reads the heap, or divides by anything but a non-zero
 ///   literal, is assumed only where it is defined (before, a scalar one was
 ///   assumed everywhere, which leans on every caller having been verified).
-pub const PROVER_REVISION: u32 = 1;
+/// - **2**: a function's fingerprint holds the value of every module-level
+///   `let` it reads (before, a function whose text was the same was skipped as
+///   identical although a constant it reads had another value), and an update
+///   that changes the variants of an enum is refused.
+pub const PROVER_REVISION: u32 = 2;
 
 fn is_zero(value: &u32) -> bool {
     *value == 0

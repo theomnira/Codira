@@ -6,8 +6,8 @@
 //! - End-to-end test of `std.env.env`: a Codira program run by the real
 //!   `codira` binary, in a process of its own with a known environment and
 //!   working directory, reads, sets and removes variables, lists them, reads
-//!   and changes the current directory, and reports the temporary directory
-//!   and its process id.
+//!   and changes the current directory, and reports the temporary directory and
+//!   its process id.
 //! - The error paths: an unset variable and an invalid name, and a directory
 //!   that does not exist.
 
@@ -23,6 +23,15 @@ fn std_dir() -> PathBuf {
         .unwrap()
 }
 
+/// `path` without the `\\?\` prefix `canonicalize` puts on Windows paths,
+/// as the process reports its directories.
+fn plain(path: std::path::PathBuf) -> std::path::PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) => std::path::PathBuf::from(rest),
+        None => path,
+    }
+}
+
 #[test]
 fn std_env_reads_and_changes_the_process_environment() {
     let dir = tempfile::Builder::new()
@@ -36,7 +45,7 @@ fn std_env_reads_and_changes_the_process_environment() {
     .unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     let target = tempfile::tempdir().unwrap();
-    let target_path = target.path().canonicalize().unwrap();
+    let target_path = plain(target.path().canonicalize().unwrap());
     let program = r#"
 import std.env.env.*
 import std.result.result.{Result}
@@ -98,13 +107,16 @@ public func main() {
     println(process_id() > 0)
 }
 "#
-    .replace("{target}", target_path.to_str().unwrap())
+    .replace(
+        "{target}",
+        &target_path.to_str().unwrap().replace('\\', "\\\\"),
+    )
     .replace("{long}", &"x".repeat(6000));
     std::fs::write(dir.path().join("src/mod.code"), program).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let tmp_path = tmp.path().canonicalize().unwrap();
+    let tmp_path = plain(tmp.path().canonicalize().unwrap());
     let work = tempfile::tempdir().unwrap();
-    let work_path = work.path().canonicalize().unwrap();
+    let work_path = plain(work.path().canonicalize().unwrap());
     let output = Command::new(env!("CARGO_BIN_EXE_codira"))
         .args(["run", "--manifest-path"])
         .arg(dir.path().join("codira.toml"))
@@ -113,6 +125,9 @@ public func main() {
         .env("CODIRA_STD_PATH", std_dir())
         .env("CODIRA_TEST_PRESET", "present")
         .env("TMPDIR", &tmp_path)
+        // Where Windows looks for the temporary directory.
+        .env("TMP", &tmp_path)
+        .env("TEMP", &tmp_path)
         .env_remove("CODIRA_TEST_UNSET")
         .output()
         .expect("failed to spawn codira");

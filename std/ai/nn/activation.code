@@ -295,8 +295,8 @@ public func softmax(src: TensorF32, dst: TensorF32) {
 // The form a batch of examples needs: normalizing across the whole tensor
 // would make every row's probabilities depend on every other row's.
 public func softmax_rows(src: TensorF32, dst: TensorF32) {
-    let rows = src.shape.dim(0);
-    let cols = src.shape.dim(1);
+    let rows = src.shape().dim(0);
+    let cols = src.shape().dim(1);
     if cols == 0 {
         return;
     }

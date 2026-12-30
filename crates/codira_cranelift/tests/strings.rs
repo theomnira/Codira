@@ -3,11 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - `str` and `String` on the Cranelift JIT: literals, conversion,
-//!   printing, `+`, `+=` (on a local, an element and a field), comparisons,
+//! - `str` and `String` on the Cranelift JIT: literals, conversion, printing,
+//!   `+`, `+=` (on a local, an element and a field), comparisons,
 //!   `to_string()`, the builtin methods, strings in classes and arrays and
-//!   across calls, and a run under a heap limit that collects while JIT
-//!   frames hold the only references to string buffers.
+//!   across calls, and a run under a heap limit that collects while JIT frames
+//!   hold the only references to string buffers.
 
 use codira_compiler::{Config, Driver, PathOrInline, RelativePathBuf};
 use codira_cranelift::{compile, compile_with, Options, Returned};

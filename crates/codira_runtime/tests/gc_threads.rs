@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Stress tests of garbage collection while several threads run Codira
-//!   code: collections requested by the host from another thread, and
-//!   collections forced by the heap limit while `spawn`ed tasks allocate.
+//! - Stress tests of garbage collection while several threads run Codira code:
+//!   collections requested by the host from another thread, and collections
+//!   forced by the heap limit while `spawn`ed tasks allocate.
 //!
 //! Every task keeps a few objects alive in its own frames only (nothing
 //! roots them) and fills them with values derived from its seed. While it
@@ -14,9 +14,10 @@
 //! live objects against the pattern. A task reports the number of
 //! mismatches it saw; every test requires zero. A collection that misses a
 //! thread's roots shows up as a mismatch (or as a crash on a reused cell).
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 
 use codira_runtime::Runtime;
 use codira_test::{CompileAndRunTestDriver, CompileTestDriver};

@@ -3,10 +3,10 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of precise stack roots: integers that look like
-//!   pointers into the heap no longer keep objects alive, references held
-//!   only by compiled frames survive collections at every safepoint, and
-//!   the conservative fallback still retains what it always did.
+//! - End-to-end tests of precise stack roots: integers that look like pointers
+//!   into the heap no longer keep objects alive, references held only by
+//!   compiled frames survive collections at every safepoint, and the
+//!   conservative fallback still retains what it always did.
 //!
 //! The root mode and stress mode are process-wide, so the tests that change
 //! them run one at a time.
@@ -35,7 +35,11 @@ fn gc() -> &'static GarbageCollector {
 static ADDRESSES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 extern "C" fn take_address() -> u64 {
-    ADDRESSES.lock().unwrap().pop().expect("an address per call")
+    ADDRESSES
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("an address per call")
 }
 
 extern "C" fn collect_now() {
@@ -217,7 +221,10 @@ fn frame_references_survive_collections_at_every_safepoint() {
         frames::set_stress(1);
         let bad: i64 = driver.runtime.invoke("keep", (3i64,)).unwrap();
         frames::set_stress(0);
-        assert_eq!(bad, 0, "{mode:?}: a collection freed an object a frame still used");
+        assert_eq!(
+            bad, 0,
+            "{mode:?}: a collection freed an object a frame still used"
+        );
     }
     frames::set_root_mode(RootMode::Precise);
 }
@@ -282,7 +289,14 @@ fn collections_do_not_wait_for_foreign_calls() {
                 start.elapsed()
             });
             let bad: i64 = driver.runtime.invoke(function, (SLEEP,)).unwrap();
-            assert_eq!(bad, if function == "across_foreign" { 0 } else { SLEEP });
+            assert_eq!(
+                bad,
+                if function == "across_foreign" {
+                    0
+                } else {
+                    SLEEP
+                }
+            );
             collector.join().unwrap()
         })
     };
@@ -358,7 +372,10 @@ public func recurse(n: i64) -> i64 { fib(n) }
 /// such a recursion to return.
 #[test]
 fn recursion_without_safepoints_does_not_hold_up_a_collection() {
-    if !cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))) {
+    if !cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
         return;
     }
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

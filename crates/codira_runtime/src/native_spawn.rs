@@ -3,9 +3,9 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - The child-process services of `std/process/process.code`: start a
-//!   program with arguments, environment changes, a working directory and
-//!   chosen standard streams; wait for it, poll it, kill it, and read its id.
+//! - The child-process services of `std/process/process.code`: start a program
+//!   with arguments, environment changes, a working directory and chosen
+//!   standard streams; wait for it, poll it, kill it, and read its id.
 //!
 //! Every entry point that starts or controls a child is here, so a
 //! capability layer can gate them together.

@@ -120,6 +120,13 @@ describe.skipIf(!have)("proof-gated reloads from bun:ffi", () => {
     const reasons = deploy(dir, runtime, join(cosmetic, "new/mod.codiralib"), join(cosmetic, "update.cert.json"));
     expect(reasons ?? "").toContain("not the file this certificate was made for");
     expect(refill(runtime)).toBe(0);
+    // A host that requires a newer prover than the one that wrote it.
+    runtime.requireProverRevision(1_000_000);
+    expect(deploy(dir, runtime, join(fix, "new/mod.codiralib"), join(fix, "update.cert.json")) ?? "").toContain(
+      "prover revision",
+    );
+    expect(refill(runtime)).toBe(0);
+    runtime.requireProverRevision(0);
     // The certified fix.
     expect(deploy(dir, runtime, join(fix, "new/mod.codiralib"), join(fix, "update.cert.json"))).toBeUndefined();
     expect(refill(runtime)).toBe(1000);

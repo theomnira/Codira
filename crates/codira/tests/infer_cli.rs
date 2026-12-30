@@ -70,7 +70,10 @@ fn infer_proposes_and_writes_nothing_by_default() {
     assert!(out.status.success(), "{text}");
     assert!(text.contains("invariant i <= n"), "{text}");
     assert!(text.contains("re-proved by the checker"), "{text}");
-    assert_eq!(std::fs::read_to_string(dir.path().join("mod.code")).unwrap(), LOOPS);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mod.code")).unwrap(),
+        LOOPS
+    );
 }
 
 #[test]
@@ -78,7 +81,10 @@ fn apply_off_a_terminal_needs_yes_and_then_writes_the_invariants() {
     let dir = source_dir(LOOPS);
     let refused = infer(dir.path(), &["--apply"]);
     assert!(!refused.status.success());
-    assert_eq!(std::fs::read_to_string(dir.path().join("mod.code")).unwrap(), LOOPS);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mod.code")).unwrap(),
+        LOOPS
+    );
 
     let applied = infer(dir.path(), &["--apply", "--yes"]);
     assert!(applied.status.success(), "{}", stdout(&applied));
@@ -96,8 +102,14 @@ fn suggest_requires_proves_a_region_and_edits_nothing() {
     let text = stdout(&out);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("requires readable(data, len)"), "{text}");
-    assert!(text.contains("in the function itself: 1 of 1 proven"), "{text}");
-    assert_eq!(std::fs::read_to_string(dir.path().join("mod.code")).unwrap(), RAW);
+    assert!(
+        text.contains("in the function itself: 1 of 1 proven"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mod.code")).unwrap(),
+        RAW
+    );
 }
 
 #[test]
@@ -139,7 +151,10 @@ fn suggest_ensures_proves_a_bound_and_edits_nothing() {
     assert!(text.contains("`clamp`"), "{text}");
     assert!(text.contains("ensures result <= hi"), "{text}");
     assert!(!text.contains("`twice`"), "{text}");
-    assert!(text.contains("unproved obligations in the package"), "{text}");
+    assert!(
+        text.contains("unproved obligations in the package"),
+        "{text}"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("mod.code")).unwrap(),
         source

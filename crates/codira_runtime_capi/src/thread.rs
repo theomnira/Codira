@@ -107,9 +107,16 @@ mod tests {
                     .to_str()
                     .unwrap()
                     .to_owned();
-                assert!(message.starts_with("invalid argument 'signal'"), "{message}");
+                assert!(
+                    message.starts_with("invalid argument 'signal'"),
+                    "{message}"
+                );
                 unsafe { codira_error_destroy(error) };
-                assert_eq!(codira_preemption_signal(), usr2, "a refused call changes nothing");
+                assert_eq!(
+                    codira_preemption_signal(),
+                    usr2,
+                    "a refused call changes nothing"
+                );
             }
         }
         assert!(codira_set_preemption_signal(before).0.is_null());

@@ -200,7 +200,8 @@ impl ScopeDef {
             (Some(ty), None) => items.push(ScopeDef::ModuleDef(ty.0.into())),
             (None, Some(val)) => items.push(ScopeDef::ModuleDef(val.0.into())),
             (Some(ty), Some(val)) => {
-                // Some things are returned as both a value and a type, such as a unit struct.
+                // Some things are returned as both a value and a type, such as
+                // a unit struct.
                 items.push(ScopeDef::ModuleDef(ty.0.into()));
                 if ty != val {
                     items.push(ScopeDef::ModuleDef(val.0.into()));

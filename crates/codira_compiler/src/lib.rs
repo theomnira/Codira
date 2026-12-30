@@ -125,18 +125,29 @@ pub fn compile_manifest_with(
     emit_colors: DisplayColor,
     configure: impl FnOnce(&mut Driver),
 ) -> Result<bool, anyhow::Error> {
+    Ok(compile_manifest_to_driver(manifest_path, config, emit_colors, configure)?.is_some())
+}
+
+/// Like [`compile_manifest_with`], but returns the driver that compiled the
+/// package, for what is built from it next; `None` if the package has errors.
+pub fn compile_manifest_to_driver(
+    manifest_path: &Path,
+    config: Config,
+    emit_colors: DisplayColor,
+    configure: impl FnOnce(&mut Driver),
+) -> Result<Option<Driver>, anyhow::Error> {
     let (_package, mut driver) = Driver::with_package_path(manifest_path, config)?;
     configure(&mut driver);
 
     // Emit diagnostics. If one of the snippets is an error, abort gracefully.
     if driver.emit_diagnostics(&mut stderr(), emit_colors)? {
-        return Ok(false);
+        return Ok(None);
     };
 
     // Write out all assemblies
     driver.write_all_assemblies(false)?;
 
-    Ok(true)
+    Ok(Some(driver))
 }
 
 /// Determines the relative path of a file to the source directory.

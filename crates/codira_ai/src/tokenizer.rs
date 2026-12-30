@@ -3,10 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Byte-level byte-pair encoding (Sennrich et al., ACL 2016; the
-//!   byte-level form of GPT-2): [`Bpe::train`] learns merges from a corpus,
-//!   [`Bpe::encode`] and [`Bpe::decode`] convert between bytes and token
-//!   ids.
+//! - Byte-level byte-pair encoding (Sennrich et al., ACL 2016; the byte-level
+//!   form of GPT-2): [`Bpe::train`] learns merges from a corpus,
+//!   [`Bpe::encode`] and [`Bpe::decode`] convert between bytes and token ids.
 //!
 //! The base vocabulary is the 256 byte values, so every byte string,
 //! including invalid UTF-8, encodes, and `decode(encode(x)) == x` holds for

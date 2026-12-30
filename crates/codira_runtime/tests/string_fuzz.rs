@@ -3,15 +3,15 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The string fuzzing gate: seeded random strings (ASCII, multi-byte
-//!   UTF-8, white space of every kind, separators, empty strings) go
-//!   through every runtime string operation from Codira code, and Rust's
-//!   `str` is the oracle: concatenation, comparison, `find`/`rfind`,
-//!   `contains`/`starts_with`/`ends_with`, `split`, `lines`, the trims,
-//!   `slice` at char boundaries, ASCII case mapping, `replace`, `repeat`,
-//!   `parse_i64`, `parse_f64`, `hash` (FNV-1a), `char_count`, `chars` and
-//!   integer `to_string`. The heap is capped small, so collections run in
-//!   the middle of the operations.
+//! - The string fuzzing gate: seeded random strings (ASCII, multi-byte UTF-8,
+//!   white space of every kind, separators, empty strings) go through every
+//!   runtime string operation from Codira code, and Rust's `str` is the oracle:
+//!   concatenation, comparison, `find`/`rfind`,
+//!   `contains`/`starts_with`/`ends_with`, `split`, `lines`, the trims, `slice`
+//!   at char boundaries, ASCII case mapping, `replace`, `repeat`, `parse_i64`,
+//!   `parse_f64`, `hash` (FNV-1a), `char_count`, `chars` and integer
+//!   `to_string`. The heap is capped small, so collections run in the middle of
+//!   the operations.
 //!
 //! `CODIRA_FUZZ_SECS` (a duration) and `CODIRA_FUZZ_SEED` set the run;
 //! without them, 30,000 operations from a fixed seed.

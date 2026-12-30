@@ -4,15 +4,14 @@
 //!
 //! Functionality:
 //! - Tests of the experimental Cascade reclamation engine through its
-//!   Rust-level mutator API: the ownership state machine, local and
-//!   published reclamation, epochs and quiescence, synchronous and
-//!   concurrent cycle reclamation, the tracing backstop and its
-//!   resynchronisation.
-//! - Randomized mutation of object graphs from several threads checked
-//!   against a shadow reachability model (nothing reachable is ever
-//!   reclaimed; every unreachable object, cycles included, eventually is).
-//! - A concurrent stress test with a use-after-reclaim detector, and
-//!   sustained allocation under a heap limit.
+//!   Rust-level mutator API: the ownership state machine, local and published
+//!   reclamation, epochs and quiescence, synchronous and concurrent cycle
+//!   reclamation, the tracing backstop and its resynchronisation.
+//! - Randomized mutation of object graphs from several threads checked against
+//!   a shadow reachability model (nothing reachable is ever reclaimed; every
+//!   unreachable object, cycles included, eventually is).
+//! - A concurrent stress test with a use-after-reclaim detector, and sustained
+//!   allocation under a heap limit.
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -159,7 +158,11 @@ fn release_unique_reclaims_immediately() {
         let b = m.alloc(&t.node).unwrap();
         assert!(m.release_unique(b));
     }
-    assert!(gc.committed_bytes() <= 4 * 64 * 1024, "{}", gc.committed_bytes());
+    assert!(
+        gc.committed_bytes() <= 4 * 64 * 1024,
+        "{}",
+        gc.committed_bytes()
+    );
 }
 
 #[test]
@@ -285,7 +288,10 @@ fn published_object_survives_while_another_thread_holds_it() {
             }
             std::thread::yield_now();
         }
-        assert_ne!(gc2.cascade().unwrap().word(object).state(), OwnershipState::Reclaimed);
+        assert_ne!(
+            gc2.cascade().unwrap().word(object).state(),
+            OwnershipState::Reclaimed
+        );
         m2.drop_local(object);
         m2.safepoint();
     });
@@ -1100,7 +1106,10 @@ fn concurrent_stress_never_reclaims_a_held_object() {
                     format!("{:#x}", *ptr(o).deref::<u8>().add(off).cast::<usize>())
                 })
                 .collect();
-            format!("{o:#x}: {:?} -> {fields:?}", gc.cascade().unwrap().word(ptr(o)))
+            format!(
+                "{o:#x}: {:?} -> {fields:?}",
+                gc.cascade().unwrap().word(ptr(o))
+            )
         })
         .collect();
     assert!(
@@ -1173,7 +1182,10 @@ fn sustained(
 #[test]
 fn sustained_allocation_under_a_heap_limit() {
     let stats = sustained(1 << 16, 2, false);
-    assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
+    assert!(
+        stats.local_reclaimed + stats.retired_reclaimed > 0,
+        "{stats:?}"
+    );
     assert!(stats.cycle_reclaimed > 0, "{stats:?}");
 }
 
@@ -1193,7 +1205,10 @@ fn sustained_allocation_with_relocation_on() {
     // hold is pinned. A missed address shows up as a reclamation of a free
     // cell (debug assertion), a double free or a crash.
     let stats = sustained(1 << 16, 2, true);
-    assert!(stats.local_reclaimed + stats.retired_reclaimed > 0, "{stats:?}");
+    assert!(
+        stats.local_reclaimed + stats.retired_reclaimed > 0,
+        "{stats:?}"
+    );
 }
 
 #[test]
@@ -1693,7 +1708,10 @@ fn a_once_rooted_object_cascade_frees_is_forgotten_by_the_collector() {
     let before = gc.stats().allocated_memory;
     m.drop_local(big);
     m.reclaim_local();
-    assert!(gc.stats().allocated_memory < before, "Cascade freed the array");
+    assert!(
+        gc.stats().allocated_memory < before,
+        "Cascade freed the array"
+    );
     // The registry still names it; the collection resolves the address
     // through the heap's lookup first and drops the entry.
     gc.collect_blocking().unwrap();

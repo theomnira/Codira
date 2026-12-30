@@ -194,6 +194,12 @@ struct RuntimeOptions {
      * running; see `Runtime::last_update_refusal`.
      */
     bool require_update_certificate = false;
+
+    /**
+     * Refuse an update whose certificate was written at a prover revision below this (`codira
+     * update check` prints a certificate's revision). 0, the default, admits every revision.
+     */
+    uint32_t update_min_prover_revision = 0;
 };
 
 /** Construct a new runtime that loads the library at `library_path` and its dependencies.
@@ -239,6 +245,18 @@ inline std::optional<Runtime> make_runtime(std::string_view library_path,
 
     if (options.require_update_certificate) {
         if (auto error = Error(codira_runtime_set_update_policy(handle, true)); error.is_error()) {
+            Error(codira_runtime_destroy(handle));
+            if (out_error) {
+                *out_error = std::move(error);
+            }
+            return std::nullopt;
+        }
+    }
+
+    if (options.update_min_prover_revision != 0) {
+        if (auto error = Error(codira_runtime_set_update_min_prover_revision(
+                handle, options.update_min_prover_revision));
+            error.is_error()) {
             Error(codira_runtime_destroy(handle));
             if (out_error) {
                 *out_error = std::move(error);

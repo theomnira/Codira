@@ -10,23 +10,22 @@
 //! and `AArch64` that read and write registers only (no memory, no branches).
 //! For that subset it provides
 //!
-//! * an instruction representation with a parser and printer for the
-//!   assembler syntax `llvm-objdump` and `llvm-mc` use (Intel syntax for
-//!   x86-64), so real compiler output can be read back;
+//! * an instruction representation with a parser and printer for the assembler
+//!   syntax `llvm-objdump` and `llvm-mc` use (Intel syntax for x86-64), so real
+//!   compiler output can be read back;
 //! * one semantics per instruction, written against [`Domain`], interpreted
 //!   both concretely and as Z3 bit-vector terms ([`domain`]);
-//! * straight-line [`Block`]s with explicit live-in and live-out registers,
-//!   and [`prove_equivalent`], which decides with Z3 whether two blocks
-//!   compute the same live-out values for every input;
+//! * straight-line [`Block`]s with explicit live-in and live-out registers, and
+//!   [`prove_equivalent`], which decides with Z3 whether two blocks compute the
+//!   same live-out values for every input;
 //! * versioned per-microarchitecture cost [`profile`]s and a block cost
 //!   estimate (critical path, port pressure, issue width, code size). The
-//!   crate's `profiles/` directory holds two: x86-64 latencies and
-//!   throughputs measured with `examples/calibrate.rs` on an Emerald Rapids
-//!   virtual machine (port sets from uops.info), and `AArch64` values
-//!   transcribed from the Arm Neoverse N1 Software Optimization Guide, never
-//!   measured;
-//! * [`measure`], which assembles blocks into a timing harness and runs them
-//!   on the host processor, so that a cost model is never the last word.
+//!   crate's `profiles/` directory holds two: x86-64 latencies and throughputs
+//!   measured with `examples/calibrate.rs` on an Emerald Rapids virtual machine
+//!   (port sets from uops.info), and `AArch64` values transcribed from the Arm
+//!   Neoverse N1 Software Optimization Guide, never measured;
+//! * [`measure`], which assembles blocks into a timing harness and runs them on
+//!   the host processor, so that a cost model is never the last word.
 //!
 //! What is *not* modelled, and therefore refused rather than guessed:
 //! memory operands, 8/16/32-bit register forms, flags as outputs (a block
@@ -43,9 +42,7 @@ pub mod measure;
 pub mod profile;
 pub mod x86;
 
-use std::collections::HashMap;
-use std::fmt;
-use std::hash::Hash;
+use std::{collections::HashMap, fmt, hash::Hash};
 
 use codira_smt::{BoolExpr, Context, SatResult};
 pub use domain::{Concrete, Domain, Symbolic};

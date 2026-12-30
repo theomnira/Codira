@@ -8,10 +8,10 @@
 //!   database, write keys in a transaction, commit, close, reopen it and read
 //!   the keys back; observe a write-write conflict between two transactions;
 //!   run a matmul, a broadcasting add, relu and softmax and check the values;
-//!   and train a Linear layer on `y = 2x + 1`, checking that the loss falls
-//!   and the learned weight and bias.
-//! - The effect analysis: a `@noblock` function that commits a transaction
-//!   is rejected by `codira check`.
+//!   and train a Linear layer on `y = 2x + 1`, checking that the loss falls and
+//!   the learned weight and bias.
+//! - The effect analysis: a `@noblock` function that commits a transaction is
+//!   rejected by `codira check`.
 //! - `std/db/db.code` and `std/ai/runtime.code` themselves, compiled into a
 //!   package and driven by a program.
 //!

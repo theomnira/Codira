@@ -12,13 +12,14 @@
 //! values, so a run that writes one is refused) and the flags are dead. The
 //! run's live-ins are the registers it reads before writing.
 
-use std::collections::HashSet;
-use std::process::Command;
+use std::{collections::HashSet, process::Command};
 
-use codira_mcode::measure::Mode;
-use codira_mcode::profile::{Objective, Profile};
-use codira_mcode::x86::{Reg, X86_64};
-use codira_mcode::{Block, Isa};
+use codira_mcode::{
+    measure::Mode,
+    profile::{Objective, Profile},
+    x86::{Reg, X86_64},
+    Block, Isa,
+};
 use codira_superopt::{select_by_measurement, superoptimize, Config, ConstantTime, Origin};
 
 fn main() {

@@ -96,14 +96,23 @@ thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_last_os_error<R>(f: impl FnOnce(&Cell<i32>) -> R) -> R {
+    LAST_OS_ERROR.with(f)
+}
+
 /// Exchanges the thread's last OS error with `state`: a switch to or from a
 /// fiber (`tasks::fiber`), whose error is its own.
 pub(crate) fn swap_fiber_os_error(state: &mut i32) {
-    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
+    *state = with_last_os_error(|last| last.replace(*state));
 }
 
 fn error_code(error: &io::Error) -> i32 {
-    LAST_OS_ERROR.with(|last| last.set(error.raw_os_error().unwrap_or(0)));
+    with_last_os_error(|last| last.set(error.raw_os_error().unwrap_or(0)));
     use io::ErrorKind::*;
     match error.kind() {
         ConnectionRefused => NET_ERR_REFUSED,
@@ -120,7 +129,7 @@ fn error_code(error: &io::Error) -> i32 {
 }
 
 fn refuse(code: i32) -> i32 {
-    LAST_OS_ERROR.with(|last| last.set(0));
+    with_last_os_error(|last| last.set(0));
     code
 }
 
@@ -171,7 +180,7 @@ fn resolve(host: &str, port: u32) -> Result<Vec<SocketAddr>, i32> {
         Ok(addrs) if !addrs.is_empty() => Ok(addrs),
         Ok(_) => Err(refuse(NET_ERR_RESOLVE)),
         Err(error) => {
-            LAST_OS_ERROR.with(|last| last.set(error.raw_os_error().unwrap_or(0)));
+            with_last_os_error(|last| last.set(error.raw_os_error().unwrap_or(0)));
             Err(NET_ERR_RESOLVE)
         }
     }
@@ -242,6 +251,11 @@ pub extern "C" fn codira_net_tcp_accept(listener: i64) -> i64 {
         return i64::from(refuse(NET_ERR_WRONG_KIND));
     };
     match blocking_io(|| inner.accept()) {
+        // Closing the listener wakes this call, on some systems with a
+        // connection of its own (`wake_listener`): a connection accepted on a
+        // listener that is closed by now is dropped, and the call fails as a
+        // call on a closed handle does.
+        Ok(_) if SOCKETS.lock().get(listener).is_none() => i64::from(refuse(NET_ERR_BAD_HANDLE)),
         Ok((stream, _)) => register(Socket::Stream(stream)),
         Err(error) => i64::from(error_code(&error)),
     }
@@ -483,8 +497,9 @@ pub extern "C" fn codira_net_udp_send_to(
 
 /// Receives one datagram into `buf_addr..buf_addr + cap` (a longer datagram is
 /// cut). Returns its length; the sender's address as `host:port` text goes to
-/// `from_addr..from_addr + from_cap`, its length to the `i64` at `from_len_addr`
-/// (either may be 0 to ignore the sender).
+/// `from_addr..from_addr + from_cap`, its length to the `i64` at
+/// `from_len_addr` (either may be 0 to ignore the sender; on Windows the
+/// length is 0 when the datagram was cut).
 pub extern "C" fn codira_net_udp_recv_from(
     handle: i64,
     buf_addr: usize,
@@ -519,6 +534,18 @@ pub extern "C" fn codira_net_udp_recv_from(
             }
             n as i64
         }
+        // Windows fills the buffer with the start of a datagram longer than
+        // it and then fails the call (`WSAEMSGSIZE`); elsewhere the datagram
+        // is cut silently. The result is the same: the buffer's worth. The
+        // sender's address is not known then.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(10040) => {
+            if from_len_addr != 0 {
+                // Safety: the program passes a writable `i64`.
+                unsafe { (from_len_addr as *mut i64).write_unaligned(0) };
+            }
+            cap as i64
+        }
         Err(error) => i64::from(error_code(&error)),
     }
 }
@@ -552,16 +579,18 @@ pub extern "C" fn codira_net_close(handle: i64) -> i32 {
 }
 
 /// A thread blocked in `accept` on a listener returns only when a connection
-/// arrives or the descriptor is shut down. Unix has `shutdown(2)` on a
-/// listening socket; elsewhere connecting to ourselves wakes it.
+/// arrives or the descriptor is shut down. On Linux `shutdown(2)` on a
+/// listening socket wakes it; macOS and the BSDs refuse that (`ENOTCONN`) and
+/// leave the call blocked, so there, as on Windows, connecting to ourselves
+/// wakes it, and `codira_net_tcp_accept` drops that connection.
 fn wake_listener(listener: &TcpListener) {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
         // Safety: `shutdown(2)` on a descriptor we own.
         unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         if let Ok(mut addr) = listener.local_addr() {
             if addr.ip().is_unspecified() {
@@ -579,7 +608,7 @@ fn wake_listener(listener: &TcpListener) {
 /// The raw OS error number of this thread's last failed network call, or `0`
 /// if the runtime refused the call itself.
 pub extern "C" fn codira_net_last_os_error() -> i32 {
-    LAST_OS_ERROR.with(Cell::get)
+    with_last_os_error(Cell::get)
 }
 
 /// The definitions of every function in this module.
@@ -745,8 +774,10 @@ mod tests {
         let (listener, port) = listen();
         assert_eq!(codira_net_close(listener), 0);
         let (a, l) = host(LOOPBACK);
+        // Windows retries a refused connection for about two seconds before
+        // it reports it; the limit is above that.
         assert_eq!(
-            codira_net_tcp_connect(a, l, port, 2000),
+            codira_net_tcp_connect(a, l, port, 10_000),
             i64::from(NET_ERR_REFUSED)
         );
         // The address is taken.

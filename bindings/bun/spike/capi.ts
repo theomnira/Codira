@@ -33,6 +33,7 @@ export function openRuntime(libraryPath: string) {
     codira_gc_collect: { args: [P, P], returns: P },
     codira_error_destroy: { args: [P], returns: FFIType.void },
     codira_runtime_set_update_policy: { args: [P, FFIType.bool], returns: P },
+    codira_runtime_set_update_min_prover_revision: { args: [P, FFIType.u32], returns: P },
     codira_runtime_update_decisions: { args: [P, P], returns: P },
     codira_runtime_last_update_refusal: { args: [P, P], returns: P },
     codira_string_destroy: { args: [P], returns: FFIType.void },
@@ -86,6 +87,15 @@ export class Runtime {
   /** Requires (or stops requiring) an update certificate before a reload. */
   requireUpdateCertificate(on: boolean) {
     check(this.api, this.api.codira_runtime_set_update_policy(this.handle, on), "runtime_set_update_policy");
+  }
+
+  /** Refuses a certificate written at a prover revision below `revision` (0 admits every one). */
+  requireProverRevision(revision: number) {
+    check(
+      this.api,
+      this.api.codira_runtime_set_update_min_prover_revision(this.handle, revision),
+      "runtime_set_update_min_prover_revision",
+    );
   }
 
   /** How many reloads were decided (admitted or refused) under the certificate policy. */

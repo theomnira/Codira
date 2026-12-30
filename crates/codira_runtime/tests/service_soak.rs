@@ -3,32 +3,31 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The long-duration service gate: a Codira "server" with long-lived
-//!   state (a cache and a table of sessions, both of fixed size, held by the
-//!   host as a rooted object) serves a request loop with steady allocation
-//!   churn -- request and response strings, splitting, replaced cache
-//!   entries and sessions -- for a configurable time, split into windows.
-//!   It checks that the server's state stays intact, that memory stays
-//!   bounded, and that throughput does not degrade.
+//! - The long-duration service gate: a Codira "server" with long-lived state (a
+//!   cache and a table of sessions, both of fixed size, held by the host as a
+//!   rooted object) serves a request loop with steady allocation churn --
+//!   request and response strings, splitting, replaced cache entries and
+//!   sessions -- for a configurable time, split into windows. It checks that
+//!   the server's state stays intact, that memory stays bounded, and that
+//!   throughput does not degrade.
 //!
 //! # What is checked, per window
 //!
 //! - Every request verifies the cache entry and session it touches (their
 //!   contents are derived from their keys); any mismatch fails the run.
 //! - Live bytes after a collection at the end of the window (the state is
-//!   bounded by construction, so live bytes must plateau): the largest
-//!   value in the second half of the run must stay within 1.5 times (plus
-//!   64 KiB) the largest in the first half.
-//! - Committed bytes: within the heap limit when one is set; otherwise
-//!   pacing must have collected, the peak must stay under 64 MiB, and
-//!   committed bytes follow the same plateau rule as live bytes, with 1 MiB
-//!   of slack.
+//!   bounded by construction, so live bytes must plateau): the largest value in
+//!   the second half of the run must stay within 1.5 times (plus 64 KiB) the
+//!   largest in the first half.
+//! - Committed bytes: within the heap limit when one is set; otherwise pacing
+//!   must have collected, the peak must stay under 64 MiB, and committed bytes
+//!   follow the same plateau rule as live bytes, with 1 MiB of slack.
 //! - Throughput (requests per second): the last window must reach half the
 //!   median of the early windows. This catches gross slowdowns (a heap that
-//!   fragments into a crawl, collections that get slower as the run goes
-//!   on), not a few percent. It is enforced only when `CODIRA_SOAK_SECS` is
-//!   set (the gate runner runs the test alone); in a plain `cargo test`,
-//!   among other tests, it is printed.
+//!   fragments into a crawl, collections that get slower as the run goes on),
+//!   not a few percent. It is enforced only when `CODIRA_SOAK_SECS` is set (the
+//!   gate runner runs the test alone); in a plain `cargo test`, among other
+//!   tests, it is printed.
 //!
 //! # Run length
 //!

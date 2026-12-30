@@ -1,9 +1,13 @@
 [update]
 name = "balances in cents"
 
-# Both touch `Account`, whose layout changes. With no heap model yet they
-# cannot be compared with their old versions, so they are declared replaced
-# (they have no contract: the certificate makes no claim about them).
+# Both touch `Account`, whose layout changes. `deposit` changes behaviour
+# (it widens the amount and skips frozen accounts), so it is declared
+# replaced. `open` would be proven equal under the declared relation below
+# (0 cents is 0 times 100) if it were not named; it is declared replaced
+# too, so that this example isolates the migration obligation, which is
+# refused. Neither has a contract: the certificate makes no claim about
+# them.
 [[function]]
 name = "open"
 relation = "replaces"

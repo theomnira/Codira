@@ -4,10 +4,10 @@
 //!
 //! Functionality:
 //! - Minor collections (`MarkSweep::collect_minor_blocking`): an old object
-//!   that gets a reference to a young one between collections keeps it
-//!   (the scan of old objects that may hold references), unreachable young
-//!   objects are freed, old ones are kept until a full collection, and a
-//!   minor collection is full when no full one ran yet.
+//!   that gets a reference to a young one between collections keeps it (the
+//!   scan of old objects that may hold references), unreachable young objects
+//!   are freed, old ones are kept until a full collection, and a minor
+//!   collection is full when no full one ran yet.
 
 use codira_memory::{
     gc::{GcPtr, GcRuntime, HasIndirectionPtr, MarkSweep, NoopObserver},

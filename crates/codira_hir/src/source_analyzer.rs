@@ -96,8 +96,8 @@ impl SourceAnalyzer {
     ) -> Option<PathResolution> {
         let hir_path = Path::from_ast(path.clone())?;
 
-        // Case where path is a qualifier of another path, e.g. foo::bar::Baz where we
-        // are trying to resolve foo::bar.
+        // Case where path is a qualifier of another path, e.g. foo::bar::Baz
+        // where we are trying to resolve foo::bar.
         if path.parent_path().is_some() {
             return resolve_hir_path_qualifier(db, &self.resolver, &hir_path);
         }

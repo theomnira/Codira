@@ -24,30 +24,29 @@
 //!   `loop*`, `xbegin`; `AArch64` `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`. This is
 //!   deliberately stricter than "no branch on a secret": a branch on a public
 //!   loop counter is reported too. Each report says whether the condition was
-//!   found to depend on a secret register value (see rule d), which is a
-//!   hint, not part of the rule.
+//!   found to depend on a secret register value (see rule d), which is a hint,
+//!   not part of the rule.
 //! * **no indirect branch** (a jump table is a branch on a value) and no
 //!   instruction the decoder cannot decode.
 //! * **(b) no variable-time instruction**: [`x86::VARIABLE_TIME`] and
-//!   [`aarch64::VARIABLE_TIME`] (integer and floating-point division and
-//!   square root, x87 transcendental and remainder instructions), and on
-//!   x86-64 a `rep`-prefixed string instruction whose count register holds a
-//!   secret.
+//!   [`aarch64::VARIABLE_TIME`] (integer and floating-point division and square
+//!   root, x87 transcendental and remainder instructions), and on x86-64 a
+//!   `rep`-prefixed string instruction whose count register holds a secret.
 //! * **(c) no call** (or tail call) except to another function this check
 //!   covers, by symbol, or to [`ALLOWED_CALLS`] (empty today: no runtime
-//!   function has been shown to be branch-free). Indirect calls and calls
-//!   whose target cannot be resolved are reported.
+//!   function has been shown to be branch-free). Indirect calls and calls whose
+//!   target cannot be resolved are reported.
 //! * **(d) no memory access whose address depends on a secret**, x86-64 only,
 //!   by a forward taint analysis over registers, the flags and stack slots.
 //!   Taint starts in the registers (and stack slots) that the calling
-//!   convention passes the secret parameters in, and in the result registers
-//!   of calls to functions with a secret result. It does **not** start in
-//!   memory: a secret that reaches the function through a pointer (an array,
-//!   a struct passed by reference) is invisible here and covered only by the
-//!   source rule. A tainted value stored to non-stack memory makes every
-//!   later non-stack load tainted. When the parameters cannot be mapped to
-//!   registers (anything but integers, `bool`s and floats), rule (d) is not
-//!   checked for that function and the report says so.
+//!   convention passes the secret parameters in, and in the result registers of
+//!   calls to functions with a secret result. It does **not** start in memory:
+//!   a secret that reaches the function through a pointer (an array, a struct
+//!   passed by reference) is invisible here and covered only by the source
+//!   rule. A tainted value stored to non-stack memory makes every later
+//!   non-stack load tainted. When the parameters cannot be mapped to registers
+//!   (anything but integers, `bool`s and floats), rule (d) is not checked for
+//!   that function and the report says so.
 //!
 //! # What this does not check
 //!
@@ -65,8 +64,7 @@ mod image;
 mod tests;
 pub mod x86;
 
-use std::collections::HashMap;
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 pub use image::Image;
 

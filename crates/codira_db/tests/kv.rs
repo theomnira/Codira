@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Key-value, recovery and checkpoint tests, on a real directory
-//!   (`FsStorage` in a temporary directory) and on `FaultStorage`: reopen,
-//!   torn tails written to a real file, corruption in the middle of a real
-//!   log and in a snapshot, automatic checkpoints, I/O failures poisoning
-//!   the database, version garbage collection, ordered scans.
+//! - Key-value, recovery and checkpoint tests, on a real directory (`FsStorage`
+//!   in a temporary directory) and on `FaultStorage`: reopen, torn tails
+//!   written to a real file, corruption in the middle of a real log and in a
+//!   snapshot, automatic checkpoints, I/O failures poisoning the database,
+//!   version garbage collection, ordered scans.
 
 use std::{fs, ops::Bound, path::Path, sync::Arc};
 

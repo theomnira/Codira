@@ -3,24 +3,25 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Matrix multiplication of rank >= 2 tensors with `NumPy` `matmul`
-//!   semantics for the batch axes (all axes but the last two broadcast).
+//! - Matrix multiplication of rank >= 2 tensors with `NumPy` `matmul` semantics
+//!   for the batch axes (all axes but the last two broadcast).
 //! - [`gemm_blocked`]: a cache-blocked kernel with a 4x8 register tile.
-//! - [`gemm_naive`] and [`Tensor::matmul_naive`]: the triple loop, kept as
-//!   the test oracle and the baseline the benchmark compares against.
+//! - [`gemm_naive`] and [`Tensor::matmul_naive`]: the triple loop, kept as the
+//!   test oracle and the baseline the benchmark compares against.
 //!
 //! # Floating-point policy
 //!
 //! The blocked kernel changes the *loop order* (which rows, columns and
 //! k-panels are visited when) but not the *summation order* of any output
-//! element: every `c[i][j]` is still `((0 + a[i][0]*b[0][j]) + a[i][1]*b[1][j]) + ...`
-//! with `k` increasing, because the k-panels are visited in increasing
-//! order and the accumulators carry over between panels. Rust does not
-//! contract `a*b + c` into a fused multiply-add on its own. On the tested
-//! configuration the two kernels are therefore bit-identical, and the tests
-//! assert that; they also check a tolerance against an f64 reference,
-//! which is the property that must survive if a later kernel (FMA, SIMD
-//! with split accumulators, threads) deliberately reorders the sum.
+//! element: every `c[i][j]` is still
+//! `((0 + a[i][0]*b[0][j]) + a[i][1]*b[1][j]) + ...` with `k` increasing,
+//! because the k-panels are visited in increasing order and the accumulators
+//! carry over between panels. Rust does not contract `a*b + c` into a fused
+//! multiply-add on its own. On the tested configuration the two kernels are
+//! therefore bit-identical, and the tests assert that; they also check a
+//! tolerance against an f64 reference, which is the property that must survive
+//! if a later kernel (FMA, SIMD with split accumulators, threads) deliberately
+//! reorders the sum.
 
 use super::{shape::broadcast_shapes, Tensor};
 use crate::{

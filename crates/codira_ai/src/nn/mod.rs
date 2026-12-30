@@ -7,8 +7,8 @@
 //!   tensors live between steps, and how they enter a fresh [`Graph`].
 //! - [`init`]: Xavier/Glorot and Kaiming/He initialisers with a seeded RNG.
 //! - [`layers`]: `Linear`, `Embedding`, `LayerNorm`, `Mlp`.
-//! - [`attention`]: scaled dot-product attention, multi-head attention with
-//!   an optional causal mask, and a pre-norm transformer block.
+//! - [`attention`]: scaled dot-product attention, multi-head attention with an
+//!   optional causal mask, and a pre-norm transformer block.
 //! - [`loss`]: cross-entropy and mean squared error.
 //!
 //! # The training-step protocol

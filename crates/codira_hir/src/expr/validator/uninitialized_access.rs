@@ -25,8 +25,8 @@ impl ExprValidator<'_> {
     pub(super) fn validate_uninitialized_access(&self, sink: &mut DiagnosticSink<'_>) {
         let mut initialized_patterns = HashSet::new();
 
-        // Add all parameter patterns to the set of initialized patterns (they must have
-        // been initialized)
+        // Add all parameter patterns to the set of initialized patterns (they
+        // must have been initialized)
         if let Some((pat, _)) = self.body.self_param {
             self.mark_initialized(&mut initialized_patterns, pat);
         }

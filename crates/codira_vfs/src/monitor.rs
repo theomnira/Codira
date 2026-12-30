@@ -112,7 +112,8 @@ impl MonitorDirectories {
     fn includes_path(&self, path: impl AsRef<AbsPath>) -> bool {
         let path = path.as_ref();
 
-        // Find the include path with the longest path that includes the specified path
+        // Find the include path with the longest path that includes the
+        // specified path
         let mut include: Option<&AbsPathBuf> = None;
         for incl in &self.include {
             if path.starts_with(incl) {

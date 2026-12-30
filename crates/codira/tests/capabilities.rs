@@ -5,10 +5,10 @@
 //! Functionality:
 //! - End-to-end tests of capability types: a program whose clock access is
 //!   gated by a `Clock` capability the host passes in builds and runs on the
-//!   runtime's time service; `codira check` rejects a function that reads
-//!   the clock without one, a capability made out of nothing, and an
-//!   `@envelope(capability: none)` function that needs one; and
-//!   `codira envelope` shows the capability key.
+//!   runtime's time service; `codira check` rejects a function that reads the
+//!   clock without one, a capability made out of nothing, and an
+//!   `@envelope(capability: none)` function that needs one; and `codira
+//!   envelope` shows the capability key.
 
 use std::{
     ffi::OsString,
@@ -19,7 +19,6 @@ use std::{
 
 use codira::run_with_args;
 use codira_runtime::Runtime;
-
 
 const GOOD: &str = r#"
 @capability
@@ -81,7 +80,11 @@ fn codira(dir: &Path, args: &[&str]) -> (bool, String) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(300);
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "`codira {}` hung", args.join(" "));
+        assert!(
+            Instant::now() < deadline,
+            "`codira {}` hung",
+            args.join(" ")
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let output = child.wait_with_output().unwrap();

@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: CAPSR verifier crate: behaviour, physical-sharing and fallback checks, the synthetic big-binary generator, bigbin and the startup/memory benchmark.
+[package]
+name = "capsr-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+capsr-common.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

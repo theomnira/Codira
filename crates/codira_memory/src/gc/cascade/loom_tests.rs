@@ -4,9 +4,8 @@
 //!
 //! Functionality:
 //! - `loom` models of the Cascade epoch protocol (handshakes, boundaries,
-//!   quiescence) and of the publication hand-off. Run with
-//!   `RUSTFLAGS="--cfg loom" cargo test -p codira_memory --lib --release
-//!   cascade::loom_tests`.
+//!   quiescence) and of the publication hand-off. Run with `RUSTFLAGS="--cfg
+//!   loom" cargo test -p codira_memory --lib --release cascade::loom_tests`.
 
 use loom::{
     sync::{
@@ -43,9 +42,8 @@ fn boundary_sees_every_handshake_packet() {
             .map(|(i, slot)| {
                 let core = core.clone();
                 thread::spawn(move || {
-                    let h = core.handshake(&slot, false, |h| {
-                        Some((i, h.segment, h.epoch, h.new_epoch))
-                    });
+                    let h = core
+                        .handshake(&slot, false, |h| Some((i, h.segment, h.epoch, h.new_epoch)));
                     assert_eq!(h.epoch, 2);
                     assert!(h.new_epoch);
                 })

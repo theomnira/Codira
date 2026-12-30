@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - Tests of relocation (experimental, opt-in): live objects move out of
-//!   sparse size-class blocks and every heap reference to them is
-//!   rewritten, while objects a frame, a root or a pin refers to stay put;
-//!   and a fragmentation workload that fits a heap limit only with it.
+//!   sparse size-class blocks and every heap reference to them is rewritten,
+//!   while objects a frame, a root or a pin refers to stay put; and a
+//!   fragmentation workload that fits a heap limit only with it.
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use codira_runtime::{GarbageCollector, StructRef};
@@ -279,7 +279,10 @@ fn fragmentation_fits_a_heap_limit_only_with_relocation() {
         let bad: i64 = driver.runtime.invoke("fragment", (SMALLS, WIDES)).unwrap();
         assert_eq!(bad, 0);
         assert!(driver.runtime.gc().committed_bytes() <= LIMIT);
-        println!("CHILD-OK committed {}", driver.runtime.gc().committed_bytes());
+        println!(
+            "CHILD-OK committed {}",
+            driver.runtime.gc().committed_bytes()
+        );
         return;
     }
     let run = |mode: &str| {

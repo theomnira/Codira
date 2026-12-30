@@ -3,15 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The allocation fault-injection gate for generated code: each program
-//!   below is run in a child process with its `N`th GC allocation made to
-//!   fail (`CODIRA_TEST_FAIL_NTH_ALLOCATION=N`), for `N = 1, 2, ...` until a
-//!   run completes. Every run must either end through the runtime's
-//!   out-of-memory exit -- the message naming the failed allocation, then
-//!   exit status 102 -- or, once `N` is past the program's last
-//!   allocation, complete with the right result. A crash by any other signal
-//!   (a segfault from a null handle, say), a Rust panic, a wrong result or a
-//!   hang fails the gate.
+//! - The allocation fault-injection gate for generated code: each program below
+//!   is run in a child process with its `N`th GC allocation made to fail
+//!   (`CODIRA_TEST_FAIL_NTH_ALLOCATION=N`), for `N = 1, 2, ...` until a run
+//!   completes. Every run must either end through the runtime's out-of-memory
+//!   exit -- the message naming the failed allocation, then exit status 102 --
+//!   or, once `N` is past the program's last allocation, complete with the
+//!   right result. A crash by any other signal (a segfault from a null handle,
+//!   say), a Rust panic, a wrong result or a hang fails the gate.
 //!
 //! What this checks: every GC allocation point a program reaches (objects,
 //! arrays, array growth, strings, closures, allocations on worker threads)

@@ -41,7 +41,10 @@ fn identities(driver: &Driver) -> Vec<(String, RelativePathBuf, usize)> {
                 }
                 let name = f.name(db).to_string();
                 let file = db.file_relative_path(f.file_id(db));
-                let nth = out.iter().filter(|(n, p, _)| n == &name && p == &file).count();
+                let nth = out
+                    .iter()
+                    .filter(|(n, p, _)| n == &name && p == &file)
+                    .count();
                 out.push((name, file, nth));
             }
         }
@@ -106,7 +109,9 @@ fn is_signed(ty: &str) -> bool {
 
 /// `original` with `clauses` as `ensures` clauses before the body.
 fn splice(original: &str, body_start: usize, clauses: &[String]) -> String {
-    let blank = original[..body_start].trim_end_matches([' ', '\t', '\n']).len();
+    let blank = original[..body_start]
+        .trim_end_matches([' ', '\t', '\n'])
+        .len();
     let mut text = String::new();
     text.push_str(&original[..blank]);
     for c in clauses {
@@ -238,7 +243,8 @@ pub(crate) fn suggest_ensures(driver: &mut Driver, only: Option<&str>) {
         .into_iter()
         .filter(|(n, ..)| only.is_none_or(|o| o == n))
         .collect();
-    let mut accepted: Vec<(String, RelativePathBuf, usize, usize, String, Vec<String>)> = Vec::new();
+    let mut accepted: Vec<(String, RelativePathBuf, usize, usize, String, Vec<String>)> =
+        Vec::new();
     let (mut examined, mut tried) = (0usize, 0usize);
     for (name, file, nth) in targets {
         let (sig, baseline) = {
@@ -290,14 +296,26 @@ pub(crate) fn suggest_ensures(driver: &mut Driver, only: Option<&str>) {
         for c in &clauses {
             println!("    ensures {c}");
         }
-        accepted.push((name, file, nth, sig.body_start, sig.file_text.clone(), clauses));
+        accepted.push((
+            name,
+            file,
+            nth,
+            sig.body_start,
+            sig.file_text.clone(),
+            clauses,
+        ));
     }
     // Apply them all, in memory, and count what the package is left with.
+    #[allow(clippy::type_complexity)]
     let mut by_file: Vec<(RelativePathBuf, String, Vec<(usize, Vec<String>)>)> = Vec::new();
     for (_, file, _, body_start, text, clauses) in &accepted {
         match by_file.iter_mut().find(|(f, ..)| f == file) {
             Some(entry) => entry.2.push((*body_start, clauses.clone())),
-            None => by_file.push((file.clone(), text.clone(), vec![(*body_start, clauses.clone())])),
+            None => by_file.push((
+                file.clone(),
+                text.clone(),
+                vec![(*body_start, clauses.clone())],
+            )),
         }
     }
     for (file, text, mut edits) in by_file.iter().cloned() {

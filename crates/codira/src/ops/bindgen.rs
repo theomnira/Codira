@@ -19,10 +19,16 @@ use codira_project::MANIFEST_FILENAME;
 
 use crate::{ops::build::find_manifest, ExitStatus};
 
+mod node;
+
 #[derive(Copy, Clone, PartialEq, Eq, clap::ValueEnum)]
 pub enum Runtime {
     /// Bun, through its built-in `bun:ffi`.
     Bun,
+    /// A Node-API addon, for Node.js and Bun. With `-o <name>.node` it is
+    /// compiled, with an ES module and TypeScript declarations beside it;
+    /// otherwise its C source is written.
+    Node,
     /// A C header of prototypes, also usable from C++.
     C,
     /// A Rust `unsafe extern "C"` block.
@@ -37,6 +43,7 @@ impl Runtime {
     const fn flag(self) -> &'static str {
         match self {
             Runtime::Bun => "bun",
+            Runtime::Node => "node",
             Runtime::C => "c",
             Runtime::Rust => "rust",
             Runtime::Go => "go",
@@ -59,8 +66,10 @@ pub struct Args {
     output: Option<PathBuf>,
 
     /// Path the generated bindings should `dlopen` at runtime. Defaults to
-    /// the assembly this project builds, relative to the output file. Only
-    /// `--runtime bun` loads the library itself, so only it accepts this.
+    /// the assembly this project builds. Only `--runtime bun` and
+    /// `--runtime node` load the library themselves, so only they accept
+    /// this. An addon looks for a file of that name in its own directory
+    /// first.
     #[clap(long)]
     library: Option<String>,
 
@@ -174,14 +183,41 @@ struct Skipped {
 struct Exports {
     functions: Vec<Export>,
     skipped: Vec<Skipped>,
+    /// Functions that may panic, allocate or call out, by name. They reach
+    /// the runtime through a table only a host that has one fills in, and
+    /// `bun:ffi` is not such a host.
+    need_host: Vec<String>,
+}
+
+/// The functions of `exports` that need more of their caller than a call.
+fn need_host(db: &dyn codira_hir::HirDatabase, exports: &Exports) -> Vec<String> {
+    let exported = |f: &codira_hir::realtime::FunctionEnvelope| {
+        f.function.export_abi(db).as_deref() == Some("C")
+            && exports.functions.iter().any(|e| e.name == f.name)
+    };
+    codira_hir::realtime::envelope_report(db)
+        .into_iter()
+        .filter(exported)
+        .filter(|f| {
+            f.inferred.iter().any(|d| {
+                matches!(
+                    (d.key, d.value),
+                    ("allocation", "any" | "bounded")
+                        | ("panic" | "blocking", "true")
+                        | ("foreign", "any")
+                )
+            })
+        })
+        .map(|f| f.name)
+        .collect()
 }
 
 pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
     // Refused rather than ignored: a path that silently does nothing reads
     // as a path that was honoured.
-    if args.library.is_some() && args.runtime != Runtime::Bun {
+    if args.library.is_some() && !matches!(args.runtime, Runtime::Bun | Runtime::Node) {
         return Err(anyhow!(
-            "`--library` only applies to `--runtime bun`: `--runtime {}` generates declarations \
+            "`--library` only applies to `--runtime bun` and `--runtime node`: `--runtime {}` generates declarations \
              and leaves loading or linking the library to the caller",
             args.runtime.flag()
         ));
@@ -219,7 +255,8 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     if args.named_exports && args.runtime != Runtime::Bun {
         return Err(anyhow!(
-            "`--named-exports` only applies to `--runtime bun`, the one output that is a              JavaScript module"
+            "`--named-exports` only applies to `--runtime bun`: no other output is a JavaScript \
+             module without them"
         ));
     }
 
@@ -317,6 +354,18 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         ));
     }
 
+    if args.runtime == Runtime::Bun {
+        exports.need_host = need_host(db, &exports);
+        if !exports.need_host.is_empty() {
+            eprintln!(
+                "warning: `{}` may panic, allocate or call other libraries. Through `bun:ffi` a \
+                 panic or an allocation ends the whole process; in an addon (`--runtime node -o \
+                 lib.node`, which Bun loads too) it works, and a panic is an exception",
+                exports.need_host.join("`, `")
+            );
+        }
+    }
+
     let (bound, skipped) = partition(&exports, args.runtime);
 
     // Scalars alone do not make a function bindable everywhere: a name can be
@@ -332,13 +381,26 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         ));
     }
 
+    let library = args.library.clone().unwrap_or_else(|| {
+        library_path.as_deref().map_or_else(
+            || "library.codiralib".to_owned(),
+            |path| path.display().to_string(),
+        )
+    });
+    let addon = args
+        .output
+        .as_deref()
+        .filter(|path| args.runtime == Runtime::Node && path.extension() == Some("node".as_ref()));
+    if let Some(output) = addon {
+        node::build(&exports, &library, output)?;
+        report(&bound, &skipped, output);
+        return Ok(ExitStatus::Success);
+    }
+
     let rendered = match args.runtime {
+        Runtime::Node => node::render(&exports, &library),
         Runtime::Bun => {
-            let default_library = library_path.as_deref().map_or_else(
-                || "library.codiralib".to_owned(),
-                |path| path.display().to_string(),
-            );
-            let mut rendered = render_bun(&exports, &args.library.unwrap_or(default_library));
+            let mut rendered = render_bun(&exports, &library);
             if args.named_exports {
                 rendered.push_str(&render_bun_named_exports(&exports));
             }
@@ -353,21 +415,31 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         Some(path) => {
             std::fs::write(path, &rendered)
                 .map_err(|e| anyhow!("could not write '{}': {e}", path.display()))?;
-            eprintln!(
-                "wrote {} binding{} to {}",
-                bound.len(),
-                if bound.len() == 1 { "" } else { "s" },
-                path.display()
-            );
+            report(&bound, &skipped, path);
         }
-        None => print!("{rendered}"),
-    }
-
-    for (name, reason) in &skipped {
-        eprintln!("warning: skipped `{name}`: {reason}");
+        None => {
+            print!("{rendered}");
+            warn_skipped(&skipped);
+        }
     }
 
     Ok(ExitStatus::Success)
+}
+
+fn report(bound: &[&Export], skipped: &[(String, String)], path: &Path) {
+    eprintln!(
+        "wrote {} binding{} to {}",
+        bound.len(),
+        if bound.len() == 1 { "" } else { "s" },
+        path.display()
+    );
+    warn_skipped(skipped);
+}
+
+fn warn_skipped(skipped: &[(String, String)]) {
+    for (name, reason) in skipped {
+        eprintln!("warning: skipped `{name}`: {reason}");
+    }
 }
 
 /// Splits what a project exports into the functions `runtime` can bind and
@@ -379,7 +451,9 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
 fn partition(exports: &Exports, runtime: Runtime) -> (Vec<&Export>, Vec<(String, String)>) {
     let lacking = match runtime {
         Runtime::Bun => "has no Bun FFI type",
-        Runtime::C | Runtime::Rust | Runtime::Go => "is not a scalar the C ABI can carry",
+        Runtime::Node | Runtime::C | Runtime::Rust | Runtime::Go => {
+            "is not a scalar the C ABI can carry"
+        }
     };
 
     let mut skipped: Vec<(String, String)> = exports
@@ -415,6 +489,8 @@ fn partition(exports: &Exports, runtime: Runtime) -> (Vec<&Export>, Vec<(String,
                 // Bun binds every scalar signature; its output predates the
                 // other three and is kept exactly as it was.
                 Runtime::Bun => None,
+                // An addon looks a function up by a string, so any name does.
+                Runtime::Node => None,
                 Runtime::C => c_obstacle(function, true),
                 Runtime::Rust => rust_name(&function.name).err(),
                 Runtime::Go => go_obstacle(function, &go_names),
@@ -742,6 +818,19 @@ fn render_bun(exports: &Exports, library: &str) -> String {
         out.push_str("// Not bound, because these have no Bun FFI representation:\n");
         for (name, reason) in &skipped {
             let _ = writeln!(out, "//   {name}: {reason}");
+        }
+        out.push('\n');
+    }
+
+    if !exports.need_host.is_empty() {
+        out.push_str(
+            "// These may panic, allocate or call other libraries. A library opened with\n\
+             // `bun:ffi` has no Codira runtime, so a panic or an allocation in them ends the\n\
+             // whole process. In an addon (`codira bindgen --runtime node -o lib.node`) they\n\
+             // work, and a panic is an exception:\n",
+        );
+        for name in &exports.need_host {
+            let _ = writeln!(out, "//   {}", comment_text(name));
         }
         out.push('\n');
     }

@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - What postfix `?` compiles to, read off the optimized LLVM IR: the
-//!   success path straight-line, the error path weighted cold
-//!   (`branch_weights`), and -- when the fallible function is inlined, as
-//!   std.text.ascii's `@inline` `next_word` and `parse_i64` are into the
-//!   module that calls them -- no `Result` left at all: no call through the
-//!   dispatch table, no `Result` in memory, no allocation.
-//! - The same programs run, with errors passed on correctly through the
-//!   inlined functions.
+//! - What postfix `?` compiles to, read off the optimized LLVM IR: the success
+//!   path straight-line, the error path weighted cold (`branch_weights`), and
+//!   -- when the fallible function is inlined, as std.text.ascii's `@inline`
+//!   `next_word` and `parse_i64` are into the module that calls them -- no
+//!   `Result` left at all: no call through the dispatch table, no `Result` in
+//!   memory, no allocation.
+//! - The same programs run, with errors passed on correctly through the inlined
+//!   functions.
 
 use std::{
     path::{Path, PathBuf},

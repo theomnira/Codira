@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - The platform half of the conservative stack scan: capturing the
-//!   callee-saved registers and finding the base of the current thread's
-//!   stack. `gc::safepoint` uses them to record the stack range of every
-//!   thread that parks for a collection.
+//!   callee-saved registers and finding the base of the current thread's stack.
+//!   `gc::safepoint` uses them to record the stack range of every thread that
+//!   parks for a collection.
 //!
 //! Generated code has no stack maps, so the collector cannot know which stack
 //! slots hold handles. Treating every word that looks like a pointer into a

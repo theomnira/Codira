@@ -39,8 +39,8 @@ import root.ai.tensor.shape.*;
 public func linear(x: TensorF32, w: TensorF32, b: TensorF32, y: TensorF32) {
     matmul(x, w, y);
 
-    let batch = y.shape.dim(0);
-    let out = y.shape.dim(1);
+    let batch = y.shape().dim(0);
+    let out = y.shape().dim(1);
     if b.count() < out {
         return;
     }
@@ -97,8 +97,8 @@ public func layer_norm(
     y: TensorF32,
     epsilon: f32,
 ) {
-    let rows = x.shape.dim(0);
-    let cols = x.shape.dim(1);
+    let rows = x.shape().dim(0);
+    let cols = x.shape().dim(1);
     if cols == 0 || y.count() < rows * cols {
         return;
     }
@@ -149,8 +149,8 @@ public func layer_norm(
 // of its RMS. Cheaper than `layer_norm` by one pass, and what the Llama-family
 // models use in place of it.
 public func rms_norm(x: TensorF32, gamma: TensorF32, y: TensorF32, epsilon: f32) {
-    let rows = x.shape.dim(0);
-    let cols = x.shape.dim(1);
+    let rows = x.shape().dim(0);
+    let cols = x.shape().dim(1);
     if cols == 0 || y.count() < rows * cols {
         return;
     }
@@ -199,10 +199,10 @@ public func rms_norm(x: TensorF32, gamma: TensorF32, y: TensorF32, epsilon: f32)
 // input grows with the head dimension until the distribution is a one-hot and
 // there is nothing left to learn from.
 public func attention_scores(q: TensorF32, k: TensorF32, scores: TensorF32) {
-    let rows = q.shape.dim(0);
-    let depth = q.shape.dim(1);
-    let cols = k.shape.dim(0);
-    if k.shape.dim(1) != depth || scores.count() < rows * cols {
+    let rows = q.shape().dim(0);
+    let depth = q.shape().dim(1);
+    let cols = k.shape().dim(0);
+    if k.shape().dim(1) != depth || scores.count() < rows * cols {
         return;
     }
     if depth == 0 {
@@ -240,8 +240,8 @@ public func attention_scores(q: TensorF32, k: TensorF32, scores: TensorF32) {
 // otherwise produce inf - inf and a NaN, and the first row of a causal mask
 // is exactly that case when the diagonal is excluded.
 public func apply_causal_mask(scores: TensorF32) {
-    let rows = scores.shape.dim(0);
-    let cols = scores.shape.dim(1);
+    let rows = scores.shape().dim(0);
+    let cols = scores.shape().dim(1);
     let masked: f32 = -1.0e30;
 
     let mut r: usize = 0;

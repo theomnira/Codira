@@ -3,12 +3,12 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of `[capabilities] mode = "enforce"`: a package that
-//!   uses the runtime's clock, files, process or foreign code without holding
-//!   the matching capability is rejected by `codira check` and `codira build`
-//!   (no library is written); the same source without the table builds, so
-//!   the mode is opt-in; and a package that passes its capabilities down
-//!   builds and runs.
+//! - End-to-end tests of `[capabilities] mode = "enforce"`: a package that uses
+//!   the runtime's clock, files, process or foreign code without holding the
+//!   matching capability is rejected by `codira check` and `codira build` (no
+//!   library is written); the same source without the table builds, so the mode
+//!   is opt-in; and a package that passes its capabilities down builds and
+//!   runs.
 
 use std::{
     ffi::OsString,
@@ -81,7 +81,11 @@ fn codira(dir: &Path, args: &[&str]) -> (bool, String) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(300);
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "`codira {}` hung", args.join(" "));
+        assert!(
+            Instant::now() < deadline,
+            "`codira {}` hung",
+            args.join(" ")
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let output = child.wait_with_output().unwrap();

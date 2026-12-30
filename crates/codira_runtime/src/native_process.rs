@@ -3,10 +3,10 @@
 //!
 //! Functionality:
 //! - The termination hooks of `std/sys/terminate.code` (`panic`, `exit`,
-//!   `abort`, `assert`) for programs the runtime loads: writing to
-//!   standard error, aborting, exiting, and whether this is a debug build.
-//! - The process's command-line arguments and environment, a byte at a
-//!   time, for `std/sys/arg.code`.
+//!   `abort`, `assert`) for programs the runtime loads: writing to standard
+//!   error, aborting, exiting, and whether this is a debug build.
+//! - The process's command-line arguments and environment, a byte at a time,
+//!   for `std/sys/arg.code`.
 //!
 //! `codira_runtime_capi` exports the same four as C symbols, for a C host
 //! that links it. A program run by `codira run` or `Runtime::builder` has no

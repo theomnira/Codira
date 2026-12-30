@@ -6,14 +6,14 @@
 //! - A two-thread stress of the string buffers' owner word, across the host
 //!   boundary. An owner thread builds one buffer of nested `String` values
 //!   (each a prefix of the next, appended in place) and publishes them to a
-//!   second host thread through a barrier. Then, at the same time, the
-//!   owner appends in place past the fill of that same buffer while the
-//!   other thread reads every published value and appends to copies of
-//!   them. The values must never change, the other thread's appends must
-//!   copy (its bytes never appear in the owner's buffer), and the owner's
-//!   appended bytes must be exactly its own. In a test binary of its own:
-//!   the two host threads run Codira code through raw function pointers,
-//!   as `gc_threads.rs` does, and collections stop every such thread.
+//!   second host thread through a barrier. Then, at the same time, the owner
+//!   appends in place past the fill of that same buffer while the other thread
+//!   reads every published value and appends to copies of them. The values must
+//!   never change, the other thread's appends must copy (its bytes never appear
+//!   in the owner's buffer), and the owner's appended bytes must be exactly its
+//!   own. In a test binary of its own: the two host threads run Codira code
+//!   through raw function pointers, as `gc_threads.rs` does, and collections
+//!   stop every such thread.
 //!
 //! What it cannot catch: interleavings the scheduler does not produce in
 //! the rounds given, and the shared-buffer path (owner word zero) of

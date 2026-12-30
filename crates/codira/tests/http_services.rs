@@ -127,7 +127,8 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                // The probe is a connection the server serves (and finds closed).
+                // The probe is a connection the server serves (and finds
+                // closed).
                 count_connection();
                 return server;
             }
@@ -166,8 +167,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // A server still running is stopped; one that already ended (it crashed,
-        // or finished) tells its standard error, which a failing test needs.
+        // A server still running is stopped; one that already ended (it
+        // crashed, or finished) tells its standard error, which a failing test
+        // needs.
         let ended = self.child.try_wait().unwrap().is_some();
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -354,7 +356,8 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
     assert_eq!((r.status, r.body.len()), (204, 0));
     assert_eq!(r.header("content-length"), None);
 
-    // 3. Keep-alive: three requests pipelined in one write, answered in order on
+    // 3. Keep-alive: three requests pipelined in one write, answered in order
+    //    on
     // one connection; the last one asks to close, and the server does.
     let mut stream = conn(port);
     stream
@@ -458,7 +461,8 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
     assert_eq!(r.body, b"hello\n");
     assert!(closed(&mut stream));
 
-    // 10. A handler that returns something unwritable gives a 500, not a split response.
+    // 10. A handler that returns something unwritable gives a 500, not a split
+    //     response.
     let mut stream = conn(port);
     stream
         .write_all(b"GET /bad HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -524,6 +528,9 @@ fn a_codira_server_answers_requests_correctly_and_refuses_malformed_ones() {
 }
 
 /// Runs `curl` with `args`; returns its standard output.
+/// Where curl writes a body nobody reads.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn curl(args: &[&str]) -> String {
     let output = Command::new("curl")
         .args(["-sS", "--max-time", "30"])
@@ -590,7 +597,7 @@ fn curl_talks_to_a_codira_server() {
     assert_eq!(curl(&["-X", "DELETE", &url("/method")]), "DELETE");
     curl_connections += 1;
     assert_eq!(
-        curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/nope")]),
+        curl(&["-o", NULL_DEVICE, "-w", "%{http_code}", &url("/nope")]),
         "404"
     );
     curl_connections += 1;
@@ -751,8 +758,9 @@ fn rust_server(limit: usize) -> (u16, std::thread::JoinHandle<Vec<Vec<Seen>>>) {
 
 #[test]
 fn a_codira_client_reads_every_kind_of_response_and_refuses_bad_ones() {
-    // 13 connections: one per request that connects (twelve), and one carrying a pair.
-    // (The https URL, to a port nothing listens on, the refused port and the unknown host never reach a server.)
+    // 13 connections: one per request that connects (twelve), and one carrying
+    // a pair. (The https URL, to a port nothing listens on, the refused port
+    // and the unknown host never reach a server.)
     let (port, server) = rust_server(13);
     let program = format!(
         r#"
@@ -990,6 +998,88 @@ fn a_codira_server_with_a_task_per_connection_serves_many_clients_at_once() {
     );
 }
 
+const CONCURRENT_HELPER: &str = r#"
+import std.net.socket.*
+import std.http.message.*
+import std.http.server.*
+import std.time.time.{sleep_ms}
+import std.result.result.{Result}
+
+func app(req: Request) -> Response {
+    let path = target_path(req.target)
+    if path == "/slow" {
+        // Waiting in a handler must not hold up the other connections.
+        sleep_ms(300)
+        return text_response(200, "done".to_string())
+    }
+    text_response(200, "fast".to_string())
+}
+
+public func main() {
+    match tcp_listen("127.0.0.1", {port}) {
+        Result.Ok(listener) -> {
+            match serve_concurrently(listener, app, server_config(), {connections}) {
+                Result.Ok(n) -> println(f"accepted {n}"),
+                Result.Err(_) -> println("accept failed"),
+            }
+            println("all connections served")
+        },
+        Result.Err(_) -> println("listen failed"),
+    }
+}
+"#;
+
+#[test]
+fn serve_concurrently_serves_many_clients_at_once() {
+    let port = free_port();
+    let clients: u32 = 16;
+    let program = CONCURRENT_HELPER
+        .replace("{port}", &port.to_string())
+        .replace("{connections}", &(clients + 1).to_string());
+    let server = Server::start(&program, port);
+
+    // All the clients connect, then all ask for the slow page together.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(clients as usize));
+    let started = Instant::now();
+    let handles: Vec<_> = (0..clients)
+        .map(|i| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                barrier.wait();
+                // Two requests on the connection: a slow one and a fast one.
+                stream
+                    .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .unwrap();
+                let slow = read_reply(&mut stream, false);
+                stream
+                    .write_all(b"GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                let fast = read_reply(&mut stream, false);
+                (i, slow.body, fast.body)
+            })
+        })
+        .collect();
+    for handle in handles {
+        let (_, slow, fast) = handle.join().unwrap();
+        assert_eq!(slow, b"done");
+        assert_eq!(fast, b"fast");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("16 clients, each a 300 ms request and a fast one, took {elapsed:?}");
+    // Served one at a time, 16 slow requests take 16 * 0.3 s = 4.8 s.
+    assert!(
+        elapsed < Duration::from_millis(3000),
+        "16 clients took {elapsed:?}: connections were not served at once"
+    );
+    let (ok, stdout, stderr) = server.finish();
+    assert!(ok, "{stdout}\n{stderr}");
+    assert!(
+        stdout.trim_end().ends_with("all connections served"),
+        "{stdout}"
+    );
+}
+
 const SLOW: &str = r#"
 import std.net.socket.*
 import std.http.message.*
@@ -1105,7 +1195,8 @@ fn a_codira_server_ends_slow_requests_and_idle_connections() {
     );
 
     // 5. A fast, whole request on a connection that was idle between requests
-    // is not affected by the request budget: the clock only runs while one arrives.
+    // is not affected by the request budget: the clock only runs while one
+    // arrives.
     let mut stream = conn(port);
     stream
         .write_all(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")

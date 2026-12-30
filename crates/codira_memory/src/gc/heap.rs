@@ -516,12 +516,14 @@ impl HeapInner {
     /// Objects and payload bytes released into the threads' own runs
     /// without the lock ([`Heap::release_last_cell`]), ever.
     pub(crate) fn released_into_runs(&self) -> (u64, u64) {
-        self.thread_counters.iter().fold(self.retired_released, |(o, b), c| {
-            (
-                o + c.released_objects.load(Ordering::Relaxed) as u64,
-                b + c.released.load(Ordering::Relaxed) as u64,
-            )
-        })
+        self.thread_counters
+            .iter()
+            .fold(self.retired_released, |(o, b), c| {
+                (
+                    o + c.released_objects.load(Ordering::Relaxed) as u64,
+                    b + c.released.load(Ordering::Relaxed) as u64,
+                )
+            })
     }
 
     /// Returns the heap's counters.
@@ -1001,10 +1003,10 @@ impl HeapInner {
     /// freed with `to`, or when `to` grows), and every handle to `from` sees
     /// an empty array, which may grow again as any array does. A buffer with
     /// more than an eighth of its room unused beyond `room` more elements is
-    /// shrunk to its length plus `room` on the way (the heap's committed and live byte counts go down by the
-    /// difference); otherwise the accounting does not change: the buffer is
-    /// still committed, and the payload sizes of the two objects are
-    /// exchanged.
+    /// shrunk to its length plus `room` on the way (the heap's committed and
+    /// live byte counts go down by the difference); otherwise the accounting
+    /// does not change: the buffer is still committed, and the payload sizes of
+    /// the two objects are exchanged.
     ///
     /// # Safety
     ///
@@ -1386,17 +1388,31 @@ impl HeapInner {
         }
         let ranges: Vec<(usize, usize)> = candidates
             .iter()
-            .map(|&index| (self.blocks[index].base.as_ptr() as usize, self.blocks[index].end()))
+            .map(|&index| {
+                (
+                    self.blocks[index].base.as_ptr() as usize,
+                    self.blocks[index].end(),
+                )
+            })
             .collect();
         for runs in &mut self.free_runs {
-            runs.retain(|run| !ranges.iter().any(|&(lo, hi)| run.start >= lo && run.start < hi));
+            runs.retain(|run| {
+                !ranges
+                    .iter()
+                    .any(|&(lo, hi)| run.start >= lo && run.start < hi)
+            });
         }
 
         let mut emptied = vec![true; candidates.len()];
         for (slot, &index) in candidates.iter().enumerate() {
             let (base, end, class, cell_size) = {
                 let block = &self.blocks[index];
-                (block.base.as_ptr() as usize, block.end(), block.class, block.cell_size)
+                (
+                    block.base.as_ptr() as usize,
+                    block.end(),
+                    block.class,
+                    block.cell_size,
+                )
             };
             let mut cell = base;
             while cell < end {
@@ -1435,7 +1451,9 @@ impl HeapInner {
             let mut run_start = None;
             let mut cell = block.base.as_ptr() as usize;
             while cell < end {
-                let free = (*(cell as *const ObjectHeader)).state.load(Ordering::Acquire)
+                let free = (*(cell as *const ObjectHeader))
+                    .state
+                    .load(Ordering::Acquire)
                     == STATE_FREE;
                 if free {
                     run_start.get_or_insert(cell);
@@ -1769,7 +1787,11 @@ impl Heap {
     /// never misses a root it could have seen in the object's header.
     pub(crate) fn add_roots(&self, header: NonNull<ObjectHeader>, n: u32) {
         let mut rooted = self.rooted.lock();
-        if unsafe { header.as_ref() }.roots.fetch_add(n, Ordering::AcqRel) == 0 {
+        if unsafe { header.as_ref() }
+            .roots
+            .fetch_add(n, Ordering::AcqRel)
+            == 0
+        {
             rooted.push(header.as_ptr() as usize);
         }
     }
@@ -1819,7 +1841,10 @@ impl Heap {
     ///
     /// `header` must be an allocated object of this heap that no thread can
     /// still legally access, and the caller must not free it again.
-    pub(crate) unsafe fn release_last_cell(self: &Arc<Self>, header: NonNull<ObjectHeader>) -> Option<usize> {
+    pub(crate) unsafe fn release_last_cell(
+        self: &Arc<Self>,
+        header: NonNull<ObjectHeader>,
+    ) -> Option<usize> {
         let hdr = header.as_ptr();
         let class = (*hdr).class;
         if class == LARGE_CLASS || (*hdr).flags & FLAG_OUT_OF_LINE != 0 {

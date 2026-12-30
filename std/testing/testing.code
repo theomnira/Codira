@@ -1,194 +1,180 @@
 // std/testing/testing.code
 // Test assertion utilities for Codira.
 // Provides assertion functions for import in unit tests. Each function
-// panics with a descriptive message when the assertion fails.
+// prints a descriptive message to standard error and aborts the process
+// when the assertion fails (the language cannot recover from a panic, so an
+// assertion ends the run; `std.testing.suite` runs tests that return their
+// failure instead).
+//
+// Two families, because functions cannot be overloaded by arity:
+//   assert_*(.., message)   with the message you give;
+//   expect_*(..)            with a default message.
+
+import root.builtin.type_aliases.{Never};
+import root.builtin.traits.{EqualityComparable, Comparable, Stringable};
+
+extern "C" {
+    func codira_write_stderr(buf: usize, count: usize);
+    func codira_abort() -> Never;
+}
+
+extern "codira-intrinsic" {
+    func string_data(s: String) -> usize;
+}
 
 // ---------------------------------------------------------------------------
 // AssertionError
-// Raised when a test assertion fails.
+// What a failed assertion reports.
 // ---------------------------------------------------------------------------
 public struct AssertionError {
-    message: String,
-    file: String,
-    line: u32,
+    public message: String,
+    public file: String,
+    public line: u32,
+}
+
+// Writes `text` and a newline to standard error, then aborts.
+func fail(text: String) -> Never {
+    let line = "panic: " + text + "\n";
+    codira_write_stderr(string_data(line), line.len());
+    codira_abort()
 }
 
 // ---------------------------------------------------------------------------
-// assert_true
-// Asserts that `condition` is true.
+// assert_true / assert_false
 // ---------------------------------------------------------------------------
 public func assert_true(condition: bool, message: String) {
     if !condition {
-        panic("assert_true failed: " + message);
+        fail("assert_true failed: " + message);
     }
 }
 
-// Overload with default message.
-public func assert_true(condition: bool) {
+public func expect_true(condition: bool) {
     assert_true(condition, "expected true, got false");
 }
 
-// ---------------------------------------------------------------------------
-// assert_false
-// Asserts that `condition` is false.
-// ---------------------------------------------------------------------------
 public func assert_false(condition: bool, message: String) {
     if condition {
-        panic("assert_false failed: " + message);
+        fail("assert_false failed: " + message);
     }
 }
 
-// Overload with default message.
-public func assert_false(condition: bool) {
+public func expect_false(condition: bool) {
     assert_false(condition, "expected false, got true");
 }
 
 // ---------------------------------------------------------------------------
-// assert_equal
-// Asserts that `actual` equals `expected`.
-// Works for any type that supports == comparison.
+// assert_equal / assert_not_equal
 // ---------------------------------------------------------------------------
-public func assert_equal[T](actual: T, expected: T, message: String) {
-    if actual != expected {
-        panic("assert_equal failed: " + message
-            + " (expected: " + to_string(expected)
-            + ", actual: " + to_string(actual) + ")");
+public func assert_equal[T: EqualityComparable + Stringable](actual: T, expected: T, message: String) {
+    if !actual.eq(expected) {
+        fail("assert_equal failed: " + message
+            + " (expected: " + expected.to_string()
+            + ", actual: " + actual.to_string() + ")");
     }
 }
 
-public func assert_equal[T](actual: T, expected: T) {
-    assert_equal(actual, expected, "values are not equal");
+public func expect_equal[T: EqualityComparable + Stringable](actual: T, expected: T) {
+    assert_equal(actual, expected, "values not equal");
 }
 
-// ---------------------------------------------------------------------------
-// assert_not_equal
-// Asserts that `actual` does not equal `unexpected`.
-// ---------------------------------------------------------------------------
-public func assert_not_equal[T](actual: T, unexpected: T, message: String) {
-    if actual == unexpected {
-        panic("assert_not_equal failed: " + message
-            + " (both values: " + to_string(actual) + ")");
+public func assert_not_equal[T: EqualityComparable + Stringable](actual: T, unexpected: T, message: String) {
+    if actual.eq(unexpected) {
+        fail("assert_not_equal failed: " + message
+            + " (both values: " + actual.to_string() + ")");
     }
 }
 
-public func assert_not_equal[T](actual: T, unexpected: T) {
-    assert_not_equal(actual, unexpected, "values should differ but are equal");
+public func expect_not_equal[T: EqualityComparable + Stringable](actual: T, unexpected: T) {
+    assert_not_equal(actual, unexpected, "values are equal");
 }
 
 // ---------------------------------------------------------------------------
 // assert_almost_equal
-// Asserts that the absolute difference between `actual` and `expected`
-// is within `tolerance` (default 1e-7).
-// Suitable for floating-point comparisons.
+// Asserts that the absolute difference between `actual` and `expected` is
+// within `tolerance`. Suitable for floating-point comparisons.
 // ---------------------------------------------------------------------------
 public func assert_almost_equal(actual: f64, expected: f64, tolerance: f64, message: String) {
     let diff: f64 = actual - expected;
-    let abs_diff: f64 = if diff < 0.0 { -diff } else { diff };
-    if abs_diff > tolerance {
-        panic("assert_almost_equal failed: " + message
-            + " (expected: " + to_string(expected)
-            + ", actual: " + to_string(actual)
-            + ", diff: " + to_string(abs_diff)
-            + ", tolerance: " + to_string(tolerance) + ")");
+    let abs_diff: f64 = if diff < 0.0 { 0.0 - diff } else { diff };
+    if abs_diff > tolerance || abs_diff != abs_diff {
+        fail("assert_almost_equal failed: " + message
+            + " (expected: " + expected.to_string()
+            + ", actual: " + actual.to_string()
+            + ", diff: " + abs_diff.to_string()
+            + ", tolerance: " + tolerance.to_string() + ")");
     }
 }
 
-public func assert_almost_equal(actual: f64, expected: f64, tolerance: f64) {
+public func expect_almost_equal(actual: f64, expected: f64, tolerance: f64) {
     assert_almost_equal(actual, expected, tolerance, "values not almost equal");
 }
 
-public func assert_almost_equal(actual: f64, expected: f64) {
-    assert_almost_equal(actual, expected, 1e-7, "values not almost equal");
+// With the default tolerance, 1e-7.
+public func expect_close(actual: f64, expected: f64) {
+    assert_almost_equal(actual, expected, 0.0000001, "values not almost equal");
 }
 
 // ---------------------------------------------------------------------------
-// assert_raises
-// Asserts that calling `f` causes a panic / exception.
-// Returns the caught error message if the assertion succeeds.
+// assert_is_none / assert_is_some
 // ---------------------------------------------------------------------------
-public func assert_raises(f: func(), message: String) -> String {
-    let result: CatchResult = catch_panic(f);
-    if result.did_panic {
-        return result.panic_message;
-    }
-    panic("assert_raises failed: " + message + " (no exception raised)");
-}
-
-public func assert_raises(f: func()) -> String {
-    return assert_raises(f, "expected function to raise");
-}
-
-// ---------------------------------------------------------------------------
-// assert_is_none
-// Asserts that an Optional value is None.
-// ---------------------------------------------------------------------------
-public func assert_is_none[T](value: Optional[T], message: String) {
-    if value.is_some() {
-        panic("assert_is_none failed: " + message + " (value is Some)");
+public func assert_is_none[T](value: T?, message: String) {
+    if value != nil {
+        fail("assert_is_none failed: " + message);
     }
 }
 
-public func assert_is_none[T](value: Optional[T]) {
-    assert_is_none(value, "expected None, got Some");
+public func expect_none[T](value: T?) {
+    assert_is_none(value, "expected nil");
 }
 
-// ---------------------------------------------------------------------------
-// assert_is_some
-// Asserts that an Optional value is Some, and returns the inner value.
-// ---------------------------------------------------------------------------
-public func assert_is_some[T](value: Optional[T], message: String) -> T {
-    if value.is_none() {
-        panic("assert_is_some failed: " + message + " (value is None)");
+// The value inside, when there is one.
+public func assert_is_some[T](value: T?, message: String) -> T {
+    if let v = value {
+        return v;
     }
-    return value.unwrap();
+    fail("assert_is_some failed: " + message)
 }
 
-public func assert_is_some[T](value: Optional[T]) -> T {
-    return assert_is_some(value, "expected Some, got None");
+public func expect_some[T](value: T?) -> T {
+    return assert_is_some(value, "expected a value, got nil");
 }
 
 // ---------------------------------------------------------------------------
-// assert_greater
-// Asserts that `actual` > `expected`.
+// assert_greater / assert_greater_equal / assert_less
 // ---------------------------------------------------------------------------
-public func assert_greater[T](actual: T, expected: T, message: String) {
-    if !(actual > expected) {
-        panic("assert_greater failed: " + message
-            + " (" + to_string(actual) + " is not > " + to_string(expected) + ")");
+public func assert_greater[T: Comparable + Stringable](actual: T, expected: T, message: String) {
+    if !actual.gt(expected) {
+        fail("assert_greater failed: " + message
+            + " (actual: " + actual.to_string()
+            + ", must exceed: " + expected.to_string() + ")");
     }
 }
 
-public func assert_greater[T](actual: T, expected: T) {
+public func expect_greater[T: Comparable + Stringable](actual: T, expected: T) {
     assert_greater(actual, expected, "value not greater");
 }
 
-// ---------------------------------------------------------------------------
-// assert_greater_equal
-// Asserts that `actual` >= `expected`.
-// ---------------------------------------------------------------------------
-public func assert_greater_equal[T](actual: T, expected: T, message: String) {
-    if !(actual >= expected) {
-        panic("assert_greater_equal failed: " + message
-            + " (" + to_string(actual) + " is not >= " + to_string(expected) + ")");
+public func assert_greater_equal[T: Comparable + Stringable](actual: T, expected: T, message: String) {
+    if !actual.ge(expected) {
+        fail("assert_greater_equal failed: " + message
+            + " (actual: " + actual.to_string()
+            + ", must be at least: " + expected.to_string() + ")");
     }
 }
 
-public func assert_greater_equal[T](actual: T, expected: T) {
+public func expect_greater_equal[T: Comparable + Stringable](actual: T, expected: T) {
     assert_greater_equal(actual, expected, "value not greater or equal");
 }
 
-// ---------------------------------------------------------------------------
-// assert_less
-// Asserts that `actual` < `expected`.
-// ---------------------------------------------------------------------------
-public func assert_less[T](actual: T, expected: T, message: String) {
-    if !(actual < expected) {
-        panic("assert_less failed: " + message
-            + " (" + to_string(actual) + " is not < " + to_string(expected) + ")");
+public func assert_less[T: Comparable + Stringable](actual: T, expected: T, message: String) {
+    if !actual.lt(expected) {
+        fail("assert_less failed: " + message
+            + " (actual: " + actual.to_string()
+            + ", must be below: " + expected.to_string() + ")");
     }
 }
 
-public func assert_less[T](actual: T, expected: T) {
+public func expect_less[T: Comparable + Stringable](actual: T, expected: T) {
     assert_less(actual, expected, "value not less");
 }
 
@@ -198,22 +184,11 @@ public func assert_less[T](actual: T, expected: T) {
 // ---------------------------------------------------------------------------
 public func assert_contains(haystack: String, needle: String, message: String) {
     if !haystack.contains(needle) {
-        panic("assert_contains failed: " + message
-            + " (\"" + needle + "\" not found in \"" + haystack + "\")");
+        fail("assert_contains failed: " + message
+            + " (\"" + haystack + "\" does not contain \"" + needle + "\")");
     }
 }
 
-public func assert_contains(haystack: String, needle: String) {
+public func expect_contains(haystack: String, needle: String) {
     assert_contains(haystack, needle, "substring not found");
 }
-
-// ---------------------------------------------------------------------------
-// CatchResult – internal struct for assert_raises.
-// ---------------------------------------------------------------------------
-public struct CatchResult {
-    did_panic: bool,
-    panic_message: String,
-}
-
-extern func catch_panic(f: func()) -> CatchResult;
-extern func to_string[T](value: T) -> String;

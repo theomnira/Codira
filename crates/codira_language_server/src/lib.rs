@@ -124,7 +124,8 @@ pub fn run_server() -> anyhow::Result<()> {
             config.watcher = FilesWatcher::Client;
         }
 
-        // Convert the workspace_roots, if these are empy use the root_uri or the cwd
+        // Convert the workspace_roots, if these are empy use the root_uri or
+        // the cwd
         let workspace_roots = initialize_params
             .workspace_folders
             .map(|workspaces| {

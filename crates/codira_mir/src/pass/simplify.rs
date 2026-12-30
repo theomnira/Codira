@@ -120,7 +120,8 @@ fn is_const_int(body: &Body, id: OpId, v: i64) -> bool {
     const_int(body, id) == Some(v)
 }
 
-#[allow(clippy::too_many_lines)] // one arm per rule; splitting would obscure the catalog
+#[allow(clippy::too_many_lines)] // one arm per rule; splitting would obscure
+                                 // the catalog
 fn decide(
     new: &Body,
     kind: &OpKind,

@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The checkpoint snapshot file format: every live key and value as of
-//!   one commit timestamp, plus the generation of the log that continues
-//!   after it, protected by a trailing CRC-32.
+//! - The checkpoint snapshot file format: every live key and value as of one
+//!   commit timestamp, plus the generation of the log that continues after it,
+//!   protected by a trailing CRC-32.
 //!
 //! Layout: magic `CDBSNAP1` (8) | log generation u64 | last commit
 //! timestamp u64 | entry count u64 | entries (key, value: u32 length +

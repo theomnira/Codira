@@ -3,26 +3,26 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - Whether running a function can be observed by code other than its
-//!   caller's locals: a *public side effect*. The information-flow checker
-//!   (`verify::flow`) refuses a call under a branch on a secret when the
-//!   callee has one, since whether it ran would reveal the branch.
+//! - Whether running a function can be observed by code other than its caller's
+//!   locals: a *public side effect*. The information-flow checker
+//!   (`verify::flow`) refuses a call under a branch on a secret when the callee
+//!   has one, since whether it ran would reveal the branch.
 //!
 //! # What counts
 //!
 //! A function has a public side effect when its body, or the body of any
 //! function it calls directly (followed through the whole call graph):
 //!
-//! - stores through a place that is not a local's own storage: a class
-//!   field, an array element, or a field of a value struct reached through
-//!   either ([`value_place_root`] says which places are a local's own);
+//! - stores through a place that is not a local's own storage: a class field,
+//!   an array element, or a field of a value struct reached through either
+//!   ([`value_place_root`] says which places are a local's own);
 //! - changes an array in place (`push`, `pop`, `insert`, `remove`, `clear`,
 //!   `reserve`, `append`, `reverse`, `sort` and the `push_*` appenders);
 //! - prints, sends on a channel (plain, in a `select` or an `offer`), or
 //!   performs an algebraic effect (its handler is chosen at run time);
-//! - runs code the analysis cannot see: an `extern` or `@asm` function, a
-//!   call through a function value or a trait object, a trait method on a
-//!   generic type, or a closure argument that is not a literal.
+//! - runs code the analysis cannot see: an `extern` or `@asm` function, a call
+//!   through a function value or a trait object, a trait method on a generic
+//!   type, or a closure argument that is not a literal.
 //!
 //! Assigning a local, a parameter or an in-place parameter is not one: an
 //! in-place argument is a local of the caller, which the checker taints
@@ -123,9 +123,11 @@ fn local_side_effect(
                             Expr::MethodCall { args, .. } | Expr::Call { args, .. } => args,
                             _ => unreachable!(),
                         };
-                        if op.closure_arg().and_then(|i| args.get(i)).is_some_and(|&a| {
-                            !crate::is_inlined_closure_literal(body, a)
-                        }) {
+                        if op
+                            .closure_arg()
+                            .and_then(|i| args.get(i))
+                            .is_some_and(|&a| !crate::is_inlined_closure_literal(body, a))
+                        {
                             return Some("calls a function value");
                         }
                     }
@@ -200,9 +202,9 @@ pub(crate) fn value_place_root(db: &dyn HirDatabase, frame: &Frame, expr: ExprId
             let base_ty = &frame.infer[*base];
             let inline = match base_ty.interned() {
                 TyKind::Tuple(..) => true,
-                _ => base_ty.as_struct().is_some_and(|s| {
-                    s.data(db).memory_kind == crate::StructMemoryKind::Value
-                }),
+                _ => base_ty
+                    .as_struct()
+                    .is_some_and(|s| s.data(db).memory_kind == crate::StructMemoryKind::Value),
             };
             if inline {
                 value_place_root(db, frame, *base)

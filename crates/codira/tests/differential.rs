@@ -6,25 +6,28 @@
 //! - Differential testing of the two code generators. Random, well-typed
 //!   programs from `differential_gen` (seeded, free of undefined behaviour by
 //!   construction) are run three ways -- the LLVM backend at the default
-//!   optimization level (`codira run`, which also runs Eidos), the LLVM
-//!   backend at `-O 0`, and the Cranelift backend (`codira run --jit`) -- and
-//!   must print the same thing and exit the same way.
-//! - A Cranelift run that falls back to LLVM because the program uses
-//!   something Cranelift does not compile is a generator failure, not a pass:
-//!   it would compare LLVM with itself. A fallback because Cranelift's
-//!   verifier rejected the code is a backend divergence.
+//!   optimization level (`codira run`, which also runs Eidos), the LLVM backend
+//!   at `-O 0`, and the Cranelift backend (`codira run --jit`) -- and must
+//!   print the same thing and exit the same way.
+//! - On x86-64 Linux every program is also built as a standalone executable
+//!   (`codira build --exe`) and run: a small one on the tiny static runtime
+//!   when it allocates nothing, the launcher bundle otherwise.
+//! - A Cranelift run that falls back to LLVM because the program uses something
+//!   Cranelift does not compile is a generator failure, not a pass: it would
+//!   compare LLVM with itself. A fallback because Cranelift's verifier rejected
+//!   the code is a backend divergence.
 //! - On a divergence the program is written under the test's temporary
-//!   directory (`CARGO_TARGET_TMPDIR/differential/`), reduced by deleting
-//!   calls and statements while the same divergence persists, and the test
-//!   fails naming the seed and both files.
-//! - `CODIRA_DIFF_PROGRAMS` and `CODIRA_DIFF_SEED` change how many programs
-//!   run and from which seed; `many_programs` (ignored by default) runs
-//!   thousands in parallel.
-//! - A known divergence is tested as such, with its explanation, so that a
-//!   fix is noticed (a `known_divergence_*` test, recognised by
-//!   `known_divergence`). There is none today: every one found so far is
-//!   fixed and has a regression test at the end of this file that explains
-//!   it and how it was found.
+//!   directory (`CARGO_TARGET_TMPDIR/differential/`), reduced by deleting calls
+//!   and statements while the same divergence persists, and the test fails
+//!   naming the seed and both files.
+//! - `CODIRA_DIFF_PROGRAMS` and `CODIRA_DIFF_SEED` change how many programs run
+//!   and from which seed; `many_programs` (ignored by default) runs thousands
+//!   in parallel.
+//! - A known divergence is tested as such, with its explanation, so that a fix
+//!   is noticed (a `known_divergence_*` test, recognised by
+//!   `known_divergence`). There is none today: every one found so far is fixed
+//!   and has a regression test at the end of this file that explains it and how
+//!   it was found.
 //!
 //! Passing is evidence, not proof: it says these programs agree, nothing about
 //! programs the generator cannot write.
@@ -44,22 +47,33 @@ use differential_gen::{generate, Config, Program};
 const DEFAULT_SEED: u64 = 0xC0D1_7A00;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How many of the standalone executables were small ones.
+static SMALL_EXECUTABLES: AtomicUsize = AtomicUsize::new(0);
+
 /// One way of running a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     LlvmDefault,
     LlvmO0,
     Cranelift,
+    Executable,
 }
 
 impl Backend {
-    const ALL: [Backend; 3] = [Backend::LlvmDefault, Backend::LlvmO0, Backend::Cranelift];
+    const ALL: &'static [Backend] = &[
+        Backend::LlvmDefault,
+        Backend::LlvmO0,
+        Backend::Cranelift,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Backend::Executable,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Backend::LlvmDefault => "llvm -O 2",
             Backend::LlvmO0 => "llvm -O 0",
             Backend::Cranelift => "cranelift",
+            Backend::Executable => "executable",
         }
     }
 
@@ -68,6 +82,7 @@ impl Backend {
             Backend::LlvmDefault => &[],
             Backend::LlvmO0 => &["-O", "0"],
             Backend::Cranelift => &["--jit"],
+            Backend::Executable => &["--exe"],
         }
     }
 }
@@ -110,13 +125,39 @@ fn run(source: &str, backend: Backend) -> Outcome {
     let dir = package(source);
     let out_path = dir.path().join("stdout.txt");
     let err_path = dir.path().join("stderr.txt");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_codira"))
-        .arg("run")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codira"));
+    command
+        .arg(if backend == Backend::Executable {
+            "build"
+        } else {
+            "run"
+        })
         .arg("--manifest-path")
         .arg(dir.path().join("codira.toml"))
         .args(["--color", "disable"])
         .args(backend.args())
-        .env("CODIRA_JIT_TIMINGS", "1")
+        .env("CODIRA_JIT_TIMINGS", "1");
+    if backend == Backend::Executable {
+        let exe = dir.path().join("app.exe");
+        let built = command
+            .arg("-o")
+            .arg(&exe)
+            .env("CODIRA_LAUNCHER", env!("CARGO_BIN_EXE_codira-launcher"))
+            .output()
+            .expect("failed to spawn codira");
+        if !built.status.success() {
+            return Outcome {
+                exit: None,
+                stdout: String::new(),
+                stderr: String::from_utf8_lossy(&built.stderr).into_owned(),
+            };
+        }
+        if std::fs::metadata(&exe).is_ok_and(|exe| exe.len() < 1 << 20) {
+            SMALL_EXECUTABLES.fetch_add(1, Ordering::Relaxed);
+        }
+        command = Command::new(exe);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(File::create(&out_path).unwrap())
         .stderr(File::create(&err_path).unwrap())
@@ -499,7 +540,12 @@ fn run_seeds(base: u64, count: u64, threads: usize, minimise: bool) {
             None => tally.push((name, 1)),
         }
     }
-    println!("{count} programs agree on all three backends (base seed {base:#x})");
+    println!(
+        "{count} programs agree on all {} backends (base seed {base:#x}); {} executables were \
+         small ones",
+        Backend::ALL.len(),
+        SMALL_EXECUTABLES.load(Ordering::Relaxed)
+    );
     for (name, c) in tally {
         println!("  except a known divergence in {c} of them: {name}");
     }
@@ -737,7 +783,7 @@ fn float_to_narrow_int_cast_agrees() {
 fn llvm_o0_nested_if_agrees() {
     let source = "func f(a: bool, b: bool, c: bool) {\n    if a {\n        println(\"a\")\n    } else {\n        if b {\n            if c {\n                println(\"c\")\n            } else {\n                println(\"not c\")\n            }\n        }\n    }\n}\n\
                   public func main() {\n    f(false, true, true)\n    f(false, true, false)\n    f(false, false, true)\n    f(true, true, true)\n}\n";
-    for backend in Backend::ALL {
+    for &backend in Backend::ALL {
         let outcome = run(source, backend);
         assert_eq!(
             (outcome.exit, outcome.stdout.as_str()),

@@ -5,11 +5,10 @@
 //! - Regression tests for `public` functions that take or return a value
 //!   `struct`. Such a function gets a host-visible wrapper (the runtime's
 //!   calling convention boxes value structs), and the wrapper of a function
-//!   whose body ended in `return x;` used to be emitted without a
-//!   terminator: invalid IR on which LLVM's optimizer segfaulted inside
-//!   `codira build`. These tests build and run packages with such
-//!   functions, call them from another module, and call them from the host
-//!   through the runtime.
+//!   whose body ended in `return x;` used to be emitted without a terminator:
+//!   invalid IR on which LLVM's optimizer segfaulted inside `codira build`.
+//!   These tests build and run packages with such functions, call them from
+//!   another module, and call them from the host through the runtime.
 
 use std::{ffi::OsString, path::Path, process::Command};
 

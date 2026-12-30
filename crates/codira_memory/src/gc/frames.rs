@@ -5,9 +5,9 @@
 //! Functionality:
 //! - The runtime half of precise stack roots: the per-thread chain of frame
 //!   records compiled code links itself into, the hooks a loaded library is
-//!   given (`set_gc_hooks`), the poll word and poll entry point loop
-//!   back-edges call, the choice between precise and conservative stack
-//!   scanning, and the stress mode that collects at every safepoint.
+//!   given (`set_gc_hooks`), the poll word and poll entry point loop back-edges
+//!   call, the choice between precise and conservative stack scanning, and the
+//!   stress mode that collects at every safepoint.
 //!
 //! The record layout and the compiler's side of the contract are described
 //! in `codira_codegen::gc_roots`. In short: a record names the stack slots
@@ -301,8 +301,8 @@ static STRESS_COLLECTORS: parking_lot::Mutex<Vec<StressCollector>> =
 
 /// Adds what a poll calls to collect in stress mode: a runtime's collector.
 /// Called with `true` it collects; either way it returns `false` once its
-/// collector is gone, and is then dropped. Polls collect every registered heap (a poll does not know
-/// whose code it is in).
+/// collector is gone, and is then dropped. Polls collect every registered heap
+/// (a poll does not know whose code it is in).
 pub fn add_stress_collector(collect: StressCollector) {
     STRESS_COLLECTORS.lock().push(collect);
 }
@@ -436,7 +436,10 @@ impl ParkedStack {
                 break;
             }
         }
-        if mode == RootMode::Conservative || self.conservative || !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        if mode == RootMode::Conservative
+            || self.conservative
+            || !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        {
             skip.clear();
         }
         skip.sort_unstable();

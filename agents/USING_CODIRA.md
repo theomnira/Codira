@@ -4240,6 +4240,13 @@ func sum_to(n: i64) -> i64
   caller); the verifier trusts it for as long as the value exists and does
   **not** check that the memory stays allocated: freeing it while a value
   still points into it is not caught.
+  `std.ai.tensor.buffer`'s views (`TensorF32`, `TensorF64`, `TensorI8`) keep
+  such an invariant: the bytes of `d0 * d1 * d2 * d3` elements at `data` are
+  theirs, aligned, with a byte count that does not wrap. Their fields are
+  read outside the module through `data()` and `shape()`, and their
+  constructors (`tensor_f32_1d`, `tensor_f32_2d`, `tensor_f32`, `tensor_f64`,
+  `tensor_i8`) require that memory of the caller. The element accessors
+  (`get`, `set`, ...) do not check their index yet.
 - **Calls of one-expression functions.** A call, in code, of a function
   whose whole body is one expression (`self.n`, an `if`/`else` expression, a
   record literal; not generic, not `extern`) has that expression's value, so
@@ -5555,9 +5562,7 @@ import std.memory.region.{Region, region_new, region_alloc, region_free}
   `std.format.repr`: trait objects); what is still written on `Pointer[T]`
   (`std.collections.list` and `std.collections.dict`, superseded by `[T]`
   and `Map`, `span`, `linked_list`, `bitset`, and through `List`,
-  `std.math.sequence` and `std.math.polynomial`); `std.builtin.traits` (generic traits);
-  `std.sys.assert_compare` (`assert_eq` and friends: operators on a type
-  parameter); `std.random.random` (a global generator: there is no
+  `std.math.sequence` and `std.math.polynomial`); `std.random.random` (a global generator: there is no
   module-level state, and a module-level `var` is rejected);
   `std.hashlib.hasher` and `std.atomic.atomic` (they update a struct
   passed as a `mut` parameter from public functions, and a function with
@@ -6032,7 +6037,13 @@ codira build --exe -o app.exe      # one file; runs with nothing else installed
 ./app.exe                          # `main` returning an integer sets the exit code
 ```
 
-The executable is the Codira runtime (`codira-launcher`, shipped next to
+On x86-64 Linux, a program that allocates nothing on the garbage-collected
+heap (no `String`, array, class or closure) and uses no other runtime service
+becomes one static executable of 3 to 30 KB. It behaves the same, except that a
+stack overflow gives no message. `--full-runtime` turns this off.
+
+For every other program, the build prints what it needs the runtime for, and
+the executable is the Codira runtime (`codira-launcher`, shipped next to
 `codira`) with the package's compiled libraries appended. On its first run it
 unpacks them once into a temporary directory named after their hash; later
 runs load them directly. `main` may return nothing (exit code 0), an integer
@@ -6273,6 +6284,17 @@ deterministic, so the verdict does not depend on the machine. On
 `eval/workloads` this cut proof time by 52% against one shared solver, with
 the same verdicts.
 
+**Products abstracted first.** A nonlinear obligation is first tried with
+every product of two or more unknowns replaced by an uninterpreted function
+of them (one per width; `a * b` and `b * a` are the same application), under
+the obligation's budget. Multiplication is a function, so a query that is
+unsatisfiable this way is proven; one that is not goes on to the real query
+as before. A goal that needs a product only as one value -- `x < a * b` from
+`x + 1 <= a * b` -- is then proven without bit-blasting a 64-bit multiplier;
+one that needs what multiplication means (`a * b == 6` from `a == 2` and
+`b == 3`) is decided by the real query. A proof found this way is not stored
+in the proof cache, which replays the real query.
+
 **Independent check.** `codira certify --independent` re-proves each
 certificate query with cvc5 in proof mode and has Carcara check the Alethe
 proof. It reports how many proven obligations are covered and lists the rest
@@ -6347,7 +6369,10 @@ anyway: its rejections record why, and no checker admits it.
     other and from the parameters. An object that no stored reference and no
     result mentions is garbage and is not compared, so a temporary only one
     version makes is no difference. After branches that allocate different
-    numbers of a type, a further allocation of it is unsupported.
+    numbers of a type, the next object's index is an `ite` of the counts,
+    still the same slot on both sides; no object of that type is then
+    treated as garbage. A loop body may allocate: each iteration's objects
+    are paired by their order within the iteration.
   - Calls over the heap: a call to an unchanged (or `equal`) function that
     takes references or touches the heap is one shared uninterpreted
     function of its arguments and of every component it may touch, and it
@@ -6363,9 +6388,17 @@ anyway: its rejections record why, and no checker admits it.
     where the bodies reach the loop, and the coupling query proves each
     iteration keeps it, so `while i < a.len() as i64 { ... a[i] ... }`
     proves with `i >= 0`.
-  - Not supported: value-struct fields and literals, `..` spreads, strings,
-    `match`, methods, closures, `for`, builtins other than `len`, an
-    allocation inside a `while` loop, a heap call to a callee `equal` only
+  - Value structs (non-generic; fields of integers, `bool`s, strings or
+    such structs) are inputs, locals and results: read, built by a literal,
+    assigned field by field on a local (`q.x = p.y`, `p.i.a += 1`),
+    compared field by field, and passed to shared callees as their fields.
+    A struct parameter or result whose layout changed is a changed type.
+    Strings are passed on and compared as their address and length (one
+    constant per literal content); no string operation is supported, so
+    `s == t` is refused. A value-struct or string loop local is not paired.
+  - Not supported: a value struct holding a reference, `..` spreads, string
+    operations, `match`, methods, closures, `for`, builtins other than `len`, a heap
+    call to a callee `equal` only
     under `when`, and a heap call to a changed callee that may write
     anything. These are reported as unsupported and the update is refused.
   - Heap calls to changed callees (`refines`, `replaces`, `added`): each side havocs
@@ -6453,7 +6486,9 @@ anyway: its rejections record why, and no checker admits it.
     it is below the current one. A host refuses lower ones with
     `RuntimeBuilder::update_min_prover_revision(n)` /
     `Runtime::set_update_min_prover_revision(n)` (C:
-    `codira_runtime_set_update_min_prover_revision`); the default, 0, admits
+    `codira_runtime_set_update_min_prover_revision`; C++:
+    `RuntimeOptions::update_min_prover_revision`; Bun:
+    `Runtime.requireProverRevision(n)`); the default, 0, admits
     every certificate. A certificate older than the field reads as
     revision 0. The format (`codira-update-certificate/1`) is unchanged.
   - From C: `codira_runtime_set_update_policy(runtime, true)` (any time
@@ -6978,6 +7013,51 @@ returns them as named exports. Each build is loaded from a private copy named
 after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
+
+`bun:ffi` calls the library with nothing around it, so a function that panics
+or allocates ends the whole process there. `codira bindgen` warns about each
+exported function that may (the plugin prints the warning): keep such
+functions out of `bun:ffi`, prove them with contracts (`codira envelope` shows
+what is left), or use the addon below, where a panic is an exception.
+
+### Node.js, and Bun without `bun:ffi`
+
+`codira bindgen --runtime node -o lib.node` compiles a Node-API addon for the
+project's `@export("C")` functions (it needs clang; build the project first)
+and writes `lib.mjs` and `lib.d.mts` beside it:
+
+```js
+import { add } from "./lib.mjs";   // or require("./lib.node")
+```
+
+Node-API does not change between versions, so one addon loads in every current
+version of Node.js and Bun, worker threads included. It checks what `bun:ffi`
+does not: the wrong number of arguments or the wrong type throws a
+`TypeError`, an integer that does not fit a `RangeError`. A 64-bit integer
+goes in as a number or a BigInt and comes out as a number up to 2^53 - 1 and
+as a BigInt beyond; `usize` also takes an `ArrayBuffer` or a view of one, for
+the address of its bytes. The addon looks for the library beside itself first,
+then where the project built it (`--library` names another place).
+
+The addon is also the host of the library, in the place of the Codira runtime:
+
+- A panic (an index out of bounds, a division by zero, `panic(..)`) throws an
+  `Error` with `code` `"CODIRA_PANIC"` and the place in the source. The
+  program goes on; what the call did before the panic stays done.
+- Arrays, classes, closures and module-level `let`s that are computed work.
+  Memory comes from an arena that is emptied when the call returns, so there
+  is no collector and nothing to free. A call that allocates without end
+  grows without end.
+- `extern "C"` functions are looked up in the library and in the process.
+- What needs the runtime itself (tasks, channels, building text) throws an
+  error that names it. A recursion without end still ends the process.
+
+The price is speed under Bun. One call of an `i32` function on x86-64 Linux:
+21 ns in Node.js 22, 125 ns in Bun 1.4 through Node-API, 3 ns in Bun through
+`bun:ffi`. Use the plugin or `--runtime bun` for many small calls from Bun,
+the addon for Node.js, for packages that must run in both, and where a wrong
+argument must be an exception. On Windows `-o lib.c` writes the C source, to be
+built with node-gyp.
 
 ### Embedding Codira decision kernels from Bun
 

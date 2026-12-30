@@ -288,6 +288,19 @@ impl<F> NoDrop<F> {
     );
 }
 
+/// Whether this thread is inside a guarded call. A fiber must never
+/// suspend in one: an escaped fault jumps back to the guard's frame, on the
+/// thread that took it, and the fiber may resume on another.
+#[cfg(unix)]
+pub(crate) fn in_guarded_call() -> bool {
+    ACTIVE.with(|active| active.borrow().is_some())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn in_guarded_call() -> bool {
+    false
+}
+
 /// Without the guard (not a Unix target), a call runs unguarded and a
 /// panic ends the process as always.
 #[cfg(not(unix))]

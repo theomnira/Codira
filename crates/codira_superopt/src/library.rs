@@ -6,20 +6,20 @@
 //!
 //! 1. The function is decoded. A function with an indirect jump is skipped
 //!    whole: its branch targets are not all known.
-//! 2. For every `ret`, the longest run of modelled instructions right before
-//!    it is taken, cut after the last branch target inside it (from anywhere
-//!    in the library), so the run is only ever entered at its start.
+//! 2. For every `ret`, the longest run of modelled instructions right before it
+//!    is taken, cut after the last branch target inside it (from anywhere in
+//!    the library), so the run is only ever entered at its start.
 //! 3. Under the System V ABI only `rax` is live at `ret`, the flags are dead,
 //!    and callee-saved registers must hold their entry values: a run that
 //!    writes one (or `rsp`) is skipped. The run is superoptimised
-//!    ([`crate::superoptimize`]), which proves the lowered replacement equal
-//!    to the original with Z3.
+//!    ([`crate::superoptimize`]), which proves the lowered replacement equal to
+//!    the original with Z3.
 //! 4. The replacement is encoded at the run's address and must not be longer
 //!    than the run; the rest of the run is filled with one multi-byte `nop`
 //!    (two when more than nine bytes are left), so `ret` stays where it was.
 //! 5. Independent check of what was written: the patched bytes are decoded
-//!    again and proven equal to the original run. A mismatch keeps the
-//!    original bytes.
+//!    again and proven equal to the original run. A mismatch keeps the original
+//!    bytes.
 //!
 //! Untouched: relocations (a run with a dynamic relocation in it is
 //! skipped), unwind tables (no run changes `rsp` or `rbp` or any
@@ -27,12 +27,17 @@
 //! map the run's addresses to the same source lines, now for fewer
 //! instructions.
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 
-use codira_mcode::profile::{Cost, Profile};
-use codira_mcode::x86::{AluOp, Inst, Reg, ShiftOp, X86_64};
-use codira_mcode::{prove_equivalent, Block, Isa};
+use codira_mcode::{
+    profile::{Cost, Profile},
+    prove_equivalent,
+    x86::{AluOp, Inst, Reg, ShiftOp, X86_64},
+    Block, Isa,
+};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, MemoryOperand, OpKind,
     Register,

@@ -3,8 +3,8 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - What `@region` saves on the allocations frame allocation cannot take:
-//!   a linked list built in a loop (each node kept past its iteration), a
+//! - What `@region` saves on the allocations frame allocation cannot take: a
+//!   linked list built in a loop (each node kept past its iteration), a
 //!   temporary `array_filled` array, and the array a `map` builds. Each
 //!   workload runs on the GC heap, with `--frame-alloc`, and as a `@region`
 //!   function (with `--frame-alloc`), and in Rust with `Box`/`Vec`.

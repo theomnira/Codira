@@ -7,10 +7,9 @@
 //!   the real `codira` binary builds a package and runs it, and its output is
 //!   checked.
 //! - `random_pipelines_match_rust_iterators` generates random pipelines over
-//!   random inputs, whose closures log every element they see, and checks
-//!   both the results and the logs against Rust's iterators: the same
-//!   values, and the same calls in the same order (interleaving, early
-//!   exit).
+//!   random inputs, whose closures log every element they see, and checks both
+//!   the results and the logs against Rust's iterators: the same values, and
+//!   the same calls in the same order (interleaving, early exit).
 //! - `pipelines_compile_to_one_loop` checks the optimized IR: no call, no
 //!   allocation, no function value in the fused loop.
 

@@ -664,7 +664,11 @@ pub const BUDGET_ENTER: RuntimeFunction = RuntimeFunction {
     ..RuntimeFunction::pure(
         "codira.budget_enter",
         Group::Fuel,
-        &[("name", ConstBytes), ("name_len", Usize), ("alloc_limit", I64)],
+        &[
+            ("name", ConstBytes),
+            ("name_len", Usize),
+            ("alloc_limit", I64),
+        ],
         Unit,
         "Opens the run-time budget of a `@budget(.., check: runtime)` function on this \
          thread: `alloc_limit` allocating operations (a negative limit means none is \

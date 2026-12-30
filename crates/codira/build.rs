@@ -32,6 +32,15 @@ const BOOK_SUMMARY: &str = "../../book/src/SUMMARY.md";
 const TESTS_FILE: &str = "skeptic-tests.rs";
 
 fn main() {
+    // Programs run on the main thread of `codira`. Its stack is 8 MiB on
+    // Linux and macOS but 1 MiB on Windows, where deeply recursive programs
+    // (a JSON nesting test, number formatting) overflowed it; the Windows
+    // binary reserves the same 8 MiB.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     if Path::new(BOOK_SUMMARY).is_file() {
         // `codira_skeptic` watches the chapters, but not the table of contents
         // that decides which chapters there are.

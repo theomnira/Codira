@@ -128,6 +128,12 @@ rpath = true
 
 [profile.release]
 rpath = true
+# Every `codira build --exe` carries the launcher, so size matters: whole-program
+# optimisation and no symbol table. Unwinding stays on, because the runtime and
+# the language server recover from panics with `catch_unwind`.
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
 
 # The arkworks field and curve arithmetic behind `codira attest` runs tens of
 # times slower unoptimised, and tests prove and verify real Groth16 proofs.

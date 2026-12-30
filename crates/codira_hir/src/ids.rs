@@ -10,7 +10,8 @@ use codira_hir_input::ModuleId;
 
 use crate::{
     item_tree::{
-        Const, Effect, Enum, Function, Impl, ItemTreeId, ItemTreeNode, Session, Struct, Trait, TypeAlias,
+        Const, Effect, Enum, Function, Impl, ItemTreeId, ItemTreeNode, Session, Struct, Trait,
+        TypeAlias,
     },
     primitive_type::PrimitiveType,
     DefDatabase,

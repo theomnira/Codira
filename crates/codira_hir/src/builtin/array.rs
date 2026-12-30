@@ -8,8 +8,8 @@
 //!   `filter`, `fold`, ...).
 //! - The byte-buffer methods of `[u8]` alone: appending a string's bytes
 //!   (`push_str`) and the text of a number (`push_int`, `push_json_float`)
-//!   straight into the array's spare capacity, with no intermediate
-//!   `String` (what a serializer writes most).
+//!   straight into the array's spare capacity, with no intermediate `String`
+//!   (what a serializer writes most).
 //!
 //! # Why they are built in
 //!

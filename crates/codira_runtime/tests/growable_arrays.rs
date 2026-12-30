@@ -3,8 +3,8 @@
 //!
 //! Functionality:
 //! - Growable arrays and the runtime: growth under a heap limit that forces
-//!   collections in the middle of it keeps every element traced, the host
-//!   reads a grown array through `ArrayRef`, and a grown array survives a heap
+//!   collections in the middle of it keeps every element traced, the host reads
+//!   a grown array through `ArrayRef`, and a grown array survives a heap
 //!   snapshot and a hot reload.
 use codira_runtime::{ArrayRef, StructRef};
 use codira_test::CompileAndRunTestDriver;

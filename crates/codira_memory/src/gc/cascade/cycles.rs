@@ -3,12 +3,12 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Trial deletion (Bacon and Rajan, "Concurrent Cycle Collection in
-//!   Reference Counted Systems", ECOOP 2001): MarkGray, Scan and
-//!   CollectWhite over a candidate set, on trial counts kept in a side map
-//!   so the real counts are never modified, with a work budget.
-//! - Validation of a cycle set computed while mutators ran (the Σ- and
-//!   Δ-tests of the concurrent variant).
+//! - Trial deletion (Bacon and Rajan, "Concurrent Cycle Collection in Reference
+//!   Counted Systems", ECOOP 2001): MarkGray, Scan and CollectWhite over a
+//!   candidate set, on trial counts kept in a side map so the real counts are
+//!   never modified, with a work budget.
+//! - Validation of a cycle set computed while mutators ran (the Σ- and Δ-tests
+//!   of the concurrent variant).
 //!
 //! The same code serves the owner thread's synchronous pass over its
 //! unpublished objects and the collector's concurrent pass over published
@@ -171,6 +171,7 @@ fn scan_black(
 /// `count` returns `None` for a member that must not be reclaimed for a
 /// reason only the caller knows (the Δ-test: touched since the set was
 /// computed, zero, rooted). Returns the units of work used.
+#[allow(clippy::type_complexity)]
 pub(crate) fn validate(
     members: &[usize],
     count: &dyn Fn(usize) -> Option<u32>,
@@ -318,11 +319,8 @@ mod tests {
                 }
                 // The validator accepts exactly the dead sets.
                 if !white.is_empty() {
-                    let (ok, _) = validate(
-                        &white,
-                        &|o| graph.count(o),
-                        &|o, f| graph.children(o, f),
-                    );
+                    let (ok, _) =
+                        validate(&white, &|o| graph.count(o), &|o, f| graph.children(o, f));
                     assert!(ok);
                 }
                 if !live.is_empty() {

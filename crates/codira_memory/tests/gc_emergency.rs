@@ -3,8 +3,8 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - A collection at the heap limit scans every thread running Codira
-//!   code, including one blocked in a runtime call.
+//! - A collection at the heap limit scans every thread running Codira code,
+//!   including one blocked in a runtime call.
 //!
 //! In a test binary of its own: its thread registers as running Codira
 //! code, and every collection in the process scans registered threads'
@@ -87,4 +87,3 @@ fn emergency_collection_scans_every_thread_in_codira_code() {
         "the other thread's object was freed"
     );
 }
-

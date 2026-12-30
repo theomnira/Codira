@@ -1,7 +1,10 @@
-use codira_mcode::aarch64::{Aarch64, Reg as A};
-use codira_mcode::profile::{Objective, Profile};
-use codira_mcode::x86::{Reg, X86_64};
-use codira_mcode::{prove_equivalent, Block};
+use codira_mcode::{
+    aarch64::{Aarch64, Reg as A},
+    profile::{Objective, Profile},
+    prove_equivalent,
+    x86::{Reg, X86_64},
+    Block,
+};
 
 use crate::{cache_key, superoptimize, superoptimize_cached, Config, ConstantTime, Origin};
 
@@ -167,7 +170,8 @@ fn multiple_live_outs_are_refused() {
 #[test]
 fn aarch64_uses_shifted_operands_and_madd() {
     let p = Profile::parse(ARM).unwrap();
-    // x0 * 9 + x1 with mul: movz + madd (lat 3) versus add-with-lsl (lat 1) + add.
+    // x0 * 9 + x1 with mul: movz + madd (lat 3) versus add-with-lsl (lat 1) +
+    // add.
     let b: Block<Aarch64> = Block::parse(
         "movz x2, #9\nmul x2, x0, x2\nadd x0, x2, x1",
         vec![A(0), A(1)],
@@ -284,9 +288,10 @@ fn constant_time_and_unknown_origins_are_refused_with_a_diagnostic() {
 
 #[test]
 fn every_modelled_x86_form_encodes_and_decodes_back() {
-    use crate::library::{encode, from_iced};
     use codira_mcode::Isa;
     use iced_x86::{Decoder, DecoderOptions};
+
+    use crate::library::{encode, from_iced};
     let forms = [
         "mov rax, rdi",
         "mov r9, r15",
@@ -343,9 +348,10 @@ fn every_modelled_x86_form_encodes_and_decodes_back() {
 
 #[test]
 fn padding_decodes_as_nops_only() {
-    use crate::library::{encode, from_iced};
     use codira_mcode::Isa;
     use iced_x86::{Decoder, DecoderOptions};
+
+    use crate::library::{encode, from_iced};
     // A replacement plus padding, decoded instruction by instruction: the
     // replacement comes back, everything else is a nop.
     for pad in 0..30 {

@@ -124,13 +124,13 @@ impl InferenceResultBuilder<'_> {
     ) -> Option<Ty> {
         let elem = match receiver_ty.interned() {
             TyKind::Array(elem) => elem.clone(),
-            TyKind::Struct(..) | TyKind::TypeParam(..) => match self
-                .infer_iterator_object(tgt_expr, receiver_ty)
-            {
-                IteratorObject::No => return None,
-                IteratorObject::Yields(elem) => elem,
-                IteratorObject::Refused => error_type(),
-            },
+            TyKind::Struct(..) | TyKind::TypeParam(..) => {
+                match self.infer_iterator_object(tgt_expr, receiver_ty) {
+                    IteratorObject::No => return None,
+                    IteratorObject::Yields(elem) => elem,
+                    IteratorObject::Refused => error_type(),
+                }
+            }
             _ => return None,
         };
         Some(self.infer_pipeline_method(tgt_expr, PipelineOp::Iter, &elem, args))

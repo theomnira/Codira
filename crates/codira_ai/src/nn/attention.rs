@@ -6,8 +6,8 @@
 //! - [`scaled_dot_product_attention`]: `softmax(Q K^T / sqrt(d) + M) V`
 //!   (Vaswani et al., `NeurIPS` 2017), with `M` the causal mask when asked.
 //! - [`MultiHeadAttention`]: projections, head split, attention, merge.
-//! - [`TransformerBlock`]: the pre-norm block
-//!   `x + MHA(LN(x))`, then `h + MLP(LN(h))`.
+//! - [`TransformerBlock`]: the pre-norm block `x + MHA(LN(x))`, then `h +
+//!   MLP(LN(h))`.
 //!
 //! The causal mask adds `-inf` above the (offset) diagonal. Softmax
 //! subtracts the row maximum first, and every row keeps at least its own

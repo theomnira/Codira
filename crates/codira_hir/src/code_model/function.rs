@@ -205,7 +205,7 @@ fn assoc_params_of(
             params.push(AssocParam {
                 param: index as u32,
                 assoc: assoc.clone(),
-                name: Name::new(&format!("{}.{assoc}", declared[index])),
+                name: Name::new(format!("{}.{assoc}", declared[index])),
             });
         }
     }
@@ -752,6 +752,23 @@ impl Function {
             .either(|it| it.syntax_node_ptr(), |it| it.syntax_node_ptr())
             .range();
         Some((source.file_id, range))
+    }
+
+    /// For a function the compiler wrote and spliced onto the end of the file
+    /// (the initializer of a module-level `let`, a method of a table): the
+    /// part of the programmer's own text it was made from, which is the
+    /// initializer, or the whole file. `None` for a function of the file.
+    pub fn written_range(self, db: &dyn HirDatabase) -> Option<codira_syntax::TextRange> {
+        let source = self.source(db);
+        let own = source.value.syntax().text_range();
+        let len = codira_syntax::TextSize::of(&*db.file_text(source.file_id));
+        if own.end() <= len {
+            return None;
+        }
+        let root = db.parse(source.file_id).syntax_node();
+        let node = codira_syntax::SyntaxNodePtr::new(source.value.syntax());
+        let made_from = crate::lazy_derive::user_node(&root, &source.value, node);
+        Some(made_from.map_or_else(|| codira_syntax::TextRange::up_to(len), |node| node.range()))
     }
 
     pub fn diagnostics(self, db: &dyn HirDatabase, sink: &mut DiagnosticSink<'_>) {

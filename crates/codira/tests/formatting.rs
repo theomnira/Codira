@@ -3,12 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of format specs in interpolation holes and of the
-//!   debug form: programs are built and run by the real `codira` binary.
-//!   Format specs are checked against Rust's `format!` on seeded random
-//!   values, widths and precisions; the debug form against golden text and,
-//!   for the shapes Rust's `#[derive(Debug)]` writes the same way, against
-//!   Rust.
+//! - End-to-end tests of format specs in interpolation holes and of the debug
+//!   form: programs are built and run by the real `codira` binary. Format specs
+//!   are checked against Rust's `format!` on seeded random values, widths and
+//!   precisions; the debug form against golden text and, for the shapes Rust's
+//!   `#[derive(Debug)]` writes the same way, against Rust.
 
 use std::{path::Path, process::Command};
 

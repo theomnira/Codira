@@ -1,0 +1,3 @@
+# Check out text with LF line endings everywhere, so that the tests that
+# read the sources (and the .code programs) see the same text on Windows.
+* text=auto eol=lf

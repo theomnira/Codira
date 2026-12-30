@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - The directory, metadata and temporary-file services of the file module
-//!   (`std/fs/dir.code`): create and remove directories, `stat` a path, list
-//!   a directory one name at a time, and create a uniquely named file that
-//!   did not exist before.
+//!   (`std/fs/dir.code`): create and remove directories, `stat` a path, list a
+//!   directory one name at a time, and create a uniquely named file that did
+//!   not exist before.
 //!
 //! The conventions are those of the parent module: paths are `(addr, len)`
 //! UTF-8, a failure is a negative `FS_ERR_*` code and `codira_fs_last_os_error`
@@ -461,7 +461,12 @@ mod tests {
         let first = std::str::from_utf8(&path[..path_len as usize])
             .unwrap()
             .to_owned();
-        assert!(first.starts_with(&format!("{base}/.codira-")), "{first}");
+        // Under `base`, with the platform's separator.
+        assert!(
+            first.starts_with(&format!("{base}/.codira-"))
+                || first.starts_with(&format!("{base}\\.codira-")),
+            "{first}"
+        );
         // It is writable and readable through the handle.
         assert_eq!(codira_fs_write(handle, b"scratch".as_ptr() as usize, 7), 7);
         assert_eq!(codira_fs_seek(handle, 0, 0), 0);

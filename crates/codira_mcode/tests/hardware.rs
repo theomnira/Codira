@@ -4,9 +4,11 @@
 //! (with a message) on hosts that are not x86-64 Linux or have no C
 //! compiler; that is reported, not counted as a pass of the check.
 
-use codira_mcode::measure::Harness;
-use codira_mcode::x86::{Reg, X86_64};
-use codira_mcode::Block;
+use codira_mcode::{
+    measure::Harness,
+    x86::{Reg, X86_64},
+    Block,
+};
 
 fn inputs() -> Vec<Vec<u64>> {
     let corners = [

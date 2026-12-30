@@ -31,8 +31,8 @@ pub fn as_value_derive(input: TokenStream) -> TokenStream {
 
     match derive_input.data {
         Data::Struct(struct_data) => {
-            // Generate a list of functions that return `false` if the struct field does not
-            // have an equivalent constant IR value.
+            // Generate a list of functions that return `false` if the struct
+            // field does not have an equivalent constant IR value.
             let field_has_const_values = struct_data.fields.iter().map(|f| {
                 let ty = &f.ty;
                 quote! {
@@ -93,8 +93,8 @@ pub fn as_value_derive(input: TokenStream) -> TokenStream {
             let field_padding_values = field_padding_types.clone();
             let field_padding_bytes = field_padding_types.clone();
 
-            // Generate a list of where clauses that ensure that we can cast each field to
-            // an `inkwell::types::BasicTypeEnum`
+            // Generate a list of where clauses that ensure that we can cast
+            // each field to an `inkwell::types::BasicTypeEnum`
             let field_types = struct_data.fields.iter().map(|f| {
                 let ty = &f.ty;
                 quote! {
@@ -102,8 +102,8 @@ pub fn as_value_derive(input: TokenStream) -> TokenStream {
                 }
             });
 
-            // Generate a list of where clauses that ensure that we can cast each field to
-            // an `inkwell::values::BasicTypeValue`
+            // Generate a list of where clauses that ensure that we can cast
+            // each field to an `inkwell::values::BasicTypeValue`
             let field_types_values = struct_data.fields.iter().enumerate().map(|(idx, f)| {
                 let idx = Index::from(idx);
                 let name = f.ident.as_ref().map_or_else(|| quote! { #idx }, |i| quote! { #i });
@@ -115,7 +115,8 @@ pub fn as_value_derive(input: TokenStream) -> TokenStream {
                 }
             });
 
-            // Generate a list of bytes and `inkwell::values::PointerValue`s for each field.
+            // Generate a list of bytes and `inkwell::values::PointerValue`s for
+            // each field.
             //
             // Expects:
             // - type_context: &IrTypeContext
@@ -464,7 +465,8 @@ pub fn as_value_derive(input: TokenStream) -> TokenStream {
 
             let variant_value_alignments = variant_type_alignments.clone();
 
-            // Generate a list of bytes and `inkwell::values::PointerValue`s for each field.
+            // Generate a list of bytes and `inkwell::values::PointerValue`s for
+            // each field.
             //
             // Expects:
             // - type_context: &IrTypeContext

@@ -1757,7 +1757,10 @@ fn dyn_is_a_contextual_type_qualifier() {
         .filter(|n| n.kind() == SyntaxKind::DYN_TYPE)
         .map(|n| n.text().to_string())
         .collect();
-    assert_eq!(dyn_types, ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]);
+    assert_eq!(
+        dyn_types,
+        ["dyn Show", "dyn Conv[i64]", "dyn Show", "dyn Show"]
+    );
 }
 
 /// `for x in a..b { .. }`, `a..=b`, `for (i, v) in xs`, and `continue`.
@@ -1984,11 +1987,18 @@ fn a_match_arm_with_a_fat_arrow_is_reported_not_a_hang() {
 /// parser seems stuck"). Found by the compiler fuzzer.
 #[test]
 fn a_brace_where_a_match_arm_should_start_is_an_error() {
-    for text in ["{match s{{", "func f() { match x { { } } }", "func g() { match a { {{{ 1 -> 2 } }"] {
+    for text in [
+        "{match s{{",
+        "func f() { match x { { } } }",
+        "func g() { match a { {{{ 1 -> 2 } }",
+    ] {
         let parse = SourceFile::parse(text);
         assert!(!parse.errors().is_empty(), "{text}");
         assert!(
-            parse.errors().iter().any(|e| e.to_string().contains("expected pattern")),
+            parse
+                .errors()
+                .iter()
+                .any(|e| e.to_string().contains("expected pattern")),
             "{text}: {:?}",
             parse.errors()
         );
@@ -2165,7 +2175,11 @@ fn a_for_loop_takes_invariant_clauses() {
         .expect("a for loop");
     let clauses: Vec<String> = for_expr
         .invariant_clauses()
-        .map(|c| c.expr().map(|e| e.syntax().text().to_string()).unwrap_or_default())
+        .map(|c| {
+            c.expr()
+                .map(|e| e.syntax().text().to_string())
+                .unwrap_or_default()
+        })
         .collect();
     assert_eq!(clauses, ["s >= 0", "s <= 100"]);
     assert_eq!(
@@ -2198,9 +2212,21 @@ fn nodes_of(source: &str, kind: SyntaxKind) -> Vec<String> {
 #[test]
 fn postfix_transfer_and_xor_are_told_apart() {
     for (source, xor, transfer) in [
-        ("func f(a: i64, b: i64) -> i64 { a ^ b }", vec!["a ^ b"], vec![]),
-        ("func f(a: i64, c: i64) -> i64 { a ^ <-c }", vec!["a ^ <-c"], vec![]),
-        ("func f(a: i64, b: i64) -> i64 { a ^ (b) }", vec!["a ^ (b)"], vec![]),
+        (
+            "func f(a: i64, b: i64) -> i64 { a ^ b }",
+            vec!["a ^ b"],
+            vec![],
+        ),
+        (
+            "func f(a: i64, c: i64) -> i64 { a ^ <-c }",
+            vec!["a ^ <-c"],
+            vec![],
+        ),
+        (
+            "func f(a: i64, b: i64) -> i64 { a ^ (b) }",
+            vec!["a ^ (b)"],
+            vec![],
+        ),
         ("func f(a: i64) -> i64 { a ^ 1 }", vec!["a ^ 1"], vec![]),
         (
             "func f(x: [i64]) { let y = x^\n    g(y) }",
@@ -2220,7 +2246,11 @@ fn postfix_transfer_and_xor_are_told_apart() {
             .filter(|t| t.contains('^') && !t.contains('='))
             .collect();
         assert_eq!(xors, xor, "{source}");
-        assert_eq!(nodes_of(source, SyntaxKind::TRANSFER_EXPR), transfer, "{source}");
+        assert_eq!(
+            nodes_of(source, SyntaxKind::TRANSFER_EXPR),
+            transfer,
+            "{source}"
+        );
     }
 }
 
@@ -2234,11 +2264,21 @@ fn a_receive_at_the_start_of_a_line_is_a_new_statement() {
         "func f(a: i64, n: i64) {\n    <-a\n    spawn g(a, n)\n}",
         "func f(a: i64, n: i64) {\n    let x = n + 1\n    <-a\n}",
     ] {
-        assert!(nodes_of(source, SyntaxKind::CHANNEL_SEND_EXPR).is_empty(), "{source}");
-        assert_eq!(nodes_of(source, SyntaxKind::CHANNEL_RECV_EXPR), ["<-a"], "{source}");
+        assert!(
+            nodes_of(source, SyntaxKind::CHANNEL_SEND_EXPR).is_empty(),
+            "{source}"
+        );
+        assert_eq!(
+            nodes_of(source, SyntaxKind::CHANNEL_RECV_EXPR),
+            ["<-a"],
+            "{source}"
+        );
     }
     assert_eq!(
-        nodes_of("func f(ch: i64, x: i64) { ch <- x + 1 }", SyntaxKind::CHANNEL_SEND_EXPR),
+        nodes_of(
+            "func f(ch: i64, x: i64) { ch <- x + 1 }",
+            SyntaxKind::CHANNEL_SEND_EXPR
+        ),
         ["ch <- x + 1"]
     );
 }
@@ -2253,7 +2293,10 @@ fn associated_type_arguments_parse() {
         nodes_of(source, SyntaxKind::ASSOC_TYPE_ARG),
         ["Item = i64", "Output = String", "Item = [i64]"]
     );
-    assert_eq!(nodes_of("func h(b: Box[i64, str]) {}", SyntaxKind::ASSOC_TYPE_ARG).len(), 0);
+    assert_eq!(
+        nodes_of("func h(b: Box[i64, str]) {}", SyntaxKind::ASSOC_TYPE_ARG).len(),
+        0
+    );
 }
 
 /// `send func(A) -> R` is a function type that may cross to a task; `send`

@@ -58,6 +58,11 @@ function run(command: string[], what: string): string {
         result.stdout.toString(),
     );
   }
+  // What the build got through but the author should know, for example that a
+  // function may panic, which `bun:ffi` cannot turn into an exception.
+  for (const line of result.stderr.toString().split("\n")) {
+    if (line.startsWith("warning: ")) console.warn(`codira-bun: ${line}`);
+  }
   return result.stdout.toString();
 }
 

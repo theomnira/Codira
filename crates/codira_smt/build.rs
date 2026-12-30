@@ -109,8 +109,9 @@ fn main() {
         let dll_src = dir.join("libz3.dll");
         if dll_src.is_file() {
             if let Ok(out_dir) = env::var("OUT_DIR") {
-                // OUT_DIR looks like `target/<profile>/build/<crate>-<hash>/out`;
-                // walk up to `target/<profile>/`.
+                // OUT_DIR looks like
+                // `target/<profile>/build/<crate>-<hash>/out`; walk up to
+                // `target/<profile>/`.
                 let mut profile_dir = PathBuf::from(out_dir);
                 for _ in 0..3 {
                     profile_dir.pop();

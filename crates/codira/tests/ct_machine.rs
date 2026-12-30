@@ -6,8 +6,8 @@
 //! - End-to-end tests of the machine-code constant-time check (`codira build
 //!   --check-constant-time`): the constant-time examples pass it at `-O0`,
 //!   `-O2` and `-O3`; code the source checker accepts but whose machine code
-//!   breaks a rule is caught, with the function and the instruction named;
-//!   and the repository's `oblivious` functions are run through it.
+//!   breaks a rule is caught, with the function and the instruction named; and
+//!   the repository's `oblivious` functions are run through it.
 //!
 //! Most tests build for an x86-64 host, or for x86-64 Linux on a host of
 //! another architecture; one cross-compiles for `aarch64-unknown-linux-gnu`

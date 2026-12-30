@@ -3,11 +3,11 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The float formatting `std/json/json.code` calls through an
-//!   `extern "C"` declaration: `codira_json_format_f64` writes the shortest
-//!   decimal text that reads back as the same `f64` (the `ryu` crate) into
-//!   a buffer the program passes by address, so that printing a float
-//!   allocates nothing. Everything else of `std.json` is Codira.
+//! - The float formatting `std/json/json.code` calls through an `extern "C"`
+//!   declaration: `codira_json_format_f64` writes the shortest decimal text
+//!   that reads back as the same `f64` (the `ryu` crate) into a buffer the
+//!   program passes by address, so that printing a float allocates nothing.
+//!   Everything else of `std.json` is Codira.
 //!
 //! The conventions are those of `native_hash`: addresses are `usize`, and
 //! the runtime trusts the caller that the bytes it names are writable (the

@@ -116,7 +116,7 @@ impl RootSpan {
     /// and `start` must be aligned to a word.
     pub unsafe fn register(start: *const u8, len: usize) -> RootSpan {
         let start = start as usize;
-        debug_assert!(start % std::mem::size_of::<usize>() == 0);
+        debug_assert!(start.is_multiple_of(std::mem::size_of::<usize>()));
         let span = RootSpan {
             start,
             end: start + len,

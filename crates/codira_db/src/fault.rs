@@ -3,24 +3,23 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - `FaultStorage`, an in-memory `Storage` that models what a power loss
-//!   keeps and what it drops, and can crash or fail at the N-th mutating
-//!   operation (create, append, truncate, sync, rename, remove, `sync_dir`).
-//! - `Rng`, a small deterministic PRNG (`SplitMix64`) so that every crash
-//!   test is reproducible from its seed.
+//! - `FaultStorage`, an in-memory `Storage` that models what a power loss keeps
+//!   and what it drops, and can crash or fail at the N-th mutating operation
+//!   (create, append, truncate, sync, rename, remove, `sync_dir`).
+//! - `Rng`, a small deterministic PRNG (`SplitMix64`) so that every crash test
+//!   is reproducible from its seed.
 //!
 //! The crash model (see also `storage::Storage`):
 //! - every file has its current bytes and its durable bytes (as of the last
-//!   successful `sync`). After a crash, a file that was only appended to
-//!   since its last sync keeps its durable bytes plus *any prefix* of the
-//!   unsynced bytes, possibly cutting a record in half (a torn write). A
-//!   file that was truncated since its last sync reverts to its durable
-//!   bytes;
-//! - directory operations since the last `sync_dir` are kept as *any
-//!   subset* of them (applied in their original order; half of the crash
-//!   images use a prefix, half an arbitrary subset): a crash may lose any
-//!   `create`, `rename` or `remove` that was not followed by `sync_dir`,
-//!   and a later one may survive while an earlier one is lost;
+//!   successful `sync`). After a crash, a file that was only appended to since
+//!   its last sync keeps its durable bytes plus *any prefix* of the unsynced
+//!   bytes, possibly cutting a record in half (a torn write). A file that was
+//!   truncated since its last sync reverts to its durable bytes;
+//! - directory operations since the last `sync_dir` are kept as *any subset* of
+//!   them (applied in their original order; half of the crash images use a
+//!   prefix, half an arbitrary subset): a crash may lose any `create`, `rename`
+//!   or `remove` that was not followed by `sync_dir`, and a later one may
+//!   survive while an earlier one is lost;
 //! - the operation the crash happens in does not complete: an `append` or
 //!   `create` may leave a prefix of its bytes, every other operation is lost.
 //!

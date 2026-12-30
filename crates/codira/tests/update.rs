@@ -748,3 +748,75 @@ fn a_fault_in_code_the_update_did_not_replace_is_not_rolled_back() {
     assert!(stderr.contains("attempt to divide by zero"), "{stderr}");
     assert!(!stderr.contains("rolled back"), "{stderr}");
 }
+
+/// Proves one one-file package against another; the exit status and why it
+/// was refused.
+fn prove_texts(old: &str, new: &str) -> (ExitStatus, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [("old", old), ("new", new)] {
+        let package = dir.path().join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("codira.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("src/mod.code"), text).unwrap();
+    }
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let status = run(&[
+        "update",
+        "prove",
+        &path("old"),
+        &path("new"),
+        "-o",
+        &path("out"),
+    ]);
+    let text = std::fs::read_to_string(dir.path().join("out/update.cert.json")).unwrap();
+    let certificate = UpdateCertificate::from_json(&text).unwrap();
+    let why = certificate
+        .rejections
+        .iter()
+        .map(|r| format!("{}: {:?}", r.subject, r.reason))
+        .collect();
+    (status, why)
+}
+
+#[test]
+fn a_changed_constant_changes_the_functions_that_read_it() {
+    let text = "let REFUSED: i64 = 0 - 1;\n\
+                public func f(age: i64) -> i64 { if age < 18 { REFUSED } else { age } }\n\
+                public func g(age: i64) -> i64 { age }\n";
+    let (status, why) = prove_texts(text, &text.replace("0 - 1", "0 - 2"));
+    assert_eq!(status, ExitStatus::Error);
+    assert!(why.len() == 1 && why[0].starts_with('f'), "{why:?}");
+    // The same value spelled another way, in a body written another way.
+    let turned = text.replace("0 - 1", "2 - 3").replace(
+        "if age < 18 { REFUSED } else { age }",
+        "if age >= 18 { age } else { REFUSED }",
+    );
+    let (status, why) = prove_texts(text, &turned);
+    assert_eq!(status, ExitStatus::Success, "{why:?}");
+}
+
+#[test]
+fn a_changed_lazy_constant_changes_the_functions_that_read_it() {
+    let text = "func make() -> i64 { let mut a = 1; while a < 30 { a = a * 2; } a }\n\
+                let START: i64 = make();\npublic func f() -> i64 { START }\n";
+    let (status, why) = prove_texts(text, &text.replace("a < 30", "a < 90"));
+    assert_eq!(status, ExitStatus::Error);
+    assert!(why.iter().any(|w| w.starts_with('f')), "{why:?}");
+}
+
+#[test]
+fn an_enum_whose_variants_changed_is_refused() {
+    let text = "public enum Kind { Low, High }\npublic func low() -> Kind { Kind.Low }\n";
+    assert_eq!(prove_texts(text, text).0, ExitStatus::Success);
+    let (status, why) = prove_texts(text, &text.replace("Low, High }", "High, Low }"));
+    assert_eq!(status, ExitStatus::Error);
+    assert!(
+        why.iter()
+            .any(|w| w.starts_with("Kind") && w.contains("variants")),
+        "{why:?}"
+    );
+}

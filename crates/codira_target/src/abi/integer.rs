@@ -55,8 +55,8 @@ impl Integer {
     //     }
     // }
     //
-    // /// Finds the smallest Integer type which can represent the unsigned value.
-    // pub fn fit_unsigned(x: u128) -> Integer {
+    // /// Finds the smallest Integer type which can represent the unsigned
+    // value. pub fn fit_unsigned(x: u128) -> Integer {
     //     #[allow(clippy::match_overlapping_arm)]
     //     match x {
     //         0..=0x0000_0000_0000_00ff => Integer::I8,
@@ -68,8 +68,8 @@ impl Integer {
     // }
     //
     // /// Finds the smallest integer with the given alignment.
-    // pub fn for_align<C: HasDataLayout>(cx: &C, wanted: Align) -> Option<Integer>
-    // {     let dl = cx.data_layout();
+    // pub fn for_align<C: HasDataLayout>(cx: &C, wanted: Align) ->
+    // Option<Integer> {     let dl = cx.data_layout();
     //
     //     for &candidate in &[
     //         Integer::I8,
@@ -86,8 +86,8 @@ impl Integer {
     // }
     //
     // /// Find the largest integer with the given alignment or less.
-    // pub fn approximate_align<C: HasDataLayout>(cx: &C, wanted: Align) -> Integer
-    // {     let dl = cx.data_layout();
+    // pub fn approximate_align<C: HasDataLayout>(cx: &C, wanted: Align) ->
+    // Integer {     let dl = cx.data_layout();
     //
     //     for &candidate in &[Integer::I128, Integer::I64, Integer::I32,
     // Integer::I16] {         if wanted >= candidate.align(dl).abi &&

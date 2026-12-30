@@ -3,14 +3,14 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of String Fabric: the inline append, numbers written
-//!   into the destination, compiled format plans, and `lines()`/`split()`
-//!   read lazily. Programs are built and run by the real `codira` binary.
+//! - End-to-end tests of String Fabric: the inline append, numbers written into
+//!   the destination, compiled format plans, and `lines()`/`split()` read
+//!   lazily. Programs are built and run by the real `codira` binary.
 //! - `the_common_append_path_calls_nothing` and
-//!   `a_static_format_plan_parses_nothing_at_run_time` check the optimized
-//!   (`-O 2`) IR: an append with room is a check, a copy and a store, and an
-//!   `f"..."` literal is a sized buffer and one append per piece with the
-//!   spec as constants, the template nowhere in the program.
+//!   `a_static_format_plan_parses_nothing_at_run_time` check the optimized (`-O
+//!   2`) IR: an append with room is a check, a copy and a store, and an
+//!   `f"..."` literal is a sized buffer and one append per piece with the spec
+//!   as constants, the template nowhere in the program.
 //! - The rest compare what programs print with Rust: aliases and views that
 //!   appends must not change, numbers of every type, random texts split and
 //!   read line by line lazily.
@@ -190,6 +190,13 @@ public func build(n: i64) -> String {
     let on_x86_64_linux = cfg!(all(target_arch = "x86_64", target_os = "linux"))
         || cfg!(all(target_arch = "aarch64", target_os = "linux"));
     for name in ["append_word", "append_text", "append_number", "build"] {
+        // Without a thread pointer the check is a compare-and-swap of the
+        // fill, which needs the length before the bytes are written; a
+        // number's is not known then, so its append is the runtime call
+        // there (`gen_fast_append`).
+        if !on_x86_64_linux && name == "append_number" {
+            continue;
+        }
         let function = function_ir(&ir, name);
         let blocks = blocks(function);
         // The check: the owner word against the thread pointer (or, on a

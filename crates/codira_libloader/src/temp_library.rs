@@ -27,8 +27,10 @@ pub enum InitError {
 /// loading the library keeps the file open (Windows) or keeping the file is not
 /// required in the first place (*nix).
 pub struct TempLibrary {
-    _tmp_path: tempfile::TempPath,
+    // Unloaded before the file is deleted (fields drop in order): Windows
+    // refuses to delete a loaded library, which left the file behind.
     library: Library,
+    _tmp_path: tempfile::TempPath,
 }
 
 impl TempLibrary {
@@ -55,7 +57,7 @@ impl TempLibrary {
     ///
     /// See [`libloading::Library::new`] for more information.
     pub unsafe fn new(path: &Path) -> Result<Self, InitError> {
-        let tmp_path = tempfile::NamedTempFile::new()
+        let tmp_path = new_temp_file()
             .map_err(InitError::CreateTempFile)?
             .into_temp_path();
         fs::copy(path, &tmp_path).map_err(InitError::CopyLibrary)?;
@@ -69,5 +71,21 @@ impl TempLibrary {
     /// Returns the loaded library
     pub fn library(&self) -> &Library {
         &self.library
+    }
+}
+
+/// A new temporary file. On Windows a name another process has just deleted
+/// is refused with access denied until the deletion completes, and tempfile
+/// retries only names that exist, so a refused name is tried again under a
+/// new one.
+fn new_temp_file() -> io::Result<tempfile::NamedTempFile> {
+    let mut attempt = 0;
+    loop {
+        match tempfile::NamedTempFile::new() {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && attempt < 8 => {
+                attempt += 1;
+            }
+            result => return result,
+        }
     }
 }

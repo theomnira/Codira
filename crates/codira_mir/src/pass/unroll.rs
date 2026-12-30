@@ -389,8 +389,8 @@ mod tests {
 
     #[test]
     fn carried_ref_inside_if_region_blocks_unrolling() {
-        // `for iv in 0..2 iter(acc=0) { if c { block_arg 1 } else { block_arg 1 } }`
-        // -- the carried value is referenced inside a transparent nested
+        // `for iv in 0..2 iter(acc=0) { if c { block_arg 1 } else { block_arg 1
+        // } }` -- the carried value is referenced inside a transparent nested
         // region; per the scoping precheck the loop must be left alone.
         let mut body = Body::new();
         let start = body.push(OpKind::Const(Attr::Int(0)), []);

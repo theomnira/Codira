@@ -39,14 +39,14 @@ impl LanguageServerState {
             )
             .collect::<Vec<_>>();
 
-        // If these packages are the same as the ones we already had, there is little to
-        // do.
+        // If these packages are the same as the ones we already had, there is
+        // little to do.
         if *self.packages == packages {
             return;
         }
 
-        // If we use the client to watch for file changes, communicate a request to the
-        // client
+        // If we use the client to watch for file changes, communicate a request
+        // to the client
         if self.config.watcher == FilesWatcher::Client {
             let registration_options = lsp_types::DidChangeWatchedFilesRegistrationOptions {
                 watchers: packages
@@ -130,8 +130,8 @@ impl LanguageServerState {
             })
             .collect::<Vec<_>>();
 
-        // Iterate over all files and find to which source directory they belong,
-        // including their relative path
+        // Iterate over all files and find to which source directory they
+        // belong, including their relative path
         let vfs = &*self.vfs.read();
         for (file_id, path) in vfs.iter() {
             if let Some((idx, relative_path)) =

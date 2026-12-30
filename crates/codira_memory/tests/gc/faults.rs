@@ -3,12 +3,12 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Allocation fault injection (`MarkSweep::fail_nth_allocation`) through
-//!   the host API: the injected failure fires exactly once, at exactly the
+//! - Allocation fault injection (`MarkSweep::fail_nth_allocation`) through the
+//!   host API: the injected failure fires exactly once, at exactly the
 //!   requested allocation point, on any thread, and for every `N` up to the
 //!   number of allocations a workload makes, failing at the `N`th leaves the
-//!   heap consistent -- what was built and rooted before is intact, the
-//!   partial work is reclaimable, and allocation works again afterwards.
+//!   heap consistent -- what was built and rooted before is intact, the partial
+//!   work is reclaimable, and allocation works again afterwards.
 //!
 //! These tests arm the heap they own only. They check the host-facing
 //! error paths; the out-of-memory exit of generated code is checked in

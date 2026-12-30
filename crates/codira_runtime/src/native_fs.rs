@@ -3,10 +3,10 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - File services the runtime provides to Codira programs through
-//!   `extern "C"` declarations (`std/fs/fs.code`): open, read, write, seek,
-//!   fsync, close, size, remove, rename and directory sync. Every function is
-//!   registered in each runtime's dispatch table.
+//! - File services the runtime provides to Codira programs through `extern "C"`
+//!   declarations (`std/fs/fs.code`): open, read, write, seek, fsync, close,
+//!   size, remove, rename and directory sync. Every function is registered in
+//!   each runtime's dispatch table.
 //!
 //! The conventions are those of `native_memory`: addresses and lengths cross
 //! the boundary as `usize`, and every failure is a return value, never a
@@ -14,9 +14,9 @@
 //! not defined; each body also runs under `catch_unwind`, so a bug here
 //! becomes [`FS_ERR_OTHER`] instead of an abort).
 //!
-//! * Operations that produce a number (`open`, `read`, `write`, `seek`,
-//!   `size`) return an `i64`: the value when it is zero or more, a negative
-//!   `FS_ERR_*` code otherwise.
+//! * Operations that produce a number (`open`, `read`, `write`, `seek`, `size`)
+//!   return an `i64`: the value when it is zero or more, a negative `FS_ERR_*`
+//!   code otherwise.
 //! * Operations that only succeed or fail return an `i32`: `0`, or a negative
 //!   `FS_ERR_*` code.
 //! * [`codira_fs_last_os_error`] returns the raw OS error number (`errno`,
@@ -196,15 +196,24 @@ thread_local! {
     static LAST_OS_ERROR: Cell<i32> = const { Cell::new(0) };
 }
 
+// Accessed only through accessors that are never inlined: a task on a
+// fiber may suspend between two accesses and resume on another thread, and
+// an inlined access could reuse the previous thread's address (see
+// `tasks::fiber`).
+#[inline(never)]
+fn with_last_os_error<R>(f: impl FnOnce(&Cell<i32>) -> R) -> R {
+    LAST_OS_ERROR.with(f)
+}
+
 /// Exchanges the thread's last OS error with `state`: a switch to or from a
 /// fiber (`tasks::fiber`), whose error is its own.
 pub(crate) fn swap_fiber_os_error(state: &mut i32) {
-    *state = LAST_OS_ERROR.with(|last| last.replace(*state));
+    *state = with_last_os_error(|last| last.replace(*state));
 }
 
 /// Maps an I/O error to an `FS_ERR_*` code and records its OS error number.
 fn error_code(error: &io::Error) -> i32 {
-    LAST_OS_ERROR.with(|last| last.set(error.raw_os_error().unwrap_or(0)));
+    with_last_os_error(|last| last.set(error.raw_os_error().unwrap_or(0)));
     #[cfg(unix)]
     if let Some(libc::EMFILE | libc::ENFILE) = error.raw_os_error() {
         return FS_ERR_TOO_MANY_OPEN;
@@ -237,7 +246,7 @@ fn error_code(error: &io::Error) -> i32 {
 
 /// Records a failure the runtime detected itself (no OS error number).
 fn refuse(code: i32) -> i32 {
-    LAST_OS_ERROR.with(|last| last.set(0));
+    with_last_os_error(|last| last.set(0));
     code
 }
 
@@ -354,6 +363,15 @@ pub extern "C" fn codira_fs_open(path_addr: usize, path_len: usize, flags: u32) 
         }
         let file = match retry(|| options.open(path)) {
             Ok(file) => file,
+            // Windows refuses to open a directory as a file with access
+            // denied; it is the same mistake as on Unix, so the same error.
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) =>
+            {
+                return i64::from(refuse(FS_ERR_IS_A_DIRECTORY));
+            }
             Err(error) => return i64::from(error_code(&error)),
         };
         // Opening a directory read-only succeeds on Unix; nothing a file
@@ -639,7 +657,7 @@ fn sync_dir(_path: &Path) -> i32 {
 /// this thread's last failed file service call, or `0` if the runtime
 /// refused that call itself (bad handle, flags or path).
 pub extern "C" fn codira_fs_last_os_error() -> i32 {
-    LAST_OS_ERROR.with(Cell::get)
+    with_last_os_error(Cell::get)
 }
 
 /// Returns the definitions of every function in this module, for the

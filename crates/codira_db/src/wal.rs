@@ -3,11 +3,11 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - The write-ahead log file format: a 20-byte file header followed by
-//!   length- and checksum-framed records.
-//! - `scan`, which validates a log and tells a torn tail (the last append
-//!   was cut short by a crash: discard it) from corruption (a checksum
-//!   failure with valid-looking data after it: report it, never skip it).
+//! - The write-ahead log file format: a 20-byte file header followed by length-
+//!   and checksum-framed records.
+//! - `scan`, which validates a log and tells a torn tail (the last append was
+//!   cut short by a crash: discard it) from corruption (a checksum failure with
+//!   valid-looking data after it: report it, never skip it).
 //!
 //! File header (20 bytes): magic `CDBWAL01` (8) | generation u64 LE (8) |
 //! CRC-32 of the first 16 bytes (4).

@@ -6,9 +6,9 @@
 //! - End-to-end tests of Cascade's ownership operations in compiled code
 //!   (`--cascade`): programs whose unique objects the compiler releases at
 //!   their last use compute the same results as without `--cascade`, the
-//!   runtime reclaims those objects (and only those), the release is
-//!   refused when the host roots an object, and collections forced by a
-//!   heap limit interleave with the releases.
+//!   runtime reclaims those objects (and only those), the release is refused
+//!   when the host roots an object, and collections forced by a heap limit
+//!   interleave with the releases.
 
 use codira_test::CompileAndRunTestDriver;
 

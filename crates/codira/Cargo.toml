@@ -15,7 +15,10 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["std", "derive"] }
+# `help`, `usage`, `error-context` and `suggestions` are what makes `--help` and
+# the message of a mistyped argument exist at all. Name them here: a development
+# build gets them from another crate, a release build does not.
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 log = { workspace = true }
 pretty_env_logger = { workspace = true }
 codira_abi = { version = "0.6.0-dev", path = "../codira_abi" }
@@ -25,6 +28,7 @@ codira_update = { version = "0.6.0-dev", path = "../codira_update" }
 codira_doc = { version = "0.6.0-dev", path = "../codira_doc" }
 codira_fmt = { version = "0.6.0-dev", path = "../codira_fmt" }
 codira_hir = { version = "0.6.0-dev", path = "../codira_hir" }
+codira_launcher = { version = "0.6.0-dev", path = "../codira_launcher", features = ["cli"] }
 codira_hir_input = { version = "0.6.0-dev", path = "../codira_hir_input" }
 codira_compiler_daemon = { version = "0.6.0-dev", path = "../codira_compiler_daemon" }
 codira_cranelift = { version = "0.6.0-dev", path = "../codira_cranelift" }
@@ -39,13 +43,13 @@ codira_quantum = { version = "0.6.0-dev", path = "../codira_quantum" }
 llvm-sys = "221.0.1"
 semver = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 codira_circuits = { version = "0.6.0-dev", path = "../codira_circuits" }
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 codira_ctcheck = { version = "0.6.0-dev", path = "../codira_ctcheck" }
 cargo-husky = { workspace = true, features = ["user-hooks"] }
-tempfile = { workspace = true }
 # The TLS tests (`tests/https_services.rs`): a certificate authority and
 # certificates made on the spot, and a TLS server in Rust for the Codira client
 # to talk to (the Codira server is driven by `curl` and `openssl`).
@@ -54,6 +58,8 @@ rustls = { workspace = true }
 # The oracle of the `std.json.json` tests (`tests/json.rs`): exact float
 # parsing, so that it and Codira read every number alike.
 serde_json = { workspace = true, features = ["std", "float_roundtrip"] }
+# The oracle of the `std.regex.regex` tests (`tests/std_regex.rs`).
+regex-lite = "0.1"
 codira_skeptic = { path = "../codira_skeptic", version = "0.6.0-dev" }
 
 [build-dependencies]

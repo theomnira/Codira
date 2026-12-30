@@ -3,23 +3,23 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Differential testing of frame allocation (`--frame-alloc`): seeded,
-//!   random programs over classes that hold classes, small arrays of class
-//!   instances, helper functions that read, return, keep and swap their
-//!   arguments, loops that allocate per iteration and sometimes keep the
-//!   object past the iteration, field and element stores, and garbage that
-//!   makes the heap limit force collections. Each program is compiled with
-//!   frame allocation off and on, at `-O 0` and at the default level, and
-//!   every build must return the same checksum.
-//! - The checksum reads every field of every object at the end, so an
-//!   object whose frame slot was reused too early, or a heap object the
-//!   collector freed while a frame object held it, changes the result.
-//! - The same programs with Cascade's ownership operations (`--cascade`)
-//!   off and on: unique objects released at their last use must not
-//!   change the checksum either.
+//! - Differential testing of frame allocation (`--frame-alloc`): seeded, random
+//!   programs over classes that hold classes, small arrays of class instances,
+//!   helper functions that read, return, keep and swap their arguments, loops
+//!   that allocate per iteration and sometimes keep the object past the
+//!   iteration, field and element stores, and garbage that makes the heap limit
+//!   force collections. Each program is compiled with frame allocation off and
+//!   on, at `-O 0` and at the default level, and every build must return the
+//!   same checksum.
+//! - The checksum reads every field of every object at the end, so an object
+//!   whose frame slot was reused too early, or a heap object the collector
+//!   freed while a frame object held it, changes the result.
+//! - The same programs with Cascade's ownership operations (`--cascade`) off
+//!   and on: unique objects released at their last use must not change the
+//!   checksum either.
 //! - `CODIRA_FRAME_DIFF_PROGRAMS` and `CODIRA_FRAME_DIFF_SEED` change how many
-//!   programs run and from which seed. On a difference the test fails with
-//!   the seed and the program.
+//!   programs run and from which seed. On a difference the test fails with the
+//!   seed and the program.
 
 use std::fmt::Write as _;
 

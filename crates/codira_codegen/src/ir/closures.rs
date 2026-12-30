@@ -319,7 +319,13 @@ impl FnValueTargets {
 
     /// Records the objects of `object_ty` made from values of `value_ty`:
     /// their layout and one thunk target per method.
-    fn note_dyn_impl(&mut self, db: &dyn HirDatabase, unit: &CodeUnit, value_ty: &Ty, object_ty: &Ty) {
+    fn note_dyn_impl(
+        &mut self,
+        db: &dyn HirDatabase,
+        unit: &CodeUnit,
+        value_ty: &Ty,
+        object_ty: &Ty,
+    ) {
         let key = (value_ty.clone(), object_ty.clone());
         if self.dyn_impl_index.contains_key(&key) {
             return;
@@ -342,7 +348,8 @@ impl FnValueTargets {
             let Some(callee) = callee else {
                 return;
             };
-            let fn_ty = super::dyn_objects::method_fn_ty(db, &method.method, &method.trait_ref, object_ty);
+            let fn_ty =
+                super::dyn_objects::method_fn_ty(db, &method.method, &method.trait_ref, object_ty);
             let target_symbol = format!("{symbol}#{}", method.method.name(db));
             slots.push(self.targets.len());
             self.push(

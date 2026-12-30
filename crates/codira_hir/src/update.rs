@@ -23,7 +23,7 @@ pub mod relational;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codira_smt::{CheckOutcome, Context, UnknownReason};
 use rustc_hash::FxHashMap;
@@ -85,6 +85,23 @@ fn callee_of(frame: &Frame, id: ExprId, expr: &Expr) -> Option<Function> {
     }
 }
 
+/// The module-level `let` that `expr`, an expression of `frame`, reads.
+pub(crate) fn konst_of(
+    db: &dyn HirDatabase,
+    frame: &Frame,
+    id: ExprId,
+    expr: &Expr,
+) -> Option<crate::Const> {
+    let Expr::Path(path) = expr else {
+        return None;
+    };
+    let resolver = crate::resolve::resolver_for_expr(db, frame.owner, id);
+    match resolver.resolve_path_as_value_fully(db, path) {
+        Some((crate::resolve::ValueNs::ConstId(id), _)) => Some(id.into()),
+        _ => None,
+    }
+}
+
 /// A text that is the same in two versions only if `func` means the same
 /// thing in both, given that every function it calls means the same: its
 /// source text, the type the compiler inferred for every expression and
@@ -92,9 +109,9 @@ fn callee_of(frame: &Frame, id: ExprId, expr: &Expr) -> Option<Function> {
 /// fingerprints are what lets the prover skip a function by hash; the
 /// callees' own equivalence is a separate obligation each.
 ///
-/// Codira has no global constants or statics whose value a body could read
-/// by name, so the paths of the callees and the types are everything a body
-/// refers to outside itself. A type's *layout* is not in the fingerprint:
+/// A body also reads module-level `let`s by name, so the value of each one it
+/// reads is in the fingerprint (for one that is computed at the first read,
+/// the hash of everything its value depends on). A type's *layout* is not:
 /// a function that mentions a type whose layout changed is in the affected
 /// set, and the checker refuses to skip it by hash.
 pub fn fingerprint(db: &dyn HirDatabase, func: Function) -> String {
@@ -108,6 +125,13 @@ pub fn fingerprint(db: &dyn HirDatabase, func: Function) -> String {
             out.push_str("calls ");
             out.push_str(&callee.full_name(db));
             out.push('\n');
+        }
+        if let Some(konst) = konst_of(db, &frame, id, expr) {
+            let value = match konst.value(db) {
+                Ok(literal) => format!("{literal:?}"),
+                Err(_) => format!("computed {:016x}", konst.lazy_hash(db)),
+            };
+            out.push_str(&format!("reads {} = {value}\n", konst.lazy_key(db)));
         }
     }
     for (pat, _) in frame.body.pats() {
@@ -339,6 +363,40 @@ pub fn layouts(db: &dyn HirDatabase, structs: &[Struct]) -> Vec<TypeLayout> {
         .collect()
 }
 
+/// The variants of every enum declared in the packages `include` accepts, by
+/// path: each variant's name and the types it carries, in declaration order.
+/// A live value of the enum is its variant's position and those fields.
+pub fn enum_variants(
+    db: &dyn HirDatabase,
+    include: impl Fn(Package) -> bool,
+) -> BTreeMap<String, Vec<String>> {
+    Package::all(db)
+        .into_iter()
+        .filter(|p| include(*p))
+        .flat_map(|p| p.modules(db))
+        .flat_map(|m| m.declarations(db))
+        .filter_map(|d| match d {
+            ModuleDef::Enum(e) => Some(e),
+            _ => None,
+        })
+        .map(|e| {
+            let variants = e
+                .variants(db)
+                .into_iter()
+                .map(|v| {
+                    let fields: Vec<String> = v
+                        .field_types(db)
+                        .iter()
+                        .map(|t| t.display(db).to_string())
+                        .collect();
+                    format!("{}({})", v.name(db), fields.join(", "))
+                })
+                .collect();
+            (e.full_name(db), variants)
+        })
+        .collect()
+}
+
 // ---- contracts
 // -----------------------------------------------------------------
 
@@ -543,6 +601,7 @@ enum NamedWrite {
 /// write anywhere (`None`: everything). Inferred by `verify::frame_infer`,
 /// else its type-level write set, as a caller sees it.
 struct NamedFrame {
+    #[allow(clippy::type_complexity)]
     items: Vec<((Option<u32>, Option<Vec<String>>), NamedWrite)>,
     /// Per item, the heap components that name its object from its
     /// parameter: each step's class (as the heap names it) and field.
@@ -599,10 +658,7 @@ fn named_frame(db: &dyn HirDatabase, func: Function) -> NamedFrame {
             let TyKind::Struct(strukt, _) = ty.interned() else {
                 return None;
             };
-            let field = Struct::from(*strukt)
-                .fields(db)
-                .into_iter()
-                .nth(*idx as usize)?;
+            let field = (*strukt).fields(db).into_iter().nth(*idx as usize)?;
             steps.push((ty.display(db).to_string(), field.name(db).to_string()));
             ty = field.ty(db);
         }

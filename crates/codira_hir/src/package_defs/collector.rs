@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 use super::PackageDefs;
 use crate::{
     ids::{
-        EffectLoc, EnumLoc, FunctionLoc, ImplLoc, Intern, ItemContainerId, ItemDefinitionId,
-        ConstLoc, SessionLoc, StructLoc, TraitLoc, TypeAliasLoc,
+        ConstLoc, EffectLoc, EnumLoc, FunctionLoc, ImplLoc, Intern, ItemContainerId,
+        ItemDefinitionId, SessionLoc, StructLoc, TraitLoc, TypeAliasLoc,
     },
     item_scope::{ImportType, ItemScope, PerNsGlobImports},
     item_tree::{
@@ -155,14 +155,15 @@ impl DefCollector<'_> {
             module_id: PackageModuleId,
             parent: Option<(String, PackageModuleId)>,
         ) {
-            // Insert an empty item scope for this module, this will be filled in.
+            // Insert an empty item scope for this module, this will be filled
+            // in.
             collector
                 .package_defs
                 .modules
                 .insert(module_id, ItemScope::default());
 
-            // If there is a file associated with the module, collect all definitions from
-            // it
+            // If there is a file associated with the module, collect all
+            // definitions from it
             let module_data = &collector.package_defs.module_tree[module_id];
             if let Some(file_id) = module_data.file {
                 let item_tree = collector.db.item_tree(file_id);
@@ -206,9 +207,9 @@ impl DefCollector<'_> {
         // Collect all definitions in each module
         let module_tree = self.package_defs.module_tree.clone();
 
-        // Start by collecting the definitions from all modules. This ensures that, for
-        // every module, all local definitions are accessible. This is the
-        // starting point for the import resolution.
+        // Start by collecting the definitions from all modules. This ensures
+        // that, for every module, all local definitions are accessible. This is
+        // the starting point for the import resolution.
         collect_modules_recursive(self, module_tree.root, None);
 
         // Find the prelude before resolving imports, not after: an import
@@ -225,8 +226,8 @@ impl DefCollector<'_> {
             .get(PRELUDE_MODULE_NAME)
             .copied();
 
-        // Now, as long as we have unresolved imports, try to resolve them, or part of
-        // them.
+        // Now, as long as we have unresolved imports, try to resolve them, or
+        // part of them.
         while !self.unresolved_imports.is_empty() {
             // Keep track of whether we were able to resolve anything
             let mut resolved_something = false;
@@ -239,16 +240,17 @@ impl DefCollector<'_> {
                 // Resolve the import
                 directive.status = self.resolve_import(directive.module_id, &directive.import);
 
-                // Check the status of the import, if the import is still considered unresolved,
-                // try again in the next round.
+                // Check the status of the import, if the import is still
+                // considered unresolved, try again in the next round.
                 #[allow(clippy::match_same_arms)]
                 match directive.status {
                     PartiallyResolvedImport::Indeterminate(_) => {
                         self.record_resolved_import(&directive);
-                        // FIXME: To avoid performance regression, we consider an import resolved
-                        // if it is indeterminate (i.e not all namespace resolved). This might not
-                        // completely resolve correctly in the future if we can have values and
-                        // types with the same name.
+                        // FIXME: To avoid performance regression, we consider
+                        // an import resolved if it is indeterminate (i.e not
+                        // all namespace resolved). This might not completely
+                        // resolve correctly in the future if we can have values
+                        // and types with the same name.
                         self.resolved_imports.push(directive);
                         resolved_something = true;
                     }
@@ -280,8 +282,8 @@ impl DefCollector<'_> {
             .package_defs
             .resolve_path_with_fixedpoint(self.db, module_id, &import.path);
 
-        // `resolve_path_with_fixedpoint` only performs name lookups; it does not
-        // check whether the resolved item is actually visible from the
+        // `resolve_path_with_fixedpoint` only performs name lookups; it does
+        // not check whether the resolved item is actually visible from the
         // importing module. Without this filter, a *named* (non-glob) import
         // could reach a `private` item from anywhere, silently bypassing the
         // visibility system entirely (glob imports already filter this way,
@@ -367,8 +369,9 @@ impl DefCollector<'_> {
                         &resolutions,
                     );
 
-                    // Record the wildcard import in case new items are added to the module we are
-                    // importing (only this package's modules still change)
+                    // Record the wildcard import in case new items are added to
+                    // the module we are importing (only this package's modules
+                    // still change)
                     if other_package.is_none() {
                         let glob = self.glob_imports.entry(m.local_id).or_default();
                         if !glob.iter().any(|(m, _, _)| *m == import_module_id) {
@@ -444,8 +447,8 @@ impl DefCollector<'_> {
 
         let mut changed = false;
         for ImportResolution { name, resolution } in resolutions {
-            // TODO(#309): Add an error if the visibility of the item does not allow
-            // exposing with the import visibility. e.g.:
+            // TODO(#309): Add an error if the visibility of the item does not
+            // allow exposing with the import visibility. e.g.:
             // ```codira
             // //- foo.code
             // pub(package) struct Foo;
@@ -458,8 +461,8 @@ impl DefCollector<'_> {
                 // This is not yet implemented (bringing in types into scope
                 // without a name). This might be useful for
                 // traits. e.g.: ```codira
-                // use foo::SomeTrait as _; // Should be able to call methods added by
-                // SomeTrait. ```
+                // use foo::SomeTrait as _; // Should be able to call methods
+                // added by SomeTrait. ```
                 continue;
             };
 
@@ -486,7 +489,8 @@ impl DefCollector<'_> {
             }
         }
 
-        // If nothing changed, there is also no point in updating the wildcard imports
+        // If nothing changed, there is also no point in updating the wildcard
+        // imports
         if !changed {
             return;
         }

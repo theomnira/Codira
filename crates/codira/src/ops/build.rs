@@ -104,9 +104,10 @@ pub struct Args {
     enforce_budgets: bool,
 
     /// Instrument the generated code with fuel: every function entry and
-    /// iteration of a `while`, `loop` or `for` decrements a counter the runtime owns, so a host can
-    /// bound how long a call runs (`codira start --fuel <n>`). Costs a few
-    /// percent of speed; see `codira_runtime/benches/fuel.rs`.
+    /// iteration of a `while`, `loop` or `for` decrements a counter the runtime
+    /// owns, so a host can bound how long a call runs (`codira start --fuel
+    /// <n>`). Costs a few percent of speed; see
+    /// `codira_runtime/benches/fuel.rs`.
     #[clap(long, conflicts_with_all = ["watch", "daemon"])]
     fuel: bool,
 
@@ -204,10 +205,18 @@ pub struct Args {
     #[clap(long, value_enum, conflicts_with_all = ["watch", "daemon"])]
     sanitize: Option<Sanitizer>,
 
-    /// Also write a standalone executable: the Codira runtime with this
-    /// package's libraries appended, runnable with nothing else installed.
+    /// Also write a standalone executable, runnable with nothing else
+    /// installed. On x86-64 Linux a program that allocates nothing on the
+    /// garbage-collected heap and uses no other service of the runtime
+    /// becomes a static executable of a few kilobytes; any other carries
+    /// the whole Codira runtime, and the build says why.
     #[clap(long, conflicts_with_all = ["watch", "daemon", "emit_ir", "target"])]
     exe: bool,
+
+    /// With `--exe`: carry the full runtime even if the program does not need
+    /// it.
+    #[clap(long, requires = "exe")]
+    full_runtime: bool,
 
     /// Where `--exe` writes the executable. Defaults to the package name in
     /// the package's output directory.
@@ -337,7 +346,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     let package = codira_project::Package::from_file(&manifest_path)?;
     let output_dir = codira_compiler::ensure_package_output_dir(&package, &compiler_options)?;
-    if !codira_compiler::compile_manifest_with(
+    let Some(mut driver) = codira_compiler::compile_manifest_to_driver(
         &manifest_path,
         compiler_options,
         display_colors,
@@ -374,9 +383,10 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
                 print!("{}", driver.allocation_report());
             }
         },
-    )? {
+    )?
+    else {
         return Ok(ExitStatus::Error);
-    }
+    };
 
     if args.exe {
         let output = args.output.unwrap_or_else(|| {
@@ -386,13 +396,27 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
                 std::env::consts::EXE_SUFFIX
             ))
         });
-        crate::ops::exe::bundle(
-            &crate::ops::exe::find_launcher()?,
-            &output_dir,
-            "main",
-            &output,
-        )?;
-        eprintln!("wrote {}", output.display());
+        // Checks of the libraries themselves (certificates, constant time,
+        // machine-code rewrites) say nothing about code compiled again for a
+        // small executable, so such a build carries the libraries.
+        let needs_runtime = if args.full_runtime {
+            Some("`--full-runtime` asks for it".to_owned())
+        } else if args.certify || args.check_constant_time || args.superoptimize {
+            Some("the build's checks apply to the package's libraries".to_owned())
+        } else {
+            driver.write_native_executable(&output)?.err()
+        };
+        if let Some(reason) = &needs_runtime {
+            crate::ops::exe::bundle(
+                &crate::ops::exe::find_launcher()?,
+                &output_dir,
+                "main",
+                &output,
+            )?;
+            eprintln!("the executable carries the full runtime: {reason}");
+        }
+        let size = std::fs::metadata(&output)?.len();
+        eprintln!("wrote {} ({size} bytes)", output.display());
     }
     Ok(ExitStatus::Success)
 }

@@ -4,11 +4,11 @@
 //!
 //! Functionality:
 //! - Tests of `RuntimeBuilder::heap_limit` and pacing: Codira code that
-//!   allocates far more than the cap keeps running because allocation
-//!   collects (with the Codira stack as conservative roots); without a cap,
-//!   pacing collects and keeps the heap small; a program whose live data
-//!   exceeds the cap ends with the documented diagnostic and exit status
-//!   instead of crashing; the statistics count what happened.
+//!   allocates far more than the cap keeps running because allocation collects
+//!   (with the Codira stack as conservative roots); without a cap, pacing
+//!   collects and keeps the heap small; a program whose live data exceeds the
+//!   cap ends with the documented diagnostic and exit status instead of
+//!   crashing; the statistics count what happened.
 use std::process::Command;
 
 use codira_test::CompileAndRunTestDriver;
@@ -41,8 +41,10 @@ const CHURN: &str = r#"
 fn allocation_beyond_the_cap_collects_and_continues() {
     // The collector's own behaviour is under test: its garbage must reach it,
     // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
-    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder.heap_limit(4 * BLOCK))
-        .expect("Failed to build test driver");
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| {
+        builder.heap_limit(4 * BLOCK)
+    })
+    .expect("Failed to build test driver");
 
     let n = 200_000i64;
     let total: i64 = driver.runtime.invoke("churn", (n,)).unwrap();
@@ -103,8 +105,9 @@ fn without_a_cap_pacing_collects() {
 fn with_pacing_off_and_no_cap_the_heap_grows() {
     // The collector's own behaviour is under test: its garbage must reach it,
     // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
-    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder.gc_growth(None))
-        .expect("Failed to build test driver");
+    let driver =
+        CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder.gc_growth(None))
+            .expect("Failed to build test driver");
     let n = 400_000i64;
     let _: i64 = driver.runtime.invoke("churn", (n,)).unwrap();
     let stats = driver.runtime.stats();

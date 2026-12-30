@@ -2,8 +2,8 @@
 //! Date: November 5, 2026
 //!
 //! Functionality:
-//! - Joining the values of `if` branches and `match` arms where control
-//!   flow merges, one field at a time for value aggregates.
+//! - Joining the values of `if` branches and `match` arms where control flow
+//!   merges, one field at a time for value aggregates.
 //!
 //! An enum, an optional or a tuple is a first-class LLVM aggregate. A `phi`
 //! of aggregates is correct, but LLVM's simplification turns it into a

@@ -3,8 +3,8 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Unit tests of the rules on hand-assembled instruction sequences
-//!   (encodings checked with `llvm-mc -show-encoding`).
+//! - Unit tests of the rules on hand-assembled instruction sequences (encodings
+//!   checked with `llvm-mc -show-encoding`).
 
 use std::collections::HashMap;
 

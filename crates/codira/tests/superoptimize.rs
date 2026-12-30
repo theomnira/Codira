@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - End-to-end tests of `codira build --superoptimize` (experimental): the
-//!   real `codira` binary builds a package, rewrites what it can prove
-//!   cheaper, leaves constant-time functions alone, reports every rewrite,
-//!   and the library still computes the same results.
+//!   real `codira` binary builds a package, rewrites what it can prove cheaper,
+//!   leaves constant-time functions alone, reports every rewrite, and the
+//!   library still computes the same results.
 
 use std::{path::Path, process::Command};
 

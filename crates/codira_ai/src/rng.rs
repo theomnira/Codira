@@ -3,9 +3,9 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - [`Rng`]: a small deterministic pseudo-random generator
-//!   (xoshiro256**, seeded through `SplitMix64`) for initialisers, synthetic
-//!   data and property tests.
+//! - [`Rng`]: a small deterministic pseudo-random generator (xoshiro256**,
+//!   seeded through `SplitMix64`) for initialisers, synthetic data and property
+//!   tests.
 //!
 //! Determinism is the point: the same seed gives the same stream on every
 //! platform, because the generator uses only 64-bit integer arithmetic and

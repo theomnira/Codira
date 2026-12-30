@@ -13,9 +13,11 @@ mod resolve;
 
 use std::{fmt, iter::FromIterator, mem, ops::Deref, sync::Arc};
 
-pub use infer::{error_conversions, group_shape, main_result, result_variants, GroupShape, MainResult};
+pub use infer::{
+    error_conversions, group_shape, main_result, result_variants, ClosureInfo, GroupShape,
+    InferenceResult, MainResult, OperatorCall,
+};
 pub(crate) use infer::{infer_query, substitute_type_params};
-pub use infer::{ClosureInfo, InferenceResult, OperatorCall};
 pub use lower::TypableDef;
 pub(crate) use lower::{
     callable_item_sig, fn_sig_for_fn, type_for_def, type_for_impl_self, CallableDef,
@@ -288,7 +290,11 @@ impl Ty {
     /// The function-value type `func(params..) -> ret`, or `send func(..)`
     /// when `send` is set.
     pub fn function_of(params: Vec<Ty>, ret: Ty, send: bool) -> Ty {
-        TyKind::Function(params.into_iter().chain(std::iter::once(ret)).collect(), send).intern()
+        TyKind::Function(
+            params.into_iter().chain(std::iter::once(ret)).collect(),
+            send,
+        )
+        .intern()
     }
 
     /// Whether this is a `send func(..)` type.
@@ -773,7 +779,8 @@ impl HirDisplay for Ty {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        if let Some(name) = i.checked_sub(own).and_then(|k| data.assoc_types.get(k)) {
+                        if let Some(name) = i.checked_sub(own).and_then(|k| data.assoc_types.get(k))
+                        {
                             write!(f, "{name} = ")?;
                         }
                         write!(f, "{}", arg.display(f.db))?;

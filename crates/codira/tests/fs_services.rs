@@ -3,14 +3,14 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - End-to-end tests of `std.fs.file` and `std.fs.dir`: a Codira program
-//!   built and run by the real `codira` binary imports them and makes
-//!   directories, writes and reads files, reads text, lists a directory,
-//!   reads metadata and creates a temporary file, and the tests check what
-//!   it printed and what is on disk.
-//! - The error paths: a missing file, a directory read as a file, a file
-//!   listed as a directory, an existing directory, a non-empty directory and
-//!   bytes that are not UTF-8.
+//! - End-to-end tests of `std.fs.file` and `std.fs.dir`: a Codira program built
+//!   and run by the real `codira` binary imports them and makes directories,
+//!   writes and reads files, reads text, lists a directory, reads metadata and
+//!   creates a temporary file, and the tests check what it printed and what is
+//!   on disk.
+//! - The error paths: a missing file, a directory read as a file, a file listed
+//!   as a directory, an existing directory, a non-empty directory and bytes
+//!   that are not UTF-8.
 
 use std::{
     path::{Path, PathBuf},

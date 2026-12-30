@@ -155,8 +155,8 @@ impl TargetDataLayout {
                         _ => {}
                     }
                     if bits >= i128_align_src && bits <= 128 {
-                        // Default alignment for i128 is decided by taking the alignment of
-                        // largest-sized i{64..=128}.
+                        // Default alignment for i128 is decided by taking the
+                        // alignment of largest-sized i{64..=128}.
                         i128_align_src = bits;
                         dl.i128_align = a;
                     }
@@ -199,22 +199,22 @@ impl TargetDataLayout {
 
     // /// Returns exclusive upper bound on object size.
     // ///
-    // /// The theoretical maximum object size is defined as the maximum positive
-    // `isize` value. /// This ensures that the `offset` semantics remain
-    // well-defined by allowing it to correctly /// index every address within
-    // an object along with one byte past the end, along with allowing /// `isize`
-    // to store the difference between any two pointers into an object. ///
-    // /// The upper bound on 64-bit currently needs to be lower because LLVM uses a
-    // 64-bit integer /// to represent object size in bits. It would need to be
-    // 1 << 61 to account for this, but is /// currently conservatively bounded
-    // to 1 << 47 as that is enough to cover the current usable /// address
-    // space on 64-bit ARMv8 and x86_64. pub fn obj_size_bound(&self) -> u64 {
-    //     match self.pointer_size.bits() {
+    // /// The theoretical maximum object size is defined as the maximum
+    // positive `isize` value. /// This ensures that the `offset` semantics
+    // remain well-defined by allowing it to correctly /// index every address
+    // within an object along with one byte past the end, along with allowing
+    // /// `isize` to store the difference between any two pointers into an
+    // object. /// /// The upper bound on 64-bit currently needs to be lower
+    // because LLVM uses a 64-bit integer /// to represent object size in bits.
+    // It would need to be 1 << 61 to account for this, but is /// currently
+    // conservatively bounded to 1 << 47 as that is enough to cover the current
+    // usable /// address space on 64-bit ARMv8 and x86_64. pub fn
+    // obj_size_bound(&self) -> u64 {     match self.pointer_size.bits() {
     //         16 => 1 << 15,
     //         32 => 1 << 31,
     //         64 => 1 << 47,
-    //         bits => panic!("obj_size_bound: unknown pointer bit size {}", bits),
-    //     }
+    //         bits => panic!("obj_size_bound: unknown pointer bit size {}",
+    // bits),     }
     // }
 
     pub fn ptr_sized_integer(&self) -> Integer {

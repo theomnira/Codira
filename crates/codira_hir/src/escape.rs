@@ -3,16 +3,16 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - Escape analysis on typed HIR: for every allocation a function's body
-//!   makes (class instances, array literals, `array_filled`, the arrays
+//! - Escape analysis on typed HIR: for every allocation a function's body makes
+//!   (class instances, array literals, `array_filled`, the arrays
 //!   `copy`/`map`/`filter`/slicing build, closures), whether the object can
 //!   outlive the call that made it, and why.
 //! - Per-function escape summaries ([`HirDatabase::escape_summary`]): what a
-//!   callee does with each parameter, computed to a fixpoint over recursion,
-//!   so a call is analysed without looking into the callee again.
-//! - The placement decision code generation follows: [`Placement::Frame`]
-//!   for an object that may live in its function's stack frame, with the
-//!   reason for every object that stays on the GC heap.
+//!   callee does with each parameter, computed to a fixpoint over recursion, so
+//!   a call is analysed without looking into the callee again.
+//! - The placement decision code generation follows: [`Placement::Frame`] for
+//!   an object that may live in its function's stack frame, with the reason for
+//!   every object that stays on the GC heap.
 //!
 //! # What the analysis promises (the correctness contract)
 //!
@@ -21,25 +21,25 @@
 //!
 //! 1. **No reference to the object survives the call.** It is not returned
 //!    (also not inside a value struct, tuple, enum or optional, and not by
-//!    `?`), not stored into a field or element of any object that is not
-//!    itself a frame object of the same call, not captured by a closure, not
-//!    sent to a task or channel, not passed to `perform` or `resume`, and not
-//!    passed to any code whose behaviour the analysis does not know (an
-//!    `extern` function, a call through a function value, a trait method on
-//!    a generic type, a function of another module, a builtin the analysis
-//!    does not model).
-//! 2. **No object on the GC heap ever holds a reference to it.** The
-//!    collector traces heap objects; it must never be handed the address of
-//!    a frame. So anything stored into an object that is not a frame object
-//!    is on the heap, transitively: an object on the heap makes everything
-//!    stored in it heap as well.
-//! 3. **It is dead before its allocation runs again.** A frame object gets
-//!    one stack slot per allocation site. A site inside a loop (or inside a
-//!    closure an array method or pipeline compiles in place, which runs once
-//!    per element) is reused every iteration, so its object may not flow
-//!    into a binding, or into a frame object, that lives outside the loop.
-//! 4. **The runtime never sees it.** Only generated code touches it: field
-//!    and element loads and stores, the inline array methods listed in
+//!    `?`), not stored into a field or element of any object that is not itself
+//!    a frame object of the same call, not captured by a closure, not sent to a
+//!    task or channel, not passed to `perform` or `resume`, and not passed to
+//!    any code whose behaviour the analysis does not know (an `extern`
+//!    function, a call through a function value, a trait method on a generic
+//!    type, a function of another module, a builtin the analysis does not
+//!    model).
+//! 2. **No object on the GC heap ever holds a reference to it.** The collector
+//!    traces heap objects; it must never be handed the address of a frame. So
+//!    anything stored into an object that is not a frame object is on the heap,
+//!    transitively: an object on the heap makes everything stored in it heap as
+//!    well.
+//! 3. **It is dead before its allocation runs again.** A frame object gets one
+//!    stack slot per allocation site. A site inside a loop (or inside a closure
+//!    an array method or pipeline compiles in place, which runs once per
+//!    element) is reused every iteration, so its object may not flow into a
+//!    binding, or into a frame object, that lives outside the loop.
+//! 4. **The runtime never sees it.** Only generated code touches it: field and
+//!    element loads and stores, the inline array methods listed in
 //!    [`inline_array_method`], comparison by address, and the debug form
 //!    (`{x:?}`, which only records the address while it prints).
 //!
@@ -85,25 +85,25 @@
 //! code that receives one cannot tell the two apart.
 //!
 //! * **Collector.** The collector scans every stack conservatively, from the
-//!   parked thread's stack pointer to its base, and the callee-saved
-//!   registers. A frame object's payload is in its function's frame, which
-//!   is in that range for as long as the object is alive, so every GC
-//!   reference stored in its fields is seen as a root. The header's own
-//!   `data` word points into the stack, not into the heap, and is ignored
-//!   by the scan. By (2) no heap object refers to a frame object, so the
-//!   collector never traces one. The collector does not move objects, so
-//!   the frame holds handles that stay valid.
-//! * **Hot reload** migrates heap objects in place, but only while no thread
-//!   is inside Codira code (`Runtime::update` defers otherwise), so no frame,
-//!   and no frame object, is alive when it runs.
+//!   parked thread's stack pointer to its base, and the callee-saved registers.
+//!   A frame object's payload is in its function's frame, which is in that
+//!   range for as long as the object is alive, so every GC reference stored in
+//!   its fields is seen as a root. The header's own `data` word points into the
+//!   stack, not into the heap, and is ignored by the scan. By (2) no heap
+//!   object refers to a frame object, so the collector never traces one. The
+//!   collector does not move objects, so the frame holds handles that stay
+//!   valid.
+//! * **Hot reload** migrates heap objects in place, but only while no thread is
+//!   inside Codira code (`Runtime::update` defers otherwise), so no frame, and
+//!   no frame object, is alive when it runs.
 //! * **Heap snapshots** write the heap's objects. No heap object refers to a
-//!   frame object (2), so a snapshot is complete without them; a snapshot
-//!   is taken while no other thread runs Codira code, like a collection.
+//!   frame object (2), so a snapshot is complete without them; a snapshot is
+//!   taken while no other thread runs Codira code, like a collection.
 //! * **Debug printing** is generated code reading fields (see
 //!   `codira_codegen`'s `ir/body/format.rs`); the runtime only records the
 //!   object's address to detect cycles.
-//! * **The host API** sees an object only through a return value, a field of
-//!   a returned object, or an argument of an `extern` call, all of which are
+//! * **The host API** sees an object only through a return value, a field of a
+//!   returned object, or an argument of an `extern` call, all of which are
 //!   escapes.
 //!
 //! Objects of these kinds are never frame objects: closures (their function
@@ -120,8 +120,8 @@
 //! * [`HirDatabase::escape_summary`] -- the per-parameter summary, for any
 //!   analysis that wants to know whether a call keeps its arguments (for
 //!   instance, whether a reference count must be incremented for a call);
-//! * [`HirDatabase::escape_analysis`] -- every allocation of the body with
-//!   its [`Placement`] and its reason.
+//! * [`HirDatabase::escape_analysis`] -- every allocation of the body with its
+//!   [`Placement`] and its reason.
 //!
 //! Both are pure functions of the HIR: they do not depend on the target or
 //! on code generation options.
@@ -138,29 +138,29 @@
 //! them all at once. Callees allocate as usual.
 //!
 //! * **Syntax**: an attribute on the function, parsed like `@noalloc`
-//!   (attributes attach to items only; the grammar has no attributed
-//!   blocks). A block-scoped region is a nested function.
-//! * **Check**: an allocation of the function whose placement is an escape
-//!   is an error naming the escape ([`region_diagnostics`]): "`f` is
-//!   `@region`, but this class `Node` may outlive the region: it is returned
-//!   from `f`". Closures, and allocations inside closure bodies, `handle`
-//!   and `spawn`, stay on the heap (they are not errors unless what they
-//!   capture escapes the region with them); so do arrays the runtime may
-//!   grow (`collect`'s), whose contents then count as stored on the heap.
-//! * **Soundness** is the frame argument with the arena in place of the
-//!   frame: nothing that may outlive the call is a region object, no heap
-//!   object refers to one (so in a `@region` function an object that would
-//!   be in the frame goes to the region when `--frame-alloc` is off), and a
-//!   region object is never reused while reachable (an object is never
-//!   freed before the function returns). What a region object holds is
-//!   never in a frame slot a loop reuses (it is placed in the region too).
-//! * **The collector** sees the heap objects region objects refer to
-//!   because every chunk of an open region is a registered root span
-//!   (`codira_memory::gc::root_region::RootSpan`), scanned conservatively
-//!   in place, with the parked stacks. With region checks on (debug builds of the runtime,
-//!   `CODIRA_CHECK_REGIONS=1`) closing a region stops the world and fails --
-//!   the process ends with a message -- if a heap object or another open
-//!   region still refers into its chunks.
+//!   (attributes attach to items only; the grammar has no attributed blocks). A
+//!   block-scoped region is a nested function.
+//! * **Check**: an allocation of the function whose placement is an escape is
+//!   an error naming the escape ([`region_diagnostics`]): "`f` is `@region`,
+//!   but this class `Node` may outlive the region: it is returned from `f`".
+//!   Closures, and allocations inside closure bodies, `handle` and `spawn`,
+//!   stay on the heap (they are not errors unless what they capture escapes the
+//!   region with them); so do arrays the runtime may grow (`collect`'s), whose
+//!   contents then count as stored on the heap.
+//! * **Soundness** is the frame argument with the arena in place of the frame:
+//!   nothing that may outlive the call is a region object, no heap object
+//!   refers to one (so in a `@region` function an object that would be in the
+//!   frame goes to the region when `--frame-alloc` is off), and a region object
+//!   is never reused while reachable (an object is never freed before the
+//!   function returns). What a region object holds is never in a frame slot a
+//!   loop reuses (it is placed in the region too).
+//! * **The collector** sees the heap objects region objects refer to because
+//!   every chunk of an open region is a registered root span
+//!   (`codira_memory::gc::root_region::RootSpan`), scanned conservatively in
+//!   place, with the parked stacks. With region checks on (debug builds of the
+//!   runtime, `CODIRA_CHECK_REGIONS=1`) closing a region stops the world and
+//!   fails -- the process ends with a message -- if a heap object or another
+//!   open region still refers into its chunks.
 //! * `@noalloc` and `@realtime` count region allocations as allocations:
 //!   opening a region and getting a chunk call the system allocator.
 
@@ -743,8 +743,9 @@ fn analyze(db: &dyn HirDatabase, func: Function, oracle: &mut Oracle<'_>) -> Fun
 /// it returns, and an object that would escape is an error
 /// ([`region_diagnostics`]).
 pub fn is_region_function(db: &dyn HirDatabase, func: Function) -> bool {
-    use crate::HasSource;
     use codira_syntax::ast::AttributeOwner;
+
+    use crate::HasSource;
     func.source(db).value.attribute_list().is_some_and(|list| {
         list.attributes().any(|attr| {
             attr.path()
@@ -1385,9 +1386,12 @@ impl Analysis<'_, '_> {
                     ) {
                         Some(next) => self.call(expr, next, vec![source]),
                         None => {
-                            self.escape(&self.reach(&source), Reason::Unknown {
-                                what: "pulled by an iterator of a generic type".to_owned(),
-                            });
+                            self.escape(
+                                &self.reach(&source),
+                                Reason::Unknown {
+                                    what: "pulled by an iterator of a generic type".to_owned(),
+                                },
+                            );
                             Objs::new()
                         }
                     }
@@ -1811,7 +1815,10 @@ impl Analysis<'_, '_> {
         }
         let body = Arc::clone(&self.frame.body);
         let receiver = receiver.map(|r| (r, data.inout_self()));
-        let operands = args.iter().copied().zip(data.inout_params().iter().copied());
+        let operands = args
+            .iter()
+            .copied()
+            .zip(data.inout_params().iter().copied());
         for (arg, inout) in receiver.into_iter().chain(operands) {
             if !inout {
                 continue;

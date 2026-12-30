@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Format specs in interpolation holes, `f"{x:>8.3}"`: their grammar, the
-//!   parser, which types each spec applies to, and the encoding code
-//!   generation hands the runtime's formatting functions.
+//!   parser, which types each spec applies to, and the encoding code generation
+//!   hands the runtime's formatting functions.
 //!
 //! # Grammar
 //!

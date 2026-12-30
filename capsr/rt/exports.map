@@ -1,0 +1,5 @@
+/* Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Version script: capsr_entry is the only exported dynamic symbol. */
+{
+    global: capsr_entry;
+    local: *;
+};

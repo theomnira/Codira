@@ -3,8 +3,8 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - In-place parameters (`inout x: T`, or `mut x: T`): the rules an
-//!   argument passed in place must meet at a call.
+//! - In-place parameters (`inout x: T`, or `mut x: T`): the rules an argument
+//!   passed in place must meet at a call.
 //!
 //! # The model and the aliasing rule
 //!
@@ -18,21 +18,20 @@
 //! **exclusivity**: while the call runs, nothing but the callee can reach
 //! the variable. An argument passed in place must therefore be
 //!
-//! 1. a *place of the caller's own storage*: a local binding, or a field of
-//!    a value struct (or tuple) held in one, with no class field or array
-//!    element on the way (those are storage of a shared object, which
-//!    another reference could reach during the call);
-//! 2. *mutable*: bound with `var` (or a parameter, which is a mutable
-//!    copy), not `let`, and not a `let` field on the way;
-//! 3. *not a closure's captured copy*: inside a closure, a variable the
-//!    closure captured is the closure's own copy;
+//! 1. a *place of the caller's own storage*: a local binding, or a field of a
+//!    value struct (or tuple) held in one, with no class field or array element
+//!    on the way (those are storage of a shared object, which another reference
+//!    could reach during the call);
+//! 2. *mutable*: bound with `var` (or a parameter, which is a mutable copy),
+//!    not `let`, and not a `let` field on the way;
+//! 3. *not a closure's captured copy*: inside a closure, a variable the closure
+//!    captured is the closure's own copy;
 //! 4. *of exactly the parameter's type*: no implicit conversion (`str` to
 //!    `String`, `T` to `T?`, a value to a trait object) applies, since a
 //!    converted copy is not the variable;
-//! 5. *exclusive within the call*: its root variable is mentioned by no
-//!    other argument of the call and not by the receiver, so two in-place
-//!    arguments never overlap and no argument reads a variable the callee
-//!    is changing.
+//! 5. *exclusive within the call*: its root variable is mentioned by no other
+//!    argument of the call and not by the receiver, so two in-place arguments
+//!    never overlap and no argument reads a variable the callee is changing.
 //!
 //! There are no module-level variables (a module-level `var` is refused)
 //! and closures capture by value, so these five make the callee the only

@@ -233,7 +233,8 @@ impl Driver {
             PathOrInline::Inline { rel_path, contents } => (rel_path, contents),
         };
 
-        // Store the file information in the database together with the source root
+        // Store the file information in the database together with the source
+        // root
         let file_id = FileId(driver.next_file_id as u32);
         driver.next_file_id += 1;
         driver.db.set_file_text(file_id, Arc::from(text));
@@ -287,8 +288,8 @@ impl Driver {
             driver.db.set_native_inputs(Arc::new(inputs));
         }
 
-        // Iterate over all files in the source directory of the package and store their
-        // information in the database
+        // Iterate over all files in the source directory of the package and
+        // store their information in the database
         let source_directory = package.source_directory();
         if !source_directory.is_dir() {
             anyhow::bail!("the source directory does not exist")
@@ -480,6 +481,35 @@ impl Driver {
         }
     }
 
+    /// Builds the package's program as one small static executable at
+    /// `output`, or returns why it needs the full runtime (see
+    /// `codira_codegen::native_exe`).
+    pub fn write_native_executable(
+        &mut self,
+        output: &Path,
+    ) -> Result<Result<(), String>, anyhow::Error> {
+        let hot_reload = !self.db.no_hot_reload();
+        self.set_no_hot_reload(true);
+        let built = codira_codegen::native_exe::build_native_executable(&self.db);
+        self.set_no_hot_reload(!hot_reload);
+        match built {
+            Ok(file) => {
+                // Written beside the output and renamed onto it: replacing
+                // the bytes of a program that is running fails.
+                let staged = output.with_extension(format!("tmp{}", std::process::id()));
+                std::fs::copy(file.path(), &staged)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+                }
+                std::fs::rename(&staged, output)?;
+                Ok(Ok(()))
+            }
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
     /// Sets the experimental hardware-safety mode for the code this driver
     /// generates (`codira build --sanitize=memtag`). Whether the target can
     /// honour it is checked when the assembly is built.
@@ -554,8 +584,8 @@ impl Driver {
         }
 
         // Allocate a new id
-        // TODO: See if we can figure out if the compiler cleared the cache of a certain
-        // file, at  which point we can sort of reset the `next_file_id`
+        // TODO: See if we can figure out if the compiler cleared the cache of a
+        // certain file, at  which point we can sort of reset the `next_file_id`
         let id = FileId(
             self.next_file_id
                 .try_into()
@@ -684,8 +714,8 @@ impl Driver {
                         }),
                     );
 
-                    // If an error occurred when emitting HIR diagnostics, return early with the
-                    // error.
+                    // If an error occurred when emitting HIR diagnostics,
+                    // return early with the error.
                     if let Some(e) = error {
                         return Err(e.into());
                     }
@@ -1296,7 +1326,8 @@ impl Driver {
             .get(from.as_ref())
             .expect("renaming from a file that is not part of the source root should never happen");
         if let Some(previous) = self.path_to_file_id.get(to.as_ref()) {
-            // If there was some other file with this path in the database, forget about it.
+            // If there was some other file with this path in the database,
+            // forget about it.
             self.file_id_to_path.remove(previous);
         }
 

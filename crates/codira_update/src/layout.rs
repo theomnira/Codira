@@ -333,7 +333,6 @@ fn build(
     intent: &Intent,
     witness: Witness<'_>,
 ) -> Result<TypeObligation, String> {
-    let ctx = ctx;
     let (planned, _) = plan(change);
     let mut env: BTreeMap<String, Val<'_>> = BTreeMap::new();
     let mut old_vals: BTreeMap<String, Val<'_>> = BTreeMap::new();
@@ -380,14 +379,11 @@ fn build(
                     .field(&change.type_name, &field.field)
                     .map_or(MigrationPolicy::Reject, |f| f.migrate);
                 let (lo, hi, total) = exact_interval(from_ty, to);
-                let converted = saturate(&ctx, bv, from_ty, to);
+                let converted = saturate(ctx, bv, from_ty, to);
                 if !total && policy == MigrationPolicy::Reject {
                     let wide = widen(bv, from_ty);
-                    premise = premise.and(
-                        wide_lit(&ctx, lo)
-                            .sle(wide)
-                            .and(wide.sle(wide_lit(&ctx, hi))),
-                    );
+                    premise =
+                        premise.and(wide_lit(ctx, lo).sle(wide).and(wide.sle(wide_lit(ctx, hi))));
                     heap_checks.push(HeapCheck {
                         type_name: change.type_name.clone(),
                         condition: format!("{lo} <= old.{from} && old.{from} <= {hi}"),
@@ -427,7 +423,7 @@ fn build(
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         premise = premise
-            .and(condition(&ctx, text, &old_only).map_err(|e| format!("`old_invariant`: {e}"))?);
+            .and(condition(ctx, text, &old_only).map_err(|e| format!("`old_invariant`: {e}"))?);
         heap_checks.push(HeapCheck {
             type_name: change.type_name.clone(),
             condition: text.clone(),
@@ -442,13 +438,13 @@ fn build(
             .filter(|(k, _)| k.starts_with("new."))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        goal = goal
-            .and(condition(&ctx, text, &new_only).map_err(|e| format!("`new_invariant`: {e}"))?);
+        goal =
+            goal.and(condition(ctx, text, &new_only).map_err(|e| format!("`new_invariant`: {e}"))?);
         what.push(format!("the new invariant `{text}`"));
     }
     match declared.and_then(|t| t.relation.as_ref()) {
         Some(text) => {
-            goal = goal.and(condition(&ctx, text, &env).map_err(|e| format!("`relation`: {e}"))?);
+            goal = goal.and(condition(ctx, text, &env).map_err(|e| format!("`relation`: {e}"))?);
             what.push(format!("the relation `{text}`"));
         }
         None => {

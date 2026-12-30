@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Optionals on the Cranelift JIT: a `T` where a `T?` is expected, `nil`,
-//!   postfix `!`, `==`/`!=`, and optionals in fields, arrays, parameters
-//!   and results (a linked list through `Node?`, under a heap limit).
+//!   postfix `!`, `==`/`!=`, and optionals in fields, arrays, parameters and
+//!   results (a linked list through `Node?`, under a heap limit).
 
 use codira_compiler::{Config, Driver, PathOrInline, RelativePathBuf};
 use codira_cranelift::{compile, compile_with, Options, Returned};

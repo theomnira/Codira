@@ -207,7 +207,12 @@ pub(crate) fn gen_file_ir<'ink>(
     // cannot link the array's element type.
     let string = codira_hir::TyKind::String.intern();
     let string_id = code_gen.hir_types.type_id(&string);
-    if group_ir.type_table.entries().iter().any(|id| **id == *string_id) {
+    if group_ir
+        .type_table
+        .entries()
+        .iter()
+        .any(|id| **id == *string_id)
+    {
         type_definitions.insert(string);
     }
 

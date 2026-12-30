@@ -3,8 +3,8 @@
 //! Date: November 4, 2026
 //!
 //! Functionality:
-//! - Little-endian byte encoding helpers shared by the log, the snapshot
-//!   and the table layer: a `Writer` that appends fixed-width integers and
+//! - Little-endian byte encoding helpers shared by the log, the snapshot and
+//!   the table layer: a `Writer` that appends fixed-width integers and
 //!   length-prefixed byte strings, and a bounds-checked `Reader`.
 
 /// Appends encoded values to a byte vector.

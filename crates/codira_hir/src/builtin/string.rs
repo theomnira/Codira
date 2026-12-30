@@ -5,8 +5,8 @@
 //! Functionality:
 //! - The builtin operations of `String`: its methods, `to_string()` on the
 //!   primitive types and `string_from_utf8`. Inference checks a call against
-//!   the signature here; the code generator lowers each to inline IR or to
-//!   one `codira.string_*` runtime function (see `codira_runtime`'s `string`
+//!   the signature here; the code generator lowers each to inline IR or to one
+//!   `codira.string_*` runtime function (see `codira_runtime`'s `string`
 //!   module).
 //!
 //! The operators (`+`, `+=`, `==`, `<`, ...) are not listed here: they are

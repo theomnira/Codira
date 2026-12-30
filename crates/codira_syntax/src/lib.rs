@@ -205,13 +205,15 @@ fn api_walkthrough() {
 
     // `SourceFile` is the main entry point.
     //
-    // The `parse` method returns a `Parse` -- a pair of syntax tree and a list of
-    // errors. That is, syntax tree is constructed even in presence of errors.
+    // The `parse` method returns a `Parse` -- a pair of syntax tree and a list
+    // of errors. That is, syntax tree is constructed even in presence of
+    // errors.
     let parse = SourceFile::parse(source_code);
     assert!(parse.errors().is_empty());
 
     // The `tree` method returns an owned syntax node of type `SourceFile`.
-    // Owned nodes are cheap: inside, they are `Rc` handles to the underlying data.
+    // Owned nodes are cheap: inside, they are `Rc` handles to the underlying
+    // data.
     let file: SourceFile = parse.tree();
 
     // `SourceFile` is the root of the syntax tree. We can iterate file's items:

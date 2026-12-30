@@ -46,8 +46,8 @@ impl Fixture {
         let text = trim_raw_string_literal(text);
         let mut result: Vec<Fixture> = Vec::new();
 
-        // If the text does not contain any meta tags, insert a default meta tag at the
-        // start.
+        // If the text does not contain any meta tags, insert a default meta tag
+        // at the start.
         let default_start = if text.contains(META_LINE) {
             None
         } else {

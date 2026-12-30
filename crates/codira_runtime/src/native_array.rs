@@ -8,9 +8,8 @@
 //!   (`sort`, `binary_search`, `reverse`).
 //! - The float formatting of `[u8]`'s `push_json_float`:
 //!   `codira.bytes_format_json_f64` writes the text into the spare capacity
-//!   generated code has made room in, and returns its length. (`push_int`
-//!   needs no runtime call: it uses the digit writer generated code has for
-//!   `+=`.)
+//!   generated code has made room in, and returns its length. (`push_int` needs
+//!   no runtime call: it uses the digit writer generated code has for `+=`.)
 //!
 //! The compiler side is `codira_codegen::intrinsics::array_functions` and
 //! `codira_codegen::ir::body::arrays`; names and signatures must match the

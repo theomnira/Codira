@@ -3,22 +3,22 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - The proof-engineering options of `codira check`: a persistent proof
-//!   cache (`--proof-cache`), a proof-stability sweep (`--stability N`) and
-//!   the numbers behind both (`--proof-stats`).
+//! - The proof-engineering options of `codira check`: a persistent proof cache
+//!   (`--proof-cache`), a proof-stability sweep (`--stability N`) and the
+//!   numbers behind both (`--proof-stats`).
 //!
 //! All of it is opt-in. Without these flags `check` behaves exactly as it
 //! did, and none of them can turn an unproven obligation into a proven one:
 //! the cache replays cores through Z3 and the sweep only measures.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use codira_hir::{verify::Verdict, HirDatabase, Package};
-use codira_smt::cache::{self, ProofCache};
-use codira_smt::portfolio::{self, Kind};
-use codira_smt::stability::{self, QueryStability, SweepOptions};
+use codira_smt::{
+    cache::{self, ProofCache},
+    portfolio::{self, Kind},
+    stability::{self, QueryStability, SweepOptions},
+};
 
 #[derive(clap::Args, Default)]
 pub struct ProofArgs {
@@ -33,7 +33,12 @@ pub struct ProofArgs {
     /// Store only proofs that cost at least this many Z3 resource units.
     /// Recording a proof is a second solve, so the cheapest queries cost more
     /// to record than their replay saves. 0 stores everything.
-    #[clap(long, value_name = "UNITS", default_value_t = 0, requires = "proof_cache")]
+    #[clap(
+        long,
+        value_name = "UNITS",
+        default_value_t = 0,
+        requires = "proof_cache"
+    )]
     pub proof_cache_min_cost: u64,
 
     /// Decide every proof obligation's query N times, each under a different
@@ -152,7 +157,10 @@ pub fn print_cache_report(elapsed: std::time::Duration) {
         s.stores
     );
     for (kind, n) in portfolio::proved_by() {
-        println!("portfolio: {n} obligation(s) proved by {} after Z3 gave up", kind.name());
+        println!(
+            "portfolio: {n} obligation(s) proved by {} after Z3 gave up",
+            kind.name()
+        );
     }
     for (key, label) in cache.brittle() {
         println!(
@@ -190,9 +198,7 @@ fn collect_queries(db: &dyn HirDatabase, only_proven: bool) -> Vec<(String, Stri
 /// prints solved counts, total times and what a perfect portfolio (the best
 /// solver for each query) would have cost.
 pub fn portfolio_bench(db: &dyn HirDatabase, args: &ProofArgs) {
-    use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
+    use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Duration};
 
     let kinds = args
         .portfolio

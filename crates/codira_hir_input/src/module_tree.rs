@@ -77,8 +77,8 @@ impl ModuleTree {
             .map(|file_id| (file_id, source_root.relative_path(file_id)))
             .sorted_by(|(_, a), (_, b)| a.cmp(b))
         {
-            // Iterate over all segments of the relative path and construct modules on the
-            // way
+            // Iterate over all segments of the relative path and construct
+            // modules on the way
             let mut module_id = root;
             for path_segment in path_to_module_path(relative_path) {
                 module_id = if let Some(id) = modules[module_id].children.get(&path_segment) {

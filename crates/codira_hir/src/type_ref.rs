@@ -41,7 +41,11 @@ pub enum TypeRef {
     Dual(LocalTypeRefId),
     /// `dyn Trait[A.., Item = T..]`: a trait object, by the trait's path,
     /// its arguments, and the values of its associated types.
-    Dyn(Path, Vec<LocalTypeRefId>, Vec<(crate::Name, LocalTypeRefId)>),
+    Dyn(
+        Path,
+        Vec<LocalTypeRefId>,
+        Vec<(crate::Name, LocalTypeRefId)>,
+    ),
     Never,
     Tuple(Vec<LocalTypeRefId>),
     /// `func(A, B) -> R` -- the type of a function value. A missing `-> R`
@@ -136,9 +140,9 @@ impl TypeRefMapBuilder {
     /// `TypeRef`.
     pub fn alloc_from_node(&mut self, node: &ast::TypeRef) -> LocalTypeRefId {
         use codira_syntax::ast::TypeRefKind::{
-            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType, ParenType,
-            PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType, UnitType,
-            VariadicType,
+            ArrayType, DomainType, DualType, DynType, FunctionType, NeverType, OptionalType,
+            ParenType, PathType, ReferenceType, RefinementType, SecretType, ShapeType, TupleType,
+            UnitType, VariadicType,
         };
 
         let ptr = AstPtr::new(node);

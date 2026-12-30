@@ -271,11 +271,11 @@ fn expr_bp(p: &mut Parser<'_>, r: Restrictions, bp: u8) -> (Option<CompletedMark
 /// right: `a ==> b ==> c` is `a ==> (b ==> c)`.
 fn current_op(p: &Parser<'_>) -> (u8, SyntaxKind) {
     match p.current() {
-        // `expr as Type` (see `expr_bp`). `as` sits at 12, one above `*`/`/`/`%`
-        // at 11 and therefore above *every* binary operator, so a cast claims
-        // exactly its adjacent operand and nothing more: `a as i32 + b` is
-        // `(a as i32) + b`, never `a as (i32 + b)`, and `a + b as i32` is
-        // `a + (b as i32)`.
+        // `expr as Type` (see `expr_bp`). `as` sits at 12, one above
+        // `*`/`/`/`%` at 11 and therefore above *every* binary operator, so a
+        // cast claims exactly its adjacent operand and nothing more: `a as i32
+        // + b` is `(a as i32) + b`, never `a as (i32 + b)`, and `a + b as i32`
+        // is `a + (b as i32)`.
         //
         // It is deliberately *below* the 255 that `lhs` passes down for the
         // operand of a prefix operator, which leaves `as` looser than the
@@ -357,9 +357,9 @@ fn lhs(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLik
 fn postfix_expr(
     p: &mut Parser<'_>,
     mut lhs: CompletedMarker,
-    // Calls are disallowed if the type is a block and we prefer statements because the call cannot
-    // be disambiguated from a tuple E.g. `while true {break}();` is parsed as
-    // `while true {break}; ();`
+    // Calls are disallowed if the type is a block and we prefer statements
+    // because the call cannot be disambiguated from a tuple E.g. `while true
+    // {break}();` is parsed as `while true {break}; ();`
     mut blocklike: BlockLike,
     mut allow_calls: bool,
 ) -> (CompletedMarker, BlockLike) {
@@ -1071,9 +1071,10 @@ fn loop_expr(p: &mut Parser<'_>) -> CompletedMarker {
 }
 
 /// Parses `invariant <expr>` and `decreases <expr>` clauses between a loop
-/// header and its body, in any order (a `for` loop takes only `invariant`). Like the function-contract keywords
-/// these are contextual: between a `while` condition (or `loop`) and the
-/// `{` of the body an identifier has no other meaning.
+/// header and its body, in any order (a `for` loop takes only `invariant`).
+/// Like the function-contract keywords these are contextual: between a `while`
+/// condition (or `loop`) and the `{` of the body an identifier has no other
+/// meaning.
 fn opt_loop_contract_clauses(p: &mut Parser<'_>, allow_decreases: bool) {
     loop {
         let kind = if p.at_contextual_kw("invariant") {

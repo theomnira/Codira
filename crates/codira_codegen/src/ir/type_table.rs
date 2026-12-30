@@ -316,8 +316,8 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
         if hir_fn.is_generic(self.db) {
             return;
         }
-        // If a function is externally visible or contained in the dispatch table,
-        // record the types of the signature
+        // If a function is externally visible or contained in the dispatch
+        // table, record the types of the signature
         if self.module_group.should_export_fn(self.db, hir_fn)
             || self.dispatch_table.contains(hir_fn)
         {

@@ -1,0 +1,31 @@
+# Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Self-contained cargo workspace for CAPSR (content-addressed page-shared runtimes).
+[workspace]
+members = [
+    "crates/capsr-common",
+    "crates/capsr-pack",
+    "crates/capsr-host",
+    "crates/capsr-verify",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+rust-version = "1.87"
+
+[workspace.dependencies]
+blake3 = "1.5"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+capsr-common = { path = "crates/capsr-common" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+# Hostile-input arithmetic is checked explicitly; keep the safety net on too.
+overflow-checks = true
+debug = false

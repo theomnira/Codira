@@ -29,16 +29,15 @@
 //!
 //! * classes: construction (record literal, tuple-style call, unit value),
 //!   field reads, and assignment (compound too) to fields;
-//! * arrays: literals, indexing and assignment through an index with the
-//!   same bounds check and message, `len()`, `push(..)` (growing the buffer
-//!   through the runtime), `unchecked_get(..)`, and `for` loops over them;
+//! * arrays: literals, indexing and assignment through an index with the same
+//!   bounds check and message, `len()`, `push(..)` (growing the buffer through
+//!   the runtime), `unchecked_get(..)`, and `for` loops over them;
 //! * `str` and `String` (`strings`): conversion, printing, `+`, `+=`,
 //!   comparisons, `to_string()` and the methods that read a string or make a
 //!   new one without failing;
-//! * optionals (`T?`): a `T` where a `T?` is expected, `nil`, postfix `!`
-//!   with the same panic, `==`/`!=`, and optionals in fields, arrays,
-//!   parameters and results. `if let`, `while let`, `match` and `?` are
-//!   not compiled.
+//! * optionals (`T?`): a `T` where a `T?` is expected, `nil`, postfix `!` with
+//!   the same panic, `==`/`!=`, and optionals in fields, arrays, parameters and
+//!   results. `if let`, `while let`, `match` and `?` are not compiled.
 //!
 //! Anything else -- value structs, tuples, enums, pattern matching, the string
 //! methods that can fail or return an optional or an array (`slice`, `find`,

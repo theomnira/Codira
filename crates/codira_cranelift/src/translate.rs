@@ -1180,7 +1180,7 @@ impl<'a, 'db> Translator<'a, 'db> {
     pub(crate) fn load_value(&mut self, ty: &Ty, address: Value, offset: u64) -> Lowered {
         let types = self.types(ty)?;
         let layout = codira_hir::layout::value_layout(self.state.db, ty)
-            .ok_or_else(|| ())
+            .ok_or(())
             .or_else(|()| self.unsupported("a value without a layout"))?;
         let mut values = Vec::with_capacity(types.len());
         for (leaf, t) in layout.leaves.iter().zip(types) {
@@ -1205,7 +1205,7 @@ impl<'a, 'db> Translator<'a, 'db> {
         offset: u64,
     ) -> Result<(), Unsupported> {
         let layout = codira_hir::layout::value_layout(self.state.db, ty)
-            .ok_or_else(|| ())
+            .ok_or(())
             .or_else(|()| self.unsupported("a value without a layout"))?;
         for (leaf, value) in layout.leaves.iter().zip(values) {
             let at = i32::try_from(offset + leaf.offset)

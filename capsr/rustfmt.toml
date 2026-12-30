@@ -1,0 +1,3 @@
+# Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Stable rustfmt settings for the CAPSR workspace.
+edition = "2021"
+max_width = 110

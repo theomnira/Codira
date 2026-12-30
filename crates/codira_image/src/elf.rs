@@ -672,7 +672,8 @@ pub fn write_elf_so(object: &Object<'_>, request: &ElfRequest<'_>) -> Result<Vec
         ));
     }
 
-    // ---- Addresses. File offsets equal addresses; segments start on pages. ----
+    // ---- Addresses. File offsets equal addresses; segments start on pages.
+    // ----
     let mut cursor = headers_size;
     let place = |out: &mut Out, cursor: &mut u64| {
         if out.present {

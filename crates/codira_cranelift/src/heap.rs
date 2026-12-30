@@ -4,36 +4,36 @@
 //!
 //! Functionality:
 //! - The garbage-collected heap in JIT-compiled code: constructing class
-//!   instances and reading and writing their fields; array literals,
-//!   indexing with the LLVM backend's bounds check and panic, `len()`,
-//!   `push(..)` and `unchecked_get(..)`; assignment to elements and fields;
-//!   and `for` loops over ranges and arrays.
+//!   instances and reading and writing their fields; array literals, indexing
+//!   with the LLVM backend's bounds check and panic, `len()`, `push(..)` and
+//!   `unchecked_get(..)`; assignment to elements and fields; and `for` loops
+//!   over ranges and arrays.
 //!
 //! Every operation follows its LLVM counterpart in `codira_codegen`'s
 //! `ir::body` (and `ir::body::arrays`) step for step, in the same order, so
 //! the two backends evaluate, check and panic alike:
 //!
-//! * a class is allocated with `new` after its field values are evaluated,
-//!   and its handle is what a variable holds; a field is at the offset
-//!   `codira_hir::layout::object_layout` gives, in the payload whose address
-//!   is the handle's first word;
-//! * an array literal allocates with `new_array` (which sets the length)
-//!   and then evaluates and stores the elements in order;
-//! * `a[i]` evaluates `a`, then `i`, then compares `i` (extended to `usize`
-//!   by its signedness) with the length, unsigned, and on failure calls
+//! * a class is allocated with `new` after its field values are evaluated, and
+//!   its handle is what a variable holds; a field is at the offset
+//!   `codira_hir::layout::object_layout` gives, in the payload whose address is
+//!   the handle's first word;
+//! * an array literal allocates with `new_array` (which sets the length) and
+//!   then evaluates and stores the elements in order;
+//! * `a[i]` evaluates `a`, then `i`, then compares `i` (extended to `usize` by
+//!   its signedness) with the length, unsigned, and on failure calls
 //!   `codira.panic_index_out_of_bounds` with the index, its signedness, the
 //!   length and the expression's location;
 //! * `xs.push(x)` evaluates `xs`, then `x`, grows the buffer through
 //!   `codira.array_grow` when the new length exceeds the capacity, and then
 //!   stores the element and the new length;
-//! * an assignment to a number or `bool` evaluates the place's operands,
-//!   checks an element's index, reads the old value (compound assignment),
-//!   evaluates the right operand, and stores, recomputing the address and
-//!   checking the index again; any other assignment evaluates the right
-//!   operand first and then the place;
-//! * a `for` loop over an array reads the length once and stops at the
-//!   smaller of it and the current length, so a body that shortens the
-//!   array never reads past its end.
+//! * an assignment to a number or `bool` evaluates the place's operands, checks
+//!   an element's index, reads the old value (compound assignment), evaluates
+//!   the right operand, and stores, recomputing the address and checking the
+//!   index again; any other assignment evaluates the right operand first and
+//!   then the place;
+//! * a `for` loop over an array reads the length once and stops at the smaller
+//!   of it and the current length, so a body that shortens the array never
+//!   reads past its end.
 //!
 //! The payload address is loaded from the handle again after every call
 //! that may allocate or grow an array; only the handle is kept across one

@@ -196,8 +196,8 @@ impl TypeVariableTable {
     pub(crate) fn unify_inner_trivial(&mut self, a: &Ty, b: &Ty) -> bool {
         #[allow(clippy::match_same_arms)]
         match (a.interned(), b.interned()) {
-            // Ignore unificiation if dealing with unknown types, there are no guarentees in that
-            // case.
+            // Ignore unificiation if dealing with unknown types, there are no
+            // guarentees in that case.
             (TyKind::Unknown, _) | (_, TyKind::Unknown) => true,
 
             // In case of two unknowns of the same type, equate them
@@ -224,15 +224,16 @@ impl TypeVariableTable {
                 true
             }
 
-            // Instantiate the variable if unifying an unknown integer type with a concrete integer
-            // type
+            // Instantiate the variable if unifying an unknown integer type with
+            // a concrete integer type
             (TyKind::InferenceVar(InferTy::Int(tv)), other @ TyKind::Int(_))
             | (other @ TyKind::Int(_), TyKind::InferenceVar(InferTy::Int(tv))) => {
                 self.instantiate(*tv, other.clone().intern());
                 true
             }
 
-            // Instantiate the variable if unifying an unknown float type with a concrete float type
+            // Instantiate the variable if unifying an unknown float type with a
+            // concrete float type
             (TyKind::InferenceVar(InferTy::Float(tv)), other @ TyKind::Float(_))
             | (other @ TyKind::Float(_), TyKind::InferenceVar(InferTy::Float(tv))) => {
                 self.instantiate(*tv, other.clone().intern());
@@ -270,9 +271,9 @@ impl TypeVariableTable {
     pub fn replace_if_possible<'t>(&mut self, db: &dyn HirDatabase, ty: &'t Ty) -> Cow<'t, Ty> {
         let mut ty = Cow::Borrowed(ty);
 
-        // The type variable could resolve to an int/float variable. Therefore try to
-        // resolve up to three times; each type of variable shouldn't occur more
-        // than once
+        // The type variable could resolve to an int/float variable. Therefore
+        // try to resolve up to three times; each type of variable shouldn't
+        // occur more than once
         for _i in 0..3 {
             match ty.interned() {
                 TyKind::InferenceVar(tv) => {
@@ -344,7 +345,8 @@ impl TypeVariableTable {
                     return tv.fallback_value();
                 }
                 if let Some(known_ty) = self.eq_relations.inlined_probe_value(inner).known() {
-                    // known_ty may contain other variables that are known by now
+                    // known_ty may contain other variables that are known by
+                    // now
                     tv_stack.push(inner);
                     let result = self.resolve_ty_completely_inner(tv_stack, known_ty.clone());
                     tv_stack.pop();

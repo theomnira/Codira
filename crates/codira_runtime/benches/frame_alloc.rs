@@ -4,9 +4,9 @@
 //!
 //! Functionality:
 //! - What frame allocation (`--frame-alloc`) saves on allocation-heavy code:
-//!   small temporary objects in a loop, a builder, and a temporary array,
-//!   each built with frame allocation off and on, and the same work written
-//!   in Rust (with the objects on the stack, and boxed on the heap).
+//!   small temporary objects in a loop, a builder, and a temporary array, each
+//!   built with frame allocation off and on, and the same work written in Rust
+//!   (with the objects on the stack, and boxed on the heap).
 //! - Allocation counts are exact, not estimated: `Runtime::stats()` counts
 //!   every object allocated.
 //!

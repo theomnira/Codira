@@ -4,11 +4,10 @@
 //!
 //! Functionality:
 //! - End-to-end tests of module-level `let`: constants of integer, float,
-//!   `bool` and `str` types read by name, computed from other constants
-//!   (of the same module and imported), folded at compile time with the
-//!   run-time arithmetic rules, read by `@noalloc @nopanic` code, and the
-//!   errors for an initializer that is not a constant and for a
-//!   module-level `var`.
+//!   `bool` and `str` types read by name, computed from other constants (of the
+//!   same module and imported), folded at compile time with the run-time
+//!   arithmetic rules, read by `@noalloc @nopanic` code, and the errors for an
+//!   initializer that is not a constant and for a module-level `var`.
 
 use std::{path::Path, process::Command};
 
@@ -138,7 +137,10 @@ fn what_is_not_a_constant_is_rejected() {
         "mod.code",
         "let Z: i64 = 0\nlet X: i64 = 1 / Z\npublic func main() { println(X) }\n",
     )]);
-    assert!(zero.contains("`X` is not a constant: it divides by zero"), "{zero}");
+    assert!(
+        zero.contains("`X` is not a constant: it divides by zero"),
+        "{zero}"
+    );
     let array = run_err(&[(
         "mod.code",
         "let XS: [i64] = [1, 2]\npublic func main() { println(XS[0]) }\n",

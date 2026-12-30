@@ -3,9 +3,9 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The heap limit a host gives a program when nobody chose one: half of
-//!   the memory available to the process, which is the smaller of physical
-//!   memory and the cgroup's memory limit (containers).
+//! - The heap limit a host gives a program when nobody chose one: half of the
+//!   memory available to the process, which is the smaller of physical memory
+//!   and the cgroup's memory limit (containers).
 //! - Reading a heap limit as a user writes it (`512MiB`, `2GiB`, `25%`,
 //!   `unlimited`) and a collector growth percentage (`100`, `off`), for the
 //!   `--heap-limit`/`--gc-growth` flags, `CODIRA_HEAP_LIMIT`/

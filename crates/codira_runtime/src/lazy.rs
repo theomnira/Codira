@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - The runtime half of lazily initialised module-level `let`s (see
-//!   `codira_hir::Const`): the cells that hold their values across hot
-//!   reloads, and the state machine that makes the initializer run once.
+//!   `codira_hir::Const`): the cells that hold their values across hot reloads,
+//!   and the state machine that makes the initializer run once.
 //!
 //! A *cell* is runtime-owned memory with a stable address: a 16-byte header
 //! (the state and the owner of a running initialisation) and room for the
@@ -122,8 +122,7 @@ impl LazyCells {
     /// links it computes another hash than the cell was made with.
     pub(crate) fn cell_for(&mut self, spec: &str) -> *const c_void {
         let mut parts = spec.splitn(3, '|');
-        let (Some(hash), Some(size), Some(key)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(hash), Some(size), Some(key)) = (parts.next(), parts.next(), parts.next()) else {
             panic!("malformed lazy cell slot `{spec}`");
         };
         let hash = u64::from_str_radix(hash, 16).expect("a hexadecimal hash");
@@ -210,8 +209,7 @@ fn enter(cell: *mut u8) -> Result<u32, String> {
         match h.state.load(Ordering::Acquire) {
             DONE => return Ok(0),
             UNINIT => {
-                if h
-                    .state
+                if h.state
                     .compare_exchange(UNINIT, RUNNING, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
@@ -291,8 +289,9 @@ pub(crate) fn poison(cell: *mut u8) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::Arc;
+
+    use super::*;
 
     fn cell(cells: &mut LazyCells, hash: u64, size: usize, key: &str) -> *mut u8 {
         cells.cell_for(&format!("{hash:x}|{size}|{key}")) as *mut u8
@@ -334,7 +333,10 @@ mod tests {
         let own = cell(&mut cells, 1, 8, "m::OWN");
         assert_eq!(enter(own), Ok(1));
         let message = enter(own).unwrap_err();
-        assert!(message.contains("recursive initialisation") && message.contains("m::OWN"), "{message}");
+        assert!(
+            message.contains("recursive initialisation") && message.contains("m::OWN"),
+            "{message}"
+        );
         lazy_done(own);
 
         // Two tasks, each computing a `let` and reading the other's.
@@ -361,10 +363,17 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Reading A now closes the cycle: A's owner waits for B, whose owner is us.
+        // Reading A now closes the cycle: A's owner waits for B, whose owner is
+        // us.
         let message = enter(a as *mut u8).unwrap_err();
-        assert!(message.contains("initialisation cycle across tasks"), "{message}");
-        assert!(message.contains("m::A") && message.contains("m::B"), "{message}");
+        assert!(
+            message.contains("initialisation cycle across tasks"),
+            "{message}"
+        );
+        assert!(
+            message.contains("m::A") && message.contains("m::B"),
+            "{message}"
+        );
         // Finishing B releases the first task, which then finds B done.
         lazy_done(b as *mut u8);
         assert_eq!(first.join().unwrap(), Ok(0));
@@ -378,7 +387,10 @@ mod tests {
         poison(ptr);
         for _ in 0..2 {
             let message = enter(ptr).unwrap_err();
-            assert!(message.contains("failed on an earlier read") && message.contains("m::BAD"), "{message}");
+            assert!(
+                message.contains("failed on an earlier read") && message.contains("m::BAD"),
+                "{message}"
+            );
         }
     }
 

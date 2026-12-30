@@ -1,359 +1,211 @@
 // std/collections/dict.code
-// Hash map (dictionary) — key-value associative container.
-// Uses open addressing with linear probing for collision resolution.
+// Dict[K, V]: a hash map that remembers the order of insertion.
+//
+//     import std.collections.dict.{Dict}
+//
+//     let d: Dict[str, i64] = Dict.new()
+//     d.set("b", 2)
+//     d.set("a", 1)
+//     println(d.keys()[0])            // "b": first inserted, first listed
+//
+// Keys need `Hashable` (std.hashlib.hash) and `Eq` (std.cmp.cmp), as for
+// `Map`; values may be anything. `keys`, `values`, `entries` and `for_each`
+// list the entries in the order their keys were first inserted (setting an
+// existing key keeps its place; removing it and setting it again moves it
+// to the end). Expected O(1) `set`, `get` and `remove`.
+//
+// The entries live in growable arrays the collector traces, indexed by a
+// `Map[K, usize]` (std.collections.map, DoS-resistant SipHash). A removal
+// leaves a hole that the next compaction -- when holes outnumber entries
+// -- closes. For a map whose order does not matter, `Map` is smaller and
+// faster.
+//
+// This file used to keep its buckets in raw memory through `Pointer[T]`,
+// which holds only plain data, and its free functions
+// (`set(d, k, v) -> Dict`, ..) are now methods.
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Bucket states
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Each bucket is either empty, occupied, or a tombstone (deleted).
-public struct BucketState {
-    value: u8,  // 0 = empty, 1 = occupied, 2 = tombstone
-}
-
-let BUCKET_EMPTY:     u8 = 0;
-let BUCKET_OCCUPIED:  u8 = 1;
-let BUCKET_TOMBSTONE: u8 = 2;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Entry — a single key-value pair stored in a bucket.
-// ─────────────────────────────────────────────────────────────────────────────
-
-public struct Entry[K, V] {
-    key:   K,
-    value: V,
-    state: u8,
-    hash:  u64,
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Dict[K, V] — a generic hash map.
-// ─────────────────────────────────────────────────────────────────────────────
+import root.hashlib.hash.{Hashable};
+import root.cmp.cmp.{Eq};
+import root.collections.map.{Map};
+import root.sys.terminate.{panic};
 
 public class Dict[K, V] {
-    buckets:    Pointer[Entry[K, V]],
-    num_buckets: usize,
-    len:         usize,
-    load_max:    f64,   // rehash threshold (default 0.75)
+    // Where each live key's entry is in `keys`/`values`.
+    index: Map[K, usize],
+    // The entries in insertion order; `live[i]` is false for a hole.
+    keys_in_order: [K],
+    values_in_order: [V],
+    live: [bool],
+    count: usize,
 }
 
-// ── Construction ─────────────────────────────────────────────────────────────
-
-/// Creates an empty dictionary with a default initial capacity of 16 buckets.
-public func dict_new[K, V]() -> Dict[K, V] {
-    return dict_with_capacity(16);
-}
-
-/// Creates an empty dictionary pre-allocated for at least `cap` entries.
-public func dict_with_capacity[K, V](cap: usize) -> Dict[K, V] {
-    let num_buckets = next_power_of_two(cap);
-    let buckets = heap_alloc(num_buckets);
-    // Mark every bucket as empty
-    var i: usize = 0;
-    while i < num_buckets {
-        let empty_entry = Entry[K, V] { key: zero_value(), value: zero_value(), state: BUCKET_EMPTY, hash: 0 };
-        raw_store(buckets, i, empty_entry);
-        i = i + 1;
+extend Dict[K: Hashable + Eq, V] {
+    // An empty dictionary.
+    public func new() -> Dict[K, V] {
+        Dict {
+            index: Map.new(),
+            keys_in_order: [],
+            values_in_order: [],
+            live: [],
+            count: 0,
+        }
     }
-    return Dict[K, V] {
-        buckets:     buckets,
-        num_buckets: num_buckets,
-        len:         0,
-        load_max:    0.75,
-    };
-}
 
-// ── Internal helpers ─────────────────────────────────────────────────────────
-
-/// Returns the smallest power of two >= n.
-func next_power_of_two(n: usize) -> usize {
-    var p: usize = 1;
-    while p < n {
-        p = p * 2;
+    // The number of entries.
+    public func len(self) -> usize {
+        self.count
     }
-    return p;
-}
 
-/// Computes the bucket index for a given hash.
-func bucket_index(hash: u64, num_buckets: usize) -> usize {
-    return (hash as usize) & (num_buckets - 1);
-}
-
-/// Generic hash function stub — delegates to the type's hash implementation.
-func compute_hash[K](key: K) -> u64 {
-    return hash_of(key);
-}
-
-/// Rehashes all entries into a table with double the bucket count.
-func dict_rehash[K, V](this: Dict[K, V]) -> Dict[K, V] {
-    let new_num = this.num_buckets * 2;
-    let new_buckets = heap_alloc(new_num);
-    var i: usize = 0;
-    while i < new_num {
-        let empty_entry = Entry[K, V] { key: zero_value(), value: zero_value(), state: BUCKET_EMPTY, hash: 0 };
-        raw_store(new_buckets, i, empty_entry);
-        i = i + 1;
+    public func is_empty(self) -> bool {
+        self.count == 0
     }
-    // Reinsert occupied buckets
-    i = 0;
-    while i < this.num_buckets {
-        let e = raw_load(this.buckets, i);
-        if e.state == BUCKET_OCCUPIED {
-            var idx = bucket_index(e.hash, new_num);
-            while raw_load(new_buckets, idx).state == BUCKET_OCCUPIED {
-                idx = (idx + 1) & (new_num - 1);
+
+    // Sets `key` to `value`; returns the value it had, or nil if it is new
+    // (a new key goes last in the order, an existing one keeps its place).
+    public func set(self, key: K, value: V) -> V? {
+        if let at = self.index.get(key) {
+            let old = self.values_in_order[at]
+            self.values_in_order[at] = value
+            return old
+        }
+        let _ = self.index.insert(key, self.keys_in_order.len())
+        self.keys_in_order.push(key)
+        self.values_in_order.push(value)
+        self.live.push(true)
+        self.count += 1
+        nil
+    }
+
+    // The value of `key`, or nil.
+    public func get(self, key: K) -> V? {
+        if let at = self.index.get(key) {
+            return self.values_in_order[at]
+        }
+        nil
+    }
+
+    // The value of `key`, or `default`.
+    public func get_or(self, key: K, default: V) -> V {
+        if let at = self.index.get(key) {
+            return self.values_in_order[at]
+        }
+        default
+    }
+
+    public func contains_key(self, key: K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    // Removes `key`; returns its value, or nil if it was not there.
+    public func remove(self, key: K) -> V? {
+        if let at = self.index.remove(key) {
+            let value = self.values_in_order[at]
+            self.live[at] = false
+            self.count -= 1
+            if self.keys_in_order.len() > 2 * self.count + 8 {
+                self.compact()
             }
-            raw_store(new_buckets, idx, e);
+            return value
         }
-        i = i + 1;
+        nil
     }
-    heap_free(this.buckets);
-    return Dict[K, V] {
-        buckets:     new_buckets,
-        num_buckets: new_num,
-        len:         this.len,
-        load_max:    this.load_max,
-    };
-}
 
-// ── Core API ─────────────────────────────────────────────────────────────────
-
-/// Returns the number of key-value pairs stored.
-public func len[K, V](this: Dict[K, V]) -> usize {
-    return this.len;
-}
-
-/// Returns true when the dictionary has no entries.
-public func is_empty[K, V](this: Dict[K, V]) -> bool {
-    return this.len == 0;
-}
-
-/// Inserts or updates the value associated with `key`.
-/// Returns the updated dictionary.
-public func set[K, V](this: Dict[K, V], key: K, value: V) -> Dict[K, V] {
-    var out = this;
-    // Check load factor and rehash if necessary
-    let load = (out.len + 1) as f64 / out.num_buckets as f64;
-    if load > out.load_max {
-        out = dict_rehash(out);
+    // Removes every entry.
+    public func clear(self) {
+        self.index.clear()
+        self.keys_in_order.clear()
+        self.values_in_order.clear()
+        self.live.clear()
+        self.count = 0
     }
-    let h = compute_hash(key);
-    var idx = bucket_index(h, out.num_buckets);
-    // Linear probe
-    while true {
-        let e = raw_load(out.buckets, idx);
-        if e.state == BUCKET_EMPTY || e.state == BUCKET_TOMBSTONE {
-            // Insert new entry
-            let new_entry = Entry[K, V] { key: key, value: value, state: BUCKET_OCCUPIED, hash: h };
-            raw_store(out.buckets, idx, new_entry);
-            out.len = out.len + 1;
-            return out;
+
+    // Sets every entry of `other` here, in `other`'s order.
+    public func update(self, other: Dict[K, V]) {
+        var i: usize = 0
+        while i < other.keys_in_order.len() {
+            if other.live[i] {
+                let _ = self.set(other.keys_in_order[i], other.values_in_order[i])
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            // Update existing entry
-            let updated = Entry[K, V] { key: key, value: value, state: BUCKET_OCCUPIED, hash: h };
-            raw_store(out.buckets, idx, updated);
-            return out;
-        }
-        idx = (idx + 1) & (out.num_buckets - 1);
     }
-    return out; // unreachable
-}
 
-/// Retrieves the value associated with `key`, or panics if not found.
-public func get[K, V](this: Dict[K, V], key: K) -> V {
-    let h = compute_hash(key);
-    var idx = bucket_index(h, this.num_buckets);
-    while true {
-        let e = raw_load(this.buckets, idx);
-        if e.state == BUCKET_EMPTY {
-            panic("Dict.get: key not found");
+    // The keys, in insertion order.
+    public func keys(self) -> [K] {
+        let out: [K] = []
+        out.reserve(self.count)
+        var i: usize = 0
+        while i < self.keys_in_order.len() {
+            if self.live[i] {
+                out.push(self.keys_in_order[i])
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            return e.value;
-        }
-        idx = (idx + 1) & (this.num_buckets - 1);
+        out
     }
-    panic("Dict.get: unreachable");
-}
 
-/// Retrieves the value associated with `key`, or returns `default` if absent.
-public func get_or_default[K, V](this: Dict[K, V], key: K, default: V) -> V {
-    let h = compute_hash(key);
-    var idx = bucket_index(h, this.num_buckets);
-    while true {
-        let e = raw_load(this.buckets, idx);
-        if e.state == BUCKET_EMPTY {
-            return default;
+    // The values, in the insertion order of their keys.
+    public func values(self) -> [V] {
+        let out: [V] = []
+        out.reserve(self.count)
+        var i: usize = 0
+        while i < self.values_in_order.len() {
+            if self.live[i] {
+                out.push(self.values_in_order[i])
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            return e.value;
-        }
-        idx = (idx + 1) & (this.num_buckets - 1);
+        out
     }
-    return default; // unreachable
-}
 
-/// Returns an Optional[V] for the given key.
-public func get_optional[K, V](this: Dict[K, V], key: K) -> Optional[V] {
-    let h = compute_hash(key);
-    var idx = bucket_index(h, this.num_buckets);
-    while true {
-        let e = raw_load(this.buckets, idx);
-        if e.state == BUCKET_EMPTY {
-            return none();
+    // The entries, in insertion order.
+    public func entries(self) -> [(K, V)] {
+        let out: [(K, V)] = []
+        out.reserve(self.count)
+        var i: usize = 0
+        while i < self.keys_in_order.len() {
+            if self.live[i] {
+                out.push((self.keys_in_order[i], self.values_in_order[i]))
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            return some(e.value);
-        }
-        idx = (idx + 1) & (this.num_buckets - 1);
+        out
     }
-    return none();
-}
 
-/// Removes the entry for `key`. Returns true if the key was present.
-public func remove[K, V](this: Dict[K, V], key: K) -> (Dict[K, V], bool) {
-    let h = compute_hash(key);
-    var idx = bucket_index(h, this.num_buckets);
-    while true {
-        let e = raw_load(this.buckets, idx);
-        if e.state == BUCKET_EMPTY {
-            return (this, false);
+    // Calls `f` with each key and value, in insertion order.
+    public func for_each(self, f: func(K, V)) {
+        var i: usize = 0
+        while i < self.keys_in_order.len() {
+            if self.live[i] {
+                f(self.keys_in_order[i], self.values_in_order[i])
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            // Replace with tombstone
-            let tomb = Entry[K, V] { key: e.key, value: e.value, state: BUCKET_TOMBSTONE, hash: 0 };
-            raw_store(this.buckets, idx, tomb);
-            let out = this;
-            out.len = out.len - 1;
-            return (out, true);
-        }
-        idx = (idx + 1) & (this.num_buckets - 1);
     }
-    return (this, false);
-}
 
-/// Returns `true` if the dictionary contains `key`.
-public func contains_key[K, V](this: Dict[K, V], key: K) -> bool {
-    let h = compute_hash(key);
-    var idx = bucket_index(h, this.num_buckets);
-    while true {
-        let e = raw_load(this.buckets, idx);
-        if e.state == BUCKET_EMPTY {
-            return false;
+    // Closes the holes removals left, keeping the order.
+    func compact(self) {
+        let keys: [K] = []
+        let values: [V] = []
+        let live: [bool] = []
+        keys.reserve(self.count)
+        values.reserve(self.count)
+        live.reserve(self.count)
+        var i: usize = 0
+        while i < self.keys_in_order.len() {
+            if self.live[i] {
+                let _ = self.index.insert(self.keys_in_order[i], keys.len())
+                keys.push(self.keys_in_order[i])
+                values.push(self.values_in_order[i])
+                live.push(true)
+            }
+            i += 1
         }
-        if e.state == BUCKET_OCCUPIED && e.hash == h && e.key == key {
-            return true;
+        if keys.len() != self.count {
+            panic("Dict: entry count out of step")
         }
-        idx = (idx + 1) & (this.num_buckets - 1);
-    }
-    return false;
-}
-
-// ── Bulk access ──────────────────────────────────────────────────────────────
-
-/// Returns a List of all keys.
-public func keys[K, V](this: Dict[K, V]) -> List[K] {
-    var out = list_with_capacity(this.len);
-    var i: usize = 0;
-    while i < this.num_buckets {
-        let e = raw_load(this.buckets, i);
-        if e.state == BUCKET_OCCUPIED {
-            out = push(out, e.key);
-        }
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Returns a List of all values.
-public func values[K, V](this: Dict[K, V]) -> List[V] {
-    var out = list_with_capacity(this.len);
-    var i: usize = 0;
-    while i < this.num_buckets {
-        let e = raw_load(this.buckets, i);
-        if e.state == BUCKET_OCCUPIED {
-            out = push(out, e.value);
-        }
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Returns a List of (key, value) tuples.
-public func items[K, V](this: Dict[K, V]) -> List[(K, V)] {
-    var out = list_with_capacity(this.len);
-    var i: usize = 0;
-    while i < this.num_buckets {
-        let e = raw_load(this.buckets, i);
-        if e.state == BUCKET_OCCUPIED {
-            out = push(out, (e.key, e.value));
-        }
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Merges all entries from `other` into `self`. Existing keys are overwritten.
-public func update[K, V](this: Dict[K, V], other: Dict[K, V]) -> Dict[K, V] {
-    var out = this;
-    var i: usize = 0;
-    while i < other.num_buckets {
-        let e = raw_load(other.buckets, i);
-        if e.state == BUCKET_OCCUPIED {
-            out = set(out, e.key, e.value);
-        }
-        i = i + 1;
-    }
-    return out;
-}
-
-/// Removes all entries, keeping the backing storage allocated.
-public func clear[K, V](this: Dict[K, V]) -> Dict[K, V] {
-    var i: usize = 0;
-    while i < this.num_buckets {
-        let empty_entry = Entry[K, V] { key: zero_value(), value: zero_value(), state: BUCKET_EMPTY, hash: 0 };
-        raw_store(this.buckets, i, empty_entry);
-        i = i + 1;
-    }
-    let out = this;
-    out.len = 0;
-    return out;
-}
-
-// ── Iteration ────────────────────────────────────────────────────────────────
-
-/// Iterator state for Dict[K, V].
-public struct DictIter[K, V] {
-    dict: Dict[K, V],
-    pos:  usize,
-}
-
-/// Returns an iterator over (key, value) pairs.
-public func iter[K, V](this: Dict[K, V]) -> DictIter[K, V] {
-    return DictIter[K, V] { dict: this, pos: 0 };
-}
-
-/// Advances the iterator, returning the next (key, value) pair or none.
-public func iter_next[K, V](it: DictIter[K, V]) -> (DictIter[K, V], Optional[(K, V)]) {
-    var pos = it.pos;
-    while pos < it.dict.num_buckets {
-        let e = raw_load(it.dict.buckets, pos);
-        if e.state == BUCKET_OCCUPIED {
-            let next_it = DictIter[K, V] { dict: it.dict, pos: pos + 1 };
-            return (next_it, some((e.key, e.value)));
-        }
-        pos = pos + 1;
-    }
-    let done_it = DictIter[K, V] { dict: it.dict, pos: pos };
-    return (done_it, none());
-}
-
-// ── Cleanup ──────────────────────────────────────────────────────────────────
-
-/// Frees the backing bucket storage.
-public func drop[K, V](this: Dict[K, V]) {
-    if this.num_buckets > 0 {
-        heap_free(this.buckets);
+        self.keys_in_order = keys
+        self.values_in_order = values
+        self.live = live
     }
 }

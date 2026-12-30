@@ -5,15 +5,14 @@
 //! Functionality:
 //! - End-to-end tests of the keyed hashing in `std.hashlib.hash` and the
 //!   Swiss-table `Map` of `std.collections.map`, built and run by the real
-//!   `codira` binary against this source tree's standard library:
-//!   SipHash-1-3 and SipHash-2-4 against a reference implementation (itself
-//!   checked against the authors' test vector and Rust's own SipHash),
-//!   `SipHasher13`, keys that differ between maps and between runs,
-//!   hash-flooding keys that make the unkeyed hash quadratic and leave the
-//!   keyed default fast, the documented rules for changing a map while
-//!   iterating it, custom key types, the runtime's entropy service, and the
-//!   compiler features the map relies on (`@inline` across modules,
-//!   `array_filled` of any element type).
+//!   `codira` binary against this source tree's standard library: SipHash-1-3
+//!   and SipHash-2-4 against a reference implementation (itself checked against
+//!   the authors' test vector and Rust's own SipHash), `SipHasher13`, keys that
+//!   differ between maps and between runs, hash-flooding keys that make the
+//!   unkeyed hash quadratic and leave the keyed default fast, the documented
+//!   rules for changing a map while iterating it, custom key types, the
+//!   runtime's entropy service, and the compiler features the map relies on
+//!   (`@inline` across modules, `array_filled` of any element type).
 //! - Random operation sequences against Rust's `HashMap` are in
 //!   `tests/std_imports.rs` (`std_collections_map_matches_rust_hash_map`).
 

@@ -3,10 +3,10 @@
 //! Date: November 6, 2026
 //!
 //! Functionality:
-//! - The heap policy of every runtime the `codira` tool starts (`run`,
-//!   `start`, `test`, `bench` and the launcher of `build --exe`): a finite
-//!   heap limit unless `unlimited` is asked for (with a warning), and the
-//!   collector's growth percentage.
+//! - The heap policy of every runtime the `codira` tool starts (`run`, `start`,
+//!   `test`, `bench` and the launcher of `build --exe`): a finite heap limit
+//!   unless `unlimited` is asked for (with a warning), and the collector's
+//!   growth percentage.
 //! - Where each comes from, in this order: the `--heap-limit`/`--gc-growth`
 //!   flags, then the `CODIRA_HEAP_LIMIT`/`CODIRA_GC_GROWTH` environment
 //!   variables, then the `[runtime]` table of the package's `codira.toml`
@@ -33,7 +33,8 @@ pub const HEAP_LIMIT_ENV: &str = "CODIRA_HEAP_LIMIT";
 pub const GC_GROWTH_ENV: &str = "CODIRA_GC_GROWTH";
 
 /// The heap flags of the commands that start a runtime.
-#[derive(clap::Args, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct HeapArgs {
     /// The most memory the garbage-collected heap may hold: a size (`512MiB`,
     /// `2GiB`, `1500MB`), a percentage of the memory available to the
@@ -41,14 +42,14 @@ pub struct HeapArgs {
     /// CODIRA_HEAP_LIMIT and over `heap-limit` in the [runtime] table of
     /// codira.toml. Default: 50% of the available memory (the smaller of
     /// physical memory and the cgroup's limit)
-    #[clap(long, value_name = "SIZE")]
+    #[cfg_attr(feature = "cli", clap(long, value_name = "SIZE"))]
     pub heap_limit: Option<String>,
 
     /// Collect once the heap has grown by this percentage over what the
     /// previous collection left live, or `off` to collect only at the heap
     /// limit. Takes precedence over CODIRA_GC_GROWTH and over `gc-growth` in
     /// codira.toml. Default: 100
-    #[clap(long, value_name = "PERCENT")]
+    #[cfg_attr(feature = "cli", clap(long, value_name = "PERCENT"))]
     pub gc_growth: Option<String>,
 }
 

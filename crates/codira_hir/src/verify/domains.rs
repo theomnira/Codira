@@ -3,11 +3,11 @@
 //! Date: December 14, 2026
 //!
 //! Functionality:
-//! - Typed memory domains: `T domain(host)`, `domain(device)`,
-//!   `domain(region)` or `domain(secret)` on a pointer or buffer, checked in
-//!   the front end. A value in one domain is never used where another is
-//!   expected; getting from one to another takes a function that says so in
-//!   its signature, and which is therefore trusted for what it does inside.
+//! - Typed memory domains: `T domain(host)`, `domain(device)`, `domain(region)`
+//!   or `domain(secret)` on a pointer or buffer, checked in the front end. A
+//!   value in one domain is never used where another is expected; getting from
+//!   one to another takes a function that says so in its signature, and which
+//!   is therefore trusted for what it does inside.
 //!
 //! ```text
 //! extern func copy_to_device(dst: usize domain(device), src: usize domain(host), n: usize);
@@ -26,14 +26,14 @@
 //! a result) or *untagged*. Checked in every function that mentions a domain
 //! or calls one that does:
 //!
-//! * an argument must be in the domain its parameter declares; a parameter
-//!   with no domain takes only an untagged value, so a `device` pointer can
-//!   not be handed to code that would dereference it as a host address
-//!   (the host's `load_*`/`store_*` intrinsics take `domain(host)` when a
-//!   program wants them checked);
+//! * an argument must be in the domain its parameter declares; a parameter with
+//!   no domain takes only an untagged value, so a `device` pointer can not be
+//!   handed to code that would dereference it as a host address (the host's
+//!   `load_*`/`store_*` intrinsics take `domain(host)` when a program wants
+//!   them checked);
 //! * a `let` that declares a domain takes a value in it; one that does not
-//!   takes the value's domain; a result declared with a domain returns a value in
-//!   it, and a result with none returns an untagged one;
+//!   takes the value's domain; a result declared with a domain returns a value
+//!   in it, and a result with none returns an untagged one;
 //! * `p + n` and `p - n` keep `p`'s domain, `p - q` of the same domain is an
 //!   untagged offset, and a comparison needs both sides in one domain; any
 //!   other arithmetic on a tagged value, and adding two pointers, is an error;
@@ -173,9 +173,9 @@ struct Signature {
 pub(crate) fn has_attribute(src: &ast::FunctionDef, wanted: &str) -> bool {
     src.attribute_list().is_some_and(|list| {
         list.attributes().any(|attr| {
-            attr.path().and_then(|p| p.segment()).is_some_and(|s| {
-                matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == wanted)
-            })
+            attr.path().and_then(|p| p.segment()).is_some_and(
+                |s| matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == wanted),
+            )
         })
     })
 }
@@ -238,7 +238,11 @@ struct Checker<'a> {
     errors: Vec<(ExprId, String)>,
 }
 
-pub(super) fn domain_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mut DiagnosticSink<'_>) {
+pub(super) fn domain_diagnostics(
+    db: &dyn HirDatabase,
+    func: Function,
+    sink: &mut DiagnosticSink<'_>,
+) {
     let sig = signature(db, func);
     let file = func.source(db).file_id;
     let name = func.name(db).to_string();
@@ -258,7 +262,13 @@ pub(super) fn domain_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mu
     }
     // A function that takes a secret and something from another domain, or
     // returns one, moves data across the boundary.
-    let domains: FxHashSet<Domain> = sig.params.iter().flatten().chain(&sig.result).copied().collect();
+    let domains: FxHashSet<Domain> = sig
+        .params
+        .iter()
+        .flatten()
+        .chain(&sig.result)
+        .copied()
+        .collect();
     if domains.contains(&Domain::Secret) && domains.len() > 1 && !sig.declassifies {
         declaration(format!(
             "`{name}` moves data between the `secret` domain and another domain, which must be \
@@ -285,10 +295,14 @@ pub(super) fn domain_diagnostics(db: &dyn HirDatabase, func: Function, sink: &mu
     };
     let body = Arc::clone(&checker.frame.body);
     let mentions = sig.annotated
-        || body.pats().any(|(pat, _)| checker.let_domain(pat).is_some())
+        || body
+            .pats()
+            .any(|(pat, _)| checker.let_domain(pat).is_some())
         || body.exprs().any(|(id, e)| {
             matches!(e, Expr::Call { .. })
-                && checker.callee(id).is_some_and(|f| signature(db, f).annotated)
+                && checker
+                    .callee(id)
+                    .is_some_and(|f| signature(db, f).annotated)
         });
     if !mentions {
         return;
@@ -792,8 +806,14 @@ mod tests {
         func passes(p: usize domain(region)) -> usize domain(region) { p }
         ",
         );
-        assert!(d.contains("`leak` is `@region` and returns a `region` pointer"), "{d}");
-        assert!(d.contains("only meaningful inside a `@region` function"), "{d}");
+        assert!(
+            d.contains("`leak` is `@region` and returns a `region` pointer"),
+            "{d}"
+        );
+        assert!(
+            d.contains("only meaningful inside a `@region` function"),
+            "{d}"
+        );
         assert!(!d.contains("`passes`"), "{d}");
     }
 
@@ -807,7 +827,10 @@ mod tests {
         extern func wipe(p: usize domain(secret), n: usize);
         ",
         );
-        assert!(d.contains("`copy_out` moves data between the `secret` domain and another"), "{d}");
+        assert!(
+            d.contains("`copy_out` moves data between the `secret` domain and another"),
+            "{d}"
+        );
         assert!(!d.contains("`copy_out_ok`"), "{d}");
         assert!(!d.contains("`wipe`"), "{d}");
     }

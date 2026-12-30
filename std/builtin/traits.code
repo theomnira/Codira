@@ -8,10 +8,9 @@
 // The traits defined here form the bedrock of the standard library:
 //   - Lifecycle:   Copyable, Movable, Sized, Defaultable, Destructible
 //   - Comparison:  EqualityComparable, Comparable
-//   - Hashing:     Hashable
-//   - Formatting:  Stringable, Representable, Writable, Formattable
+//   - Formatting:  Stringable, Representable
 //   - Identity:    Identifiable
-//   - Containers:  Indexable, Iterable, Collection, Lengthable
+//   - Containers:  Indexable, Lengthable
 // =============================================================================
 //
 // Migration note (2026-08-20): verified to parse cleanly under the current
@@ -89,7 +88,7 @@ public trait Comparable: EqualityComparable {
 
     // Returns true when `self` is less than or equal to `other`.
     func le(self, other: Self) -> bool {
-        return self.lt(other) | self.eq(other);
+        return self.lt(other) || self.eq(other);
     }
 
     // Returns true when `self` is strictly greater than `other`.
@@ -117,19 +116,10 @@ public trait Comparable: EqualityComparable {
 // ---------------------------------------------------------------------------
 // Hashing
 // ---------------------------------------------------------------------------
-
-// A type that can produce a deterministic hash value.
-public trait Hashable {
-    // Compute a hash of `self` and fold it into the given hasher state.
-    func hash(self, hasher: Hasher) ;
-
-    // Convenience: return a standalone u64 hash.
-    func hash_value(self) -> u64 {
-        let h = Hasher.new();
-        self.hash(h);
-        return h.finish();
-    }
-}
+//
+// `Hashable` is declared in `std.hashlib.hash`, where the integer types, the
+// floats, `bool`, `str` and `String` implement it. (A `Hashable` here took a
+// `Hasher` trait object, which the language does not have.)
 
 // ---------------------------------------------------------------------------
 // Formatting / Display traits
@@ -149,17 +139,9 @@ public trait Representable {
     func repr(self) -> String;
 }
 
-// A type that can write its textual form into an output stream.
-public trait Writable {
-    // Write `self` into `writer`.
-    func write_to(self, writer: Writer) ;
-}
-
-// A type that supports format-string interpolation with a format spec.
-public trait Formattable {
-    // Format `self` according to `spec` and write into `formatter`.
-    func format(self, spec: StringSlice, formatter: Formatter) ;
-}
+// There is no `Writable` or `Formattable` here: they took a `Writer` and a
+// `Formatter` trait object. Interpolation (`f"{x}"`) and `to_string` are the
+// language's own.
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -184,11 +166,7 @@ public trait Indexable[Index, Element] {
     func set(self, index: Index, value: Element) ;
 }
 
-// A type that can produce an iterator over its elements.
-public trait Iterable[Element] {
-    // Return an iterator that yields elements of the collection.
-    func iter(self) -> Iterator[Element];
-}
+// Iteration is `Iterator[T]` in `std.iter.iter`, which a `for` loop uses.
 
 // A type whose length (number of elements) is queryable.
 public trait Lengthable {
@@ -199,12 +177,6 @@ public trait Lengthable {
     func is_empty(self) -> bool {
         return self.len() == 0;
     }
-}
-
-// A general-purpose collection trait combining indexing, iteration, and length.
-public trait Collection[Index, Element]: Indexable[Index, Element], Iterable[Element], Lengthable {
-    // Check whether `value` is contained in this collection.
-    func contains(self, value: Element) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,4 +190,193 @@ public trait Arithmetic: EqualityComparable {
     func mul(self, other: Self) -> Self;
     func div(self, other: Self) -> Self;
     func neg(self) -> Self;
+}
+
+// ---------------------------------------------------------------------------
+// The primitive types implement the comparison and formatting traits
+// ---------------------------------------------------------------------------
+//
+// Generic code bounded by `EqualityComparable`, `Comparable` or `Stringable`
+// (`std.sys.assert_compare`, the tuples) takes the integer and floating-point
+// types, `bool`, `str` and `String` through these. A trait can be implemented
+// for a primitive only in the package that declares it, which is why they
+// are here. Each body is the language's own operator or conversion. (A
+// number's `to_string` is its `debug_string`, the same text; writing
+// `self.to_string()` or `f"{self}"` there would call the impl itself, because
+// a method of the type's own is found before the builtin one.)
+
+extend i8: EqualityComparable {
+    func eq(self, other: i8) -> bool { self == other }
+}
+
+extend i8: Comparable {
+    func lt(self, other: i8) -> bool { self < other }
+}
+
+extend i8: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i16: EqualityComparable {
+    func eq(self, other: i16) -> bool { self == other }
+}
+
+extend i16: Comparable {
+    func lt(self, other: i16) -> bool { self < other }
+}
+
+extend i16: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i32: EqualityComparable {
+    func eq(self, other: i32) -> bool { self == other }
+}
+
+extend i32: Comparable {
+    func lt(self, other: i32) -> bool { self < other }
+}
+
+extend i32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend i64: EqualityComparable {
+    func eq(self, other: i64) -> bool { self == other }
+}
+
+extend i64: Comparable {
+    func lt(self, other: i64) -> bool { self < other }
+}
+
+extend i64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend isize: EqualityComparable {
+    func eq(self, other: isize) -> bool { self == other }
+}
+
+extend isize: Comparable {
+    func lt(self, other: isize) -> bool { self < other }
+}
+
+extend isize: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u8: EqualityComparable {
+    func eq(self, other: u8) -> bool { self == other }
+}
+
+extend u8: Comparable {
+    func lt(self, other: u8) -> bool { self < other }
+}
+
+extend u8: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u16: EqualityComparable {
+    func eq(self, other: u16) -> bool { self == other }
+}
+
+extend u16: Comparable {
+    func lt(self, other: u16) -> bool { self < other }
+}
+
+extend u16: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u32: EqualityComparable {
+    func eq(self, other: u32) -> bool { self == other }
+}
+
+extend u32: Comparable {
+    func lt(self, other: u32) -> bool { self < other }
+}
+
+extend u32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend u64: EqualityComparable {
+    func eq(self, other: u64) -> bool { self == other }
+}
+
+extend u64: Comparable {
+    func lt(self, other: u64) -> bool { self < other }
+}
+
+extend u64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend usize: EqualityComparable {
+    func eq(self, other: usize) -> bool { self == other }
+}
+
+extend usize: Comparable {
+    func lt(self, other: usize) -> bool { self < other }
+}
+
+extend usize: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend f32: EqualityComparable {
+    func eq(self, other: f32) -> bool { self == other }
+}
+
+extend f32: Comparable {
+    func lt(self, other: f32) -> bool { self < other }
+}
+
+extend f32: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend f64: EqualityComparable {
+    func eq(self, other: f64) -> bool { self == other }
+}
+
+extend f64: Comparable {
+    func lt(self, other: f64) -> bool { self < other }
+}
+
+extend f64: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend bool: EqualityComparable {
+    func eq(self, other: bool) -> bool { self == other }
+}
+
+extend bool: Stringable {
+    func to_string(self) -> String { self.debug_string() }
+}
+
+extend str: EqualityComparable {
+    func eq(self, other: str) -> bool { self == other }
+}
+
+extend str: Comparable {
+    func lt(self, other: str) -> bool { self < other }
+}
+
+extend str: Stringable {
+    func to_string(self) -> String { "" + self }
+}
+
+extend String: EqualityComparable {
+    func eq(self, other: String) -> bool { self == other }
+}
+
+extend String: Comparable {
+    func lt(self, other: String) -> bool { self < other }
+}
+
+extend String: Stringable {
+    func to_string(self) -> String { self }
 }

@@ -6,8 +6,8 @@
 //! - Writes the proof certificate of a linked library (`codira build
 //!   --certify`): every function's source and code hashes, its verified
 //!   obligations as SMT-LIB2 queries, and its inferred semantic envelope
-//!   (`codira_hir::realtime::inferred_values`). The format and the checker are in
-//!   `codira_certificate`.
+//!   (`codira_hir::realtime::inferred_values`). The format and the checker are
+//!   in `codira_certificate`.
 
 use std::path::Path;
 
@@ -119,13 +119,20 @@ pub(crate) fn certificate(
 
         let src = function.source(db);
         let file_text = db.file_text(src.file_id);
-        let range = src.value.syntax().text_range();
+        // A function the compiler wrote (the one that computes a module-level
+        // `let`) is not in the programmer's file: its record is the text it
+        // was made from.
+        let written = function.written_range(db);
+        let range = written.unwrap_or_else(|| src.value.syntax().text_range());
         let (start, end) = (usize::from(range.start()), usize::from(range.end()));
         let line_index = db.line_index(src.file_id);
         let line_of = |offset: TextSize| line_index.line_col(offset).line + 1;
         let source = SourceRecord {
             file: db.file_relative_path(src.file_id).to_string(),
-            line: line_of(src.value.signature_range().start()),
+            line: line_of(written.map_or_else(
+                || src.value.signature_range().start(),
+                codira_syntax::TextRange::start,
+            )),
             start: start as u64,
             end: end as u64,
             sha256: sha256_hex(&file_text.as_bytes()[start..end]),

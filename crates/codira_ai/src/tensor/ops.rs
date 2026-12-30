@@ -228,7 +228,8 @@ mod tests {
 
     #[test]
     fn reductions_along_each_axis() {
-        let a = Tensor::<f64>::from_fn(&[2, 3], |i| i as f64); // [[0,1,2],[3,4,5]]
+        let a = Tensor::<f64>::from_fn(&[2, 3], |i| i as f64); // [[0,1,2],[3,4,
+                                                               // 5]]
         assert_eq!(a.sum_axis(0, false).unwrap().to_vec(), vec![3., 5., 7.]);
         assert_eq!(a.sum_axis(1, false).unwrap().to_vec(), vec![3., 12.]);
         assert_eq!(a.sum_axis(1, true).unwrap().shape(), &[2, 1]);

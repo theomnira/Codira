@@ -250,7 +250,8 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).unwrap();
-        let common = Path::new(env!("CARGO_MANIFEST_DIR")).join("macho/common.inc");
+        // The Mach-O test scripts and their shared prelude live with funis.
+        let common = Path::new(env!("CARGO_MANIFEST_DIR")).join("../funis/tests/macho/common.inc");
         let output = Command::new("bash")
             .args(["-c", &format!("source \"$1\"\n{body}"), "harness-test"])
             .arg(common)

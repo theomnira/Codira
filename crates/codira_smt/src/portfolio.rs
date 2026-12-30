@@ -11,11 +11,11 @@
 //!   are killed.
 //!
 //! Soundness rules, all enforced here:
-//! - A solver that is absent is absent: it contributes nothing, and a query
-//!   no present solver proves stays unproven. Nothing is ever assumed.
-//! - Only a clean `unsat` line is a proof. Anything else -- `sat`, `unknown`,
-//!   a timeout, a crash, output that is not one of those words -- is "not
-//!   proven by this solver".
+//! - A solver that is absent is absent: it contributes nothing, and a query no
+//!   present solver proves stays unproven. Nothing is ever assumed.
+//! - Only a clean `unsat` line is a proof. Anything else -- `sat`, `unknown`, a
+//!   timeout, a crash, output that is not one of those words -- is "not proven
+//!   by this solver".
 //! - If one solver says `unsat` and another says `sat` for the same text, the
 //!   result is [`Outcome::Disagreement`], which callers must treat as unproven
 //!   and loud.
@@ -24,12 +24,16 @@
 //! queries get proved depend on machine load at the margin, which the
 //! in-process Z3 `rlimit` never does, so the portfolio is opt-in.
 
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
 
 /// A solver this module knows how to drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -298,10 +302,7 @@ pub fn race(solvers: &[Installed], text: &str, deadline: Duration) -> Outcome {
         let sat = answers.iter().find(|(_, a)| *a == Answer::Sat);
         let unsat = answers.iter().find(|(_, a)| *a == Answer::Unsat);
         if let (Some((s, _)), Some((u, _))) = (sat, unsat) {
-            return Outcome::Disagreement {
-                unsat: *u,
-                sat: *s,
-            };
+            return Outcome::Disagreement { unsat: *u, sat: *s };
         }
         match winner {
             Some((solver, took)) => Outcome::Proved { solver, took },
@@ -332,7 +333,12 @@ pub fn global() -> Option<Arc<Config>> {
 
 /// How many queries each solver proved after Z3 gave up.
 pub fn proved_by() -> Vec<(Kind, u64)> {
-    PROVED_BY.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect()
+    PROVED_BY
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect()
 }
 
 /// What the fallback made of one query Z3 could not decide.
@@ -445,7 +451,9 @@ mod tests {
         }
     }
 
+    // The slow "solver" is a shell script.
     #[test]
+    #[cfg(unix)]
     fn a_deadline_kills_a_slow_solver() {
         use std::os::unix::fs::PermissionsExt;
         // A "solver" that reads its input and then never answers.

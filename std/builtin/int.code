@@ -17,6 +17,7 @@
 // =============================================================================
 
 import root.builtin.traits.*;
+import root.hashlib.hash.{Hashable};
 import root.builtin.types.*;
 
 // Machine-width signed integer.
@@ -440,10 +441,10 @@ extend Int {
     }
 }
 
-// Hash into a Hasher.
+// Hashable (`std.hashlib.hash`) — the hash of the value.
 extend Int {
-    public func hash(self, hasher: &Hasher) {
-        hasher.write_isize(self._value);
+    public func hash_value(self) -> u64 {
+        return self._value.hash_value();
     }
 }
 
