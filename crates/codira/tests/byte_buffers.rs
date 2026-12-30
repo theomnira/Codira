@@ -142,7 +142,10 @@ fn numbers_are_written_as_rust_writes_them() {
     }
     expected.push_str("-128\n255\n-32768\n4294967295\n");
     for x in &floats {
-        writeln!(expected, "{}", serde_json::to_string(x).unwrap()).unwrap();
+        // Newer `serde_json` writes a positive exponent as `e+16`; Codira
+        // writes `e16`, which is the same number.
+        let written = serde_json::to_string(x).unwrap().replace("e+", "e");
+        writeln!(expected, "{written}").unwrap();
     }
     assert_eq!(stdout, expected);
 }
