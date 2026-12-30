@@ -45,7 +45,12 @@ pub struct Context {
     /// The deterministic resource budget (Z3 `rlimit`) every solver made
     /// from this context starts with. See [`DEFAULT_RLIMIT`].
     rlimit: std::cell::Cell<u32>,
+    /// Whether Z3 has refused to build a term (see [`Context::term`]).
+    ill_formed: std::cell::Cell<bool>,
 }
+
+/// Why a check in a context holding a refused term does not answer.
+const ILL_FORMED: &str = "a term mixed values of different sorts";
 
 /// The deterministic per-check budget every [`Solver`] starts with, in Z3
 /// resource units (`rlimit`).
@@ -76,12 +81,45 @@ impl Context {
         unsafe {
             let config = ffi::Z3_mk_config();
             let raw = ffi::Z3_mk_context(config);
+            // Z3's default handler prints the error and ends the process. A
+            // null one leaves a code to read, and returns null.
+            ffi::Z3_set_error_handler(raw, None);
             Context {
                 raw,
                 config,
                 rlimit: std::cell::Cell::new(DEFAULT_RLIMIT),
+                ill_formed: std::cell::Cell::new(false),
             }
         }
+    }
+
+    /// `raw`, unless Z3 refused to build it, as it does for operands of sorts
+    /// the operator does not take: then an unconstrained value of `sort`, so
+    /// that no null reaches a later call, and the context stops answering
+    /// (see [`Solver::check`]). A refusal is a fault in whoever built the
+    /// term; it must not end the compiler, and must not prove anything.
+    fn term(&self, raw: ffi::Z3_ast, sort: impl FnOnce() -> ffi::Z3_sort) -> ffi::Z3_ast {
+        if !raw.0.is_null() {
+            return raw;
+        }
+        self.ill_formed.set(true);
+        unsafe { ffi::Z3_mk_fresh_const(self.raw, c"ill_formed".as_ptr(), sort()) }
+    }
+
+    /// Whether a term was refused, after which no check in this context
+    /// answers.
+    pub fn is_ill_formed(&self) -> bool {
+        self.ill_formed.get()
+    }
+
+    /// [`Context::term`] for a formula.
+    fn formula(&self, raw: ffi::Z3_ast) -> ffi::Z3_ast {
+        self.term(raw, || self.bool_sort())
+    }
+
+    /// [`Context::term`] for a value of the sort of `like`.
+    fn term_like(&self, raw: ffi::Z3_ast, like: ffi::Z3_ast) -> ffi::Z3_ast {
+        self.term(raw, || unsafe { ffi::Z3_get_sort(self.raw, like) })
     }
 
     fn int_sort(&self) -> ffi::Z3_sort {
@@ -212,17 +250,15 @@ impl Context {
     /// its own resource budget.
     ///
     /// The text may come from anywhere, so a parse error is returned as
-    /// `Err` with Z3's message instead of reaching Z3's default error
-    /// handler, which would end the process. To that end this switches the
-    /// context to report errors through `Z3_get_error_code`, for the rest of
-    /// its life.
+    /// `Err` with Z3's message.
     pub fn parse_smtlib2(&self, text: &str) -> Result<Vec<BoolExpr<'_>>, String> {
         let source = CString::new(text)
             .map_err(|e| format!("the SMT-LIB2 text contains a NUL byte: {e}"))?;
-        // Safety: a null handler is Z3's documented way to opt out of the
-        // default one; `source` is NUL-terminated and outlives the call; the
+        // Safety: `source` is NUL-terminated and outlives the call; the
         // vector is reference-counted and released below on every path.
         unsafe {
+            // Clears the code an earlier error left, which the parser does
+            // not do for itself.
             ffi::Z3_set_error_handler(self.raw, None);
             let vector = ffi::Z3_parse_smtlib2_string(
                 self.raw,
@@ -308,10 +344,12 @@ impl Context {
 
     /// The array from `index` that holds `value` at every index.
     pub fn const_array<'a>(&'a self, index: &Sort, value: Term<'a>) -> ArrExpr<'a> {
-        ArrExpr {
-            ctx: self,
-            raw: unsafe { ffi::Z3_mk_const_array(self.raw, self.raw_sort(index), value.raw()) },
-        }
+        let raw = unsafe { ffi::Z3_mk_const_array(self.raw, self.raw_sort(index), value.raw()) };
+        let raw = self.term(raw, || unsafe {
+            let element = ffi::Z3_get_sort(self.raw, value.raw());
+            ffi::Z3_mk_array_sort(self.raw, self.raw_sort(index), element)
+        });
+        ArrExpr { ctx: self, raw }
     }
 
     /// `forall bound: body`, instantiated only on the given `patterns`
@@ -390,7 +428,10 @@ impl Context {
                 body.raw,
             )
         };
-        Some(BoolExpr { ctx: self, raw })
+        Some(BoolExpr {
+            ctx: self,
+            raw: self.formula(raw),
+        })
     }
 
     /// Declares the uninterpreted function `name : domain -> range`.
@@ -506,9 +547,10 @@ impl<'ctx> IntExpr<'ctx> {
         other: IntExpr<'ctx>,
         f: unsafe extern "C" fn(ffi::Z3_context, ffi::Z3_ast, ffi::Z3_ast) -> ffi::Z3_ast,
     ) -> BoolExpr<'ctx> {
+        let raw = unsafe { f(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { f(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
@@ -541,9 +583,10 @@ impl<'ctx> IntExpr<'ctx> {
     }
 
     pub fn eq(self, other: IntExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_eq(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_eq(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
@@ -585,9 +628,10 @@ impl<'ctx> BvExpr<'ctx> {
         other: BvExpr<'ctx>,
         f: unsafe extern "C" fn(ffi::Z3_context, ffi::Z3_ast, ffi::Z3_ast) -> ffi::Z3_ast,
     ) -> BvExpr<'ctx> {
+        let raw = unsafe { f(self.ctx.raw, self.raw, other.raw) };
         BvExpr {
             ctx: self.ctx,
-            raw: unsafe { f(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.term_like(raw, self.raw),
         }
     }
 
@@ -596,9 +640,10 @@ impl<'ctx> BvExpr<'ctx> {
         other: BvExpr<'ctx>,
         f: unsafe extern "C" fn(ffi::Z3_context, ffi::Z3_ast, ffi::Z3_ast) -> ffi::Z3_ast,
     ) -> BoolExpr<'ctx> {
+        let raw = unsafe { f(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { f(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
@@ -683,9 +728,10 @@ impl<'ctx> BvExpr<'ctx> {
     }
 
     pub fn eq(self, other: BvExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_eq(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_eq(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
@@ -755,9 +801,11 @@ impl<'ctx> BvExpr<'ctx> {
 
     /// Bits `high..=low` of this bitvector, as a `high - low + 1`-bit value.
     pub fn extract(self, high: u32, low: u32) -> BvExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_extract(self.ctx.raw, high, low, self.raw) };
+        let width = high.saturating_sub(low) + 1;
         BvExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_extract(self.ctx.raw, high, low, self.raw) },
+            raw: self.ctx.term(raw, || self.ctx.bv_sort(width)),
         }
     }
 
@@ -774,30 +822,40 @@ impl<'ctx> BvExpr<'ctx> {
         }
     }
 
-    /// True when `self + other` does not overflow (signed or unsigned).
-    pub fn add_no_overflow(self, other: BvExpr<'ctx>, signed: bool) -> BoolExpr<'ctx> {
+    /// An overflow predicate over `self` and `other`. Z3 builds these out of
+    /// several calls of its own and does not check between them: given two
+    /// widths it dereferences null. So the widths are compared here.
+    fn overflow(self, other: BvExpr<'ctx>, build: impl FnOnce() -> ffi::Z3_ast) -> BoolExpr<'ctx> {
+        let raw = if self.width() == other.width() {
+            build()
+        } else {
+            ffi::Z3_ast(std::ptr::null_mut())
+        };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_bvadd_no_overflow(self.ctx.raw, self.raw, other.raw, signed) },
+            raw: self.ctx.formula(raw),
         }
+    }
+
+    /// True when `self + other` does not overflow (signed or unsigned).
+    pub fn add_no_overflow(self, other: BvExpr<'ctx>, signed: bool) -> BoolExpr<'ctx> {
+        self.overflow(other, || unsafe {
+            ffi::Z3_mk_bvadd_no_overflow(self.ctx.raw, self.raw, other.raw, signed)
+        })
     }
 
     /// True when `self - other` does not underflow (signed or unsigned).
     pub fn sub_no_underflow(self, other: BvExpr<'ctx>, signed: bool) -> BoolExpr<'ctx> {
-        BoolExpr {
-            ctx: self.ctx,
-            raw: unsafe {
-                ffi::Z3_mk_bvsub_no_underflow(self.ctx.raw, self.raw, other.raw, signed)
-            },
-        }
+        self.overflow(other, || unsafe {
+            ffi::Z3_mk_bvsub_no_underflow(self.ctx.raw, self.raw, other.raw, signed)
+        })
     }
 
     /// True when `self * other` does not overflow (signed or unsigned).
     pub fn mul_no_overflow(self, other: BvExpr<'ctx>, signed: bool) -> BoolExpr<'ctx> {
-        BoolExpr {
-            ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_bvmul_no_overflow(self.ctx.raw, self.raw, other.raw, signed) },
-        }
+        self.overflow(other, || unsafe {
+            ffi::Z3_mk_bvmul_no_overflow(self.ctx.raw, self.raw, other.raw, signed)
+        })
     }
 }
 
@@ -841,64 +899,72 @@ impl<'ctx> BoolExpr<'ctx> {
 
     pub fn and(self, other: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
         let args = [self.raw, other.raw];
+        let raw = unsafe { ffi::Z3_mk_and(self.ctx.raw, 2, args.as_ptr()) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_and(self.ctx.raw, 2, args.as_ptr()) },
+            raw: self.ctx.formula(raw),
         }
     }
 
     pub fn or(self, other: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
         let args = [self.raw, other.raw];
+        let raw = unsafe { ffi::Z3_mk_or(self.ctx.raw, 2, args.as_ptr()) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_or(self.ctx.raw, 2, args.as_ptr()) },
+            raw: self.ctx.formula(raw),
         }
     }
 
     pub fn implies(self, other: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_implies(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_implies(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
     pub fn xor(self, other: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_xor(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_xor(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
     /// Bidirectional implication (`<=>`): boolean equality as a single
     /// binder instead of two `implies` calls.
     pub fn iff(self, other: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_iff(self.ctx.raw, self.raw, other.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_iff(self.ctx.raw, self.raw, other.raw) },
+            raw: self.ctx.formula(raw),
         }
     }
 
     /// `if self then a else b` over integer expressions.
     pub fn ite_int(self, then: IntExpr<'ctx>, otherwise: IntExpr<'ctx>) -> IntExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) };
         IntExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) },
+            raw: self.ctx.term_like(raw, then.raw),
         }
     }
 
     /// `if self then a else b` over boolean expressions.
     pub fn ite_bool(self, then: BoolExpr<'ctx>, otherwise: BoolExpr<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) };
         BoolExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) },
+            raw: self.ctx.term_like(raw, then.raw),
         }
     }
 
     /// `if self then a else b` over 64-bit bitvector expressions.
     pub fn ite_bv(self, then: BvExpr<'ctx>, otherwise: BvExpr<'ctx>) -> BvExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) };
         BvExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_ite(self.ctx.raw, self.raw, then.raw, otherwise.raw) },
+            raw: self.ctx.term_like(raw, then.raw),
         }
     }
 
@@ -1027,9 +1093,10 @@ impl<'ctx> Term<'ctx> {
 
     /// `self = other`. Both must have the same sort.
     pub fn eq(self, other: Term<'ctx>) -> BoolExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_eq(self.ctx().raw, self.raw(), other.raw()) };
         BoolExpr {
             ctx: self.ctx(),
-            raw: unsafe { ffi::Z3_mk_eq(self.ctx().raw, self.raw(), other.raw()) },
+            raw: self.ctx().formula(raw),
         }
     }
 
@@ -1155,6 +1222,7 @@ impl<'ctx> Term<'ctx> {
     /// sort.
     pub fn ite(cond: BoolExpr<'ctx>, then: Term<'ctx>, otherwise: Term<'ctx>) -> Term<'ctx> {
         let raw = unsafe { ffi::Z3_mk_ite(cond.ctx.raw, cond.raw, then.raw(), otherwise.raw()) };
+        let raw = cond.ctx.term_like(raw, then.raw());
         Term::from_raw(cond.ctx, raw).expect("an `ite` has its branches' sort")
     }
 }
@@ -1172,14 +1240,19 @@ impl<'ctx> ArrExpr<'ctx> {
     /// The element at `index`. `index` must have the array's index sort.
     pub fn select(self, index: Term<'ctx>) -> Term<'ctx> {
         let raw = unsafe { ffi::Z3_mk_select(self.ctx.raw, self.raw, index.raw()) };
+        let raw = self.ctx.term(raw, || unsafe {
+            let array = ffi::Z3_get_sort(self.ctx.raw, self.raw);
+            ffi::Z3_get_array_sort_range(self.ctx.raw, array)
+        });
         Term::from_raw(self.ctx, raw).expect("an array holds a sort this crate models")
     }
 
     /// This array with the element at `index` replaced by `value`.
     pub fn store(self, index: Term<'ctx>, value: Term<'ctx>) -> ArrExpr<'ctx> {
+        let raw = unsafe { ffi::Z3_mk_store(self.ctx.raw, self.raw, index.raw(), value.raw()) };
         ArrExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_store(self.ctx.raw, self.raw, index.raw(), value.raw()) },
+            raw: self.ctx.term_like(raw, self.raw),
         }
     }
 
@@ -1187,18 +1260,20 @@ impl<'ctx> ArrExpr<'ctx> {
     /// when it is in either. Quantifier-free (Z3's array `map`).
     pub fn set_union(self, other: ArrExpr<'ctx>) -> ArrExpr<'ctx> {
         let args = [self.raw, other.raw];
+        let raw = unsafe { ffi::Z3_mk_set_union(self.ctx.raw, 2, args.as_ptr()) };
         ArrExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_set_union(self.ctx.raw, 2, args.as_ptr()) },
+            raw: self.ctx.term_like(raw, self.raw),
         }
     }
 
     /// The intersection of two sets (arrays to `bool`). Quantifier-free.
     pub fn set_intersect(self, other: ArrExpr<'ctx>) -> ArrExpr<'ctx> {
         let args = [self.raw, other.raw];
+        let raw = unsafe { ffi::Z3_mk_set_intersect(self.ctx.raw, 2, args.as_ptr()) };
         ArrExpr {
             ctx: self.ctx,
-            raw: unsafe { ffi::Z3_mk_set_intersect(self.ctx.raw, 2, args.as_ptr()) },
+            raw: self.ctx.term_like(raw, self.raw),
         }
     }
 
@@ -1239,6 +1314,7 @@ impl<'ctx> FuncDecl<'ctx> {
                 raws.as_ptr(),
             )
         };
+        let raw = self.ctx.term(raw, || self.ctx.raw_sort(&self.range));
         Term::from_raw(self.ctx, raw).expect("a function returns a sort this crate models")
     }
 
@@ -1336,6 +1412,9 @@ impl<'ctx> Solver<'ctx> {
 
     /// Checks whether the current set of assertions is satisfiable.
     pub fn check(&self) -> SatResult {
+        if self.ctx.ill_formed.get() {
+            return SatResult::Unknown;
+        }
         match unsafe { ffi::Z3_solver_check(self.ctx.raw, self.raw) } {
             ffi::Z3_L_TRUE => SatResult::Sat,
             ffi::Z3_L_FALSE => SatResult::Unsat,
@@ -1412,6 +1491,9 @@ impl<'ctx> Solver<'ctx> {
 
     /// Z3's explanation of the last `unknown` verdict.
     pub fn reason_unknown(&self) -> UnknownReason {
+        if self.ctx.ill_formed.get() {
+            return UnknownReason::Other(ILL_FORMED.to_string());
+        }
         let text = unsafe {
             let s = ffi::Z3_solver_get_reason_unknown(self.ctx.raw, self.raw);
             if s.is_null() {
@@ -2182,5 +2264,55 @@ mod tests {
         assert!(ctx
             .forall(&[i.into()], &[vec![mi]], v.eq(ctx.bv_lit(0, 64)))
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod ill_formed_tests {
+    use crate::{CheckOutcome, Context, Sort, Term, UnknownReason};
+
+    /// Operands of different widths, everywhere an operator takes two: Z3
+    /// refuses the term. The process goes on, later terms build on the
+    /// stand-in, and nothing is answered, least of all "unsat" (a proof).
+    #[test]
+    fn a_refused_term_ends_neither_the_process_nor_in_a_proof() {
+        let ctx = Context::new();
+        let narrow = ctx.bv_var("a", 8);
+        let wide = ctx.bv_var("b", 64);
+        assert!(!ctx.is_ill_formed());
+        let solver = ctx.solver();
+        solver.assert(ctx.bool_false());
+        assert_eq!(solver.check_detailed(), CheckOutcome::Unsat);
+
+        let flag = ctx.bool_var("p");
+        let memory = ctx.var("m", &Sort::array_from_bv(64, Sort::Bv(32)));
+        let terms = [
+            narrow.eq(wide),
+            narrow.slt(wide),
+            narrow.add(wide).eq(narrow),
+            narrow.add_no_overflow(wide, true),
+            narrow.sub_no_underflow(wide, false),
+            narrow.mul_no_overflow(wide, true),
+            flag.ite_bv(narrow, wide).eq(narrow),
+            narrow.extract(63, 0).eq(wide),
+            Term::Bool(flag).eq(Term::Bv(wide)),
+        ];
+        assert!(ctx.is_ill_formed());
+        if let Term::Array(memory) = memory {
+            let stored = memory.store(Term::Bv(narrow), Term::Bool(flag));
+            let read = stored.select(Term::Bool(flag));
+            solver.assert(read.eq(Term::Bv(ctx.bv_var("c", 32))));
+        } else {
+            panic!("an array variable");
+        }
+        for term in terms {
+            solver.assert(term.and(flag).or(term.not()));
+        }
+        let CheckOutcome::Unknown(UnknownReason::Other(why)) = solver.check_detailed() else {
+            panic!("a context with a refused term answered");
+        };
+        assert!(why.contains("different sorts"), "{why}");
+        let (verdict, _) = ctx.unsat_core(&[flag], flag.not());
+        assert!(matches!(verdict, CheckOutcome::Unknown(_)));
     }
 }

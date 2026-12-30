@@ -571,6 +571,12 @@ pub(crate) fn contract_diagnostics(
         return;
     }
 
+    // Nor does one that fails to type-check: what it computes is not
+    // defined, and every obligation about it would come back unknown.
+    if !func.infer(db).diagnostics.is_empty() {
+        return;
+    }
+
     let report = db.verify_function(func);
     let name = func.name(db).to_string();
     // A run-time check covers an obligation Z3 could not decide. It does not

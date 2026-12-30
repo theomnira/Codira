@@ -103,6 +103,7 @@ extern "C" {
 
     pub fn Z3_mk_string_symbol(c: Z3_context, s: Z3_string) -> Z3_symbol;
     pub fn Z3_mk_const(c: Z3_context, s: Z3_symbol, ty: Z3_sort) -> Z3_ast;
+    pub fn Z3_mk_fresh_const(c: Z3_context, prefix: Z3_string, ty: Z3_sort) -> Z3_ast;
     pub fn Z3_mk_numeral(c: Z3_context, numeral: Z3_string, ty: Z3_sort) -> Z3_ast;
 
     pub fn Z3_mk_true(c: Z3_context) -> Z3_ast;

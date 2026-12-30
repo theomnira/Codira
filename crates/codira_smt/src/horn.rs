@@ -44,10 +44,7 @@ impl Context {
     /// An empty Horn clause problem, solved by Spacer.
     pub fn horn(&self) -> Horn<'_> {
         // Safety: a fresh fixedpoint of this context, released in `Drop`.
-        // The error handler is cleared so a malformed clause is reported as
-        // an error code instead of ending the process.
         unsafe {
-            ffi::Z3_set_error_handler(self.raw, None);
             let raw = ffi::Z3_mk_fixedpoint(self.raw);
             ffi::Z3_fixedpoint_inc_ref(self.raw, raw);
             let horn = Horn {
@@ -136,6 +133,9 @@ impl<'ctx> Horn<'ctx> {
     /// Whether `goal` (an application of a registered relation) is
     /// derivable from the clauses added so far.
     pub fn query(&self, goal: BoolExpr<'ctx>) -> HornVerdict {
+        if self.ctx.is_ill_formed() {
+            return HornVerdict::Unknown(crate::ILL_FORMED.to_string());
+        }
         let c = self.ctx.raw;
         // Safety: `goal` is a live formula of this context.
         let result = unsafe { ffi::Z3_fixedpoint_query(c, self.raw, goal.raw) };

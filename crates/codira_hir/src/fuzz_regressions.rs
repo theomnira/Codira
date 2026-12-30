@@ -109,3 +109,20 @@ fn bindings_and_channels_whose_type_nothing_determines() {
         ""
     );
 }
+
+/// Operands of two widths in a function with a contract: the verifier handed
+/// Z3 the mismatch, and Z3's default error handler ended the process. Only
+/// the type error is reported now.
+#[test]
+fn a_contract_on_a_body_that_does_not_type_check() {
+    let found = rejected(
+        "func fee(amount: i64) -> i64
+    requires amount >= 0
+    ensures result >= 0 && result <= amount
+{
+    amount / 1256u8
+}",
+    );
+    assert!(found.contains("mismatched type"), "{found}");
+    assert!(!found.contains("might"), "{found}");
+}
