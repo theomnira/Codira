@@ -6037,7 +6037,13 @@ codira build --exe -o app.exe      # one file; runs with nothing else installed
 ./app.exe                          # `main` returning an integer sets the exit code
 ```
 
-The executable is the Codira runtime (`codira-launcher`, shipped next to
+On x86-64 Linux, a program that allocates nothing on the garbage-collected
+heap (no `String`, array, class or closure) and uses no other runtime service
+becomes one static executable of 3 to 30 KB. It behaves the same, except that a
+stack overflow gives no message. `--full-runtime` turns this off.
+
+For every other program, the build prints what it needs the runtime for, and
+the executable is the Codira runtime (`codira-launcher`, shipped next to
 `codira`) with the package's compiled libraries appended. On its first run it
 unpacks them once into a temporary directory named after their hash; later
 runs load them directly. `main` may return nothing (exit code 0), an integer
@@ -7007,6 +7013,32 @@ returns them as named exports. Each build is loaded from a private copy named
 after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
+
+### Node.js, and Bun without `bun:ffi`
+
+`codira bindgen --runtime node -o lib.node` compiles a Node-API addon for the
+project's `@export("C")` functions (it needs clang; build the project first)
+and writes `lib.mjs` and `lib.d.mts` beside it:
+
+```js
+import { add } from "./lib.mjs";   // or require("./lib.node")
+```
+
+Node-API does not change between versions, so one addon loads in every current
+version of Node.js and Bun, worker threads included. It checks what `bun:ffi`
+does not: the wrong number of arguments or the wrong type throws a
+`TypeError`, an integer that does not fit a `RangeError`. A 64-bit integer
+goes in as a number or a BigInt and comes out as a number up to 2^53 - 1 and
+as a BigInt beyond; `usize` also takes an `ArrayBuffer` or a view of one, for
+the address of its bytes. The addon looks for the library beside itself first,
+then where the project built it (`--library` names another place).
+
+The price is speed under Bun. One call of an `i32` function on x86-64 Linux:
+21 ns in Node.js 22, 125 ns in Bun 1.4 through Node-API, 3 ns in Bun through
+`bun:ffi`. Use the plugin or `--runtime bun` for many small calls from Bun,
+the addon for Node.js, for packages that must run in both, and where a wrong
+argument must be an exception. On Windows `-o lib.c` writes the C source, to be
+built with node-gyp.
 
 ### Embedding Codira decision kernels from Bun
 

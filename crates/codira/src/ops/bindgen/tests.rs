@@ -423,6 +423,7 @@ fn output_uses_unix_line_endings_and_ends_with_one() {
             render_c(&exports),
             render_rust(&exports),
             render_go(&exports),
+            node::render(&exports, "mod.codiralib"),
         ] {
             assert!(!rendered.contains('\r'));
             assert!(rendered.ends_with('\n'));
@@ -546,7 +547,7 @@ fn go_file_with_nothing_to_bind_has_no_unused_import() {
 #[test]
 fn a_name_exported_twice_is_bound_by_nobody_but_bun() {
     let exports = plain(&["dup", "dup", "once"]);
-    for runtime in [Runtime::C, Runtime::Rust, Runtime::Go] {
+    for runtime in [Runtime::Node, Runtime::C, Runtime::Rust, Runtime::Go] {
         assert_eq!(bound_names(&exports, runtime), ["once"]);
     }
     assert_eq!(bound_names(&exports, Runtime::Bun), ["dup", "dup", "once"]);
@@ -632,7 +633,7 @@ fn runtime_flags_are_the_ones_clap_accepts() {
         let value = runtime.to_possible_value().map(|v| v.get_name().to_owned());
         assert_eq!(value.as_deref(), Some(runtime.flag()));
     }
-    assert_eq!(Runtime::value_variants().len(), 4);
+    assert_eq!(Runtime::value_variants().len(), 5);
 }
 
 #[test]

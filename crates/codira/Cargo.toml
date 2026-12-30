@@ -40,13 +40,13 @@ codira_quantum = { version = "0.6.0-dev", path = "../codira_quantum" }
 llvm-sys = "221.0.1"
 semver = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 codira_circuits = { version = "0.6.0-dev", path = "../codira_circuits" }
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 codira_ctcheck = { version = "0.6.0-dev", path = "../codira_ctcheck" }
 cargo-husky = { workspace = true, features = ["user-hooks"] }
-tempfile = { workspace = true }
 # The TLS tests (`tests/https_services.rs`): a certificate authority and
 # certificates made on the spot, and a TLS server in Rust for the Codira client
 # to talk to (the Codira server is driven by `curl` and `openssl`).
