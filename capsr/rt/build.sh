@@ -108,7 +108,7 @@ link_image() { # name shim_object
     # Reproducible core (R5.1): every image of this run must carry exactly the
     # bytes of the first one. (Byte equality implies equal BLAKE3; b3sum is
     # printed when installed.)
-    tail -c +$((16#$off + 1)) "$out/$name.so" | head -c $((16#$size)) > "$out/$name.core.bin"
+    head -c $((16#$off + 16#$size)) "$out/$name.so" | tail -c $((16#$size)) > "$out/$name.core.bin"
     if [ -z "${core_ref:-}" ]; then
         core_ref="$out/$name.core.bin"
         cp "$core_ref" "$out/core.bin"
@@ -116,8 +116,11 @@ link_image() { # name shim_object
         die "$name.so: .capsr_core bytes differ from the first image of this build"
     fi
     rm -f "$out/$name.core.bin"
-    if "$READELF" -SW "$out/$name.so" | grep -q ' \.got'; then die "$name.so: has a GOT"; fi
-    if "$READELF" -SW "$out/$name.so" | grep -q ' \.plt'; then die "$name.so: has a PLT"; fi
+    # Read all of readelf before looking: `grep -q` at the end of a pipe would
+    # leave early, and the check would pass a section it had just found.
+    sections="$("$READELF" -SW "$out/$name.so")"
+    if grep -q ' \.got' <<<"$sections"; then die "$name.so: has a GOT"; fi
+    if grep -q ' \.plt' <<<"$sections"; then die "$name.so: has a PLT"; fi
     echo "built $out/$name.so (core 0x$size bytes at 0x$off)"
 }
 
