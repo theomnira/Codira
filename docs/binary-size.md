@@ -10,6 +10,36 @@ measured or estimated gain of each step.
 
 # Binary size audit
 
+## Where it stands
+
+Steps 1 and 2 of the plan below are done (December 30, 2026; x86-64 Linux,
+LLVM 22, `cargo build --release -p codira -p codira_runtime_capi`):
+
+| Artifact | Before | Launcher split | Split and release profile | Change |
+|---|---:|---:|---:|---:|
+| hello-world `--exe` | 28.4 MB | 7.1 MB | 4.69 MB | -83% |
+| `codira-launcher` | 28.4 MB | 7.1 MB | 4.68 MB | -83% |
+| `libcodira_runtime.so` | 8.7 MB | | 5.69 MB | -35% |
+| `codira` (CLI) | 131.7 MB | | 105.8 MB | -20% |
+
+- The launcher's code is in `crates/codira_launcher`, which depends on the
+  runtime and not on the compiler. An executable no longer needs `libstdc++`
+  or `libffi` on the machine it runs on; both came with LLVM.
+- The release profile is `lto = "fat"`, `codegen-units = 1`,
+  `strip = "symbols"`. A panic's backtrace in a release build therefore has
+  no function names. `panic = "abort"` is not set: the runtime's database,
+  file and AI services and the language server recover from panics with
+  `catch_unwind`.
+- `scripts/size_budget.py` holds a limit for each artifact and runs in the
+  release workflow. A test (`crates/codira/tests/exe.rs`) fails if the
+  launcher contains LLVM.
+
+What is left in the launcher is the runtime with every service in it (TLS,
+cryptography, database, time zones, AI), whether or not the program uses
+them. Step 3 is the next one, and the one an executable under 1 MB depends on.
+
+The rest of this page is the audit from before those steps.
+
 Release build (`cargo build --release -p codira -p codira_runtime_capi`, the
 workspace's release profile: no strip, no LTO, default codegen units,
 unwinding) of main at `27afead056`, x86-64 Linux, LLVM 22. `size -A` for the
@@ -87,13 +117,14 @@ other change; 4.2 MB with the profile changes (-85%).
 
 ## Reduction plan, in order of gain
 
-1. **Split the launcher from the `codira` library** (measured, 28.4 to 6.8 MB
+1. **Done. Split the launcher from the `codira` library** (measured, 28.4 to 6.8 MB
    for every `--exe`). Move `exe::run_embedded`, payload unpacking and the
    heap settings it needs into a small crate that depends on
    `codira_runtime` and `codira_project` only, and make `codira-launcher` a
    binary of that crate. The CLI keeps `ops::exe::bundle`, which only reads
    the launcher's bytes. Risk: low; the payload format does not change.
-2. **Release profile for shipped artifacts** (measured on the launcher stand-in,
+2. **Done, without `panic = "abort"` and `opt-level = "s"`. Release profile
+   for shipped artifacts** (measured on the launcher stand-in,
    6.8 to 4.2 MB; the CLI's strip alone is 131.7 to 110.3 MB, -16%).
    `strip = "symbols"` is free. `lto = "fat"` with `codegen-units = 1` costs
    build time. `panic = "abort"` needs a check first: the runtime's tasks and

@@ -65,6 +65,19 @@ fn an_executable_runs_on_its_own() {
     }
 }
 
+/// Every standalone executable is the launcher plus a payload, so whatever the
+/// launcher links, every program carries. The message is one LLVM prints, and
+/// is in any binary that contains it.
+#[test]
+fn the_launcher_does_not_contain_the_code_generator() {
+    let launcher = std::fs::read(env!("CARGO_BIN_EXE_codira-launcher")).unwrap();
+    let marker = b"LLVM ERROR: ";
+    assert!(
+        !launcher.windows(marker.len()).any(|bytes| bytes == marker),
+        "codira-launcher links LLVM: it, or codira_launcher, depends on the compiler"
+    );
+}
+
 #[test]
 fn the_bare_launcher_says_what_it_is() {
     let output = Command::new(env!("CARGO_BIN_EXE_codira-launcher"))

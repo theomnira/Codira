@@ -1308,7 +1308,7 @@ Read from the Codira sources:
 * `crates/codira/src/bin/codira-launcher.rs` calls
   `codira::exe::run_embedded()`; the launcher binary *is* the runtime: it
   links `codira_runtime` statically.
-* `crates/codira/src/ops/exe.rs`: `codira build --exe` appends a payload
+* `crates/codira_launcher/src/exe.rs`: `codira build --exe` appends a payload
   `[entry][count]{[name][bytes]}...[payload offset: u64][CODIRAX1]` to the
   launcher. At start the launcher unpacks the `.codiralib` files into
   `$TMPDIR/codira-exe/<hash>/` once, then calls

@@ -25,6 +25,7 @@ codira_update = { version = "0.6.0-dev", path = "../codira_update" }
 codira_doc = { version = "0.6.0-dev", path = "../codira_doc" }
 codira_fmt = { version = "0.6.0-dev", path = "../codira_fmt" }
 codira_hir = { version = "0.6.0-dev", path = "../codira_hir" }
+codira_launcher = { version = "0.6.0-dev", path = "../codira_launcher", features = ["cli"] }
 codira_hir_input = { version = "0.6.0-dev", path = "../codira_hir_input" }
 codira_compiler_daemon = { version = "0.6.0-dev", path = "../codira_compiler_daemon" }
 codira_cranelift = { version = "0.6.0-dev", path = "../codira_cranelift" }

@@ -23,7 +23,7 @@ jobs:
       matrix:
         config:
           # codira-launcher ships next to codira, which looks for it there
-          # when it builds an executable (crates/codira/src/ops/exe.rs).
+          # when it builds an executable (crates/codira_launcher/src/exe.rs).
           # ubuntu-22.04 as in CI: scripts/install-llvm.sh has no LLVM 22
           # packages for ubuntu-latest (26.04).
           - os: "ubuntu-22.04"
@@ -68,7 +68,12 @@ jobs:
           RUSTFLAGS: ${{ matrix.config.RUSTFLAGS }}
         with:
           command: build
-          args: --release
+          # Only what ships: link-time optimisation runs once per binary.
+          args: --release -p codira -p codira_runtime_capi
+
+      - name: Check the artifact sizes
+        if: matrix.config.dir == 'linux-x86_64'
+        run: python3 scripts/size_budget.py target/release
 
       - run: mkdir -p ${{ matrix.config.dir }}
 

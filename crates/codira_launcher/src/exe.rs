@@ -127,10 +127,11 @@ pub fn bundle(
 }
 
 /// A payload read back from an executable.
-pub(crate) struct Payload {
-    pub(crate) entry: String,
+pub struct Payload {
+    /// The function the executable runs.
+    pub entry: String,
     /// Every file carried, by name: the libraries and their certificates.
-    pub(crate) libraries: Vec<(String, Vec<u8>)>,
+    pub libraries: Vec<(String, Vec<u8>)>,
     hash: u64,
 }
 
@@ -148,7 +149,7 @@ fn take_bytes(input: &mut &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// The payload appended to `exe`, or `None` if it carries none.
-pub(crate) fn read_payload(exe: &Path) -> anyhow::Result<Option<Payload>> {
+pub fn read_payload(exe: &Path) -> anyhow::Result<Option<Payload>> {
     let bytes = std::fs::read(exe)?;
     if bytes.len() < 16 || &bytes[bytes.len() - 8..] != MAGIC {
         return Ok(None);
@@ -229,7 +230,7 @@ pub fn run_embedded() -> anyhow::Result<Launched> {
     // The executable's own arguments belong to the program, so the heap
     // settings come from the environment (`CODIRA_HEAP_LIMIT`,
     // `CODIRA_GC_GROWTH`) or the default.
-    let heap = crate::ops::heap::HeapSettings::resolve(&Default::default(), None)?;
+    let heap = crate::heap::HeapSettings::resolve(&Default::default(), None)?;
     heap.warn_if_unlimited();
     let runtime = unsafe {
         heap.apply(Runtime::builder(dir.join("mod.codiralib")))

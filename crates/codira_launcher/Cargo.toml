@@ -1,0 +1,28 @@
+[package]
+name = "codira_launcher"
+description = "Runs a Codira package appended to an executable; the run side of `codira build --exe`"
+keywords = ["game", "hot-reloading", "language", "codira", "scripting"]
+categories.workspace = true
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+documentation.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+
+# Every standalone executable carries this crate and what it depends on, so
+# nothing here may depend on the compiler or on LLVM.
+[dependencies]
+anyhow = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["std", "derive"], optional = true }
+codira_project = { version = "0.6.0-dev", path = "../codira_project" }
+codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime" }
+
+[features]
+# The heap flags as `clap` arguments, for the `codira` command line.
+cli = ["dep:clap"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
