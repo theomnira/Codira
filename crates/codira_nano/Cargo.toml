@@ -1,0 +1,13 @@
+[package]
+name = "codira_nano"
+description = "The tiny static runtime `codira build --exe` links into programs that need no garbage collector and no runtime service"
+keywords = ["game", "hot-reloading", "language", "codira", "scripting"]
+categories.workspace = true
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+documentation.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true

@@ -186,6 +186,45 @@ impl LldDriver {
     }
 }
 
+/// Links `object` and the static library `runtime` into an ELF executable
+/// that needs no dynamic loader and starts at `_start`.
+///
+/// It is position-independent, so the kernel loads it at a random address;
+/// `_start` applies the relocations. Only what is reachable from `_start` is
+/// kept, and no symbol table.
+pub(crate) fn link_static_executable(
+    object: &Path,
+    runtime: &Path,
+    output: &Path,
+) -> Result<(), LinkerError> {
+    let path = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| LinkerError::PathError(path.to_owned()))
+    };
+    let mut args: Vec<String> = [
+        "-m",
+        "elf_x86_64",
+        "-pie",
+        "--no-dynamic-linker",
+        "-z",
+        "text",
+        "-z",
+        "norelro",
+        "--gc-sections",
+        "--icf=all",
+        "--strip-all",
+        "--build-id=none",
+        "--entry=_start",
+        "-o",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend([path(output)?, path(object)?, path(runtime)?]);
+    run_lld(LldDriver::Elf, &args).map_err(LinkerError::LinkError)
+}
+
 /// Links with LLD, either in this process or by spawning the linker.
 ///
 /// # Two ways to run the same linker

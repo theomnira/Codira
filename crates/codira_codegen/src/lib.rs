@@ -63,6 +63,7 @@ pub mod mir_codegen;
 mod module_group;
 mod module_partition;
 mod native;
+pub mod native_exe;
 mod target_cpu;
 pub(crate) mod type_info;
 mod wasm;

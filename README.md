@@ -84,7 +84,8 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
   ship `@rewrite` rules that are proven before they are used.
 
 - **Many targets from one source** - fourteen native targets held to LLVM's
-  data layouts, standalone executables (`codira build --exe`), freestanding
+  data layouts, standalone executables (`codira build --exe`,
+  from 3 KB for a program that needs no garbage collector), freestanding
   WebAssembly, NVIDIA GPUs (`@target(gpu)`, PTX), quantum kernels
   (`@target(qpu)`, QIR and OpenQASM), inline assembly (`@asm`), and a
   Cranelift backend that runs a program without LLVM or a linker
@@ -92,8 +93,8 @@ it, and one source can target CPUs, GPUs, quantum processors and more.
 
 - **Interop** - C, C++ and assembly sources in a package, with C inlined into
   the Codira that calls it; `codira import-c` reads C headers through Clang;
-  `codira bindgen` writes C, Rust, Go and TypeScript bindings; Bun imports a
-  `.code` file directly.
+  `codira bindgen` writes C, Rust, Go and TypeScript bindings and compiles
+  Node-API addons for Node.js and Bun; Bun imports a `.code` file directly.
 
 - **Bounded execution** - fuel meters native code (`--fuel`), a runtime can
   cap its GC heap, and region arenas have byte quotas.
@@ -340,7 +341,7 @@ flowchart TD
         Asm["@asm inline assembly<br/>machine memory intrinsics"]
         MTE["--sanitize=memtag (AArch64)<br/>experimental, never run on MTE hardware;<br/>CHERI / Morello targets refused"]
         Funis["funis_* crates (mold fork, MIT)<br/>ELF + Mach-O linker; library mode unfinished,<br/>not used by the compiler yet"]
-        Bindgen["codira bindgen<br/>C, Rust, Go, TypeScript"]
+        Bindgen["codira bindgen<br/>C, Rust, Go, TypeScript,<br/>Node-API addons"]
         Bun["Bun plugin<br/>import a .code file"]
 
         Fabric --> LLVMGen

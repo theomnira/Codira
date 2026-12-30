@@ -34,6 +34,39 @@ LLVM 22, `cargo build --release -p codira -p codira_runtime_capi`):
   release workflow. A test (`crates/codira/tests/exe.rs`) fails if the
   launcher contains LLVM.
 
+### Programs that do not need the runtime
+
+On x86-64 Linux, `codira build --exe` first tries to build the program without
+the launcher (December 30, 2026): one static executable, made of the program's
+machine code and the functions it calls from a tiny runtime
+(`crates/codira_nano`, raw system calls, no C library).
+
+| Program | Executable |
+|---|---:|
+| hello world | 2,704 bytes |
+| `main` returning a `Result`, with an error message | 3,168 bytes |
+| integer division with its panic report | 3,600 bytes |
+| `examples/hello` (prints floats) | 20,728 bytes |
+
+The dispatch table becomes a constant, so the optimizer sees through it, and
+what the optimized program still calls decides. When all of it is in the tiny
+runtime, the program is linked with that. When something is not -- an
+allocation on the garbage-collected heap (`String`, arrays, classes, closures),
+a task, a file -- the executable carries the full runtime as before and the
+build prints the reason. Two things to know:
+
+- `--frame-alloc` moves arrays and class instances that never leave their
+  function to the stack, and so lets more programs qualify. It is experimental.
+- A stack overflow in a small executable ends it with `SIGSEGV` and no message.
+
+`--full-runtime` always carries the runtime. `--fuel`, `--enforce-budgets`,
+`--certify`, `--check-constant-time`, `--superoptimize` and `--sanitize` imply
+it. `crates/codira/tests/exe.rs` compares output, error output and exit status
+of the two kinds, and `crates/codira/tests/differential.rs` runs its random
+programs as executables too.
+
+### The full runtime
+
 What is left in the launcher is the runtime with every service in it (TLS,
 cryptography, database, time zones, AI), whether or not the program uses
 them. Step 3 is the next one, and the one an executable under 1 MB depends on.

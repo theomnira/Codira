@@ -822,6 +822,7 @@ dependencies = [
  "codira_libloader",
  "codira_lld",
  "codira_mir",
+ "codira_nano",
  "codira_paths",
  "codira_runtime",
  "codira_syntax",
@@ -1152,6 +1153,10 @@ dependencies = [
  "smol_str",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "codira_nano"
+version = "0.6.0-dev"
 
 [[package]]
 name = "codira_paths"

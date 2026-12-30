@@ -127,6 +127,24 @@ impl ObjectFile {
         Ok(())
     }
 
+    /// Links the object file with a static runtime into an executable that
+    /// needs nothing else to run (see `crate::native_exe`).
+    pub fn into_static_executable(
+        self,
+        output_path: &Path,
+        runtime: &[u8],
+    ) -> Result<(), anyhow::Error> {
+        let mut archive = tempfile::Builder::new()
+            .suffix(".a")
+            .tempfile()
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        archive
+            .write_all(runtime)
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        linker::link_static_executable(self.on_disk()?, archive.path(), output_path)?;
+        Ok(())
+    }
+
     fn link_with_lld(
         &self,
         output_path: &Path,

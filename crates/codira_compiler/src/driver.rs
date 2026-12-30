@@ -481,6 +481,35 @@ impl Driver {
         }
     }
 
+    /// Builds the package's program as one small static executable at
+    /// `output`, or returns why it needs the full runtime (see
+    /// `codira_codegen::native_exe`).
+    pub fn write_native_executable(
+        &mut self,
+        output: &Path,
+    ) -> Result<Result<(), String>, anyhow::Error> {
+        let hot_reload = !self.db.no_hot_reload();
+        self.set_no_hot_reload(true);
+        let built = codira_codegen::native_exe::build_native_executable(&self.db);
+        self.set_no_hot_reload(!hot_reload);
+        match built {
+            Ok(file) => {
+                // Written beside the output and renamed onto it: replacing
+                // the bytes of a program that is running fails.
+                let staged = output.with_extension(format!("tmp{}", std::process::id()));
+                std::fs::copy(file.path(), &staged)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+                }
+                std::fs::rename(&staged, output)?;
+                Ok(Ok(()))
+            }
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
     /// Sets the experimental hardware-safety mode for the code this driver
     /// generates (`codira build --sanitize=memtag`). Whether the target can
     /// honour it is checked when the assembly is built.
