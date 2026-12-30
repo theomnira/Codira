@@ -1,0 +1,1228 @@
+// =============================================================================
+// std/regex/regex.code — regular expressions in linear time
+// =============================================================================
+//
+//     let date = Regex.new("(?P<y>[0-9]{4})-([0-9]{2})")?
+//     if let m = date.captures("on 2026-12-30") {
+//         m.name("y")                       // "2026"
+//     }
+//     date.replace_all(text, "$2/$y")
+//
+// A search takes time proportional to the length of the text times the size
+// of the pattern, whatever either of them is: all ways to match are followed
+// at once and nothing is tried twice (Thompson's construction, run as Pike's
+// virtual machine). `(a+)+$` on a long run of `a`s is as fast as any other
+// pattern, so a pattern may meet text from strangers. A pattern from a
+// stranger is limited too: `Regex.new` refuses one whose program is larger
+// than `MAX_PROGRAM` instructions or nested deeper than `MAX_DEPTH`.
+// (That is one search. Finding *all* matches is one search after another, and
+// a pattern can be made for which each reads the text to its end.)
+//
+// Which match is found: the leftmost, and among those that start there the one
+// a backtracking engine (Perl, Python, JavaScript) finds first: `|` prefers
+// its left side, `*` prefers more and `*?` prefers fewer.
+//
+// The syntax:
+//
+//     .  [a-z]  [^a-z]  [[:alpha:]]          one character
+//     \d \w \s  \D \W \S                     ASCII digits, word characters, space
+//     \n \t \r \f \v \a \xHH \x{H..} \uHHHH \u{H..}
+//     x*  x+  x?  x{2}  x{2,}  x{2,5}        and each followed by `?`: fewer
+//     xy  x|y  (x)  (?:x)  (?P<name>x)  (?<name>x)
+//     ^  $  \A  \z  \b  \B                   places
+//     (?i)  (?m)  (?s)  (?ims-ims:x)         letter case (ASCII), `^` and `$`
+//                                            at lines, `.` matches `\n`
+//
+// Back references and look-around are refused: no known way of matching them
+// is linear. So is `\p{..}`: there are no Unicode tables here yet.
+//
+// A text is read as Unicode characters, and offsets are in bytes, always at
+// the edge of a character.
+// =============================================================================
+
+import root.result.result.{Result};
+import root.error.error.{Error};
+
+// The most instructions a pattern may compile to.
+public let MAX_PROGRAM: usize = 50000;
+// The deepest nesting of groups.
+public let MAX_DEPTH: usize = 200;
+
+let INFINITE: usize = 0xFFFFFFFF;
+let NONE: usize = 0xFFFFFFFF;
+let MAX_CHAR: u32 = 0x10FFFF;
+
+// Why a pattern is not a regular expression: what, and at which byte.
+public enum RegexError {
+    Syntax(String, usize)
+    // It is one, and this module does not do it.
+    Unsupported(String, usize)
+    TooLarge
+}
+
+extend RegexError: Error {
+    func message(self) -> String {
+        match self {
+            RegexError.Syntax(what, at) -> f"{what} at byte {at} of the pattern",
+            RegexError.Unsupported(what, at) -> f"{what} (at byte {at} of the pattern) cannot be matched in linear time or is not supported",
+            RegexError.TooLarge -> "the pattern is too large".to_string(),
+        }
+    }
+}
+
+// ── Sets of characters ──────────────────────────────────────────────────────
+
+// Sorted, separate ranges `[lo, hi, lo, hi, ...]`, and the first 128
+// characters as bits.
+struct CharSet {
+    low: u64,
+    high: u64,
+    ranges: [u32],
+}
+
+func holds(set: CharSet, c: u32) -> bool {
+    if c < 64 {
+        return (set.low >> (c as u64)) & 1 == 1
+    }
+    if c < 128 {
+        return (set.high >> ((c - 64) as u64)) & 1 == 1
+    }
+    // The last range that starts at or before `c`.
+    let r = set.ranges
+    var lo: usize = 0
+    var hi = r.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r[mid * 2] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && c <= r[lo * 2 - 1]
+}
+
+// The set of any ranges, in any order.
+func set_of(pairs: [u32], negated: bool) -> CharSet {
+    let n = pairs.len() / 2
+    let order = array_filled(0usize, n)
+    var i: usize = 0
+    while i < n {
+        // Insertion: classes are short.
+        var j = i
+        while j > 0 && pairs[order[j - 1] * 2] > pairs[i * 2] {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+        i += 1
+    }
+    let merged: [u32] = []
+    for at in order {
+        let (lo, hi) = (pairs[at * 2], pairs[at * 2 + 1])
+        let m = merged.len()
+        if m > 0 && lo <= merged[m - 1] + 1 {
+            if hi > merged[m - 1] {
+                merged[m - 1] = hi
+            }
+        } else {
+            merged.push(lo)
+            merged.push(hi)
+        }
+    }
+    var ranges = merged
+    if negated {
+        ranges = []
+        var next: u32 = 0
+        i = 0
+        while i < merged.len() {
+            if merged[i] > next {
+                ranges.push(next)
+                ranges.push(merged[i] - 1)
+            }
+            next = merged[i + 1] + 1
+            i += 2
+        }
+        if next <= MAX_CHAR {
+            ranges.push(next)
+            ranges.push(MAX_CHAR)
+        }
+    }
+    var low: u64 = 0
+    var high: u64 = 0
+    i = 0
+    while i < ranges.len() {
+        var c = ranges[i]
+        while c <= ranges[i + 1] && c < 128 {
+            if c < 64 { low = low | (1u64 << (c as u64)) } else { high = high | (1u64 << ((c - 64) as u64)) }
+            c += 1
+        }
+        i += 2
+    }
+    CharSet { low: low, high: high, ranges: ranges }
+}
+
+// ── The pattern as a tree ───────────────────────────────────────────────────
+
+enum Node {
+    Empty
+    // One character of this set (an index into the sets).
+    One(usize)
+    // A place: see `PLACE_*`.
+    Place(i64)
+    // Group number, its content.
+    Capture(usize, [Node])
+    Sequence([Node])
+    Choice([Node])
+    // Content, at least, at most, whether more is preferred.
+    Repeat([Node], usize, usize, bool)
+}
+
+let PLACE_START: i64 = 0;
+let PLACE_END: i64 = 1;
+let PLACE_LINE_START: i64 = 2;
+let PLACE_LINE_END: i64 = 3;
+let PLACE_WORD: i64 = 4;
+let PLACE_NOT_WORD: i64 = 5;
+
+struct Flags {
+    fold: bool,
+    lines: bool,
+    dot_all: bool,
+}
+
+class Parser {
+    // The pattern's characters, and the byte each starts at.
+    chars: [u32],
+    offsets: [usize],
+    at: usize,
+    sets: [CharSet],
+    // The name of every group; "" for one without.
+    names: [String],
+    flags: Flags,
+    depth: usize,
+}
+
+func is_word(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+func hex_digit(c: u32) -> u32? {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    nil
+}
+
+// The ranges of `\d`, `\w`, `\s` and of the POSIX class `name`.
+func named_class(name: String) -> [u32]? {
+    if name == "digit" { return [48u32, 57] }
+    if name == "word" { return [48u32, 57, 65, 90, 95, 95, 97, 122] }
+    if name == "space" { return [9u32, 13, 32, 32] }
+    if name == "alpha" { return [65u32, 90, 97, 122] }
+    if name == "alnum" { return [48u32, 57, 65, 90, 97, 122] }
+    if name == "upper" { return [65u32, 90] }
+    if name == "lower" { return [97u32, 122] }
+    if name == "xdigit" { return [48u32, 57, 65, 70, 97, 102] }
+    if name == "punct" { return [33u32, 47, 58, 64, 91, 96, 123, 126] }
+    if name == "blank" { return [9u32, 9, 32, 32] }
+    if name == "cntrl" { return [0u32, 31, 127, 127] }
+    if name == "print" { return [32u32, 126] }
+    if name == "graph" { return [33u32, 126] }
+    if name == "ascii" { return [0u32, 127] }
+    nil
+}
+
+func complement(ranges: [u32]) -> [u32] {
+    set_of(ranges, true).ranges
+}
+
+extend Parser {
+    func more(self) -> bool { self.at < self.chars.len() }
+    // The character `ahead` of the next one; a value no character has at the end.
+    func peek(self, ahead: usize) -> u32 {
+        if self.at + ahead < self.chars.len() { self.chars[self.at + ahead] } else { 0xFFFFFFFF }
+    }
+    func eat(self, c: u32) -> bool {
+        let yes = self.peek(0) == c
+        if yes { self.at += 1 }
+        yes
+    }
+    func byte(self) -> usize { self.offsets[self.at] }
+
+    func wrong(self, what: str) -> RegexError {
+        RegexError.Syntax(what.to_string(), self.byte())
+    }
+
+    // Adds a set; with the letters' other case if that is asked for.
+    func one(self, pairs: [u32], negated: bool) -> Node {
+        if self.flags.fold {
+            let n = pairs.len()
+            var i: usize = 0
+            while i < n {
+                let (lo, hi) = (pairs[i], pairs[i + 1])
+                let (a, b) = (if lo > 65 { lo } else { 65u32 }, if hi < 90 { hi } else { 90u32 })
+                if a <= b {
+                    pairs.push(a + 32)
+                    pairs.push(b + 32)
+                }
+                let (a, b) = (if lo > 97 { lo } else { 97u32 }, if hi < 122 { hi } else { 122u32 })
+                if a <= b {
+                    pairs.push(a - 32)
+                    pairs.push(b - 32)
+                }
+                i += 2
+            }
+        }
+        self.sets.push(set_of(pairs, negated))
+        Node.One(self.sets.len() - 1)
+    }
+
+    func choice(self) -> Result[Node, RegexError] {
+        self.depth += 1
+        if self.depth > MAX_DEPTH {
+            return Result.Err(RegexError.TooLarge)
+        }
+        let sides: [Node] = []
+        loop {
+            sides.push(self.sequence()?)
+            if !self.eat(124) {
+                break
+            }
+        }
+        self.depth -= 1
+        Result.Ok(if sides.len() == 1 { sides[0] } else { Node.Choice(sides) })
+    }
+
+    func sequence(self) -> Result[Node, RegexError] {
+        let parts: [Node] = []
+        while self.more() && self.peek(0) != 124 && self.peek(0) != 41 {
+            // `(?i)` changes the rest of its group and is nothing itself.
+            if self.peek(0) == 40 && self.peek(1) == 63 {
+                let start = self.at
+                self.at += 2
+                if self.flag_group()? {
+                    if self.eat(41) {
+                        let c = self.peek(0)
+                        if c == 42 || c == 43 || c == 63 {
+                            return Result.Err(self.wrong("nothing to repeat"))
+                        }
+                        continue
+                    }
+                }
+                self.at = start
+            }
+            let part = self.atom()?
+            parts.push(self.repeated(part)?)
+        }
+        Result.Ok(if parts.len() == 1 { parts[0] } else if parts.len() == 0 { Node.Empty } else { Node.Sequence(parts) })
+    }
+
+    // After `(?`: reads flags up to `)`, which stays. False, with the flags
+    // as they were, when this is another kind of group.
+    func flag_group(self) -> Result[bool, RegexError] {
+        var flags = self.flags
+        var on = true
+        var some = false
+        while self.more() {
+            let c = self.peek(0)
+            if c == 41 && !some {
+                return Result.Err(self.wrong("expected flags"))
+            }
+            if c == 41 {
+                self.flags = flags
+                return Result.Ok(true)
+            }
+            if c == 105 { flags.fold = on }
+            else if c == 109 { flags.lines = on }
+            else if c == 115 { flags.dot_all = on }
+            else if c == 45 && on { on = false }
+            else { return Result.Ok(false) }
+            some = c != 45
+            self.at += 1
+        }
+        Result.Ok(false)
+    }
+
+    func atom(self) -> Result[Node, RegexError] {
+        let c = self.peek(0)
+        if c == 40 {
+            return self.group()
+        }
+        if c == 91 {
+            return self.brackets()
+        }
+        if c == 92 {
+            return self.escape()
+        }
+        if c == 42 || c == 43 || c == 63 {
+            return Result.Err(self.wrong("nothing to repeat"))
+        }
+        if c == 123 {
+            return Result.Err(self.wrong("nothing to repeat (write `\\{` for a brace)"))
+        }
+        self.at += 1
+        if c == 46 {
+            if self.flags.dot_all {
+                return Result.Ok(self.one([0u32, MAX_CHAR], false))
+            }
+            return Result.Ok(self.one([10u32, 10], true))
+        }
+        if c == 94 {
+            return Result.Ok(Node.Place(if self.flags.lines { PLACE_LINE_START } else { PLACE_START }))
+        }
+        if c == 36 {
+            return Result.Ok(Node.Place(if self.flags.lines { PLACE_LINE_END } else { PLACE_END }))
+        }
+        Result.Ok(self.one([c, c], false))
+    }
+
+    func group(self) -> Result[Node, RegexError] {
+        let open = self.byte()
+        self.at += 1
+        let outside = self.flags
+        var number = NONE
+        if self.eat(63) {
+            let c = self.peek(0)
+            if c == 58 {
+                self.at += 1
+            } else if c == 80 || c == 60 {
+                if c == 80 { self.at += 1 }
+                if !self.eat(60) {
+                    return Result.Err(self.wrong("expected `<` and a name"))
+                }
+                if self.peek(0) == 61 || self.peek(0) == 33 {
+                    return Result.Err(RegexError.Unsupported("look-behind".to_string(), open))
+                }
+                var name = "".to_string()
+                while is_word(self.peek(0)) {
+                    name += string_from_utf8([self.peek(0) as u8])!
+                    self.at += 1
+                }
+                if name.is_empty() || name.byte_at(0) <= 57 || !self.eat(62) {
+                    return Result.Err(self.wrong("a group's name is letters, digits and `_`, not a digit first, then `>`"))
+                }
+                for known in self.names {
+                    if known == name {
+                        return Result.Err(self.wrong("another group has this name"))
+                    }
+                }
+                number = self.names.len()
+                self.names.push(name)
+            } else if c == 61 || c == 33 {
+                return Result.Err(RegexError.Unsupported("look-ahead".to_string(), open))
+            } else {
+                var flags = self.flags
+                var on = true
+                var some = false
+                while self.peek(0) != 58 || !some {
+                    let f = self.peek(0)
+                    some = f != 45
+                    if f == 105 { flags.fold = on }
+                    else if f == 109 { flags.lines = on }
+                    else if f == 115 { flags.dot_all = on }
+                    else if f == 45 && on { on = false }
+                    else { return Result.Err(self.wrong("this kind of group is not known")) }
+                    self.at += 1
+                }
+                self.at += 1
+                self.flags = flags
+            }
+        } else {
+            number = self.names.len()
+            self.names.push("".to_string())
+        }
+        let inside = self.choice()?
+        if !self.eat(41) {
+            return Result.Err(RegexError.Syntax("this group is not closed".to_string(), open))
+        }
+        self.flags = outside
+        Result.Ok(if number == NONE { inside } else { Node.Capture(number, [inside]) })
+    }
+
+    // The hexadecimal number of `\x` or `\u`, after the letter.
+    func code(self, digits: usize) -> Result[u32, RegexError] {
+        var value: u32 = 0
+        var n: usize = 0
+        let braces = self.eat(123)
+        while let d = hex_digit(self.peek(0)) {
+            if !braces && n == digits {
+                break
+            }
+            if n >= 8 {
+                return Result.Err(self.wrong("this is not a character"))
+            }
+            value = value * 16 + d
+            n += 1
+            self.at += 1
+        }
+        if n == 0 || (braces && !self.eat(125)) || (!braces && n != digits) || value > MAX_CHAR || (value >= 0xD800 && value < 0xE000) {
+            return Result.Err(self.wrong("this is not a character"))
+        }
+        Result.Ok(value)
+    }
+
+    // After a backslash: a class (its ranges), or one character. Shared by
+    // the places inside and outside brackets.
+    func escaped(self) -> Result[[u32], RegexError] {
+        let c = self.peek(0)
+        if !self.more() {
+            return Result.Err(self.wrong("nothing follows the last `\\`"))
+        }
+        self.at += 1
+        if c == 100 { return Result.Ok(named_class("digit")!) }
+        if c == 119 { return Result.Ok(named_class("word")!) }
+        if c == 115 { return Result.Ok(named_class("space")!) }
+        if c == 68 { return Result.Ok(complement(named_class("digit")!)) }
+        if c == 87 { return Result.Ok(complement(named_class("word")!)) }
+        if c == 83 { return Result.Ok(complement(named_class("space")!)) }
+        var one = c
+        if c == 110 { one = 10 }
+        else if c == 116 { one = 9 }
+        else if c == 114 { one = 13 }
+        else if c == 102 { one = 12 }
+        else if c == 118 { one = 11 }
+        else if c == 97 { one = 7 }
+        else if c == 120 { one = self.code(2)? }
+        else if c == 117 { one = self.code(4)? }
+        else if c == 112 || c == 80 {
+            return Result.Err(RegexError.Unsupported("a Unicode class".to_string(), self.byte()))
+        }
+        else if c >= 48 && c <= 57 {
+            return Result.Err(RegexError.Unsupported("a back reference".to_string(), self.byte()))
+        }
+        else if (is_word(c) && c != 95) || c == 60 || c == 62 || c > 127 {
+            return Result.Err(self.wrong("this escape is not known"))
+        }
+        Result.Ok([one, one])
+    }
+
+    func escape(self) -> Result[Node, RegexError] {
+        self.at += 1
+        let c = self.peek(0)
+        let place = if c == 65 { PLACE_START } else if c == 122 { PLACE_END } else if c == 98 { PLACE_WORD } else if c == 66 { PLACE_NOT_WORD } else { -1 }
+        if place >= 0 {
+            self.at += 1
+            return Result.Ok(Node.Place(place))
+        }
+        let pairs = self.escaped()?
+        Result.Ok(self.one(pairs, false))
+    }
+
+    func brackets(self) -> Result[Node, RegexError] {
+        let open = self.byte()
+        self.at += 1
+        let negated = self.eat(94)
+        let pairs: [u32] = []
+        var first = true
+        while first || self.peek(0) != 93 {
+            if !self.more() {
+                return Result.Err(RegexError.Syntax("this `[` is not closed".to_string(), open))
+            }
+            first = false
+            let c = self.peek(0)
+            if c == 91 && self.peek(1) == 58 {
+                self.at += 2
+                let not = self.eat(94)
+                var name = "".to_string()
+                while is_word(self.peek(0)) {
+                    name += string_from_utf8([self.peek(0) as u8])!
+                    self.at += 1
+                }
+                if let ranges = named_class(name) {
+                    if self.eat(58) && self.eat(93) {
+                        for v in (if not { complement(ranges) } else { ranges }) {
+                            pairs.push(v)
+                        }
+                        continue
+                    }
+                }
+                return Result.Err(self.wrong("no such class"))
+            }
+            if c == 91 {
+                return Result.Err(self.wrong("write `\\[` for a bracket within brackets"))
+            }
+            if (c == 38 || c == 45 || c == 126) && self.peek(1) == c {
+                return Result.Err(self.wrong("`&&`, `--` and `~~` are reserved: escape the second"))
+            }
+            var low = [c, c]
+            if c == 92 {
+                self.at += 1
+                low = if self.peek(0) == 98 { self.at += 1; [8u32, 8] } else { self.escaped()? }
+            } else {
+                self.at += 1
+            }
+            if self.peek(0) == 45 && self.peek(1) != 93 && self.at + 1 < self.chars.len() {
+                self.at += 1
+                var high = [self.peek(0), self.peek(0)]
+                if self.peek(0) == 92 {
+                    self.at += 1
+                    high = self.escaped()?
+                } else {
+                    self.at += 1
+                }
+                if low.len() != 2 || high.len() != 2 || low[0] != low[1] || high[0] != high[1] || low[0] > high[0] {
+                    return Result.Err(self.wrong("this range is not one from a lower to a higher character"))
+                }
+                low = [low[0], high[0]]
+            }
+            for v in low {
+                pairs.push(v)
+            }
+        }
+        self.at += 1
+        Result.Ok(self.one(pairs, negated))
+    }
+
+    func number(self) -> usize? {
+        var value: usize = 0
+        var n: usize = 0
+        while self.peek(0) >= 48 && self.peek(0) <= 57 && n < 7 {
+            value = value * 10 + (self.peek(0) - 48) as usize
+            self.at += 1
+            n += 1
+        }
+        if n == 0 || n == 7 { nil } else { value }
+    }
+
+    // What follows an atom: how often.
+    func repeated(self, node: Node) -> Result[Node, RegexError] {
+        var out = node
+        loop {
+            let c = self.peek(0)
+            var least: usize = 0
+            var most = INFINITE
+            if c == 42 {
+                self.at += 1
+            } else if c == 43 {
+                self.at += 1
+                least = 1
+            } else if c == 63 {
+                self.at += 1
+                most = 1
+            } else if c == 123 {
+                self.at += 1
+                if let n = self.number() { least = n } else { return Result.Err(self.wrong("expected a number of times")) }
+                most = least
+                if self.eat(44) {
+                    most = INFINITE
+                    if self.peek(0) != 125 {
+                        if let n = self.number() { most = n } else { return Result.Err(self.wrong("expected a number of times")) }
+                    }
+                }
+                if !self.eat(125) {
+                    return Result.Err(self.wrong("expected `}`"))
+                }
+                if least > most {
+                    return Result.Err(self.wrong("at least more than at most"))
+                }
+            } else {
+                return Result.Ok(out)
+            }
+            let greedy = !self.eat(63)
+            out = Node.Repeat([out], least, most, greedy)
+        }
+    }
+}
+
+// ── The program ─────────────────────────────────────────────────────────────
+
+let OP_ONE: u32 = 0;
+let OP_SPLIT: u32 = 1;
+let OP_JUMP: u32 = 2;
+let OP_SAVE: u32 = 3;
+let OP_PLACE: u32 = 4;
+let OP_MATCH: u32 = 5;
+
+// One instruction: `ONE` set `x`, then the next; `SPLIT` first `x`, then `y`;
+// `JUMP` to `x`; `SAVE` the position in slot `x`; `PLACE` x.
+struct Inst {
+    op: u32,
+    x: usize,
+    y: usize,
+}
+
+class Builder {
+    code: [Inst],
+    failed: bool,
+}
+
+extend Builder {
+    func emit(self, op: u32, x: usize, y: usize) -> usize {
+        if self.code.len() >= MAX_PROGRAM {
+            self.failed = true
+            return 0
+        }
+        self.code.push(Inst { op: op, x: x, y: y })
+        self.code.len() - 1
+    }
+    // A split whose preferred side is the next instruction, or the other one.
+    func split(self, greedy: bool) -> usize {
+        let next = self.code.len() + 1
+        if greedy { self.emit(OP_SPLIT, next, NONE) } else { self.emit(OP_SPLIT, NONE, next) }
+    }
+    func aim(self, split: usize, to: usize) {
+        if self.failed { return }
+        let i = self.code[split]
+        self.code[split] = Inst { op: i.op, x: if i.x == NONE { to } else { i.x }, y: if i.y == NONE { to } else { i.y } }
+    }
+
+    func add(self, node: Node) {
+        if self.failed { return }
+        match node {
+            Node.Empty -> {},
+            Node.One(set) -> { self.emit(OP_ONE, set, 0); },
+            Node.Place(kind) -> { self.emit(OP_PLACE, kind as usize, 0); },
+            Node.Capture(number, inside) -> {
+                self.emit(OP_SAVE, number * 2, 0);
+                self.add(inside[0]);
+                self.emit(OP_SAVE, number * 2 + 1, 0);
+            },
+            Node.Sequence(parts) -> {
+                for part in parts { self.add(part) }
+            },
+            Node.Choice(sides) -> self.choice(sides),
+            Node.Repeat(inside, least, most, greedy) -> self.repeat(inside[0], least, most, greedy),
+        }
+    }
+
+    func choice(self, sides: [Node]) {
+        let ends: [usize] = []
+        var i: usize = 0
+        while i < sides.len() {
+            if i + 1 < sides.len() {
+                let split = self.split(true)
+                self.add(sides[i])
+                ends.push(self.emit(OP_JUMP, NONE, 0))
+                self.aim(split, self.code.len())
+            } else {
+                self.add(sides[i])
+            }
+            i += 1
+        }
+        for end in ends { self.aim(end, self.code.len()) }
+    }
+
+    func repeat(self, inside: Node, least: usize, most: usize, greedy: bool) {
+        var i: usize = 1
+        // `x{2,}` is `xx+`, and `x*` is `(x+)?`: so a turn that matches
+        // nothing ends the loop the way a backtracking engine ends it.
+        while i < least && !self.failed {
+            self.add(inside)
+            i += 1
+        }
+        if most == INFINITE {
+            var skip = NONE
+            if least == 0 { skip = self.split(greedy) }
+            let top = self.code.len()
+            self.add(inside)
+            let next = self.code.len() + 1
+            if greedy { self.emit(OP_SPLIT, top, next); } else { self.emit(OP_SPLIT, next, top); }
+            if least == 0 { self.aim(skip, self.code.len()) }
+            return
+        }
+        if least > 0 { self.add(inside) }
+        let skips: [usize] = []
+        i = least
+        while i < most && !self.failed {
+            skips.push(self.split(greedy))
+            self.add(inside)
+            i += 1
+        }
+        for skip in skips { self.aim(skip, self.code.len()) }
+    }
+}
+
+// ── Matching ────────────────────────────────────────────────────────────────
+
+// The ways that are being followed, best first, without doubles.
+class Threads {
+    pcs: [u32],
+    count: usize,
+    // `mark[pc] == turn`: it is in the list.
+    mark: [u32],
+    turn: u32,
+    // `slots` offsets for each place in the list.
+    saved: [usize],
+}
+
+func threads(size: usize, slots: usize) -> Threads {
+    Threads { pcs: array_filled(0u32, size), count: 0, mark: array_filled(0u32, size), turn: 0, saved: array_filled(NONE, size * slots) }
+}
+
+// Work that is left while the ways from one instruction are followed.
+class Stack {
+    // An instruction, or, with the top bit, a slot to put back.
+    what: [usize],
+    value: [usize],
+}
+
+// What a search needs, kept from one search of a text to the next.
+class Machine {
+    now: Threads,
+    next: Threads,
+    stack: Stack,
+    slots: [usize],
+}
+
+func machine(size: usize, wide: usize) -> Machine {
+    Machine {
+        now: threads(size, wide), next: threads(size, wide),
+        stack: Stack { what: [], value: [] }, slots: array_filled(NONE, wide),
+    }
+}
+
+let PUT_BACK: usize = 0x8000000000000000;
+
+// A regular expression, ready to search. It may be used from any number of
+// places at once: a search keeps nothing in it.
+public class Regex {
+    pattern: String,
+    code: [Inst],
+    sets: [CharSet],
+    names: [String],
+    // The bytes a match can start with, when it must start with one of them:
+    // 256 flags. Empty when a match may be empty or start at a place.
+    starts: [bool],
+    // Whether a match can only be at the start of the text.
+    anchored: bool,
+}
+
+// Where a match is, and the text itself.
+public struct Match {
+    public start: usize,
+    public end: usize,
+    public text: String,
+}
+
+// A match with its groups. Group 0 is the whole match.
+public class Captures {
+    source: String,
+    slots: [usize],
+    names: [String],
+}
+
+extend Captures {
+    // The number of groups, group 0 included.
+    public func len(self) -> usize { self.names.len() }
+
+    // Where group `n` matched, or `nil` when it took no part.
+    public func get(self, n: usize) -> Match? {
+        if n >= self.names.len() || self.slots[n * 2 + 1] == NONE || self.slots[n * 2] == NONE {
+            return nil
+        }
+        let (start, end) = (self.slots[n * 2], self.slots[n * 2 + 1])
+        Match { start: start, end: end, text: self.source.slice(start, end) }
+    }
+
+    // The text of group `n`, or `nil` when it took no part.
+    public func text(self, n: usize) -> String? {
+        if let m = self.get(n) { m.text } else { nil }
+    }
+
+    // The text of the group called `name`, or `nil`.
+    public func name(self, name: String) -> String? {
+        var i: usize = 1
+        while i < self.names.len() {
+            if self.names[i] == name {
+                return self.text(i)
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // `template` with `$1`, `$name`, `${name}` and `$$` filled in. A group
+    // that took no part, or does not exist, gives nothing.
+    public func expand(self, template: String) -> String {
+        if !template.contains("$") {
+            return template
+        }
+        let b = template.bytes()
+        var out = "".to_string()
+        var i: usize = 0
+        var plain: usize = 0
+        while i < b.len() {
+            if b[i] != 36 || i + 1 >= b.len() {
+                i += 1
+                continue
+            }
+            var start = i + 1
+            var end = start
+            var next = start
+            if b[start] == 36 {
+                out += template.slice(plain, start)
+                i += 2
+                plain = i
+                continue
+            }
+            if b[start] == 123 {
+                start += 1
+                end = start
+                while end < b.len() && b[end] != 125 { end += 1 }
+                next = end + 1
+                if end >= b.len() {
+                    i += 1
+                    continue
+                }
+            } else {
+                while end < b.len() && is_word(b[end] as u32) { end += 1 }
+                next = end
+                if end == start {
+                    i += 1
+                    continue
+                }
+            }
+            out += template.slice(plain, i)
+            let key = template.slice(start, end)
+            let found = if let n = key.parse_i64() { if n >= 0 { self.text(n as usize) } else { nil } } else { self.name(key) }
+            if let text = found { out += text }
+            i = next
+            plain = next
+        }
+        out + template.slice(plain, b.len())
+    }
+}
+
+// The character of `bytes` at `at`, and its length.
+func decode(bytes: [u8], at: usize) -> (u32, usize) {
+    let a = bytes[at] as u32
+    if a < 0x80 { return (a, 1) }
+    let b = (bytes[at + 1] & 0x3F) as u32
+    if a < 0xE0 { return (((a & 0x1F) << 6) | b, 2) }
+    let c = (bytes[at + 2] & 0x3F) as u32
+    if a < 0xF0 { return (((a & 0x0F) << 12) | (b << 6) | c, 3) }
+    (((a & 0x07) << 18) | (b << 12) | (c << 6) | (bytes[at + 3] & 0x3F) as u32, 4)
+}
+
+func byte_is_word(bytes: [u8], at: usize) -> bool {
+    at < bytes.len() && is_word(bytes[at] as u32)
+}
+
+// Whether the place `kind` is at `at`.
+func is_at(kind: usize, bytes: [u8], at: usize) -> bool {
+    let k = kind as i64
+    if k == PLACE_START { return at == 0 }
+    if k == PLACE_END { return at == bytes.len() }
+    if k == PLACE_LINE_START { return at == 0 || bytes[at - 1] == 10 }
+    if k == PLACE_LINE_END { return at == bytes.len() || bytes[at] == 10 }
+    let edge = (at > 0 && byte_is_word(bytes, at - 1)) != byte_is_word(bytes, at)
+    if k == PLACE_WORD { edge } else { !edge }
+}
+
+extend Regex {
+    // Compiles a pattern.
+    public func new(pattern: String) -> Result[Regex, RegexError] {
+        let chars = pattern.chars()
+        let offsets: [usize] = []
+        var at: usize = 0
+        for c in chars {
+            offsets.push(at)
+            at += if c < 0x80 { 1usize } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        }
+        offsets.push(at)
+        let p = Parser {
+            chars: chars, offsets: offsets, at: 0, sets: [], names: ["".to_string()],
+            flags: Flags { fold: false, lines: false, dot_all: false }, depth: 0,
+        }
+        let tree = p.choice()?
+        if p.more() {
+            return Result.Err(p.wrong("this `)` closes nothing"))
+        }
+        let b = Builder { code: [], failed: false }
+        b.emit(OP_SAVE, 0, 0);
+        b.add(tree)
+        b.emit(OP_SAVE, 1, 0);
+        b.emit(OP_MATCH, 0, 0);
+        if b.failed {
+            return Result.Err(RegexError.TooLarge)
+        }
+        let re = Regex { pattern: pattern, code: b.code, sets: p.sets, names: p.names, starts: [], anchored: false }
+        re.look_ahead()
+        Result.Ok(re)
+    }
+
+    // Finds what a match can start with.
+    func look_ahead(self) {
+        let starts = array_filled(false, 256)
+        let seen = array_filled(false, self.code.len())
+        let todo = [0usize]
+        var anchored = true
+        var known = true
+        while let pc = todo.pop() {
+            if seen[pc] { continue }
+            seen[pc] = true
+            let i = self.code[pc]
+            if i.op == OP_ONE {
+                anchored = false
+                let set = self.sets[i.x]
+                var c: u32 = 0
+                while c < 128 {
+                    if holds(set, c) { starts[c as usize] = true }
+                    c += 1
+                }
+                // Beyond ASCII: any byte that starts a character.
+                let r = set.ranges
+                if r.len() > 0 && r[r.len() - 1] >= 128 {
+                    c = 0xC2
+                    while c < 0xF5 { starts[c as usize] = true; c += 1 }
+                }
+            } else if i.op == OP_SPLIT {
+                todo.push(i.x)
+                todo.push(i.y)
+            } else if i.op == OP_JUMP {
+                todo.push(i.x)
+            } else if i.op == OP_SAVE {
+                todo.push(pc + 1)
+            } else if i.op == OP_PLACE && i.x as i64 == PLACE_START {
+                known = false
+            } else {
+                anchored = false
+                known = false
+            }
+        }
+        self.anchored = anchored
+        if known { self.starts = starts }
+    }
+
+    // The pattern it was made from.
+    public func pattern(self) -> String { self.pattern }
+
+    // The number of groups, group 0 (the whole match) included.
+    public func group_count(self) -> usize { self.names.len() }
+
+    // The names of the groups by number, "" for one without.
+    public func group_names(self) -> [String] { self.names.map(func(n) { n }) }
+
+    // Follows every way from `pc` that reads nothing, best first.
+    func follow(self, list: Threads, stack: Stack, first: usize, bytes: [u8], at: usize, slots: [usize]) {
+        let wide = slots.len()
+        stack.what.push(first)
+        stack.value.push(0)
+        while let what = stack.what.pop() {
+            let value = stack.value.pop()!
+            if what & PUT_BACK != 0 {
+                slots[what ^ PUT_BACK] = value
+                continue
+            }
+            var pc = what
+            loop {
+                if list.mark[pc] == list.turn { break }
+                list.mark[pc] = list.turn
+                let i = self.code[pc]
+                if i.op == OP_SPLIT {
+                    stack.what.push(i.y)
+                    stack.value.push(0)
+                    pc = i.x
+                } else if i.op == OP_JUMP {
+                    pc = i.x
+                } else if i.op == OP_SAVE {
+                    if i.x < wide {
+                        stack.what.push(i.x | PUT_BACK)
+                        stack.value.push(slots[i.x])
+                        slots[i.x] = at
+                    }
+                    pc += 1
+                } else if i.op == OP_PLACE {
+                    if !is_at(i.x, bytes, at) { break }
+                    pc += 1
+                } else {
+                    let n = list.count
+                    list.pcs[n] = pc as u32
+                    list.count = n + 1
+                    var k: usize = 0
+                    while k < wide {
+                        list.saved[n * wide + k] = slots[k]
+                        k += 1
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    // The slots of the first match at or after `from`, or an empty array. As
+    // many are kept as `m` has: 0 to know whether, 2 to know where.
+    func run(self, m: Machine, bytes: [u8], from: usize) -> [usize] {
+        let wide = m.slots.len()
+        var now = m.now
+        var next = m.next
+        let stack = m.stack
+        let slots = m.slots
+        var best: [usize] = []
+        var found = false
+        var at = from
+        let n = bytes.len()
+        let quick = self.starts.len() > 0
+        now.count = 0
+        now.turn += 1
+        loop {
+            if now.count == 0 {
+                if found || (self.anchored && at > 0) { break }
+                if quick {
+                    while at < n && !self.starts[bytes[at] as usize] { at += 1 }
+                    if at >= n { break }
+                }
+            }
+            if !found && (!self.anchored || at == 0) {
+                self.follow(now, stack, 0, bytes, at, slots)
+            }
+            var c: u32 = 0xFFFFFFFF
+            var length: usize = 0
+            if at < n {
+                let (character, bytes_of_it) = decode(bytes, at)
+                c = character
+                length = bytes_of_it
+            }
+            next.count = 0
+            next.turn += 1
+            var t: usize = 0
+            while t < now.count {
+                let pc = now.pcs[t] as usize
+                let i = self.code[pc]
+                if i.op == OP_MATCH {
+                    // The ways after this one are worse.
+                    found = true
+                    best = array_filled(NONE, wide)
+                    var k: usize = 0
+                    while k < wide {
+                        best[k] = now.saved[t * wide + k]
+                        k += 1
+                    }
+                    break
+                }
+                if length > 0 && holds(self.sets[i.x], c) {
+                    var k: usize = 0
+                    while k < wide {
+                        slots[k] = now.saved[t * wide + k]
+                        k += 1
+                    }
+                    self.follow(next, stack, pc + 1, bytes, at + length, slots)
+                }
+                t += 1
+            }
+            var k: usize = 0
+            while k < wide {
+                slots[k] = NONE
+                k += 1
+            }
+            if length == 0 || (found && wide == 0) { break }
+            at += length
+            let swap = now
+            now = next
+            next = swap
+        }
+        if found && wide == 0 { [NONE] } else { best }
+    }
+
+    // Whether the pattern matches anywhere in `text`.
+    public func is_match(self, text: String) -> bool {
+        self.run(machine(self.code.len(), 0), text.bytes(), 0).len() > 0
+    }
+
+    // The first match, or `nil`.
+    public func find(self, text: String) -> Match? {
+        self.find_from(text, 0)
+    }
+
+    // The first match that starts at byte `from` or later. `^` and `\b` still
+    // see the text before it. Panics unless `from` is the edge of a character.
+    public func find_from(self, text: String, from: usize) -> Match? {
+        text.slice(from, text.len());
+        let slots = self.run(machine(self.code.len(), 2), text.bytes(), from)
+        if slots.len() == 0 {
+            return nil
+        }
+        Match { start: slots[0], end: slots[1], text: text.slice(slots[0], slots[1]) }
+    }
+
+    // The first match with its groups, or `nil`.
+    public func captures(self, text: String) -> Captures? {
+        let slots = self.run(machine(self.code.len(), self.names.len() * 2), text.bytes(), 0)
+        if slots.len() == 0 {
+            return nil
+        }
+        Captures { source: text, slots: slots, names: self.names }
+    }
+
+    // Calls `each` with the slots of every match, from left to right, none
+    // overlapping another. An empty match right after a match is passed over.
+    func each(self, bytes: [u8], wide: usize, each: func([usize])) {
+        var at: usize = 0
+        var last = NONE
+        let m = machine(self.code.len(), wide)
+        while at <= bytes.len() {
+            let slots = self.run(m, bytes, at)
+            if slots.len() == 0 { return }
+            let (start, end) = (slots[0], slots[1])
+            if start == end {
+                at = if end < bytes.len() { end + decode(bytes, end).1 } else { end + 1 }
+                if last == end { continue }
+            } else {
+                at = end
+            }
+            last = end
+            each(slots)
+        }
+    }
+
+    // Every match, from left to right, none overlapping another.
+    public func find_all(self, text: String) -> [Match] {
+        let out: [Match] = []
+        self.each(text.bytes(), 2, func(s) { out.push(Match { start: s[0], end: s[1], text: text.slice(s[0], s[1]) }) })
+        out
+    }
+
+    // Every match with its groups.
+    public func captures_all(self, text: String) -> [Captures] {
+        let out: [Captures] = []
+        self.each(text.bytes(), self.names.len() * 2, func(s) { out.push(Captures { source: text, slots: s, names: self.names }) })
+        out
+    }
+
+    // `text` with every match replaced by `template`, in which `$1`, `$name`
+    // and `${name}` stand for groups and `$$` for `$`.
+    public func replace_all(self, text: String, template: String) -> String {
+        self.replace_with(text, func(c) { c.expand(template) })
+    }
+
+    // The same for the first match only.
+    public func replace(self, text: String, template: String) -> String {
+        if let c = self.captures(text) {
+            return text.slice(0, c.slots[0]) + c.expand(template) + text.slice(c.slots[1], text.len())
+        }
+        text
+    }
+
+    // `text` with every match replaced by what `by` makes of it.
+    public func replace_with(self, text: String, by: func(Captures) -> String) -> String {
+        var out = "".to_string()
+        var at: usize = 0
+        for c in self.captures_all(text) {
+            out += text.slice(at, c.slots[0])
+            out += by(c)
+            at = c.slots[1]
+        }
+        out + text.slice(at, text.len())
+    }
+
+    // The pieces of `text` between the matches.
+    public func split(self, text: String) -> [String] {
+        let out: [String] = []
+        var at: usize = 0
+        for m in self.find_all(text) {
+            out.push(text.slice(at, m.start))
+            at = m.end
+        }
+        out.push(text.slice(at, text.len()))
+        out
+    }
+}
+
+// `text` as a pattern that matches exactly it.
+public func escape(text: String) -> String {
+    let out: [u8] = []
+    for b in text.bytes() {
+        if "\\.+*?()|[]{}^$#&-~".bytes().contains(b) {
+            out.push(92)
+        }
+        out.push(b)
+    }
+    string_from_utf8(out)!
+}

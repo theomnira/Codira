@@ -740,6 +740,7 @@ dependencies = [
  "log",
  "pretty_env_logger",
  "rcgen",
+ "regex-lite",
  "rustls",
  "semver",
  "serde_json",

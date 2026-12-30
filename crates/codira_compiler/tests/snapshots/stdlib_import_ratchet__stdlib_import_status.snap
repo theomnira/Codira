@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-99 of 120 std modules are importable from a program
+100 of 121 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -95,6 +95,7 @@ importable:
   std.pathlib.path
   std.process.process
   std.random.rng
+  std.regex.regex
   std.result.result
   std.sys.arg
   std.sys.assert_compare

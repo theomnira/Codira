@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (120 files, the prelude included)
+its way. One row per module that exists (121 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 99 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 100 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 1 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 20 | The module's own file has diagnostics. |
-| planned | 48 | No file yet; part of the target layout. |
+| planned | 47 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 99 importable modules, 93 are run end to end by a program against
+Of the 100 importable modules, 94 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -136,6 +136,7 @@ path is given.
 | `std.net.tls` | importable | TLS 1.2 and 1.3 over a `TcpStream`, through the `rustls` crate with the `ring` provider (no protocol or cryptography of ours): `tls_client_config` (platform roots, or the bundled Mozilla roots when the platform has none, plus PEM authorities you pass), `tls_client_config_pinned` (only yours), `tls_server_config` (PEM chain and key), `tls_connect`, `tls_accept`, `tls_read_bytes`, `tls_write_all_bytes`, `tls_shutdown`, `tls_close`, `tls_alpn`, `tls_version`, `last_error` (runtime: `trusted_chain_carries_data_both_ways`, the refusals of an untrusted authority, a wrong name, an expired and a not-yet-valid certificate, IP-address names, truncation, extra trust anchors, bad configurations; `curl_and_openssl_talk_to_a_codira_https_server` (curl and openssl as peers: TLS 1.2 and 1.3, ALPN, IP and DNS names, 400 KB bodies, refusal without our authority), `a_codira_client_verifies_the_certificates_of_https_servers` (a rustls server: trusted, untrusted, wrong name, expired, other authority, cut connection), `crates/codira/tests/https_services.rs`) | `std.net.socket` | Verification is always on: there is no way to skip it. A connection cut without `close_notify` is `Truncated`. No client certificates, no session resumption control, no post-quantum hybrid key exchange (that needs the aws-lc-rs provider, a C library). Linux tested; macOS and Windows use the same crates (the runtime type-checks for Windows, nothing ran there). | L+CI |
 | `std.process.process` | importable | `Command` (program, args, env, `clear_env`, `current_dir`, stdin/stdout/stderr inherit, pipe or null), `start`, `wait`, `try_wait`, `kill`, `detach`, `write_stdin`, `close_stdin`, `read_to_end`, `run`, `output`; `ExitStatus` (code or signal); `ProcessError` implements `Error` (runtime: four tests in `native_spawn`; `std_process_runs_and_controls_children`, `crates/codira/tests/process_services.rs`) | — | No shell: the program is started directly and arguments are passed as given. Pipes are `std.fs.fs` file handles; read output to the end before `wait` (a full pipe deadlocks); `output` captures stdout only. A child never waited for is a zombie. Tested on Linux. The runtime type-checks for `x86_64-pc-windows-gnu` but nothing here ran on Windows; there, `kill` while another task is waiting for the same child returns an error. | L+CI |
 | `std.random.rng` | importable | xoshiro256** seeded by SplitMix64, against a Rust reference implementation (`std_random_rng_is_xoshiro256_starstar`); `os_random_u64`, `os_random_bytes`, `rng_from_entropy` from the runtime's entropy service (`the_entropy_service_gives_fresh_bytes`) | — | The generator is **not cryptographic**; the `os_random_*` bytes are (the operating system's generator). | L+CI |
+| `std.regex.regex` | importable | `Regex`: `new`, `is_match`, `find`, `find_from`, `find_all`, `captures`, `captures_all`, named groups, `replace`, `replace_all`, `replace_with`, `split`, `escape` (`crates/codira/tests/std_regex.rs`: 12,000 random and 4,000 broken patterns against the `regex-lite` crate) | — | One search takes time linear in the text (no backtracking); finding all matches is one search after another. A pattern is limited in size and depth. ASCII `\d`, `\w`, `\b` and letter case; no back references, look-around or `\p{..}`. | L |
 | `std.result.result` | importable | `Result[T, E]` with `is_ok`, `is_err`, `ok`, `err`, `unwrap_or`, `unwrap_or_else`, `map`, `map_err`, `and_then`, `or`, `expect`, `unwrap`, `from_optional`; `?` on it (`std_result_fs_file_and_text_ascii_read_and_parse_a_file`; `crates/codira/tests/generic_enums.rs`) | — | `unwrap`, `expect` and `expect_err` panic. Cranelift `--jit` refuses `?`. A postcondition about a returned `Result` comes back Unknown from the verifier. | L+CI |
 | `std.sys.arg` | importable | `args`, `argv`, `program_name`, `has_flag`, `get_option`, `positional_arg`, `env_get`, `env_has` as `String`/`String?` (`std_string_modules_work`) | — | Under `codira run` the arguments are the `codira` command line's, not the program's. | L+CI |
 | `std.sys.terminate` | importable | `panic` writes `panic: <message>` and aborts; `assert`, `write_stderr` (`std_sys_terminate_panics_with_its_message`) | — | `debug_assert` follows the runtime's build, not the program's. | L+CI |
@@ -244,7 +245,6 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.text` | planned | application: Unicode (char properties, case, normalization, grapheme segmentation) | `String`, tables (module-level constants) | — | — |
 | `std.encoding` | planned | application: base64/base32/hex (strict and lenient), UTF-16, percent-encoding (replaces `std.base64.*`) | `Result`, growable arrays | Strict decoding by default | — |
 | `std.toml` | planned | application: parse and print TOML | as `std.json.json` | — | — |
-| `std.regex` | planned | application: linear-time regular expressions (no backtracking) | `String`, collections | Linear time: no catastrophic backtracking | — |
 | `std.crypto` | planned | application: hashes (today's `std.crypto.hash`), HMAC, HKDF, AEAD, CSPRNG, constant-time compare, over audited runtime crates | runtime services; secret types | Cryptographic; secrets `secret`-typed | — |
 | `std.compress` | planned | application: deflate/gzip/zlib, zstd, over runtime crates | runtime services | Output size limits (zip bombs) | — |
 | `std.http` | planned | application: HTTPS. The HTTP/1.1 client and server over TCP are `std.http.{message,wire,client,server}` (importable); HTTPS is built (`https://` URLs in the client, `serve_tls_connection` in the server, over `std.net.tls`); what is planned is the rest of the application layer (HTTP/2, cookies, redirects, proxies) | `std.net.socket`, rustls in the runtime | TLS verified by default | — |
