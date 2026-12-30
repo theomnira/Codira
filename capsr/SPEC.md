@@ -1372,6 +1372,13 @@ Read from the Codira sources:
   (for core functions) or shim functions (for stateful ones). No change to
   the code generators beyond the metadata.
 
+Done so far: the slot map is `crates/codira_abi/core_slots.lock`, and
+`crates/codira_abi/tests/core_slots.rs` keeps it: every catalogued function
+has one slot with its present signature, and a digest of the released lines
+stops one being edited or removed. It is a list of names and signatures only;
+nothing calls through slots yet. The `layout_id`/`epoch` fields are not in
+`AssemblyInfo`.
+
 ### 13.4 Splitting the runtime and C API into core and shim
 
 | Goes to the Immutable Core (CJT) | Stays in the versioned shim (private data, may be shared text) |
@@ -1399,7 +1406,7 @@ the riskiest phase.
 | Phase | Content | Exit criterion |
 |---|---|---|
 | 0 | this prototype (`capsr/`, mock runtime) | `capsr-verify all` passes |
-| 1 | slot map + lock test in `codira_abi`; no behaviour change | test in CI |
+| 1 | slot map + lock test in `codira_abi`; no behaviour change (done) | test in CI |
 | 2 | runtime record in `--exe` payloads (`CODIRAX2`); launcher reads it but still uses the built-in runtime | old and new executables run |
 | 3 | runtime core as a freestanding image on Linux x86_64, loaded privately by the launcher behind `CODIRA_CAPSR=1` | full test suite under the flag |
 | 4 | broker per uid, opt-in sharing; `codira doctor`-style report of sharing and fallbacks | memory measured on K >= 8 versions |
