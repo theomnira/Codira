@@ -1,7 +1,7 @@
 # Standard library status
 
 What each module of `std/` does today, what shows it, and what stands in
-its way. One row per module that exists (121 files, the prelude included)
+its way. One row per module that exists (122 files, the prelude included)
 and one per module that is planned. This page says what the standard
 library *is*; [ARCHITECTURE.md](ARCHITECTURE.md) says what it should
 become and [ROADMAP.md](ROADMAP.md) in what order.
@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 100 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 101 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 1 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 20 | The module's own file has diagnostics. |
 | planned | 47 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 100 importable modules, 94 are run end to end by a program against
+Of the 101 importable modules, 95 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -125,6 +125,7 @@ path is given.
 | `std.fs.fs` | importable | open, read, write, seek, size, fsync, close, remove, rename, directory sync (`a_program_writes_and_reads_a_file_through_std_fs`; `fs_and_hash.rs`: `a_codira_program_writes_reads_renames_and_removes_a_file`) | — | Raw addresses: the runtime checks length and non-null only. Errors are negative codes, not `Result`. Durability claimed on Linux only; `fs_sync_dir` unsupported on Windows. Handles are never closed automatically. | L+CI |
 | `std.hashlib.hash` | importable | SipHash-1-3 and SipHash-2-4 (`siphash13`, `siphash13_str`, `siphash13_u64`, `siphash24_*`), `HashKey` (`random()` from the runtime's entropy service), `SipHasher13`; `Hashable` with `hash_keyed` (SipHash) and `hash_value` (unkeyed: the MurmurHash3 finalizer for integers, FNV-1a for `str` and `String`); FNV-1a 64 over bytes, integers, floats, bools; combiners (`std_siphash_matches_the_reference` against a reference checked with the authors' vector and Rust's SipHash; `std_hashlib_hash_is_fnv1a`) | — | SipHash is DoS-resistant under a secret key, **not** a cryptographic hash for integrity; FNV-1a and `hash_value` are **not DoS-resistant**. `combine_hash` mixes weakly. Bytes read as little-endian words on little-endian targets only. | L+CI |
 | `std.hashlib.string_hash` | importable | `hash_string`, `hash_string_bytes`: FNV-1a 64, compared with Rust's (`std_string_modules_work`) | — | **Not cryptographic, not DoS-resistant.** | L+CI |
+| `std.js.value` | importable | `Value`, any JavaScript value held by Codira code, and `Handle` for declaring a class per kind of JavaScript object, in programs built with `codira build --target web` (`crates/codira/tests/web.rs`: `every_value_crosses_and_nothing_leaks`, `calls_wait_for_promises`) | — | A JavaScript value is not checked: what `extern "js"` declares about it is trusted. Only web builds have JavaScript to call. | L |
 | `std.json.json` | importable | `Json` (null, bool, `i64` and `f64` numbers, `String`, arrays, insertion-ordered objects), a strict RFC 8259 parser with positions in its errors, compact and pretty printers whose floats round-trip (into a `String` or a reused `[u8]`), a streaming writer (`JsonWriter`, to a buffer or a file) and a pull parser (`JsonReader`) with the parser's rules and limits, and typed decoding over the reader with the JSONPath and byte offset in its errors (`crates/codira/tests/json.rs`: `conformance_with_the_standard`, `random_values_print_like_serde_json_and_round_trip`, `mutated_texts_agree_with_serde_json`, `random_bytes_and_truncations_never_crash`, `nesting_is_limited`, every case also through the reader and the writer; `json_typed.rs`: `random_records_decode_and_encode_like_serde_json`, `decoding_errors_name_the_path_and_the_byte_offset`, `the_writer_refuses_misplaced_calls`, `the_writer_streams_to_a_file`; `std_json_parses_reads_builds_and_prints`) | — | Never panics on input; nesting limited (128 by default, 1000 at most); size not limited. Duplicate keys rejected by default. Object keys hashed with unseeded FNV-1a: **not DoS-resistant** for large objects. Strings without escapes are views that keep the input alive. No derive: typed decoders and encoders are written by hand. | L |
 | `std.math.constants` | importable | IEEE values of π, e, limits, infinities, NaN (`std_math_constants_are_the_ieee_values`) | — | Constants are niladic functions (`PI()`); module-level `let` constants now exist, and moving to them is an API change left to the module's owner. | L+CI |
 | `std.math.fast` | importable | f32 approximations within their stated error (`std_math_fast_is_within_its_stated_error`) | — | Bounds hold for positive normal inputs only; `fast_pow`, `fast_tan` have none; `fast_ipow_*` is not exact. | L+CI |

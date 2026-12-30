@@ -672,7 +672,9 @@ impl Gen<'_> {
     fn index_into(&mut self, name: &str) -> String {
         let ty = *self.rng.pick(&INTS);
         let value = self.expr(ty, 1);
-        format!("(({value} as usize) % {name}.len())")
+        // Reduced in 64 bits first: a `usize` has 32 on the web, where a
+        // direct cast would pick another element.
+        format!("((({value} as u64) % ({name}.len() as u64)) as usize)")
     }
 
     fn declare(&mut self, name: &str, ty: Ty, shape: Shape) {

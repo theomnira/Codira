@@ -98,6 +98,7 @@ use codira_hir::{
 };
 use inkwell::{
     module::Linkage,
+    types::IntType,
     values::{
         BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, IntValue,
         PointerValue,
@@ -108,10 +109,17 @@ use inkwell::{
 use super::BodyIrGenerator;
 use crate::intrinsics;
 
-/// Where the fields of an array payload are: the fill, the capacity, then
-/// the elements (whose first word is a string buffer's owner).
-const CAPACITY_OFFSET: u64 = 8;
-const ELEMENTS_OFFSET: u64 = 16;
+/// Where the capacity of an array payload is, after its fill, for the type of
+/// both.
+fn capacity_offset(usize_ty: IntType<'_>) -> IntValue<'_> {
+    usize_ty.const_int(u64::from(usize_ty.get_bit_width()) / 8, false)
+}
+
+/// Where the elements of an array payload are, after the capacity. The first
+/// word of a string buffer's is its owner.
+fn elements_offset(usize_ty: IntType<'_>) -> IntValue<'_> {
+    usize_ty.const_int(u64::from(usize_ty.get_bit_width()) / 4, false)
+}
 
 /// The least a temporary's plan allocates when it needs a new buffer: room
 /// for the temporaries of the plans after it in the same function.
@@ -367,21 +375,14 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .set_atomic_ordering(AtomicOrdering::Monotonic)
             .expect("a load can be atomic");
         fill_load.set_alignment(8).expect("a load has an alignment");
-        let capacity_ptr = self.byte_offset(
-            payload,
-            usize_ty.const_int(CAPACITY_OFFSET, false),
-            "string.capacity_ptr",
-        );
+        let capacity_ptr =
+            self.byte_offset(payload, capacity_offset(usize_ty), "string.capacity_ptr");
         let capacity = self
             .builder
             .build_load(usize_ty, capacity_ptr, "string.capacity")
             .expect("failed to load a buffer's capacity")
             .into_int_value();
-        let elements = self.byte_offset(
-            payload,
-            usize_ty.const_int(ELEMENTS_OFFSET, false),
-            "string.elements",
-        );
+        let elements = self.byte_offset(payload, elements_offset(usize_ty), "string.elements");
         let owner = self
             .builder
             .build_load(usize_ty, elements, "string.owner")
@@ -453,7 +454,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         self.builder.position_at_end(fast);
         let at = self
             .builder
-            .build_int_add(end, usize_ty.const_int(ELEMENTS_OFFSET, false), "at")
+            .build_int_add(end, elements_offset(usize_ty), "at")
             .expect("failed to add");
         let destination = self.byte_offset(payload, at, "string.dest");
         let written = write(self, destination);
@@ -1100,11 +1101,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             .build_load(ptr_ty, last, "kept.payload")
             .expect(ok)
             .into_pointer_value();
-        let capacity_ptr = self.byte_offset(
-            payload,
-            usize_ty.const_int(CAPACITY_OFFSET, false),
-            "kept.capacity_ptr",
-        );
+        let capacity_ptr =
+            self.byte_offset(payload, capacity_offset(usize_ty), "kept.capacity_ptr");
         let old = self
             .builder
             .build_load(usize_ty, capacity_ptr, "kept.capacity")

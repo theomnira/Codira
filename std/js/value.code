@@ -1,0 +1,32 @@
+// std/js/value.code
+// JavaScript values held by Codira code, in programs built for the web
+// (`codira build --target web`).
+//
+// A `Value` is an object of the garbage collector that stands for one
+// JavaScript value: whatever a function declared in an `extern "js"` block
+// returned, or what JavaScript passed to an `@export` function. JavaScript
+// keeps the value alive until the collector frees the `Value`.
+//
+//     import std.js.value.{Value}
+//
+//     extern "js" {
+//         @js("document.createElement")
+//         func create_element(tag: String) -> Value;
+//         @js("set textContent")
+//         func set_text(element: Value, text: String);
+//     }
+//
+// A module that binds one kind of JavaScript object declares its own class
+// with a `Handle` as its only field, so that kinds are not mixed up:
+//
+//     class Chart { js: Handle }
+
+/// Where JavaScript keeps a value. Only the runtime makes one.
+public struct Handle {
+    _index: u32,
+}
+
+/// Any JavaScript value.
+public class Value {
+    js: Handle,
+}

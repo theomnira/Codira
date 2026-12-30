@@ -516,6 +516,13 @@ impl EnumVariant {
         u32::from(self.id.into_raw())
     }
 
+    /// The labels of the payload fields (`radius` in `Circle(radius: f64)`).
+    pub fn field_labels(self, db: &dyn HirDatabase) -> Vec<Option<Name>> {
+        let data = self.parent.data(db);
+        let labels = data.variants[self.id].fields.iter();
+        labels.map(|field| field.label.clone()).collect()
+    }
+
     pub fn kind(self, db: &dyn HirDatabase) -> VariantKind {
         self.parent.data(db).variants[self.id].kind
     }

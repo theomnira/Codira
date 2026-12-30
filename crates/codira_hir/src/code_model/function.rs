@@ -105,6 +105,12 @@ pub struct FunctionData {
     /// exists in the object file but is not exported from the assembly, so
     /// no external caller can find it.
     export_abi: Option<String>,
+    /// What an `extern "js"` declaration names in JavaScript.
+    js_import: Option<JsImport>,
+    /// Whether this function carries `@async`: exported to JavaScript as a
+    /// function that returns a promise, or imported from it as one whose
+    /// promise the call waits for.
+    is_async: bool,
     /// The well-formed `@asm(...)` variants on this function, in source order.
     /// Malformed ones are left out here and reported by
     /// `ExprValidator::validate_inline_asm`, which reads the attributes again.
@@ -125,6 +131,53 @@ pub struct FunctionData {
     /// resolver binds to the enclosing `extend`'s type. An explicit
     /// ascription (`self: BitSet`) is honoured as written.
     self_param: Option<LocalTypeRefId>,
+}
+
+/// The ABI of a bare `@export`, and of an `extern "js"` block: values cross
+/// to and from JavaScript through glue the compiler writes.
+pub const JS_ABI: &str = "js";
+
+/// What a function declared in an `extern "js"` block stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsImport {
+    /// The module it is imported from, as in `extern "js:./chart.js"`; a
+    /// global when there is none.
+    pub module: Option<String>,
+    /// The text of its `@js("…")` attribute, else its own name: the path of
+    /// a function (`document.createElement`), or `new`, `get`, `set`,
+    /// `call` or `value` and a name.
+    pub binding: String,
+}
+
+fn has_attribute(src: &ast::FunctionDef, name: &str) -> bool {
+    attribute(src, name).is_some()
+}
+
+fn attribute(src: &ast::FunctionDef, name: &str) -> Option<ast::Attribute> {
+    src.attribute_list()?.attributes().find(|attr| {
+        attr.path().and_then(|p| p.segment()).is_some_and(
+            |s| matches!(s.kind(), Some(ast::PathSegmentKind::Name(n)) if n.text() == name),
+        )
+    })
+}
+
+fn js_import(src: &ast::FunctionDef) -> Option<JsImport> {
+    let block = src.syntax().ancestors().find_map(ast::ExternBlock::cast)?;
+    let abi = block
+        .syntax()
+        .children_with_tokens()
+        .filter_map(codira_syntax::SyntaxElement::into_token)
+        .find(|token| token.kind() == codira_syntax::SyntaxKind::STRING)?;
+    let abi = abi.text().trim_matches('"').to_owned();
+    let module = match abi.strip_prefix(JS_ABI)? {
+        "" => None,
+        module => Some(module.strip_prefix(':')?.to_owned()),
+    };
+    let binding = attribute(src, "js")
+        .and_then(|attr| attr.arg_list()?.args().next())
+        .map(|arg| arg.syntax().text().to_string().trim_matches('"').to_owned())
+        .or_else(|| src.name().map(|name| name.text().to_string()))?;
+    Some(JsImport { module, binding })
 }
 
 /// A hidden generic parameter of a function: the associated type `assoc` of
@@ -251,6 +304,10 @@ impl FunctionData {
         // flag, so a future `@export("C++")` (which needs mangled-linkage
         // metadata, see LANGUAGE_SPEC section 10) is a change here and not a
         // change to the shape of the data.
+        //
+        // A bare `@export` is a function for JavaScript and TypeScript: any
+        // type can cross, through glue the compiler writes. Its ABI is
+        // recorded as `JS_ABI`.
         let export_abi = src.attribute_list().and_then(|attrs| {
             attrs.attributes().find_map(|attr| {
                 let is_export = attr
@@ -260,10 +317,14 @@ impl FunctionData {
                 if !is_export {
                     return None;
                 }
-                let arg = attr.arg_list()?.args().next()?;
+                let Some(arg) = attr.arg_list().and_then(|list| list.args().next()) else {
+                    return Some(JS_ABI.to_owned());
+                };
                 Some(arg.syntax().text().to_string().trim_matches('"').to_string())
             })
         });
+        let js_import = js_import(&src);
+        let is_async = has_attribute(&src, "async");
 
         let asm_variants = crate::inline_asm::asm_variants(&src).0.into_boxed_slice();
 
@@ -339,6 +400,8 @@ impl FunctionData {
             is_error_conversion,
             is_inline,
             export_abi,
+            js_import,
+            is_async,
             asm_variants,
             self_param,
         })
@@ -483,6 +546,16 @@ impl FunctionData {
         self.export_abi.as_deref()
     }
 
+    /// What this `extern "js"` declaration names, if it is one.
+    pub fn js_import(&self) -> Option<&JsImport> {
+        self.js_import.as_ref()
+    }
+
+    /// Whether this function carries `@async`.
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+
     /// The well-formed `@asm(...)` variants on this function.
     pub fn asm_variants(&self) -> &[crate::inline_asm::AsmVariant] {
         &self.asm_variants
@@ -596,6 +669,18 @@ impl Function {
     /// platform already understands.
     pub fn export_abi(self, db: &dyn HirDatabase) -> Option<String> {
         self.data(db).export_abi().map(ToString::to_string)
+    }
+
+    /// What this function names in JavaScript, when it is declared in an
+    /// `extern "js"` block.
+    pub fn js_import(self, db: &dyn HirDatabase) -> Option<JsImport> {
+        self.data(db).js_import().cloned()
+    }
+
+    /// Whether this function carries `@async` (see
+    /// [`FunctionData::is_async`]).
+    pub fn is_async(self, db: &dyn HirDatabase) -> bool {
+        self.data(db).is_async()
     }
 
     /// Whether this function is a `@test` the `codira test` runner calls.

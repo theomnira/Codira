@@ -27,7 +27,7 @@ pub(crate) use self::{
 };
 pub use self::{
     effect::{Effect, EffectData, EffectOpSig},
-    function::{Function, FunctionData},
+    function::{Function, FunctionData, JsImport, JS_ABI},
     module::{Module, ModuleDef},
     package::Package,
     primitive_type::PrimitiveType,

@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-100 of 121 std files check clean
+101 of 122 std files check clean
 0 syntax, 1089 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
@@ -90,6 +90,7 @@ snapshot_kind: text
    0 syntax     0 semantic  http/server.code
    0 syntax     0 semantic  http/wire.code
    0 syntax     0 semantic  iter/iter.code
+   0 syntax     0 semantic  js/value.code
    0 syntax     0 semantic  json/json.code
    0 syntax     0 semantic  math/constants.code
    0 syntax     0 semantic  math/fast.code

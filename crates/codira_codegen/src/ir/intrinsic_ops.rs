@@ -346,7 +346,7 @@ pub fn gen_intrinsic<'ink>(
         return Ok(Some(result));
     }
 
-    if let Some(result) = gen_str_accessor(name, args, context, builder)? {
+    if let Some(result) = gen_str_accessor(name, args, context, builder, target_data)? {
         return Ok(Some(result));
     }
 
@@ -369,9 +369,10 @@ fn gen_str_accessor<'ink>(
     args: &[BasicMetadataValueEnum<'ink>],
     context: &'ink Context,
     builder: &Builder<'ink>,
+    target_data: &inkwell::targets::TargetData,
 ) -> Result<Option<BasicValueEnum<'ink>>, IntrinsicError> {
     if name == "string_data" {
-        return gen_string_data(args, context, builder).map(Some);
+        return gen_string_data(args, context, builder, target_data).map(Some);
     }
     let field = match name {
         "str_data" => 0,
@@ -398,7 +399,7 @@ fn gen_str_accessor<'ink>(
     let address = builder
         .build_ptr_to_int(
             extracted.into_pointer_value(),
-            context.i64_type(),
+            context.ptr_sized_int_type(target_data, None),
             "intrinsic.str.addr",
         )
         .expect("could not build address cast for a string literal");
@@ -412,7 +413,7 @@ fn gen_str_accessor<'ink>(
 /// A `String` value is `{ ptr buf, usize start, usize len }`, where `buf` is
 /// the handle of a `[u8]` array object: its first word points at the
 /// payload, `{ usize len, usize capacity, u8 elements[] }`. The bytes are
-/// at `payload + 16 + start`. The address is valid while the `String` is
+/// after the two `usize`s and `start`. The address is valid while the `String` is
 /// live and nothing appends to its buffer; the length is `s.len()`. An
 /// empty `String` may have no buffer at all (`buf` null), so this must only
 /// be called on a non-empty one: the load of the payload would fault.
@@ -420,6 +421,7 @@ fn gen_string_data<'ink>(
     args: &[BasicMetadataValueEnum<'ink>],
     context: &'ink Context,
     builder: &Builder<'ink>,
+    target_data: &inkwell::targets::TargetData,
 ) -> Result<BasicValueEnum<'ink>, IntrinsicError> {
     if args.len() != 1 {
         return Err(IntrinsicError::Arity {
@@ -446,12 +448,13 @@ fn gen_string_data<'ink>(
         .build_load(ptr_type, buf, "string.payload")
         .expect("could not load a string's payload")
         .into_pointer_value();
-    let i64_type = context.i64_type();
+    let usize_type = context.ptr_sized_int_type(target_data, None);
+    let header = 2 * target_data.get_store_size(&usize_type);
     let offset = builder
-        .build_int_add(i64_type.const_int(16, false), start, "string.offset")
+        .build_int_add(usize_type.const_int(header, false), start, "string.offset")
         .expect("could not offset into a string's payload");
     let address = builder
-        .build_ptr_to_int(payload, i64_type, "string.payload.addr")
+        .build_ptr_to_int(payload, usize_type, "string.payload.addr")
         .expect("could not build address cast for a string");
     let data = builder
         .build_int_add(address, offset, "string.data.addr")

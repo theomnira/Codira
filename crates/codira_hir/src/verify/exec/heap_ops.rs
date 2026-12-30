@@ -160,6 +160,15 @@ impl<'ctx> Exec<'_, 'ctx> {
         self.fresh_value_depth(ty, hint, 0)
     }
 
+    /// The bits of a `usize` of the target.
+    fn address_width(&self) -> u32 {
+        let layout = self.db.target_data_layout();
+        super::int_width(crate::ResolveBitness::resolve(
+            &crate::IntTy::usize(),
+            &layout,
+        ))
+    }
+
     /// A fresh `str` or `String` value.
     ///
     /// Every such value is a run of bytes that its owner keeps alive for as
@@ -174,16 +183,17 @@ impl<'ctx> Exec<'_, 'ctx> {
     /// (see `text_part`), so `readable(str_data(s), str_len(s))` is provable
     /// and `readable(str_data(s), str_len(s) + 1)` is not.
     pub(super) fn new_text(&self, hint: &str) -> Sym<'ctx> {
+        let width = self.address_width();
         let data = self
             .ctx
-            .bv_var(&self.fresh_name(&format!("{hint}_data")), 64);
+            .bv_var(&self.fresh_name(&format!("{hint}_data")), width);
         let len = self
             .ctx
-            .bv_var(&self.fresh_name(&format!("{hint}_len")), 64);
+            .bv_var(&self.fresh_name(&format!("{hint}_len")), width);
         // True in every state, so in every premise (a loop's included): the
         // length is at most `isize::MAX` and the bytes do not wrap the
         // address space.
-        let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+        let max = self.ctx.bv_lit((1 << (width - 1)) - 1, width);
         self.defs.borrow_mut().push(len.ule(max));
         self.defs.borrow_mut().push(data.ule(data.add(len)));
         let mut texts = self.texts.borrow_mut();
@@ -204,7 +214,7 @@ impl<'ctx> Exec<'_, 'ctx> {
         let Kind::Int(int) = super::kind_of(self.db, ty) else {
             return None;
         };
-        if super::int_width(int) != 64 {
+        if super::int_width(int) != len.width() {
             return None;
         }
         Some(Sym::Int(if want_len { len } else { data }, int))
@@ -513,14 +523,15 @@ impl<'ctx> Exec<'_, 'ctx> {
         // (codira_memory's gc/heap.rs) multiplies the stride by the capacity
         // with `checked_mul` and builds a `Layout`, which refuses more, and
         // both allocating and growing an array go through it. With elements
-        // of a byte or more the length, at most the capacity, is at most
-        // `i64::MAX` -- in every state, so the fact holds everywhere.
+        // of a byte or more the length, at most the capacity, is at most the
+        // target's `isize::MAX` -- in every state, so the fact holds everywhere.
         let sized = matches!(
             super::kind_of(self.db, elem),
             Kind::Int(_) | Kind::Bool | Kind::Class | Kind::Array
         );
         if sized && len.width() == 64 {
-            let max = self.ctx.bv_lit(i64::MAX as u128, 64);
+            let max = (1 << (self.address_width() - 1)) - 1;
+            let max = self.ctx.bv_lit(max, 64);
             self.defs.borrow_mut().push(len.ule(max));
         }
         len
