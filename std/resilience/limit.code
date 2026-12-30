@@ -1,0 +1,86 @@
+// std/resilience/limit.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 30, 2026
+//
+// Functionality:
+// - A token bucket rate limiter: it holds up to `capacity` tokens, gains
+//   `per_second` of them each second, and a call that can pay is let through.
+//   The arithmetic is on whole thousandths of a token, so it does not drift.
+//
+// One thread: the bucket is not synchronised. `capacity` and `per_second`
+// are read as at most 1_000_000_000.
+
+import root.time.clock.{Clock};
+
+func LARGEST() -> u64 { return 1000000000; }
+
+public class TokenBucket {
+    clock: Clock,
+    // In thousandths of a token.
+    capacity: u64,
+    level: u64,
+    per_second: u64,
+    seen: u64,
+}
+
+// A full bucket.
+public func token_bucket(capacity: u64, per_second: u64, clock: Clock) -> TokenBucket {
+    let c = if capacity > LARGEST() { LARGEST() } else { capacity }
+    let r = if per_second > LARGEST() { LARGEST() } else { per_second }
+    TokenBucket { clock: clock, capacity: c * 1000, level: c * 1000, per_second: r, seen: clock.now_millis() }
+}
+
+extend TokenBucket {
+    func refill(self) {
+        let now = self.clock.now_millis()
+        let elapsed = now - self.seen
+        self.seen = now
+        if self.per_second == 0 {
+            return
+        }
+        // `per_second` tokens a second are `per_second` thousandths a millisecond.
+        let room = self.capacity - self.level
+        if elapsed > room / self.per_second {
+            self.level = self.capacity
+        } else {
+            self.level += elapsed * self.per_second
+        }
+    }
+
+    // Takes `tokens` if the bucket has them.
+    public func try_take(self, tokens: u64) -> bool {
+        self.refill()
+        if tokens > self.capacity / 1000 {
+            return false
+        }
+        let cost = tokens * 1000
+        if cost > self.level {
+            return false
+        }
+        self.level -= cost
+        true
+    }
+
+    // The whole tokens the bucket holds now.
+    public func available(self) -> u64 {
+        self.refill()
+        self.level / 1000
+    }
+
+    // How long until `tokens` can be taken: 0 if now, nil if never.
+    public func wait_millis(self, tokens: u64) -> u64? {
+        self.refill()
+        if tokens > self.capacity / 1000 {
+            return nil
+        }
+        let cost = tokens * 1000
+        if cost <= self.level {
+            return 0
+        }
+        if self.per_second == 0 {
+            return nil
+        }
+        (cost - self.level + self.per_second - 1) / self.per_second
+    }
+}

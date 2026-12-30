@@ -1,0 +1,170 @@
+// std/resilience/breaker.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 30, 2026
+//
+// Functionality:
+// - A circuit breaker: after too large a share of calls has failed, it
+//   refuses further calls for a while, then lets one probe through; the
+//   probe's result closes the circuit or opens it again.
+//
+//     let permit = breaker.admit()
+//     if let p = permit { breaker.record(p, call_succeeded) }
+//
+// Failures are counted in fixed windows of `window_millis`. A permit belongs
+// to the state it was given in: a result that arrives after the breaker has
+// moved on is ignored, so a slow old call cannot close an open circuit. A
+// probe that reports nothing for `open_millis` is given up and another is
+// let through. One thread: the breaker is not synchronised. The features
+// follow those of `seatbelt` in microsoft/oxidizer; the code is Codira's own.
+
+import root.result.result.{Result};
+import root.time.clock.{Clock};
+
+public enum BreakerState {
+    // Calls go through and their results are counted.
+    Closed
+    // Calls are refused.
+    Open
+    // One probe at a time goes through.
+    HalfOpen
+}
+
+public struct BreakerConfig {
+    // The circuit opens when this many of 100 calls in a window failed ...
+    public failure_percent: u64,
+    // ... and the window has at least this many calls.
+    public min_calls: u64,
+    public window_millis: u64,
+    // How long an open circuit refuses before it probes.
+    public open_millis: u64,
+}
+
+// 10 of 100 failing over at least 100 calls in 30 s opens for 5 s.
+public func breaker_config() -> BreakerConfig {
+    BreakerConfig { failure_percent: 10, min_calls: 100, window_millis: 30000, open_millis: 5000 }
+}
+
+public struct Permit {
+    generation: u64,
+}
+
+// Why `breaker_call` failed.
+public enum BreakerError[E] {
+    // The circuit is open: the operation was not run.
+    Refused
+    // The operation ran and failed.
+    Failed(E)
+}
+
+public class Breaker {
+    config: BreakerConfig,
+    clock: Clock,
+    phase: BreakerState,
+    generation: u64,
+    window_start: u64,
+    calls: u64,
+    failures: u64,
+    // When the circuit opened, or when the probe in flight was let through.
+    since: u64,
+    probing: bool,
+}
+
+public func breaker(config: BreakerConfig, clock: Clock) -> Breaker {
+    let now = clock.now_millis()
+    Breaker { config: config, clock: clock, phase: BreakerState.Closed, generation: 0, window_start: now, calls: 0, failures: 0, since: now, probing: false }
+}
+
+extend Breaker {
+    func move_to(self, phase: BreakerState) {
+        let now = self.clock.now_millis()
+        self.phase = phase
+        self.generation += 1
+        self.window_start = now
+        self.calls = 0
+        self.failures = 0
+        self.since = now
+        self.probing = false
+    }
+
+    // The state now: an open circuit whose time is up is half open.
+    public func state(self) -> BreakerState {
+        match self.phase {
+            BreakerState.Open -> {
+                if self.clock.now_millis() - self.since >= self.config.open_millis {
+                    self.move_to(BreakerState.HalfOpen)
+                }
+            },
+            _ -> {},
+        }
+        self.phase
+    }
+
+    // A permit to make one call, or nil if the call must not be made.
+    public func admit(self) -> Permit? {
+        match self.state() {
+            BreakerState.Closed -> return Permit { generation: self.generation },
+            BreakerState.Open -> return nil,
+            BreakerState.HalfOpen -> {
+                let now = self.clock.now_millis()
+                if self.probing && now - self.since < self.config.open_millis {
+                    return nil
+                }
+                // A new probe: the one given up, if any, no longer counts.
+                self.generation += 1
+                self.since = now
+                self.probing = true
+                return Permit { generation: self.generation }
+            },
+        }
+    }
+
+    // What became of the call `permit` allowed.
+    public func record(self, permit: Permit, succeeded: bool) {
+        if permit.generation != self.generation {
+            return
+        }
+        match self.phase {
+            BreakerState.Open -> {},
+            BreakerState.HalfOpen -> {
+                if succeeded {
+                    self.move_to(BreakerState.Closed)
+                } else {
+                    self.move_to(BreakerState.Open)
+                }
+            },
+            BreakerState.Closed -> {
+                let now = self.clock.now_millis()
+                if now - self.window_start >= self.config.window_millis {
+                    self.window_start = now
+                    self.calls = 0
+                    self.failures = 0
+                }
+                self.calls += 1
+                if !succeeded {
+                    self.failures += 1
+                }
+                if self.failures > 0 && self.calls >= self.config.min_calls && self.failures * 100 >= self.calls * self.config.failure_percent {
+                    self.move_to(BreakerState.Open)
+                }
+            },
+        }
+    }
+}
+
+// Runs `operation` if the circuit allows it, and records the result.
+public func breaker_call[T, E](b: Breaker, operation: func() -> Result[T, E]) -> Result[T, BreakerError[E]] {
+    if let permit = b.admit() {
+        match operation() {
+            Result.Ok(value) -> {
+                b.record(permit, true)
+                return Result.Ok(value)
+            },
+            Result.Err(error) -> {
+                b.record(permit, false)
+                return Result.Err(BreakerError.Failed(error))
+            },
+        }
+    }
+    Result.Err(BreakerError.Refused)
+}

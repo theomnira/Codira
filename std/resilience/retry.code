@@ -1,0 +1,107 @@
+// std/resilience/retry.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 30, 2026
+//
+// Functionality:
+// - `retry`: run an operation again after a failure the caller calls
+//   transient, waiting longer each time (constant, linear or exponential,
+//   with a cap), with random jitter so that many clients do not come back at
+//   the same instant.
+//
+//     import std.resilience.retry.{retry, retry_policy}
+//     let answer = retry(retry_policy(), clock, rng, func(attempt) { call() },
+//                        func(e) { e.is_timeout() })
+//
+// Retrying an operation that already took effect does it twice. Say
+// "transient" only for failures after which a second try is safe. The
+// features follow those of `seatbelt` in microsoft/oxidizer; the code is
+// Codira's own.
+
+import root.result.result.{Result};
+import root.random.rng.{Rng, rng_next_u64};
+import root.time.clock.{Clock};
+
+public enum Backoff {
+    // The same wait every time.
+    Constant
+    // base, 2 base, 3 base, ...
+    Linear
+    // base, 2 base, 4 base, ...
+    Exponential
+}
+
+public struct RetryPolicy {
+    // Tries in all, the first one included. 0 is read as 1.
+    public max_attempts: u64,
+    // The wait after the first failure.
+    public base_millis: u64,
+    // No wait is longer than this.
+    public max_millis: u64,
+    public backoff: Backoff,
+    // Wait a random time between half the delay and the whole of it.
+    public jitter: bool,
+}
+
+// Three tries, 10 ms doubling up to 30 s, with jitter.
+public func retry_policy() -> RetryPolicy {
+    RetryPolicy { max_attempts: 3, base_millis: 10, max_millis: 30000, backoff: Backoff.Exponential, jitter: true }
+}
+
+// The delay before jitter after failure number `failures` (from 1).
+func full_delay(policy: RetryPolicy, failures: u64) -> u64 {
+    let base = policy.base_millis
+    let cap = policy.max_millis
+    if base == 0 {
+        return 0
+    }
+    if base >= cap {
+        return cap
+    }
+    match policy.backoff {
+        Backoff.Constant -> base,
+        Backoff.Linear -> if failures > cap / base { cap } else { base * failures },
+        Backoff.Exponential -> {
+            var delay = base
+            var i: u64 = 1
+            while i < failures {
+                if delay > cap / 2 {
+                    return cap
+                }
+                delay = delay * 2
+                i += 1
+            }
+            if delay > cap { cap } else { delay }
+        },
+    }
+}
+
+// How long to wait after failure number `failures` (from 1).
+public func retry_delay_millis(policy: RetryPolicy, failures: u64, rng: Rng) -> u64 {
+    let delay = full_delay(policy, failures)
+    if !policy.jitter || delay < 2 {
+        return delay
+    }
+    let low = delay - delay / 2
+    low + rng_next_u64(rng) % (delay - low + 1)
+}
+
+// Runs `operation` until it succeeds, until it fails in a way `transient`
+// refuses, or until `policy.max_attempts` tries have failed; the answer is
+// the last one. `operation` is told its attempt number, from 1.
+public func retry[T, E](policy: RetryPolicy, clock: Clock, rng: Rng, operation: func(u64) -> Result[T, E], transient: func(E) -> bool) -> Result[T, E] {
+    var attempt: u64 = 1
+    while attempt < policy.max_attempts {
+        match operation(attempt) {
+            Result.Ok(value) -> return Result.Ok(value),
+            Result.Err(error) -> {
+                if !transient(error) {
+                    return Result.Err(error)
+                }
+            },
+        }
+        clock.sleep_millis(retry_delay_millis(policy, attempt, rng))
+        attempt += 1
+    }
+    operation(attempt)
+}

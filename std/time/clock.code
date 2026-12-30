@@ -1,0 +1,59 @@
+// std/time/clock.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 30, 2026
+//
+// Functionality:
+// - `Clock`: a monotonic millisecond clock that code takes as an argument, so
+//   a test can decide what time it is. `clock_system()` reads the platform's
+//   monotonic clock and really sleeps; `clock_manual()` stands still until
+//   `advance_millis` (or `sleep_millis`, which advances it at once).
+//
+// A manual clock is for one thread: it is not synchronised. The idea of a
+// clock that tests control is the one of the `tick` crate of
+// microsoft/oxidizer; the code is Codira's own.
+
+import root.time.time.{duration_from_millis, duration_as_millis, instant_now, instant_elapsed, sleep, Instant};
+
+public class Clock {
+    manual: bool,
+    // A manual clock's time; a system clock does not use it.
+    at_millis: u64,
+    started: Instant,
+}
+
+// The platform's monotonic clock. It starts near zero.
+public func clock_system() -> Clock {
+    Clock { manual: false, at_millis: 0, started: instant_now() }
+}
+
+// A clock that moves only when told to.
+public func clock_manual() -> Clock {
+    Clock { manual: true, at_millis: 0, started: instant_now() }
+}
+
+extend Clock {
+    // Milliseconds since the clock was made.
+    public func now_millis(self) -> u64 {
+        if self.manual {
+            return self.at_millis
+        }
+        duration_as_millis(instant_elapsed(self.started))
+    }
+
+    // Waits `millis`. A manual clock moves forward and returns at once.
+    public func sleep_millis(self, millis: u64) {
+        if self.manual {
+            self.at_millis += millis
+        } else {
+            sleep(duration_from_millis(millis))
+        }
+    }
+
+    // Moves a manual clock forward. A system clock is not changed.
+    public func advance_millis(self, millis: u64) {
+        if self.manual {
+            self.at_millis += millis
+        }
+    }
+}
