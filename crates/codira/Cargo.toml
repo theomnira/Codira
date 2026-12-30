@@ -15,7 +15,10 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["std", "derive"] }
+# `help`, `usage`, `error-context` and `suggestions` are what makes `--help` and
+# the message of a mistyped argument exist at all. Name them here: a development
+# build gets them from another crate, a release build does not.
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 log = { workspace = true }
 pretty_env_logger = { workspace = true }
 codira_abi = { version = "0.6.0-dev", path = "../codira_abi" }

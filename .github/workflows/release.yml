@@ -75,6 +75,14 @@ jobs:
         if: matrix.config.dir == 'linux-x86_64'
         run: python3 scripts/size_budget.py target/release
 
+      # The tests build with the features of every crate; this is what users get.
+      - name: Check the command line's help
+        shell: bash
+        run: |
+          target/release/codira --help | grep -q "Usage:"
+          target/release/codira build --help | grep -q -- "--manifest-path"
+          target/release/codira biuld 2>&1 | grep -q "build"
+
       - run: mkdir -p ${{ matrix.config.dir }}
 
       - name: Move artifacts

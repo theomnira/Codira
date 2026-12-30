@@ -16,7 +16,7 @@ license.workspace = true
 # nothing here may depend on the compiler or on LLVM.
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
-clap = { workspace = true, features = ["std", "derive"], optional = true }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 codira_project = { version = "0.6.0-dev", path = "../codira_project" }
 codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime" }
 
