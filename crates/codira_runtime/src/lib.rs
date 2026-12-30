@@ -342,7 +342,28 @@ pub(crate) fn heap_exhausted(
         "{}",
         exhaustion_message(ty.name(), bytes, err, note.as_deref())
     );
-    std::process::exit(HEAP_EXHAUSTED_EXIT_STATUS)
+    fatal_exit(HEAP_EXHAUSTED_EXIT_STATUS)
+}
+
+/// Ends the process from any thread while others run, after the caller has
+/// flushed what it wrote.
+///
+/// On Windows the ordinary exit stops the other threads wherever they are and
+/// then runs every library's detach code, which waits for ever if one of them
+/// held a lock that code takes. A program that is out of memory or has
+/// panicked has nothing left for that code to do, so it is terminated
+/// outright.
+pub(crate) fn fatal_exit(status: i32) -> ! {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn TerminateProcess(process: *mut core::ffi::c_void, status: u32) -> i32;
+        }
+        // Safety: the pseudo-handle of this process is always valid.
+        unsafe { TerminateProcess(GetCurrentProcess(), status as u32) };
+    }
+    std::process::exit(status)
 }
 
 extern "C" fn new_array(

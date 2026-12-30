@@ -104,7 +104,7 @@ extern "C" fn vanished() {
         "panic: called a function value whose code is no longer loaded: a hot reload removed \
          the closure or function it was created from, or changed its signature"
     );
-    std::process::exit(101)
+    crate::fatal_exit(101)
 }
 
 #[cfg(test)]
