@@ -10,6 +10,14 @@
 //! Every entry point that starts or controls a child is here, so a
 //! capability layer can gate them together.
 //!
+//! **Bounded runs.** `codira_process_collect` reads a child's piped outputs
+//! and waits for it, up to a time and a number of bytes. When either is
+//! passed, the child is killed; a child started in its own process group
+//! (`env_mode` bit 1, Unix) takes its whole group with it, so that nothing it
+//! started keeps running. Windows has no such group here: only the child is
+//! killed. The reading is done on threads of its own, so a grandchild that
+//! holds a pipe open cannot hold up the caller past the time limit.
+//!
 //! **Starting.** `codira_process_spawn` runs `program` directly with
 //! `execvp`-style lookup in `PATH` (no shell: nothing is interpreted, so no
 //! argument can inject a command). Arguments are one byte string of
@@ -39,9 +47,13 @@
 
 use std::{
     fs::File,
-    io,
+    io::{self, Read},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -66,8 +78,15 @@ pub const PROC_ERR_BAD_HANDLE: i32 = -6;
 /// `codira_process_try_wait`: the child has not ended.
 pub const PROC_RUNNING: i64 = -100;
 
+/// `codira_process_collect` outcomes.
+const COLLECT_DONE: i64 = 0;
+const COLLECT_TIMED_OUT: i64 = 1;
+const COLLECT_TOO_MUCH: i64 = 2;
+
 struct Proc {
     pid: u32,
+    /// Whether the child leads a process group of its own (Unix).
+    own_group: bool,
     child: Mutex<Child>,
 }
 
@@ -174,7 +193,7 @@ pub extern "C" fn codira_process_spawn(
     ) else {
         return i64::from(PROC_ERR_INVALID_ARGUMENT);
     };
-    if prog.is_empty() || prog.contains('\0') || stdio >> 6 != 0 || env_mode > 1 {
+    if prog.is_empty() || prog.contains('\0') || stdio >> 6 != 0 || env_mode > 3 {
         return i64::from(PROC_ERR_INVALID_ARGUMENT);
     }
     let modes = [stdio & 3, (stdio >> 2) & 3, (stdio >> 4) & 3];
@@ -194,8 +213,13 @@ pub extern "C" fn codira_process_spawn(
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
-    if env_mode == 1 {
+    if env_mode & 1 != 0 {
         command.env_clear();
+    }
+    let own_group = env_mode & 2 != 0;
+    #[cfg(unix)]
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
     }
     for entry in env {
         let Some((name, value)) = entry.split_once('=') else {
@@ -243,6 +267,7 @@ pub extern "C" fn codira_process_spawn(
     }
     let proc = Arc::new(Proc {
         pid,
+        own_group,
         child: Mutex::new(child),
     });
     match PROCS.lock().insert(proc) {
@@ -365,6 +390,191 @@ pub extern "C" fn codira_process_free(handle: i64) -> i32 {
     }
 }
 
+/// What the outputs of finished `codira_process_collect` calls hold until
+/// they are copied out.
+static CAPTURES: Mutex<HandleTable<Arc<[Vec<u8>; 2]>>> = Mutex::new(HandleTable::new(11));
+
+/// Kills the child, and its process group if it leads one. The child has not
+/// been reaped, so its id is still its own.
+fn kill_all(proc: &Proc, child: &mut Child) {
+    #[cfg(unix)]
+    if proc.own_group {
+        // Safety: `kill(2)` with the group of a child not yet reaped.
+        unsafe { libc::kill(-(proc.pid as libc::pid_t), libc::SIGKILL) };
+    }
+    let _ = proc.own_group;
+    let _ = child.kill();
+}
+
+/// Reads `streams` to their ends and waits for the child, until `deadline`.
+/// `Err` is the outcome: a limit that was passed, or an operating-system
+/// error (negative). The child is still unreaped then.
+fn collect(
+    child: &mut Child,
+    streams: [Option<Arc<File>>; 2],
+    deadline: Option<Instant>,
+    max_bytes: u64,
+) -> Result<(ExitStatus, [Vec<u8>; 2]), i64> {
+    let left = || {
+        deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        })
+    };
+    let (send, receive) = mpsc::channel::<(usize, Option<Vec<u8>>)>();
+    let total = Arc::new(AtomicU64::new(0));
+    let mut open = 0;
+    for (which, stream) in streams.into_iter().enumerate() {
+        let Some(file) = stream else {
+            continue;
+        };
+        let (send, total) = (send.clone(), Arc::clone(&total));
+        std::thread::Builder::new()
+            .name("codira-collect".to_string())
+            .spawn(move || {
+                let mut data = Vec::new();
+                let mut chunk = vec![0; 65536];
+                loop {
+                    // A failed read ends the stream, as its end does.
+                    let n = match (&*file).read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if total.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > max_bytes {
+                        let _ = send.send((which, None));
+                        return;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                let _ = send.send((which, Some(data)));
+            })
+            .map_err(|_| i64::from(PROC_ERR_OS))?;
+        open += 1;
+    }
+    let mut outputs = [Vec::new(), Vec::new()];
+    while open > 0 {
+        match receive.recv_timeout(left()) {
+            Ok((which, Some(data))) => {
+                outputs[which] = data;
+                open -= 1;
+            }
+            Ok((_, None)) => return Err(COLLECT_TOO_MUCH),
+            Err(_) => return Err(COLLECT_TIMED_OUT),
+        }
+    }
+    let mut pause = Duration::from_micros(50);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, outputs)),
+            Ok(None) if left().is_zero() => return Err(COLLECT_TIMED_OUT),
+            Ok(None) => {
+                std::thread::sleep(pause.min(left()));
+                pause = (pause * 2).min(Duration::from_millis(10));
+            }
+            Err(_) => return Err(i64::from(PROC_ERR_OS)),
+        }
+    }
+}
+
+/// Reads the child's outputs from the file handles `stdout` and `stderr` (0
+/// for one that is not piped) and waits for it, for at most `timeout_ms`
+/// milliseconds and `max_bytes` bytes of output in all. The handle is spent
+/// in every case, and a child that passed a limit is killed and reaped.
+///
+/// Returns the outcome (0 done, 1 out of time, 2 too much output) or a
+/// negative `PROC_ERR_*` code. When done, four `i64`s are written at
+/// `out_addr`: the status word, a capture id for `codira_process_captured`,
+/// and the lengths of the two outputs. May block.
+pub extern "C" fn codira_process_collect(
+    handle: i64,
+    stdout: i64,
+    stderr: i64,
+    timeout_ms: u64,
+    max_bytes: u64,
+    out_addr: usize,
+) -> i64 {
+    if out_addr == 0 {
+        return i64::from(PROC_ERR_INVALID_ARGUMENT);
+    }
+    let proc = match proc_for(handle) {
+        Ok(proc) => proc,
+        Err(code) => return code,
+    };
+    let mut streams = [None, None];
+    for (stream, file) in streams.iter_mut().zip([stdout, stderr]) {
+        if file != 0 {
+            match crate::native_fs::file_for(file, true, false) {
+                Ok(file) => *stream = Some(file),
+                Err(_) => return i64::from(PROC_ERR_BAD_HANDLE),
+            }
+        }
+    }
+    // A time too far ahead to name is no limit.
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
+    let result = crate::tasks::blocking_io(|| {
+        let mut child = proc.child.lock();
+        let result = collect(&mut child, streams, deadline, max_bytes);
+        if result.is_err() {
+            kill_all(&proc, &mut child);
+            let _ = child.wait();
+        }
+        result
+    });
+    PROCS.lock().remove(handle);
+    let (status, outputs) = match result {
+        Ok(done) => done,
+        Err(outcome) => return outcome,
+    };
+    let lengths = [outputs[0].len(), outputs[1].len()];
+    let Ok(capture) = CAPTURES.lock().insert(Arc::new(outputs)) else {
+        return i64::from(PROC_ERR_LIMIT);
+    };
+    let words = [
+        status_word(status),
+        capture,
+        lengths[0] as i64,
+        lengths[1] as i64,
+    ];
+    // Safety: the program passes 32 writable bytes.
+    unsafe { (out_addr as *mut [i64; 4]).write_unaligned(words) };
+    COLLECT_DONE
+}
+
+/// Copies up to `cap` bytes of output `which` (0 stdout, 1 stderr) of a
+/// capture, from `offset`, to `addr`, and returns how many. `which` 2 forgets
+/// the capture. A capture that is not there gives `PROC_ERR_BAD_HANDLE`.
+pub extern "C" fn codira_process_captured(
+    capture: i64,
+    which: u64,
+    offset: u64,
+    addr: usize,
+    cap: usize,
+) -> i64 {
+    if which == 2 {
+        return match CAPTURES.lock().remove(capture) {
+            Some(_) => 0,
+            None => i64::from(PROC_ERR_BAD_HANDLE),
+        };
+    }
+    let Some(outputs) = CAPTURES.lock().get(capture).cloned() else {
+        return i64::from(PROC_ERR_BAD_HANDLE);
+    };
+    let (Some(data), Ok(offset)) = (outputs.get(which as usize), usize::try_from(offset)) else {
+        return i64::from(PROC_ERR_INVALID_ARGUMENT);
+    };
+    let rest = data.get(offset..).unwrap_or_default();
+    let n = rest.len().min(cap);
+    if n > 0 {
+        if addr == 0 {
+            return i64::from(PROC_ERR_INVALID_ARGUMENT);
+        }
+        // Safety: the caller made room for `cap` bytes, and `n <= cap`.
+        unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), addr as *mut u8, n) };
+    }
+    n as i64
+}
+
 /// The definitions of every function in this module.
 pub(crate) fn functions() -> Vec<FunctionDefinition> {
     vec![
@@ -404,6 +614,14 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             codira_process_free as extern "C" fn(i64) -> i32,
             "codira_process_free",
+        ),
+        IntoFunctionDefinition::into(
+            codira_process_collect as extern "C" fn(i64, i64, i64, u64, u64, usize) -> i64,
+            "codira_process_collect",
+        ),
+        IntoFunctionDefinition::into(
+            codira_process_captured as extern "C" fn(i64, u64, u64, usize, usize) -> i64,
+            "codira_process_captured",
         ),
     ]
 }

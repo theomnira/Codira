@@ -291,7 +291,7 @@ pub(crate) fn register_file(file: File, readable: bool, writable: bool) -> Optio
 }
 
 /// Looks up an open file, checking the mode it was opened with.
-fn file_for(handle: i64, need_read: bool, need_write: bool) -> Result<Arc<File>, i32> {
+pub(crate) fn file_for(handle: i64, need_read: bool, need_write: bool) -> Result<Arc<File>, i32> {
     let files = FILES.lock();
     let Some(open) = files.get(handle) else {
         return Err(refuse(FS_ERR_BAD_HANDLE));

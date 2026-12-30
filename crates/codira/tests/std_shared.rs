@@ -449,3 +449,81 @@ fn a_service_is_ready_only_while_its_required_parts_report() {
     check(lines.next().unwrap());
     assert_eq!(lines.next(), Some("reports 16000 ready true"));
 }
+
+#[cfg(unix)]
+const LIMITS: &str = r#"
+import std.process.process.{Command, command, output_within, run_within, LimitError, Captured, STDIO_PIPE}
+
+func shell(script: str) -> Command {
+    let sh = command("sh")
+    sh.arg("-c")
+    sh.arg(script)
+    sh
+}
+
+func show(name: str, result: Result[Captured, LimitError]) {
+    match result {
+        Result.Ok(done) -> {
+            let code = done.status.code
+            let out = done.stdout.len()
+            let err = done.stderr.len()
+            println(f"{name}: exit {code}, {out} and {err} bytes")
+        },
+        Result.Err(error) -> match error {
+            LimitError.TimedOut -> println(f"{name}: timed out"),
+            LimitError.TooMuchOutput -> println(f"{name}: too much output"),
+            LimitError.Failed(_) -> println(f"{name}: failed"),
+        },
+    }
+}
+
+public func main() {
+    show("both", output_within(shell("printf hello; exit 3"), 20000, 1000))
+    let piped = shell("printf out; printf error >&2")
+    piped.stderr(STDIO_PIPE())
+    show("stderr", output_within(piped, 20000, 1000))
+    show("exact", output_within(shell("printf 12345678"), 20000, 8))
+    show("over", output_within(shell("printf 123456789"), 20000, 8))
+    show("endless", output_within(shell("yes"), 20000, 100000))
+    show("large", output_within(shell("yes | head -c 300000"), 20000, 1000000))
+    show("slow", output_within(shell("sleep 30"), 300, 1000))
+    // The shell ends at once; what it started holds the pipe open.
+    show("left behind", output_within(shell("sleep 30 & printf x"), 300, 1000))
+    // Closing stdout does not end the child.
+    show("silent", output_within(shell("exec >&-; sleep 30"), 300, 1000))
+    // A grandchild that would write a file later must die with its parent.
+    show("group", output_within(shell("(sleep 1; : > marker) & sleep 30"), 300, 1000))
+    show("missing", output_within(command("no-such-program-here"), 1000, 10))
+    match run_within(shell("exit 7"), 20000) {
+        Result.Ok(status) -> {
+            let code = status.code
+            println(f"run: exit {code}")
+        },
+        Result.Err(_) -> println("run: error"),
+    }
+    let waited = output_within(shell("sleep 2; test -e marker && echo alive"), 20000, 100)
+    show("marker", waited)
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_child_that_passes_a_limit_is_killed_with_what_it_started() {
+    let started = std::time::Instant::now();
+    let expected = "both: exit 3, 5 and 0 bytes\n\
+                    stderr: exit 0, 3 and 5 bytes\n\
+                    exact: exit 0, 8 and 0 bytes\n\
+                    over: too much output\n\
+                    endless: too much output\n\
+                    large: exit 0, 300000 and 0 bytes\n\
+                    slow: timed out\n\
+                    left behind: timed out\n\
+                    silent: timed out\n\
+                    group: timed out\n\
+                    missing: failed\n\
+                    run: exit 7\n\
+                    marker: exit 1, 0 and 0 bytes\n";
+    assert_eq!(run(LIMITS, false), expected);
+    // Nothing waited for a `sleep 30`.
+    assert!(started.elapsed() < std::time::Duration::from_secs(25));
+}

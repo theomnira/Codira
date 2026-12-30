@@ -60,6 +60,8 @@ extern "C" {
     func codira_process_try_wait(child: i64) -> i64;
     func codira_process_kill(child: i64) -> i32;
     func codira_process_free(child: i64) -> i32;
+    func codira_process_collect(child: i64, stdout: i64, stderr: i64, timeout_ms: u64, max_bytes: u64, out_addr: usize) -> i64;
+    func codira_process_captured(capture: i64, which: u64, offset: u64, addr: usize, cap: usize) -> i64;
 }
 
 extern "codira-intrinsic" {
@@ -247,6 +249,10 @@ public struct Child {
 
 // Starts the command.
 public func start(cmd: Command) -> Result[Child, ProcessError] {
+    spawn_child(cmd, false)
+}
+
+func spawn_child(cmd: Command, own_group: bool) -> Result[Child, ProcessError] {
     let args_len = blob_size(cmd.args)
     let args_at = stack_alloc(args_len + 1, 8)
     blob_fill(cmd.args, args_at)
@@ -255,7 +261,10 @@ public func start(cmd: Command) -> Result[Child, ProcessError] {
     blob_fill(cmd.env, env_at)
     let pipes = stack_alloc(24, 8)
     let stdio = cmd.stdin_mode | (cmd.stdout_mode << 2) | (cmd.stderr_mode << 4)
-    let mode: u32 = if cmd.clear { 1 } else { 0 }
+    var mode: u32 = if cmd.clear { 1 } else { 0 }
+    if own_group {
+        mode = mode | 2
+    }
     let token = codira_process_spawn(
         string_data(cmd.program), cmd.program.len(), args_at, args_len,
         env_at, env_len, mode, string_data(cmd.cwd), cmd.cwd.len(), stdio, pipes)
@@ -411,4 +420,108 @@ public func output(cmd: Command) -> Result[Output, ProcessError] {
     let data = read_to_end(child.stdout)?
     let status = wait(child)?
     Result.Ok(Output { status: status, stdout: data })
+}
+
+// ---- with limits ------------------------------------------------------------
+//
+// `output` waits as long as the child runs and keeps all it writes. A program
+// that runs something it does not control should say how long and how much:
+// `output_within` and `run_within` kill the child when a limit is passed, and
+// on Unix whatever it started with it (the child gets a process group of its
+// own, so the terminal's Ctrl-C does not reach it). On Windows only the child
+// is killed. The idea follows microsoft/oxidizer (`offspring`, MIT); the code
+// is original.
+
+public enum LimitError {
+    // The time ran out; the child has been killed.
+    TimedOut,
+    // It wrote more than allowed; the child has been killed.
+    TooMuchOutput,
+    // It could not be started or waited for.
+    Failed(ProcessError),
+}
+
+// How a child run with limits ended, and what it wrote. `stderr` is empty
+// unless the command's stderr was STDIO_PIPE().
+public struct Captured {
+    public status: ExitStatus,
+    public stdout: [u8],
+    public stderr: [u8],
+}
+
+func captured_bytes(capture: i64, which: u64) -> [u8] {
+    let out: [u8] = []
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    var going = true
+    while going {
+        let got = codira_process_captured(capture, which, out.len() as u64, buf, chunk)
+        if got <= 0 {
+            going = false
+        } else {
+            let have = if got as usize > chunk { chunk } else { got as usize }
+            var i: usize = 0
+            while i < have {
+                out.push(load_u8(buf + i))
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+func finish(child: Child, timeout_millis: u64, max_bytes: usize) -> Result[Captured, LimitError] {
+    let out = stack_alloc(32, 8)
+    let outcome = codira_process_collect(child.token, child.stdout, child.stderr, timeout_millis, max_bytes as u64, out)
+    // The child's ends are read; the program's handles to them go.
+    if child.stdout != 0 {
+        let _ = fs_close(child.stdout)
+    }
+    if child.stderr != 0 {
+        let _ = fs_close(child.stderr)
+    }
+    if child.stdin != 0 {
+        let _ = fs_close(child.stdin)
+    }
+    if outcome == 1 {
+        return Result.Err(LimitError.TimedOut)
+    }
+    if outcome == 2 {
+        return Result.Err(LimitError.TooMuchOutput)
+    }
+    if outcome < 0 {
+        return Result.Err(LimitError.Failed(process_error(outcome)))
+    }
+    let word = load_i64_at(out)
+    let capture = load_i64_at(out + 8)
+    let stdout = captured_bytes(capture, 0)
+    let stderr = captured_bytes(capture, 1)
+    let _ = codira_process_captured(capture, 2, 0, 0, 0)
+    Result.Ok(Captured { status: status_from(word), stdout: stdout, stderr: stderr })
+}
+
+// Runs the command and captures what it writes to stdout, and to stderr if
+// that is piped: for at most `timeout_millis`, and `max_bytes` in all. Its
+// stdin is the null device unless it is set otherwise.
+public func output_within(cmd: Command, timeout_millis: u64, max_bytes: usize) -> Result[Captured, LimitError] {
+    cmd.stdout(STDIO_PIPE())
+    if cmd.stdin_mode == 0 {
+        cmd.stdin(STDIO_NULL())
+    }
+    match spawn_child(cmd, true) {
+        Result.Ok(child) -> finish(child, timeout_millis, max_bytes),
+        Result.Err(error) -> Result.Err(LimitError.Failed(error)),
+    }
+}
+
+// Runs the command with its streams as configured (none piped) and waits for
+// at most `timeout_millis`.
+public func run_within(cmd: Command, timeout_millis: u64) -> Result[ExitStatus, LimitError] {
+    match spawn_child(cmd, true) {
+        Result.Ok(child) -> match finish(child, timeout_millis, 0) {
+            Result.Ok(done) -> Result.Ok(done.status),
+            Result.Err(error) -> Result.Err(error),
+        },
+        Result.Err(error) -> Result.Err(LimitError.Failed(error)),
+    }
 }
