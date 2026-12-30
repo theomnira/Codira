@@ -130,6 +130,27 @@ jobs:
       - name: Install latest nextest release
         uses: taiki-e/install-action@nextest
 
+      # The first run of an Xcode tool on a fresh runner can take longer than a
+      # whole funis test is given, so each runs once before anything is timed.
+      - name: Warm up the Xcode tools
+        if: matrix.os == 'macOS-latest'
+        run: |
+          cd "$RUNNER_TEMP"
+          xcrun --show-sdk-path
+          xcrun --sdk iphonesimulator --show-sdk-path
+          xcrun simctl list runtimes
+          echo 'int main() { return 0; }' > warm.c
+          for arch in arm64 x86_64; do
+            cc -arch "$arch" -g warm.c -o warm
+            c++ -arch "$arch" -xc++ warm.c -o warm
+          done
+          nm warm
+          otool -l warm > /dev/null
+          dyld_info warm
+          ar rcs warm.a warm.c
+          swiftc --version
+          lldb --version
+
       - name: Test with latest nextest release
         uses: actions-rs/cargo@v1
         with:
