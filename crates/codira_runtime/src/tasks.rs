@@ -519,15 +519,36 @@ struct Channel {
     /// registered on the channel. Taken only to sleep and to wake sleepers,
     /// never to move an element.
     sleepers: Mutex<Vec<Arc<SelectWaiter>>>,
-    not_empty: WaitQueue,
-    not_full: WaitQueue,
-    /// Sends and receives that are (about to be) asleep on this channel. A
-    /// waker clears it as it notifies them all; one that must sleep again
-    /// raises it again. So a burst of operations after one sleeper went to
-    /// sleep notifies once, not once per operation.
-    sleeping: AtomicUsize,
+    /// The receives asleep until there is an element.
+    not_empty: Side,
+    /// The sends asleep until there is room.
+    not_full: Side,
     /// `select`s registered on this channel (exact: each removes itself).
     selecting: AtomicUsize,
+}
+
+/// The sends, or the receives, asleep on a channel.
+///
+/// Each side counts its own. With one count for both, a receive that woke the
+/// sends also cleared the count of the receives, and the next send, seeing
+/// nobody asleep, woke none of them: with several receivers on a channel, the
+/// last elements were never received and the program hung.
+struct Side {
+    queue: WaitQueue,
+    /// How many are (about to be) asleep. A waker clears it as it notifies
+    /// them all; one that must sleep again raises it again. So a burst of
+    /// operations after one sleeper went to sleep notifies once, not once per
+    /// operation.
+    sleeping: AtomicUsize,
+}
+
+impl Side {
+    const fn new() -> Side {
+        Side {
+            queue: WaitQueue::new(),
+            sleeping: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// One sleeping `select`, registered on every channel it waits on.
@@ -537,10 +558,10 @@ struct SelectWaiter {
 }
 
 impl Channel {
-    /// Wakes one thread sleeping on `condvar`, and every registered
-    /// `select`, after a change to the ring.
+    /// Wakes everyone asleep on `side`, and every registered `select`, after
+    /// a change to the ring.
     ///
-    /// No wake-up is lost: a sleeper raises `sleeping` (or a `select`
+    /// No wake-up is lost: a sleeper raises its side's count (or a `select`
     /// `selecting`) and then looks at the ring's positions, under
     /// `sleepers`; this side moved a position (a sequentially consistent
     /// compare-and-swap in the ring) and then reads the counts. All of these
@@ -549,15 +570,15 @@ impl Channel {
     /// this read, which then sees the sleeper -- and takes `sleepers` to
     /// notify it once it waits. No fence is needed on the common path, where
     /// nobody sleeps.
-    fn wake(&self, condvar: &WaitQueue) {
+    fn wake(&self, side: &Side) {
         // A load first: the common path, nobody asleep, writes nothing.
-        if self.sleeping.load(Ordering::SeqCst) == 0 && self.selecting.load(Ordering::SeqCst) == 0 {
+        if side.sleeping.load(Ordering::SeqCst) == 0 && self.selecting.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let sleepers = self.sleeping.swap(0, Ordering::SeqCst);
+        let sleepers = side.sleeping.swap(0, Ordering::SeqCst);
         let selects = self.sleepers.lock();
         if sleepers > 0 {
-            condvar.notify_all();
+            side.queue.notify_all();
         }
         for waiter in selects.iter() {
             *waiter.woken.lock() = true;
@@ -593,21 +614,21 @@ impl Channel {
         received
     }
 
-    /// Sleeps on `condvar` while `blocked` says the ring is still full (or
+    /// Sleeps on `side` while `blocked` says the ring is still full (or
     /// empty). Called inside a blocking region; moves no element.
-    fn sleep_while(&self, condvar: &WaitQueue, blocked: impl Fn(&ring::Ring) -> bool) {
+    fn sleep_while(&self, side: &Side, blocked: impl Fn(&ring::Ring) -> bool) {
         let mut guard = self.sleepers.lock();
         loop {
-            self.sleeping.fetch_add(1, Ordering::SeqCst);
+            side.sleeping.fetch_add(1, Ordering::SeqCst);
             if !blocked(&self.ring) {
                 // Not asleep after all; a waker may have cleared the count
                 // already, so never take it below zero.
-                let _ = self
+                let _ = side
                     .sleeping
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
                 return;
             }
-            wait_on(condvar, &mut guard);
+            wait_on(&side.queue, &mut guard);
             // Woken (the waker cleared the count) or spuriously: look again,
             // raising the count again if it must sleep on.
         }
@@ -803,9 +824,8 @@ fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool)
         ring: ring::Ring::new(capacity, stride, rooted),
         element_size,
         sleepers: Mutex::new(Vec::new()),
-        not_empty: WaitQueue::new(),
-        not_full: WaitQueue::new(),
-        sleeping: AtomicUsize::new(0),
+        not_empty: Side::new(),
+        not_full: Side::new(),
         selecting: AtomicUsize::new(0),
     });
     let handle = std::ptr::from_ref::<Channel>(&channel) as usize;
@@ -863,7 +883,7 @@ fn with_backoff(ready: impl Fn() -> bool, mut attempt: impl FnMut() -> bool) -> 
 }
 
 /// Runs `attempt` until it succeeds: first as a running thread with a short
-/// backoff, then -- between attempts -- sleeping on `condvar` inside a
+/// backoff, then -- between attempts -- sleeping on `side` inside a
 /// blocking region while `blocked` says the ring is still full (or empty).
 /// The attempt itself always runs on a running thread, never inside the
 /// blocking region: it moves an element, which may hold references, between
@@ -871,7 +891,7 @@ fn with_backoff(ready: impl Fn() -> bool, mut attempt: impl FnMut() -> bool) -> 
 /// able to look at either while that happens.
 fn transfer(
     channel: &Channel,
-    condvar: &WaitQueue,
+    side: &Side,
     ready: impl Fn(&ring::Ring) -> bool,
     blocked: impl Fn(&ring::Ring) -> bool,
     mut attempt: impl FnMut() -> bool,
@@ -880,7 +900,7 @@ fn transfer(
         return;
     }
     loop {
-        blocking(|| channel.sleep_while(condvar, &blocked));
+        blocking(|| channel.sleep_while(side, &blocked));
         // Running again: another thread may have taken the room (or the
         // element) since the sleep ended, in which case sleep again.
         if attempt() {
@@ -1699,6 +1719,39 @@ mod tests {
         });
     }
 
+    /// Every receive of a channel with many receivers ends: a receive that
+    /// makes room must not make a send forget the receives still asleep.
+    /// Hung within a few hundred rounds when both sides shared one count.
+    #[test]
+    fn many_receivers_on_one_channel_all_finish() {
+        extern "C" fn receive_some(args: *mut u8) {
+            // SAFETY: the test passes a channel handle and a count.
+            let (channel, count) = unsafe { *args.cast::<(usize, usize)>() };
+            for _ in 0..count {
+                let _ = receive(channel);
+            }
+        }
+        with_timeout(|| {
+            for _ in 0..400 {
+                let scope = scope_begin();
+                let channel = channel_new(scope, 1, 8);
+                let args = (channel, 20usize);
+                for _ in 0..4 {
+                    scope_spawn(
+                        scope,
+                        receive_some as TaskEntry as usize,
+                        std::ptr::from_ref(&args) as usize,
+                        std::mem::size_of::<(usize, usize)>(),
+                    );
+                }
+                for value in 0..4 * 20 {
+                    send(channel, value);
+                }
+                scope_end(scope);
+            }
+        });
+    }
+
     // ---- fiber mode (`fiber`) ----------------------------------------------
     //
     // The `fiber_*` tests need `CODIRA_TASK_FIBERS=1`, read once per
@@ -1795,6 +1848,7 @@ mod tests {
             MOVED.store(0, Ordering::SeqCst);
             WRONG.store(0, Ordering::SeqCst);
             let before = stats().fiber_migrations;
+            let suspends = stats().fiber_suspends;
             let scope = scope_begin();
             let channel = channel_new(scope, 1, 8);
             let args = (channel, 200usize);
@@ -1805,6 +1859,11 @@ mod tests {
                     std::ptr::from_ref(&args) as usize,
                     std::mem::size_of::<(usize, usize)>(),
                 );
+            }
+            // Nothing is sent until every task waits: a task that always
+            // finds an element never suspends, and then never moves.
+            while stats().fiber_suspends < suspends + 8 {
+                std::thread::yield_now();
             }
             for value in 0..8 * 200 {
                 send(channel, value);
