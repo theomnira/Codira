@@ -321,3 +321,27 @@ jobs:
         with:
           command: clippy
           args: --all-features
+
+  capsr:
+    name: CAPSR prototype
+    runs-on: ubuntu-22.04
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          override: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: capsr
+
+      # A workspace of its own: the build, its static proofs, the tests, the
+      # verifier and a short benchmark. The runner is not root, so the checks
+      # that compare physical page numbers report themselves skipped.
+      - name: Build, test and verify
+        run: scripts/run_all.sh
+        working-directory: capsr
