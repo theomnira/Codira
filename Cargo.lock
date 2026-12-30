@@ -736,6 +736,7 @@ dependencies = [
  "codira_syntax",
  "codira_target",
  "codira_update",
+ "flate2",
  "llvm-sys",
  "log",
  "pretty_env_logger",

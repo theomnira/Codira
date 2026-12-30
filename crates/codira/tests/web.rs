@@ -204,6 +204,31 @@ fn the_generated_code_is_small() {
 }
 
 #[test]
+fn a_build_over_the_size_budget_fails() {
+    let dir = package("@export\npublic func f() -> i32 { 1 }\n");
+    let over = |extra: &[&str], mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_codira"))
+            .args([
+                "build", "--target", "web", "--color", "disable", "--mode", mode,
+            ])
+            .args(extra)
+            .arg("--manifest-path")
+            .arg(dir.path().join("codira.toml"))
+            .output()
+            .expect("failed to spawn codira")
+    };
+    if built(dir.path(), "release").is_none() {
+        return;
+    }
+    let output = over(&["--max-glue", "100"], "release");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("over the budget of 100"), "{stderr}");
+    // A development build is not what is shipped.
+    assert!(over(&["--max-glue", "100"], "dev").status.success());
+}
+
+#[test]
 fn what_cannot_cross_is_refused() {
     for (source, reason) in [
         (

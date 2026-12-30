@@ -211,10 +211,20 @@ Gzipped, release build:
 | `add` | 171 B | 1.8 KB |
 | every kind of value crossing (the test program) | 8.3 KB | 7.6 KB |
 
-`crates/codira/tests/web.rs` fails above 10 KB of JavaScript for that program.
-The limit is **not** guaranteed for larger programs: each type that crosses
-adds a reader or a writer. Before an application with many types, the
-per-type code has to become compact tables read by shared code.
+A release build **fails** when its JavaScript is over 10 KB gzipped
+(`--max-glue` sets another limit). Each type that crosses adds a reader or a
+writer, so the limit is a limit on how many do. With exported structs of five
+fields each:
+
+| structs | WebAssembly | JavaScript |
+|---:|---:|---:|
+| 1 | 2.7 KB | 3.5 KB |
+| 10 | 2.8 KB | 4.0 KB |
+| 40 | 2.9 KB | 5.3 KB |
+| 100 | 3.2 KB | 8.0 KB |
+
+At this shape the limit is reached near 130 structs. An application with more
+needs the per-type code turned into compact tables read by shared code.
 
 ### Tests
 
@@ -252,10 +262,9 @@ per-type code has to become compact tables read by shared code.
 Each step is usable when it lands.
 
 1. **Interop, completed**: `import-ts` following imports and declaring
-   optional properties; compact per-type code so the size limit holds for large
-   programs; source maps.
-2. **Browser**: typed bindings generated from WebIDL, and a size budget in the
-   build itself.
+   optional properties; compact per-type code so a large program fits the size
+   limit; source maps.
+2. **Browser**: typed bindings generated from WebIDL.
 3. **UI**: first two small prototypes, fine-grained reactivity and a virtual
    DOM, measured on a table of 10,000 rows; then components, checked markup,
    server rendering, hydration and mounting inside and around React.

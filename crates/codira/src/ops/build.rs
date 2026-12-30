@@ -93,6 +93,11 @@ pub struct Args {
     #[clap(long, conflicts_with = "watch")]
     daemon: bool,
 
+    /// With `--target web`: the most generated JavaScript a release build may
+    /// have, in bytes after gzip. A larger one fails the build.
+    #[clap(long, value_name = "BYTES", default_value_t = GLUE_BUDGET)]
+    max_glue: usize,
+
     /// Enforce `@budget(.., check: runtime)` at run time: a limit the
     /// compiler could not prove (a `fuel` or `alloc` of a function with an
     /// unbounded loop, say) is checked while the program runs, and the call
@@ -238,6 +243,9 @@ struct TargetArg {
 
 /// The `--target` that is not a triple.
 const WEB: &str = "web";
+
+/// 10 KB of JavaScript after gzip, what `--max-glue` allows by default.
+const GLUE_BUDGET: usize = 10 * 1024;
 const WEB_TRIPLE: &str = "wasm32-unknown-unknown";
 
 fn parse_target_triple(target_triple: &str) -> Result<TargetArg, String> {
@@ -374,7 +382,7 @@ pub fn build(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     let package = codira_project::Package::from_file(&manifest_path)?;
     if web {
-        return build_web(&package, &compiler_options, display_colors);
+        return build_web(&package, &compiler_options, display_colors, args.max_glue);
     }
     let output_dir = codira_compiler::ensure_package_output_dir(&package, &compiler_options)?;
     let Some(mut driver) = codira_compiler::compile_manifest_to_driver(
@@ -457,6 +465,7 @@ fn build_web(
     package: &codira_project::Package,
     options: &Config,
     display_colors: DisplayColor,
+    max_glue: usize,
 ) -> Result<ExitStatus, anyhow::Error> {
     let directory = codira_compiler::ensure_package_output_dir(package, options)?.join(WEB);
     let (_, mut driver) =
@@ -466,17 +475,44 @@ fn build_web(
     }
     match driver.write_web_module(&directory, package.manifest().name())? {
         Ok(written) => {
+            let mut status = ExitStatus::Success;
             for path in written {
-                let size = std::fs::metadata(&path)?.len();
-                eprintln!("wrote {} ({size} bytes)", path.display());
+                let content = std::fs::read(&path)?;
+                let size = content.len();
+                // Declarations are not shipped.
+                if path.extension().is_some_and(|extension| extension == "ts") {
+                    eprintln!("wrote {} ({size} bytes)", path.display());
+                    continue;
+                }
+                let zipped = gzipped(&content)?;
+                eprintln!("wrote {} ({size} bytes, {zipped} gzipped)", path.display());
+                // A development build carries its own checks and tools.
+                if path.extension().is_some_and(|extension| extension == "js")
+                    && options.mode == codira_compiler::BuildMode::Release
+                    && zipped > max_glue
+                {
+                    eprintln!(
+                        "error: the generated JavaScript is {zipped} bytes gzipped, over the \
+                         budget of {max_glue}: export fewer types, or allow more with \
+                         `--max-glue`"
+                    );
+                    status = ExitStatus::Error;
+                }
             }
-            Ok(ExitStatus::Success)
+            Ok(status)
         }
         Err(reason) => {
             eprintln!("error: {reason}");
             Ok(ExitStatus::Error)
         }
     }
+}
+
+/// How many bytes `content` is after gzip.
+fn gzipped(content: &[u8]) -> std::io::Result<usize> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut encoder, content)?;
+    Ok(encoder.finish()?.len())
 }
 
 /// Decides whether diagnostics are colored: the `--color` flag if given,

@@ -46,6 +46,7 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 codira_circuits = { version = "0.6.0-dev", path = "../codira_circuits" }
 serde_json = { workspace = true, features = ["std"] }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 codira_ctcheck = { version = "0.6.0-dev", path = "../codira_ctcheck" }
