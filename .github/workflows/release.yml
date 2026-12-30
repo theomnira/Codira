@@ -83,7 +83,8 @@ jobs:
         run: |
           target/release/codira --help | grep -q "Usage:"
           target/release/codira build --help | grep -q -- "--manifest-path"
-          target/release/codira biuld 2>&1 | grep -q "build"
+          # A misspelt command fails, and says what was meant.
+          { target/release/codira biuld 2>&1 || true; } | grep -q "build"
 
       - run: mkdir -p ${{ matrix.config.dir }}
 

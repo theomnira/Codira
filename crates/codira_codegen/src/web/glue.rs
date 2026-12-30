@@ -90,6 +90,9 @@ pub(super) struct Glue {
 
 type Result<T> = std::result::Result<T, Refusal>;
 
+/// A variant of an enum: its name, and each field's name, type and offset.
+type Variant = (String, Vec<(String, Ty, u32)>);
+
 /// Whether `text` can be a JavaScript variable name (and is a Codira one).
 pub(super) fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
@@ -277,10 +280,7 @@ impl Glue {
 
     /// The variants of an enum: name, and name, type and offset of each
     /// payload field.
-    fn variants(
-        shims: &Shims<'_, '_, '_>,
-        ty: &Ty,
-    ) -> Result<Vec<(String, Vec<(String, Ty, u32)>)>> {
+    fn variants(shims: &Shims<'_, '_, '_>, ty: &Ty) -> Result<Vec<Variant>> {
         let TyKind::Enum(e, args) = ty.interned() else {
             return Err("not an enum".to_owned());
         };
@@ -1023,11 +1023,11 @@ impl Glue {
         let names: BTreeSet<&str> = text
             .split("M.")
             .skip(1)
-            .filter_map(|rest| {
+            .map(|rest| {
                 let end = rest
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .unwrap_or(rest.len());
-                Some(&rest[..end])
+                &rest[..end]
             })
             .filter(|name| {
                 let shim = name.starts_with(['e', 'c']) && name[1..].parse::<u32>().is_ok();
@@ -1376,7 +1376,7 @@ fn without_comments(text: &str) -> String {
 }
 
 /// `["Red", "Green"]`
-fn names_of_variants(variants: &[(String, Vec<(String, Ty, u32)>)]) -> String {
+fn names_of_variants(variants: &[Variant]) -> String {
     let names: Vec<String> = variants.iter().map(|(name, _)| quoted(name)).collect();
     format!("[{}]", names.join(", "))
 }
