@@ -424,6 +424,9 @@ fn reshape_keeps_the_elements_and_refuses_a_different_count() {
 /// The compiler's static rules (`codira_hir::verify::shapes`) say what shape
 /// each operation gives; the runtime must agree on every case the rules
 /// accept, and refuse every case they reject.
+/// The shapes of two operands, and of the result or `None` when refused.
+type ShapeCase<'a> = (&'a [usize], &'a [usize], Option<&'a [usize]>);
+
 #[test]
 fn the_runtime_agrees_with_the_static_shape_rules() {
     let t = |dims: &[usize]| {
@@ -431,7 +434,7 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
         tensor(&vec![1.0; n], dims)
     };
     // (a, b, matmul result or None when the rule rejects).
-    let matmul: &[(&[usize], &[usize], Option<&[usize]>)] = &[
+    let matmul: &[ShapeCase] = &[
         (&[2, 3], &[3, 4], Some(&[2, 4])),
         (&[5, 2, 3], &[3, 4], Some(&[5, 2, 4])),
         (&[5, 2, 3], &[1, 3, 4], Some(&[5, 2, 4])),
@@ -450,7 +453,7 @@ fn the_runtime_agrees_with_the_static_shape_rules() {
             None => assert!(r < 0, "{a:?} @ {b:?} should fail"),
         }
     }
-    let add: &[(&[usize], &[usize], Option<&[usize]>)] = &[
+    let add: &[ShapeCase] = &[
         (&[2, 3], &[3], Some(&[2, 3])),
         (&[2, 1], &[1, 3], Some(&[2, 3])),
         (&[4, 1, 3], &[2, 1], Some(&[4, 2, 3])),

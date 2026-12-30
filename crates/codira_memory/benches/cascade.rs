@@ -509,7 +509,7 @@ fn latency(config: &Config) {
                             m.store(hub, t.offset, Some(node));
                             m.drop_local(node);
                             i += 1;
-                            if i % 64 == 0 {
+                            if i.is_multiple_of(64) {
                                 m.safepoint();
                             }
                         }

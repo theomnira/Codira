@@ -85,7 +85,7 @@ mod tests {
         assert_eq!(format(1e300), "1e300");
         assert_eq!(format(5e-324), "5e-324");
         assert_eq!(format(f64::MAX), "1.7976931348623157e308");
-        assert_eq!(format(-65.613616999999977), "-65.61361699999998");
+        assert_eq!(format(-65.61361699999998), "-65.61361699999998");
         assert_eq!(format(f64::NAN), "null");
         assert_eq!(format(f64::INFINITY), "null");
         assert_eq!(format(f64::NEG_INFINITY), "null");

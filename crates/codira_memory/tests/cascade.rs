@@ -1383,7 +1383,7 @@ fn concurrent_stress_with_relocation_never_reclaims_a_held_object() {
             while !stop.load(Ordering::Relaxed) {
                 gc.cascade_step(500).unwrap();
                 round += 1;
-                if round % 8 == 0 {
+                if round.is_multiple_of(8) {
                     gc.collect_blocking().unwrap();
                     moved.fetch_add(gc.last_relocation().moved as u64, Ordering::Relaxed);
                 }

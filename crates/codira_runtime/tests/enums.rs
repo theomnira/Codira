@@ -453,5 +453,5 @@ fn hot_reload_of_a_class_holding_a_generic_enum() {
     let result = holder.get::<StructRef<'_>>("result").unwrap();
     assert_eq!(result.get::<u32>("tag").unwrap(), 0);
     assert_eq!(result.get::<i64>("i64.0").unwrap(), 41);
-    assert_eq!(result.get::<bool>("bool.0").unwrap(), false);
+    assert!(!result.get::<bool>("bool.0").unwrap());
 }

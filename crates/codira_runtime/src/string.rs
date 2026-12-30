@@ -2710,7 +2710,7 @@ mod tests {
         let mut rng = Rng(0x5eed_0009);
         for _ in 0..5_000 {
             let s = rng.string(40);
-            let byte = [b'\n', b',', b'a', b' '][rng.below(4) as usize];
+            let byte = b"\n,a "[rng.below(4) as usize];
             let found = string_find_byte(s.as_ptr(), s.len(), byte);
             let expected = s.bytes().position(|b| b == byte);
             assert_eq!((found >= 0).then_some(found as usize), expected);

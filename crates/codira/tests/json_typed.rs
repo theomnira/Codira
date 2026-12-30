@@ -347,7 +347,7 @@ public func main() {
 
 #[test]
 fn random_records_decode_and_encode_like_serde_json() {
-    let mut rng = Rng(0x7e5_7ed_0001);
+    let mut rng = Rng(0x7e_57ed_0001);
     let records: Vec<Value> = (0..400).map(|_| rng.status()).collect();
     let mut text = String::new();
     // Every member of the type is generated; unknown ones are added and
@@ -463,7 +463,7 @@ fn broken(rng: &mut Rng) -> Broken {
 
 #[test]
 fn decoding_errors_name_the_path_and_the_byte_offset() {
-    let mut rng = Rng(0x7e5_7ed_0002);
+    let mut rng = Rng(0x7e_57ed_0002);
     let cases: Vec<Broken> = (0..120).map(|_| broken(&mut rng)).collect();
     // One case per line (the texts have no raw line breaks).
     let mut all = String::new();
@@ -472,29 +472,28 @@ fn decoding_errors_name_the_path_and_the_byte_offset() {
         all.push_str(&case.text);
         all.push('\n');
     }
-    let main = format!(
-        r#"
-import std.fs.file.{{read_file}}
-import std.json.json.{{default_options}}
+    let main = r#"
+import std.fs.file.{read_file}
+import std.json.json.{default_options}
 
-public func main() {{
+public func main() {
     let all = string_from_utf8(read_file("cases.txt").unwrap())!
-    for text in all.lines() {{
+    for text in all.lines() {
         let r = JsonReader.with_options(text, default_options())
-        match decode_all(r) {{
+        match decode_all(r) {
             Result.Ok(_) -> println("decoded"),
-            Result.Err(e) -> {{
+            Result.Err(e) -> {
                 let path = e.path
                 let offset = e.offset
                 let line = e.line
                 let column = e.column
                 println(kind_name(e.kind), " ", path, " ", offset, " ", line, " ", column)
-            }},
-        }}
-    }}
-}}
+            },
+        }
+    }
+}
 "#
-    );
+    .to_string();
     let stdout = run(&main, &[("cases.txt", all.as_bytes())]);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), cases.len());

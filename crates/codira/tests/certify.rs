@@ -385,7 +385,8 @@ fn libraries_for_every_shipped_target_are_certified_from_one_host() {
     let project = tempfile::tempdir().unwrap();
     let manifest = write_package(project.path(), VERIFIED);
     // (triple, magic bytes, machine field at the offset the format keeps it)
-    let targets: [(&str, &[u8], fn(&[u8]) -> bool); 3] = [
+    type Target<'a> = (&'a str, &'a [u8], fn(&[u8]) -> bool);
+    let targets: [Target; 3] = [
         ("x86_64-unknown-linux-gnu", b"\x7fELF", |b| {
             u16::from_le_bytes([b[18], b[19]]) == 62
         }),

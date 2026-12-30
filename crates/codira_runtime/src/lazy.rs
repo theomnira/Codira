@@ -350,8 +350,7 @@ mod tests {
                 ready.wait();
                 // Reads B, which the other task is computing: waits (until the
                 // other's error is reported and it finishes B).
-                let result = enter(b as *mut u8);
-                result
+                enter(b as *mut u8)
             })
         };
         assert_eq!(enter(b as *mut u8), Ok(1));

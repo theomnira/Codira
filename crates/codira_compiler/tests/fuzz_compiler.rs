@@ -465,7 +465,9 @@ impl Compiler {
     }
 
     fn driver(&mut self, text: &str) -> &mut Driver {
-        if self.driver.is_none() {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.set_file_text("mod.code", text).unwrap();
+        } else {
             let config = Config {
                 out_dir: Some(self.out_dir.path().to_path_buf()),
                 ..Config::default()
@@ -476,12 +478,6 @@ impl Compiler {
             };
             let (driver, _) = Driver::with_file(config, input).expect("driver");
             self.driver = Some(driver);
-        } else {
-            self.driver
-                .as_mut()
-                .unwrap()
-                .set_file_text("mod.code", text)
-                .unwrap();
         }
         self.driver.as_mut().unwrap()
     }

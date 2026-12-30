@@ -428,15 +428,10 @@ fn rust_tls_server(
             let mut request = Vec::new();
             let mut byte = [0u8; 1];
             // The handshake fails for a client that refuses the certificate.
-            loop {
-                match stream.read(&mut byte) {
-                    Ok(1) => {
-                        request.push(byte[0]);
-                        if request.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    _ => break,
+            while let Ok(1) = stream.read(&mut byte) {
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
                 }
             }
             seen.push(String::from_utf8_lossy(&request).into_owned());

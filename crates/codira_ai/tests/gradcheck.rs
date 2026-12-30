@@ -5,8 +5,8 @@
 //! Functionality:
 //! - Property tests: every differentiable op's reverse-mode gradient is
 //!   compared with central differences (f64) over several shapes, including
-//!   broadcasting, with inputs from a seeded generator. Each loss is `sum(op(x)
-//!   * R)` for a fixed random `R`, so every output element contributes a
+//!   broadcasting, with inputs from a seeded generator. Each loss is
+//!   `sum(op(x) * R)` for a fixed random `R`, so every output element contributes a
 //!   different weight and a rule that gets one element wrong cannot cancel out.
 
 use codira_ai::{

@@ -569,7 +569,7 @@ fn a_table_is_evolved_when_a_later_declaration_adds_columns_and_indexes() {
         runtime.invoke(entry, ()).unwrap()
     };
     assert_eq!(step(DECLARATIONS, ITEMS_V1, "items_v1"), 0);
-    let both = format!("{ITEMS_V2}");
+    let both = ITEMS_V2.to_string();
     assert_eq!(step(DECLARATIONS, &both, "items_v2"), 0);
     assert_eq!(step(DECLARATIONS, &both, "items_v2_again"), 0);
     // A type change is refused (DB_ERR_SCHEMA, -16), and the table is as it
