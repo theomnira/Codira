@@ -227,6 +227,13 @@ static void codira_do_array_grow(codira_object *object, size_t least, void *heap
 /* The value follows 16 bytes: 0 not computed, 2 computed, 3 failed. One lock
  * for all of them: initializers may read each other's `let`s. */
 static pthread_mutex_t codira_lets;
+static pthread_once_t codira_lets_once = PTHREAD_ONCE_INIT;
+static void codira_lets_start(void) {
+    pthread_mutexattr_t recursive;
+    pthread_mutexattr_init(&recursive);
+    pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&codira_lets, &recursive);
+}
 static CODIRA_THREAD uint32_t *codira_computing[64];
 
 static uint32_t codira_do_let_enter(uint32_t *cell) {
@@ -338,7 +345,7 @@ static void *codira_symbol(void *library, const char *name) {
 #endif
 }
 
-/* Fills the tables of `library`, once, on one thread. Whether a call into it
+/* Fills the tables of `library`, once for each library, on one thread. Whether a call into it
  * can need CODIRA_CALL. False with a reason in `codira_failure` if the
  * library cannot be used. */
 static bool codira_attach(void *handle, bool *guarded) {
@@ -356,10 +363,7 @@ static bool codira_attach(void *handle, bool *guarded) {
     codira_library library = info();
     int missing = 0;
 #if !defined(_WIN32)
-    pthread_mutexattr_t recursive;
-    pthread_mutexattr_init(&recursive);
-    pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&codira_lets, &recursive);
+    pthread_once(&codira_lets_once, codira_lets_start);
 #endif
     for (uint32_t i = 0; i < library.types.count; i++) {
         codira_layout *layout = malloc(sizeof *layout);
