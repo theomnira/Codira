@@ -16,8 +16,8 @@
 //! a direct call and removes the table. What is then left undefined is what
 //! the program really needs, and decides:
 //!
-//! * everything it needs is in the tiny runtime: link the two, drop what is
-//!   not called, and the result is an executable of a few kilobytes;
+//! * everything it needs is in the tiny runtime: link the two, drop what is not
+//!   called, and the result is an executable of a few kilobytes;
 //! * anything else (an allocation, a string, a task, a foreign function): no
 //!   executable, and the reason, so that the caller can fall back to the full
 //!   runtime.

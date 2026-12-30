@@ -3,8 +3,8 @@
 //! Date: December 30, 2026
 //!
 //! Functionality:
-//! - Holds the runtime of a program compiled to WebAssembly (`rt/`, compiled
-//!   by the build script), which `codira build --target web` links into it.
+//! - Holds the runtime of a program compiled to WebAssembly (`rt/`, compiled by
+//!   the build script), which `codira build --target web` links into it.
 //! - Holds the JavaScript its loader and glue are made of (`js/`).
 
 /// The functions the runtime defines, by symbol.

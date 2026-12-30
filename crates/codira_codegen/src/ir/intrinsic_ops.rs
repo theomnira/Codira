@@ -413,8 +413,8 @@ fn gen_str_accessor<'ink>(
 /// A `String` value is `{ ptr buf, usize start, usize len }`, where `buf` is
 /// the handle of a `[u8]` array object: its first word points at the
 /// payload, `{ usize len, usize capacity, u8 elements[] }`. The bytes are
-/// after the two `usize`s and `start`. The address is valid while the `String` is
-/// live and nothing appends to its buffer; the length is `s.len()`. An
+/// after the two `usize`s and `start`. The address is valid while the `String`
+/// is live and nothing appends to its buffer; the length is `s.len()`. An
 /// empty `String` may have no buffer at all (`buf` null), so this must only
 /// be called on a non-empty one: the load of the payload would fault.
 fn gen_string_data<'ink>(

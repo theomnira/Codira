@@ -524,7 +524,8 @@ impl<'ctx> Exec<'_, 'ctx> {
         // with `checked_mul` and builds a `Layout`, which refuses more, and
         // both allocating and growing an array go through it. With elements
         // of a byte or more the length, at most the capacity, is at most the
-        // target's `isize::MAX` -- in every state, so the fact holds everywhere.
+        // target's `isize::MAX` -- in every state, so the fact holds
+        // everywhere.
         let sized = matches!(
             super::kind_of(self.db, elem),
             Kind::Int(_) | Kind::Bool | Kind::Class | Kind::Array

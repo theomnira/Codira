@@ -5,8 +5,8 @@
 //! Functionality:
 //! - Builds packages with `codira build --target web` and runs the result in
 //!   Node.js and in Bun, whichever are installed: every kind of value crossing
-//!   both ways, calls that wait for promises, a collection at every
-//!   allocation, and that nothing is left behind.
+//!   both ways, calls that wait for promises, a collection at every allocation,
+//!   and that nothing is left behind.
 //! - Holds the generated code to its size budget.
 //! - What cannot be built for the web is refused with a reason.
 //!

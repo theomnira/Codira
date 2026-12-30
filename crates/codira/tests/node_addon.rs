@@ -3,8 +3,8 @@
 //! Date: December 30, 2026
 //!
 //! Functionality:
-//! - Builds a Node-API addon with `codira bindgen --runtime node` and calls
-//!   it from Node.js and from Bun, whichever are installed.
+//! - Builds a Node-API addon with `codira bindgen --runtime node` and calls it
+//!   from Node.js and from Bun, whichever are installed.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 

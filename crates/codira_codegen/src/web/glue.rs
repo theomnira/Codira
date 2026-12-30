@@ -3,8 +3,8 @@
 //! Date: December 30, 2026
 //!
 //! Functionality:
-//! - Writes the JavaScript module of a program built for the web: the code
-//!   that loads it, converts the values that cross, and exports its functions.
+//! - Writes the JavaScript module of a program built for the web: the code that
+//!   loads it, converts the values that cross, and exports its functions.
 //! - Writes the TypeScript declarations of that module.
 //!
 //! For each type that crosses there is a *reader*, a function from an address

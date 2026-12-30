@@ -3,9 +3,9 @@
 //! Date: December 30, 2026
 //!
 //! Functionality:
-//! - Holds the tiny static runtime (`rt/nano.rs`, compiled by the build
-//!   script) that `codira build --exe` links into a program instead of the
-//!   whole Codira runtime, when the program needs nothing else.
+//! - Holds the tiny static runtime (`rt/nano.rs`, compiled by the build script)
+//!   that `codira build --exe` links into a program instead of the whole Codira
+//!   runtime, when the program needs nothing else.
 
 /// The symbol `_start` calls: the compiler defines it, taking nothing and
 /// returning the process's exit status.

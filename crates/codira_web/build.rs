@@ -4,8 +4,8 @@
 //!
 //! Functionality:
 //! - Compiles `rt/web.rs` for `wasm32-unknown-unknown` into the static library
-//!   the compiler embeds. Without that target's core library the compiler
-//!   still builds, and `codira build --target web` says what is missing.
+//!   the compiler embeds. Without that target's core library the compiler still
+//!   builds, and `codira build --target web` says what is missing.
 //! - Lists the runtime functions it defines.
 
 use std::{env, path::PathBuf, process::Command};
