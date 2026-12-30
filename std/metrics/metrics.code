@@ -1,0 +1,369 @@
+// std/metrics/metrics.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - `Metrics`: counters, gauges and histograms that a program changes as it
+//   works, written out in the Prometheus text format.
+//
+//     let metrics = metrics_registry()
+//     let requests = metrics.counter("http_requests_total", "Requests served.", [])!
+//     requests.add(1)
+//     // in the handler for /metrics:
+//     text_response(200, metrics.render())
+//
+// Ask the registry for a metric once and keep it: the same name and labels
+// give the same series again. A name is letters, digits, "_" and ":", not
+// starting with a digit, and a label name the same without ":"; a request with
+// another kind of name, with `le` as a histogram's label, or for a name that is
+// already a metric of another kind, gives nil. All of it may be shared by
+// tasks. The idea follows microsoft/oxidizer (`observed`, MIT); the code is
+// original.
+
+import root.collections.map.{Map};
+import root.sync.lock.{Lock, object_lock, leaf_lock};
+
+public struct Label {
+    name: String,
+    value: String,
+}
+
+public func label(name: String, value: String) -> Label {
+    Label { name: name, value: value }
+}
+
+// Each series has a leaf lock: the registry reads it while holding its own.
+//
+// Shared between tasks: `total` is only touched under `lock` (see
+// `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
+public class Counter {
+    lock: Lock,
+    total: u64,
+}
+
+extend Counter {
+    // Stays at the largest value rather than wrapping to a small one.
+    public func add(self, n: u64) {
+        self.lock.acquire()
+        let zero: u64 = 0
+        let most = zero - 1
+        if n > most - self.total {
+            self.total = most
+        } else {
+            self.total += n
+        }
+        self.lock.release()
+    }
+
+    public func value(self) -> u64 {
+        self.lock.acquire()
+        let total = self.total
+        self.lock.release()
+        total
+    }
+}
+
+// Shared between tasks: `level` is only touched under `lock`.
+@frozen_container
+public class Gauge {
+    lock: Lock,
+    level: f64,
+}
+
+extend Gauge {
+    public func set(self, value: f64) {
+        self.lock.acquire()
+        self.level = value
+        self.lock.release()
+    }
+
+    // `change` may be negative.
+    public func add(self, change: f64) {
+        self.lock.acquire()
+        self.level += change
+        self.lock.release()
+    }
+
+    public func value(self) -> f64 {
+        self.lock.acquire()
+        let level = self.level
+        self.lock.release()
+        level
+    }
+}
+
+// Shared between tasks: `counts`, `sum` and `count` are only touched under
+// `lock`; `bounds` never changes.
+@frozen_container
+public class Histogram {
+    lock: Lock,
+    // Upper bounds, rising.
+    bounds: [f64],
+    // How many observations fell in each bucket, not counting those below it.
+    counts: [u64],
+    sum: f64,
+    count: u64,
+}
+
+extend Histogram {
+    public func observe(self, value: f64) {
+        var i: usize = 0
+        while i < self.bounds.len() && value > self.bounds[i] {
+            i += 1
+        }
+        self.lock.acquire()
+        if i < self.counts.len() {
+            self.counts[i] += 1
+        }
+        self.sum += value
+        self.count += 1
+        self.lock.release()
+    }
+}
+
+// One labelled series of a metric; exactly one of the three is there.
+class Series {
+    labels: String,
+    counter: Counter?,
+    gauge: Gauge?,
+    histogram: Histogram?,
+}
+
+class Family {
+    name: String,
+    help: String,
+    // 0 counter, 1 gauge, 2 histogram.
+    kind: u32,
+    series: [Series],
+}
+
+// Shared between tasks: the families are only touched under `lock`, and what
+// leaves is a counter, a gauge or a histogram, each safe to share.
+@frozen_container
+public class Metrics {
+    lock: Lock,
+    by_name: Map[String, Family],
+    // The same families, in the order they were made.
+    families: [Family],
+}
+
+public func metrics_registry() -> Metrics {
+    Metrics { lock: object_lock(), by_name: Map.new(), families: [] }
+}
+
+func valid_name(name: String, colons: bool) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    var i: usize = 0
+    while i < n {
+        let b = name.byte_at(i)
+        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || (colons && b == 58)
+        let digit = b >= 48 && b <= 57
+        if !(letter || (digit && i > 0)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// The value of a label or the text of a help line, with what would end it
+// early written as an escape.
+func escaped(text: String, quotes: bool) -> String {
+    var out = text.replace("\\", "\\\\").replace("\n", "\\n")
+    if quotes {
+        out = out.replace("\"", "\\\"")
+    }
+    out
+}
+
+// The labels as they are written, without braces: in the order of their
+// names, so that the order they are given in makes no difference.
+func written(labels: [Label]) -> String? {
+    let parts: [String] = []
+    let names: [String] = []
+    var i: usize = 0
+    while i < labels.len() {
+        let name = labels[i].name
+        if !valid_name(name, false) {
+            return nil
+        }
+        var at: usize = 0
+        while at < names.len() && names[at] < name {
+            at += 1
+        }
+        if at < names.len() && names[at] == name {
+            return nil
+        }
+        let value = escaped(labels[i].value, true)
+        let part = f"{name}=\"{value}\""
+        names.push(name)
+        parts.push(part)
+        var j = names.len() - 1
+        while j > at {
+            names[j] = names[j - 1]
+            parts[j] = parts[j - 1]
+            j -= 1
+        }
+        names[at] = name
+        parts[at] = part
+        i += 1
+    }
+    var out = "".to_string()
+    i = 0
+    while i < parts.len() {
+        if i > 0 {
+            out += ","
+        }
+        out += parts[i]
+        i += 1
+    }
+    out
+}
+
+func braced(labels: String) -> String {
+    if labels.len() == 0 { labels } else { f"{{{labels}}}" }
+}
+
+extend Metrics {
+    // Under the lock: the family of `name`, made if it is new; nil if the name
+    // is another kind of metric.
+    func family(self, name: String, help: String, kind: u32) -> Family? {
+        if let known = self.by_name.get(name) {
+            return if known.kind == kind { known } else { nil }
+        }
+        let made: Family = Family { name: name, help: help, kind: kind, series: [] }
+        let _ = self.by_name.insert(name, made)
+        self.families.push(made)
+        made
+    }
+
+    func series(self, name: String, help: String, kind: u32, labels: [Label], bounds: [f64]) -> Series? {
+        if !valid_name(name, true) {
+            return nil
+        }
+        let text = written(labels)?
+        self.lock.acquire()
+        var found: Series? = nil
+        if let family = self.family(name, help, kind) {
+            var i: usize = 0
+            while i < family.series.len() {
+                if family.series[i].labels == text {
+                    found = family.series[i]
+                }
+                i += 1
+            }
+            if let _ = found {
+            } else {
+                let made: Series = Series { labels: text, counter: nil, gauge: nil, histogram: nil }
+                if kind == 0 {
+                    let counter: Counter = Counter { lock: leaf_lock(), total: 0 }
+                    made.counter = counter
+                } else if kind == 1 {
+                    let gauge: Gauge = Gauge { lock: leaf_lock(), level: 0.0 }
+                    made.gauge = gauge
+                } else {
+                    let own: [f64] = []
+                    let counts: [u64] = []
+                    var k: usize = 0
+                    while k < bounds.len() {
+                        own.push(bounds[k])
+                        counts.push(0)
+                        k += 1
+                    }
+                    let histogram: Histogram = Histogram { lock: leaf_lock(), bounds: own, counts: counts, sum: 0.0, count: 0 }
+                    made.histogram = histogram
+                }
+                family.series.push(made)
+                found = made
+            }
+        }
+        self.lock.release()
+        found
+    }
+
+    public func counter(self, name: String, help: String, labels: [Label]) -> Counter? {
+        let found = self.series(name, help, 0, labels, [])?
+        found.counter
+    }
+
+    public func gauge(self, name: String, help: String, labels: [Label]) -> Gauge? {
+        let found = self.series(name, help, 1, labels, [])?
+        found.gauge
+    }
+
+    // `bounds` are the upper edges of the buckets, rising; the bucket for
+    // everything is added. The bounds of a series that exists stay as they
+    // are.
+    public func histogram(self, name: String, help: String, labels: [Label], bounds: [f64]) -> Histogram? {
+        var i: usize = 0
+        while i < labels.len() {
+            if labels[i].name == "le" {
+                return nil
+            }
+            i += 1
+        }
+        i = 1
+        while i < bounds.len() {
+            if !(bounds[i - 1] < bounds[i]) {
+                return nil
+            }
+            i += 1
+        }
+        let found = self.series(name, help, 2, labels, bounds)?
+        found.histogram
+    }
+
+    // Everything, in the Prometheus text format, in the order it was made.
+    public func render(self) -> String {
+        var out = "".to_string()
+        self.lock.acquire()
+        var f: usize = 0
+        while f < self.families.len() {
+            let family = self.families[f]
+            let name = family.name
+            let help = escaped(family.help, false)
+            let kind = if family.kind == 0 { "counter" } else if family.kind == 1 { "gauge" } else { "histogram" }
+            out += f"# HELP {name} {help}\n# TYPE {name} {kind}\n"
+            var i: usize = 0
+            while i < family.series.len() {
+                let series = family.series[i]
+                let labels = series.labels
+                let shown = braced(labels)
+                if let counter = series.counter {
+                    let value = counter.value()
+                    out += f"{name}{shown} {value}\n"
+                }
+                if let gauge = series.gauge {
+                    let value = gauge.value()
+                    out += f"{name}{shown} {value}\n"
+                }
+                if let histogram = series.histogram {
+                    let before = if labels.len() == 0 { labels } else { f"{labels}," }
+                    histogram.lock.acquire()
+                    var running: u64 = 0
+                    var b: usize = 0
+                    while b < histogram.bounds.len() {
+                        running += histogram.counts[b]
+                        let edge = histogram.bounds[b]
+                        out += f"{name}_bucket{{{before}le=\"{edge}\"}} {running}\n"
+                        b += 1
+                    }
+                    let count = histogram.count
+                    let sum = histogram.sum
+                    histogram.lock.release()
+                    out += f"{name}_bucket{{{before}le=\"+Inf\"}} {count}\n"
+                    out += f"{name}_sum{shown} {sum}\n{name}_count{shown} {count}\n"
+                }
+                i += 1
+            }
+            f += 1
+        }
+        self.lock.release()
+        out
+    }
+}

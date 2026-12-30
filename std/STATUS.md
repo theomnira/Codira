@@ -10,13 +10,13 @@ become and [ROADMAP.md](ROADMAP.md) in what order.
 
 | status | modules | meaning |
 |---|---:|---|
-| importable | 110 | A program's `import std.<module>.*` checks, builds and loads. |
+| importable | 112 | A program's `import std.<module>.*` checks, builds and loads. |
 | checks-but-not-importable | 1 | Clean when `std/` is checked as one package with its prelude, but a program importing it fails: it imports a module with errors, or uses a prelude name. |
 | fails | 20 | The module's own file has diagnostics. |
 | planned | 47 | No file yet; part of the target layout. |
 | unsupported | 7 | Not planned, with the reason given in its row. |
 
-Of the 110 importable modules, 104 are run end to end by a program against
+Of the 112 importable modules, 106 are run end to end by a program against
 independently computed values; `std.memory.page`,
 `std.builtin.type_aliases` and the four `std.ai` modules module-level
 constants unblocked (`std.ai.algorithm.functional`, `std.ai.tensor.buffer`,
@@ -265,8 +265,9 @@ is the API layer of the architecture, not a schedule; the milestone is in
 | `std.serde` | planned | advanced: serialization framework used by `std.json`/`std.toml` | derive, generic traits | — | — |
 | `std.binary` | planned | advanced: byte-order readers/writers, varints, fixed layouts | growable arrays, `Result` | Bounds-checked | — |
 | `std.ffi` | planned | advanced: C strings, C types, callbacks (replaces `std.ffi.cstring`; drops `std.ffi.unsafe_union`) | `String` | Unsafe by design | — |
-| `std.log` | planned | advanced: logging facade with levels and structured fields; spans for tracing | `String`, trait objects | — | — |
-| `std.metrics` | planned | advanced: counters, gauges, histograms | `std.atomic` | — | — |
+| `std.log.log` | importable | `Logger`: JSON lines with levels, fields, fields every record of a logger carries, personal fields and hidden keys written as "[redacted]"; a `secret` cannot be passed (`every_record_is_one_line_of_json_and_redacted_fields_stay_out`, `a_secret_cannot_be_logged`, `crates/codira/tests/std_ops.rs`) | — | Standard error or memory only: no files, no rotation, no sampling. One JSON format. A write that fails is dropped. | L+CI |
+| `std.log` | planned | advanced: spans for tracing, other destinations (the logger is `std.log.log`) | `String`, trait objects | — | — |
+| `std.metrics.metrics` | importable | `Metrics`: counters, gauges and histograms with labels, written in the Prometheus text format (`metrics_are_written_in_the_prometheus_format`, `crates/codira/tests/std_ops.rs`) | — | Series are never removed, so a label with unbounded values grows without bound. No OpenTelemetry export. | L+CI |
 | `std.testing` | planned | advanced: assertions for `codira test`, property tests, golden files (replaces `std.testing.*`) | `String`, operators through traits | — | — |
 | `std.bench` | planned | advanced: benchmarking with warm-up and statistics | `std.time`, closures | — | — |
 | `std.tensor` | planned | domains: one tensor API over runtime-owned tensors and caller-memory views (replaces `std.ai.*`) | module-level constants; runtime services | — | — |

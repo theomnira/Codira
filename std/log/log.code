@@ -1,0 +1,249 @@
+// std/log/log.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - `Logger`: structured records, one JSON object a line, with levels, fields
+//   that a record or every record of a logger carries, and fields whose value
+//   is kept out of the output.
+//
+//     let logger = stderr_logger(Level.Info)
+//     logger.info("order placed", [int_field("order", id), personal_field("email", email)])
+//     // {"time":1798675200000,"level":"info","message":"order placed","order":7,"email":"[redacted]"}
+//
+// Two things keep what should not be read out of a log. A `secret` value
+// cannot be passed to a field at all: the compiler refuses it. A value the
+// program may use but a log must not show, such as a name or an address, goes
+// in a `personal_field`, which is written as "[redacted]" unless the logger
+// was made to show personal fields (for a developer's own machine). A logger
+// can also be told keys to redact whatever kind of field carries them.
+//
+// Text is escaped as JSON, so a value cannot start a new line and forge a
+// record. A field named `time`, `level` or `message` is written as
+// `field.time` and so on. A `Logger` may be shared by tasks, and a record is
+// written whole. `time` is the wall clock in milliseconds. The idea follows
+// microsoft/oxidizer (`observed` and `data_privacy`, MIT); the code is
+// original.
+
+import root.json.json.{Json, JsonObject, to_string};
+import root.sync.lock.{Lock, object_lock};
+import root.time.time.{now};
+
+extern "C" {
+    func codira_write_stderr(buf: usize, count: usize);
+}
+
+extern "codira-intrinsic" {
+    func string_data(s: String) -> usize;
+}
+
+public enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+public struct Field {
+    key: String,
+    value: Json,
+    personal: bool,
+}
+
+public func str_field(key: String, value: String) -> Field {
+    Field { key: key, value: Json.Str(value), personal: false }
+}
+
+public func int_field(key: String, value: i64) -> Field {
+    Field { key: key, value: Json.Int(value), personal: false }
+}
+
+public func float_field(key: String, value: f64) -> Field {
+    Field { key: key, value: Json.Float(value), personal: false }
+}
+
+public func bool_field(key: String, value: bool) -> Field {
+    Field { key: key, value: Json.Bool(value), personal: false }
+}
+
+// A value that is about a person, or is otherwise not to be shown.
+public func personal_field(key: String, value: String) -> Field {
+    Field { key: key, value: Json.Str(value), personal: true }
+}
+
+// Where records go. Shared by a logger and the ones made from it.
+class LogSink {
+    lock: Lock,
+    // Kept here instead of written to standard error.
+    kept: [String],
+    to_memory: bool,
+}
+
+// Shared between tasks: `kept` is only touched under the sink's lock, and no
+// other field changes (see `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
+public class Logger {
+    sink: LogSink,
+    min: Level,
+    show_personal: bool,
+    hidden: [String],
+    carried: [Field],
+}
+
+func logger_to(min: Level, to_memory: bool) -> Logger {
+    let sink: LogSink = LogSink { lock: object_lock(), kept: [], to_memory: to_memory }
+    Logger { sink: sink, min: min, show_personal: false, hidden: [], carried: [] }
+}
+
+// Records of `min` and above, to standard error.
+public func stderr_logger(min: Level) -> Logger {
+    logger_to(min, false)
+}
+
+// Records of `min` and above, kept for `lines`: for tests.
+public func memory_logger(min: Level) -> Logger {
+    logger_to(min, true)
+}
+
+func rank(level: Level) -> u32 {
+    match level {
+        Level.Debug -> 0,
+        Level.Info -> 1,
+        Level.Warn -> 2,
+        Level.Error -> 3,
+    }
+}
+
+func level_name(level: Level) -> String {
+    match level {
+        Level.Debug -> "debug".to_string(),
+        Level.Info -> "info".to_string(),
+        Level.Warn -> "warn".to_string(),
+        Level.Error -> "error".to_string(),
+    }
+}
+
+extend Logger {
+    // A logger whose every record also carries `fields`, such as a request's
+    // id. It writes where this one writes.
+    public func with_fields(self, fields: [Field]) -> Logger {
+        let carried: [Field] = []
+        var i: usize = 0
+        while i < self.carried.len() {
+            carried.push(self.carried[i])
+            i += 1
+        }
+        i = 0
+        while i < fields.len() {
+            carried.push(fields[i])
+            i += 1
+        }
+        Logger { sink: self.sink, min: self.min, show_personal: self.show_personal, hidden: self.hidden, carried: carried }
+    }
+
+    // A logger that redacts every field with one of these keys.
+    public func hiding(self, keys: [String]) -> Logger {
+        let hidden: [String] = []
+        var i: usize = 0
+        while i < self.hidden.len() {
+            hidden.push(self.hidden[i])
+            i += 1
+        }
+        i = 0
+        while i < keys.len() {
+            hidden.push(keys[i])
+            i += 1
+        }
+        Logger { sink: self.sink, min: self.min, show_personal: self.show_personal, hidden: hidden, carried: self.carried }
+    }
+
+    // A logger that writes personal fields as they are.
+    public func showing_personal(self) -> Logger {
+        Logger { sink: self.sink, min: self.min, show_personal: true, hidden: self.hidden, carried: self.carried }
+    }
+
+    // Whether a record of `level` would be written: ask before doing work
+    // that is only for a record.
+    public func enabled(self, level: Level) -> bool {
+        rank(level) >= rank(self.min)
+    }
+
+    func put(self, into: JsonObject, field: Field) {
+        var key = field.key
+        if key == "time" || key == "level" || key == "message" {
+            key = f"field.{key}"
+        }
+        var redact = field.personal && !self.show_personal
+        var i: usize = 0
+        while i < self.hidden.len() {
+            if self.hidden[i] == field.key {
+                redact = true
+            }
+            i += 1
+        }
+        let value = if redact { Json.Str("[redacted]".to_string()) } else { field.value }
+        let _ = into.set(key, value)
+    }
+
+    public func log(self, level: Level, message: String, fields: [Field]) {
+        if !self.enabled(level) {
+            return
+        }
+        let record = JsonObject.new()
+        let _ = record.set("time".to_string(), Json.Int((now() * 1000.0) as i64))
+        let _ = record.set("level".to_string(), Json.Str(level_name(level)))
+        let _ = record.set("message".to_string(), Json.Str(message))
+        var i: usize = 0
+        while i < self.carried.len() {
+            self.put(record, self.carried[i])
+            i += 1
+        }
+        i = 0
+        while i < fields.len() {
+            self.put(record, fields[i])
+            i += 1
+        }
+        let line = to_string(Json.Obj(record))
+        let sink = self.sink
+        sink.lock.acquire()
+        if sink.to_memory {
+            sink.kept.push(line)
+        } else {
+            // One write, which the runtime keeps whole.
+            let text = f"{line}\n"
+            codira_write_stderr(string_data(text), text.len())
+        }
+        sink.lock.release()
+    }
+
+    public func debug(self, message: String, fields: [Field]) {
+        self.log(Level.Debug, message, fields)
+    }
+
+    public func info(self, message: String, fields: [Field]) {
+        self.log(Level.Info, message, fields)
+    }
+
+    public func warn(self, message: String, fields: [Field]) {
+        self.log(Level.Warn, message, fields)
+    }
+
+    public func error(self, message: String, fields: [Field]) {
+        self.log(Level.Error, message, fields)
+    }
+
+    // The records a memory logger has kept, oldest first.
+    public func lines(self) -> [String] {
+        let sink = self.sink
+        sink.lock.acquire()
+        let copy: [String] = []
+        var i: usize = 0
+        while i < sink.kept.len() {
+            copy.push(sink.kept[i])
+            i += 1
+        }
+        sink.lock.release()
+        copy
+    }
+}
