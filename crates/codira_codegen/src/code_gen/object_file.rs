@@ -7,7 +7,10 @@
 use std::{cell::OnceCell, io::Write, path::Path};
 
 use codira_target::spec;
-use inkwell::targets::{FileType, TargetMachine};
+use inkwell::{
+    attributes::AttributeLoc,
+    targets::{FileType, TargetMachine},
+};
 use tempfile::NamedTempFile;
 
 use crate::{
@@ -37,6 +40,7 @@ impl ObjectFile {
         if target.options.linker_flavor == spec::LinkerFlavor::Ld {
             ctors_to_init_array(module);
         }
+        probe_stack(target, module);
         let obj = target_machine
             .write_to_memory_buffer(module, FileType::Object)
             .map_err(|e| CodeGenerationError::MachineCodeError(e.to_string()))?;
@@ -185,6 +189,25 @@ impl ObjectFile {
         linker.finalize()?;
 
         Ok(())
+    }
+}
+
+/// Has every function touch each page of a stack frame in turn.
+///
+/// A stack ends at a guard page, which turns an overflow into a fault. A
+/// frame larger than that page could step over it in one move and write into
+/// whatever lies below. Windows targets probe already.
+fn probe_stack(target: &spec::Target, module: &inkwell::module::Module<'_>) {
+    if target.options.is_like_windows || !matches!(target.arch.as_ref(), "x86_64" | "aarch64") {
+        return;
+    }
+    let probe = module
+        .get_context()
+        .create_string_attribute("probe-stack", "inline-asm");
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            function.add_attribute(AttributeLoc::Function, probe);
+        }
     }
 }
 
