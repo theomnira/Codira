@@ -21,8 +21,8 @@ stacker = "0.1.23"
 ark-bn254 = { version = "0.5.0", default-features = false, features = ["curve"] }
 ark-ff = { version = "0.5.0", default-features = false, features = ["std"] }
 ark-ec = { version = "0.5.0", default-features = false, features = ["std"] }
-ark-relations = { version = "0.5.0", default-features = false, features = ["std"] }
-ark-groth16 = { version = "0.5.0", default-features = false, features = ["std"] }
+ark-relations = { version = "0.5.0", default-features = false }
+ark-groth16 = { version = "0.5.0", default-features = false }
 ark-snark = { version = "0.5.0", default-features = false }
 ark-serialize = { version = "0.5.0", default-features = false, features = ["std"] }
 ark-std = { version = "0.5.0", default-features = false, features = ["std"] }
