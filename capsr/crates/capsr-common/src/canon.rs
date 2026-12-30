@@ -1,4 +1,9 @@
-//! Copyright (c) 2026 Omnira CJSC / Author: Tunjay Akbarli / Date: December 21, 2026 / Functionality: Page canonicalization and sharing eligibility: decides, per `PT_LOAD` page, whether it may enter the shared store or must stay private.
+//! Copyright (c) 2026 Omnira CJSC. All rights reserved.
+//!
+//! Author: Tunjay Akbarli 
+//! Date: December 21, 2026 
+//! Functionality: Page canonicalization and sharing eligibility: decides, 
+//! * per `PT_LOAD` page, whether it may enter the shared store or must stay private.
 //!
 //! Rules (normative, see SPEC.md "Canonicalization"):
 //! * Pages are indexed by image virtual address (`va_page = vaddr / 4096`).
