@@ -97,6 +97,7 @@ mod imp {
                 dll_name: "bench.codiralib",
                 debug_info: false,
                 has_native_code: false,
+                reproducible: true,
             };
             // Warm-up, and a check that the writer takes this object.
             let Outcome::Image(image) = link_windows_dll(&request) else {

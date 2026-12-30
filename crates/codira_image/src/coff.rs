@@ -75,6 +75,37 @@ fn classify(name: &[u8], characteristics: u32) -> Result<SectionClass, Decline> 
     ))
 }
 
+/// The names exported by the directives of `.drectve`, or `None` if it says
+/// anything else. A directive is `/EXPORT:name` or `-export:name`, `,DATA`
+/// after it for a variable, the name quoted if it has to be.
+fn exported(text: &[u8]) -> Option<Vec<&[u8]>> {
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let mut names = Vec::new();
+    for directive in text.split(|&b| b == b' ' || b == 0) {
+        if directive.is_empty() {
+            continue;
+        }
+        let (word, rest) = directive.split_at_checked(8)?;
+        if !word.eq_ignore_ascii_case(b"/export:") && !word.eq_ignore_ascii_case(b"-export:") {
+            return None;
+        }
+        let rest = rest
+            .strip_suffix(b",DATA")
+            .or_else(|| rest.strip_suffix(b",data"))
+            .unwrap_or(rest);
+        let name = match rest.strip_prefix(b"\"") {
+            Some(quoted) => quoted.strip_suffix(b"\"")?,
+            None => rest,
+        };
+        // `=` renames and `,` adds an option: neither is modelled.
+        if name.is_empty() || name.iter().any(|&b| matches!(b, b',' | b'=' | b'"')) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names)
+}
+
 /// Parses a COFF object file. Never panics, whatever the bytes.
 pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
     let header = bytes.get(..20).ok_or_else(|| {
@@ -129,6 +160,7 @@ pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
         sections: Vec::with_capacity(section_count),
         symbols: Vec::with_capacity(symbol_count),
         relocs: Vec::new(),
+        exports: Vec::new(),
     };
 
     // Sections.
@@ -157,6 +189,26 @@ pub fn read_coff(bytes: &[u8]) -> Result<Object<'_>, Decline> {
             ));
         }
         if characteristics & (SCN_LNK_REMOVE | SCN_LNK_INFO) != 0 {
+            // Directives that only export are understood; any other one
+            // changes what the linker does, so the object is declined.
+            let end = raw_ptr.checked_add(raw_size as usize);
+            let text = end.and_then(|end| bytes.get(raw_ptr..end));
+            if let Some(exports) = text
+                .filter(|_| name == b".drectve" && reloc_count == 0)
+                .and_then(exported)
+            {
+                object.exports.extend(exports);
+                object.sections.push(Section {
+                    name,
+                    class: SectionClass::Directive,
+                    align: 1,
+                    data: &[],
+                    size: 0,
+                    relocs: 0..0,
+                    comdat: false,
+                });
+                continue;
+            }
             return Err(Decline::new(
                 DeclineKind::UnknownSection,
                 format!("directive section `{}`", String::from_utf8_lossy(name)),

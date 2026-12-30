@@ -184,6 +184,7 @@ pub(crate) fn link_directly(
                 dll_name,
                 debug_info: false,
                 has_native_code,
+                reproducible: true,
             })
         }
         // Every global symbol is exported, as `ld.lld --shared` does.

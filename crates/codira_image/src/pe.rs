@@ -42,6 +42,11 @@ const SECTION_HEADER_SIZE: usize = 40;
 /// the clock and which comparisons therefore skip.
 pub const TIME_DATE_STAMP: std::ops::Range<usize> = 128..132;
 
+/// The size of one `IMAGE_DEBUG_DIRECTORY`, and its type for an image built
+/// to be reproducible.
+const REPRO_ENTRY_SIZE: usize = 28;
+pub(crate) const DEBUG_TYPE_REPRO: u32 = 16;
+
 const CHARS_TEXT: u32 = 0x6000_0020;
 const CHARS_RDATA: u32 = 0x4000_0040;
 const CHARS_DATA: u32 = 0xC000_0040;
@@ -56,6 +61,8 @@ pub struct PeRequest<'a> {
     /// The name recorded in the export directory; `lld-link` uses the file
     /// name of the output.
     pub dll_name: &'a str,
+    /// Say that the image is reproducible, as `/Brepro` does.
+    pub reproducible: bool,
 }
 
 /// The sections the objects are merged into, in image order. The fifth
@@ -108,7 +115,9 @@ fn group_of(class: SectionClass) -> Group {
         SectionClass::ReadOnlyData
         | SectionClass::UnwindInfo
         | SectionClass::RelroData
-        | SectionClass::EhFrame => Group::Rdata,
+        | SectionClass::EhFrame
+        // Never live, so never placed.
+        | SectionClass::Directive => Group::Rdata,
         SectionClass::Data | SectionClass::ZeroData => Group::Data,
         SectionClass::ExceptionTable => Group::Pdata,
     }
@@ -328,6 +337,18 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
             "a symbol is exported twice",
         ));
     }
+    // What the object asks to export is exported too, as `lld` does.
+    for name in &object.exports {
+        let Ok(name) = std::str::from_utf8(name) else {
+            return Err(Decline::new(
+                DeclineKind::Unmodelled,
+                "an exported name that is not text",
+            ));
+        };
+        if let Err(at) = wanted.binary_search(&name) {
+            wanted.insert(at, name);
+        }
+    }
     let mut export_symbols: Vec<usize> = vec![usize::MAX; wanted.len()];
     for (index, symbol) in object.symbols.iter().enumerate() {
         if !symbol.external || !matches!(symbol.section, SymbolSection::Section(_)) {
@@ -377,7 +398,18 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
     for index in in_class(SectionClass::ReadOnlyData) {
         place(object, index, &mut cursor, &mut offset_in_group)?;
     }
-    // The export directory follows the read-only data, then the unwind info.
+    // A reproducible image says so: `lld-link /Brepro`, which Codira links
+    // with, writes a debug directory with one entry of type "repro", whose
+    // time stamp is made from the contents. It follows the read-only data,
+    // then come the export directory and the unwind info.
+    let debug_offset = if request.reproducible {
+        cursor = cursor.next_multiple_of(4);
+        let at = cursor;
+        cursor += REPRO_ENTRY_SIZE as u64;
+        Some(at)
+    } else {
+        None
+    };
     let export_size = if wanted.is_empty() {
         0
     } else {
@@ -674,8 +706,20 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
         }
     }
 
-    // ---- Export directory. ----
+    // ---- Debug directory: its time stamp is filled in at the end. ----
     let rdata = placed[Group::Rdata as usize];
+    // Where the entry is: its address in the image and in the file.
+    let debug = debug_offset.map(|offset| {
+        (
+            rdata.virtual_address + offset as u32,
+            rdata.raw_ptr as usize + offset as usize,
+        )
+    });
+    if let Some((_, at)) = debug {
+        put32(&mut out, at + 12, DEBUG_TYPE_REPRO);
+    }
+
+    // ---- Export directory. ----
     let export_rva = rdata.virtual_address + export_offset as u32;
     if !export_entries.is_empty() {
         let table = export_table(export_rva, request.dll_name, &export_entries);
@@ -785,6 +829,10 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
         put32(&mut out, opt + 112, export_rva);
         put32(&mut out, opt + 116, export_size as u32);
     }
+    if let Some((rva, _)) = debug {
+        put32(&mut out, opt + 112 + 6 * 8, rva);
+        put32(&mut out, opt + 112 + 6 * 8 + 4, REPRO_ENTRY_SIZE as u32);
+    }
     if pdata.present {
         put32(&mut out, opt + 112 + 3 * 8, pdata.virtual_address);
         put32(&mut out, opt + 112 + 3 * 8 + 4, pdata.virtual_size);
@@ -808,5 +856,8 @@ pub fn write_pe_dll(object: &Object<'_>, request: &PeRequest<'_>) -> Result<Vec<
     }
     let stamp = content_hash(&out);
     put32(&mut out, coff + 4, stamp);
+    if let Some((_, at)) = debug {
+        put32(&mut out, at + 4, stamp);
+    }
     Ok(out)
 }

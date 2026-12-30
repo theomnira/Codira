@@ -25,6 +25,7 @@ fn link(object: &[u8], dll_name: &str) -> Vec<u8> {
         dll_name,
         debug_info: false,
         has_native_code: false,
+        reproducible: false,
     }) {
         Outcome::Image(bytes) => bytes,
         Outcome::Declined(why) => panic!("declined a fixture: {why}"),
