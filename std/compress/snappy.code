@@ -1,0 +1,389 @@
+// std/compress/snappy.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - Snappy: the block format, and the framing format that streams and files
+//   use, with its checksums.
+//
+// Snappy trades size for speed: it is for data that is compressed and expanded
+// often, such as blocks in a store or messages between services. Written from
+// the public format descriptions in google/snappy (`format_description.txt`
+// and `framing_format.txt`); the code is original. It is all Codira, so it
+// works in a web build too.
+
+import root.result.result.{Result};
+import root.compress.error.{CompressError};
+
+// ---- the block format --------------------------------------------------------
+
+func load32(data: [u8], at: usize) -> u32 {
+    (data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24)
+}
+
+// data[from, to) as it is.
+func put_literal(out: [u8], data: [u8], from: usize, to: usize) {
+    if to <= from {
+        return
+    }
+    let n = to - from - 1
+    if n < 60 {
+        out.push((n << 2) as u8)
+    } else if n < 256 {
+        out.push(240)
+        out.push(n as u8)
+    } else if n < 65536 {
+        out.push(244)
+        out.push((n & 255) as u8)
+        out.push((n >> 8) as u8)
+    } else if n < 16777216 {
+        out.push(248)
+        out.push((n & 255) as u8)
+        out.push(((n >> 8) & 255) as u8)
+        out.push((n >> 16) as u8)
+    } else {
+        out.push(252)
+        out.push((n & 255) as u8)
+        out.push(((n >> 8) & 255) as u8)
+        out.push(((n >> 16) & 255) as u8)
+        out.push((n >> 24) as u8)
+    }
+    var i = from
+    while i < to {
+        out.push(data[i])
+        i += 1
+    }
+}
+
+// A copy of 4 to 64 bytes from `offset` back, with a two-byte offset.
+func put_copy2(out: [u8], offset: usize, len: usize) {
+    out.push((2 | ((len - 1) << 2)) as u8)
+    out.push((offset & 255) as u8)
+    out.push((offset >> 8) as u8)
+}
+
+// A match of `len` (at least 4) at `offset` (below 65536) back.
+func put_copy(out: [u8], offset: usize, len: usize) {
+    var left = len
+    while left >= 68 {
+        put_copy2(out, offset, 64)
+        left -= 64
+    }
+    if left > 64 {
+        put_copy2(out, offset, 60)
+        left -= 60
+    }
+    if left >= 12 || offset >= 2048 {
+        put_copy2(out, offset, left)
+    } else {
+        out.push((1 | ((left - 4) << 2) | ((offset >> 8) << 5)) as u8)
+        out.push((offset & 255) as u8)
+    }
+}
+
+// Compresses data[from, to), at most 65536 bytes: matches are found by the
+// hash of four bytes, each slot keeping the last position that had it.
+func pack_block(out: [u8], data: [u8], from: usize, to: usize, slots: [u32]) {
+    var i: usize = 0
+    while i < slots.len() {
+        slots[i] = 0
+        i += 1
+    }
+    var at = from
+    var pending = from
+    while at + 4 <= to {
+        let word = load32(data, at)
+        let mixed: u32 = word * 506832829
+        let slot = (mixed >> 18) as usize
+        let seen = slots[slot] as usize
+        slots[slot] = (at - from + 1) as u32
+        if seen != 0 && load32(data, from + seen - 1) == word {
+            let earlier = from + seen - 1
+            var len: usize = 4
+            while at + len < to && data[earlier + len] == data[at + len] {
+                len += 1
+            }
+            put_literal(out, data, pending, at)
+            put_copy(out, at - earlier, len)
+            at += len
+            pending = at
+        } else {
+            at += 1
+        }
+    }
+    put_literal(out, data, pending, to)
+}
+
+// Appends the block format of data[from, to).
+func pack(out: [u8], data: [u8], from: usize, to: usize) {
+    var length = to - from
+    while length >= 128 {
+        out.push(((length & 127) | 128) as u8)
+        length = length >> 7
+    }
+    out.push(length as u8)
+    let slots: [u32] = []
+    var i: usize = 0
+    while i < 16384 {
+        slots.push(0)
+        i += 1
+    }
+    var at = from
+    while at < to {
+        let end = if to - at > 65536 { at + 65536 } else { to }
+        pack_block(out, data, at, end, slots)
+        at = end
+    }
+}
+
+// The block format: the length, then literals and copies. `data` is at most
+// 2^32 - 1 bytes.
+public func snappy_compress(data: [u8]) -> [u8] {
+    let out: [u8] = []
+    pack(out, data, 0, data.len())
+    out
+}
+
+// Appends what the block data[from, to) stands for to `out`, at most
+// `max_size` bytes of it.
+func expand(out: [u8], data: [u8], from: usize, to: usize, max_size: usize) -> Result[bool, CompressError] {
+    var at = from
+    var declared: u64 = 0
+    var shift: u64 = 0
+    var more = true
+    while more {
+        if at >= to || shift > 28 {
+            return Result.Err(CompressError.Corrupt)
+        }
+        let byte = data[at] as u64
+        at += 1
+        declared = declared | ((byte & 127) << shift)
+        shift += 7
+        more = byte >= 128
+    }
+    if declared > 4294967295 {
+        return Result.Err(CompressError.Corrupt)
+    }
+    if declared > (max_size as u64) {
+        return Result.Err(CompressError.TooLarge)
+    }
+    let start = out.len()
+    let want = declared as usize
+    while at < to {
+        let tag = data[at] as usize
+        at += 1
+        let kind = tag & 3
+        var len: usize = 0
+        var offset: usize = 0
+        if kind == 0 {
+            len = tag >> 2
+            if len >= 60 {
+                let extra = len - 59
+                if to - at < extra {
+                    return Result.Err(CompressError.Corrupt)
+                }
+                var wide: u64 = 0
+                var k: usize = 0
+                while k < extra {
+                    wide = wide | ((data[at + k] as u64) << ((8 * k) as u64))
+                    k += 1
+                }
+                at += extra
+                if wide >= declared {
+                    return Result.Err(CompressError.Corrupt)
+                }
+                len = wide as usize
+            }
+            len += 1
+            if to - at < len || want - (out.len() - start) < len {
+                return Result.Err(CompressError.Corrupt)
+            }
+            var k: usize = 0
+            while k < len {
+                out.push(data[at + k])
+                k += 1
+            }
+            at += len
+        } else {
+            let extra: usize = if kind == 1 { 1 } else if kind == 2 { 2 } else { 4 }
+            if to - at < extra {
+                return Result.Err(CompressError.Corrupt)
+            }
+            if kind == 1 {
+                len = 4 + ((tag >> 2) & 7)
+                offset = ((tag >> 5) << 8) | (data[at] as usize)
+            } else {
+                len = 1 + (tag >> 2)
+                var k: usize = 0
+                while k < extra {
+                    offset = offset | ((data[at + k] as usize) << (8 * k))
+                    k += 1
+                }
+            }
+            at += extra
+            // A copy reaches back into what this block has made, and may
+            // overlap what it is making.
+            if offset == 0 || offset > out.len() - start || want - (out.len() - start) < len {
+                return Result.Err(CompressError.Corrupt)
+            }
+            var k: usize = 0
+            while k < len {
+                out.push(out[out.len() - offset])
+                k += 1
+            }
+        }
+    }
+    if out.len() - start != want {
+        return Result.Err(CompressError.Corrupt)
+    }
+    Result.Ok(true)
+}
+
+public func snappy_expand(data: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    let out: [u8] = []
+    expand(out, data, 0, data.len(), max_size)?
+    Result.Ok(out)
+}
+
+// ---- the framing format ------------------------------------------------------
+
+// CRC-32C (Castagnoli), eight bits at a time through a table, which each
+// stream builds once: 256 entries cost nothing beside the data.
+func crc_table() -> [u32] {
+    let table: [u32] = []
+    var n: u32 = 0
+    while n < 256 {
+        var c = n
+        var k = 0
+        while k < 8 {
+            c = if c & 1 == 1 { 2197175160 ^ (c >> 1) } else { c >> 1 }
+            k += 1
+        }
+        table.push(c)
+        n += 1
+    }
+    table
+}
+
+// The checksum as a chunk stores it: CRC-32C, rotated and offset.
+func checksum(table: [u32], data: [u8], from: usize, to: usize) -> u32 {
+    var crc: u32 = 4294967295
+    var i = from
+    while i < to {
+        crc = table[((crc ^ (data[i] as u32)) & 255) as usize] ^ (crc >> 8)
+        i += 1
+    }
+    crc = crc ^ 4294967295
+    ((crc >> 15) | (crc << 17)) + 2726488792
+}
+
+// The stream identifier chunk: type 0xff, length 6, "sNaPpY".
+func identifier() -> [u8] {
+    let bytes: [u8] = [255, 6, 0, 0, 115, 78, 97, 80, 112, 89]
+    bytes
+}
+
+// The framed stream of `data`: chunks of at most 65536 bytes, each with its
+// checksum, stored as they are where compressing does not pay.
+public func snappy_frame(data: [u8]) -> [u8] {
+    let out = identifier()
+    let table = crc_table()
+    var at: usize = 0
+    while at < data.len() {
+        let end = if data.len() - at > 65536 { at + 65536 } else { data.len() }
+        let n = end - at
+        let packed: [u8] = []
+        pack(packed, data, at, end)
+        let keep = packed.len() >= n - n / 8
+        let size = if keep { n } else { packed.len() }
+        let chunk = size + 4
+        out.push(if keep { 1 } else { 0 })
+        out.push((chunk & 255) as u8)
+        out.push(((chunk >> 8) & 255) as u8)
+        out.push((chunk >> 16) as u8)
+        let sum = checksum(table, data, at, end)
+        out.push((sum & 255) as u8)
+        out.push(((sum >> 8) & 255) as u8)
+        out.push(((sum >> 16) & 255) as u8)
+        out.push((sum >> 24) as u8)
+        var k: usize = 0
+        while k < size {
+            out.push(if keep { data[at + k] } else { packed[k] })
+            k += 1
+        }
+        at = end
+    }
+    out
+}
+
+// What a framed stream holds, at most `max_size` bytes. Every checksum is
+// checked; padding and skippable chunks are passed over.
+public func snappy_unframe(data: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    let out: [u8] = []
+    let magic = identifier()
+    let table = crc_table()
+    var at: usize = 0
+    var started = false
+    while at < data.len() {
+        if data.len() - at < 4 {
+            return Result.Err(CompressError.Corrupt)
+        }
+        let kind = data[at]
+        let length = (data[at + 1] as usize) | ((data[at + 2] as usize) << 8) | ((data[at + 3] as usize) << 16)
+        at += 4
+        if data.len() - at < length || (!started && kind != 255) {
+            return Result.Err(CompressError.Corrupt)
+        }
+        let end = at + length
+        if kind == 255 {
+            if length != 6 {
+                return Result.Err(CompressError.Corrupt)
+            }
+            var k: usize = 0
+            while k < 6 {
+                if data[at + k] != magic[4 + k] {
+                    return Result.Err(CompressError.Corrupt)
+                }
+                k += 1
+            }
+            started = true
+        } else if kind <= 1 {
+            if length < 4 {
+                return Result.Err(CompressError.Corrupt)
+            }
+            let sum = load32(data, at)
+            let before = out.len()
+            let room = max_size - before
+            if kind == 1 {
+                let n = length - 4
+                if n > 65536 {
+                    return Result.Err(CompressError.Corrupt)
+                }
+                if n > room {
+                    return Result.Err(CompressError.TooLarge)
+                }
+                var k: usize = 0
+                while k < n {
+                    out.push(data[at + 4 + k])
+                    k += 1
+                }
+            } else {
+                let allowed = if room > 65536 { 65536 } else { room }
+                match expand(out, data, at + 4, end, allowed) {
+                    Result.Ok(_) -> {},
+                    // A chunk that declares more than a chunk may hold is
+                    // damaged, whatever room the caller has.
+                    Result.Err(error) -> return Result.Err(if allowed == 65536 { CompressError.Corrupt } else { error }),
+                }
+            }
+            if checksum(table, out, before, out.len()) != sum {
+                return Result.Err(CompressError.Corrupt)
+            }
+        } else if kind < 128 {
+            return Result.Err(CompressError.Corrupt)
+        }
+        at = end
+    }
+    Result.Ok(out)
+}

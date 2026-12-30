@@ -24,6 +24,7 @@ itertools = { workspace = true, features = ["use_alloc"] }
 log = { workspace = true }
 notify = { workspace = true }
 once_cell = { workspace = true }
+flate2 = { workspace = true }
 parking_lot = { workspace = true }
 crossbeam-deque = { workspace = true }
 # Task fibers (`tasks::fiber`, `CODIRA_TASK_FIBERS=1`).

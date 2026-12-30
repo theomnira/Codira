@@ -62,6 +62,7 @@ serde_json = { workspace = true, features = ["std", "float_roundtrip"] }
 # The oracle of the `std.regex.regex` tests (`tests/std_regex.rs`).
 regex-lite = "0.1"
 codira_skeptic = { path = "../codira_skeptic", version = "0.6.0-dev" }
+snap = "1"
 
 [build-dependencies]
 codira_skeptic = { path = "../codira_skeptic", version = "0.6.0-dev" }

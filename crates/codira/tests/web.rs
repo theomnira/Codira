@@ -110,7 +110,7 @@ fn calls_wait_for_promises() {
 }
 
 /// `Map`, the router, the cache and the limiter need the runtime's hash keys
-/// and locks, which a page provides itself.
+/// and locks, which a page provides itself. Snappy is all Codira.
 #[test]
 fn std_containers_work_in_a_page() {
     let dir = package(
@@ -118,6 +118,7 @@ fn std_containers_work_in_a_page() {
 import std.collections.lru_cache.{LruCache}
 import std.resilience.limit.{TokenBucket, token_bucket}
 import std.time.clock.{clock_system}
+import std.compress.snappy.{snappy_frame, snappy_unframe}
 import std.http.router.{Router, router, Lookup}
 
 func routes() -> Router[send func() -> i64] {
@@ -142,6 +143,16 @@ public func route(name: String) -> i64 {
     found
 }
 
+// The length of 1000 bytes after Snappy there and back, with its checksums.
+@export
+public func packed() -> i64 {
+    let data: [u8] = array_filled(7, 1000)
+    match snappy_unframe(snappy_frame(data), 1000) {
+        Result.Ok(back) -> back.len() as i64,
+        Result.Err(_) -> -1,
+    }
+}
+
 // The entries in the cache, plus 10 for each of the two takes that succeed.
 @export
 public func count() -> i64 {
@@ -153,7 +164,7 @@ public func count() -> i64 {
 "#,
     );
     if let Some(module) = built(dir.path(), "dev") {
-        run("std.mjs", &module, "1 0 1 12");
+        run("std.mjs", &module, "1 0 1 12 1000");
     }
 }
 

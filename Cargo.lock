@@ -746,6 +746,7 @@ dependencies = [
  "semver",
  "serde_json",
  "sha2 0.11.1",
+ "snap",
  "tempfile",
 ]
 
@@ -1217,6 +1218,7 @@ dependencies = [
  "ed25519-dalek",
  "fips203",
  "fips204",
+ "flate2",
  "getrandom 0.2.15",
  "hkdf",
  "hmac",
@@ -4232,6 +4234,12 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "spin"

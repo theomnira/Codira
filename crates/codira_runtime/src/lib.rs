@@ -30,6 +30,7 @@ pub mod memtag;
 pub mod native_aead;
 pub mod native_ai;
 mod native_array;
+pub mod native_compress;
 pub mod native_crypto;
 pub mod native_db;
 pub mod native_env;
@@ -612,6 +613,7 @@ fn native_services() -> Vec<FunctionDefinition> {
     // Termination for `std/sys/terminate.code`, clocks and sleeping for
     // `std/time/time.code`
     functions.extend(native_process::functions());
+    functions.extend(native_compress::functions());
     functions.extend(native_sync::functions());
     functions.extend(native_time::functions());
     // The storage engine for `std/db/db.code`, tensors for
