@@ -45,6 +45,11 @@ mod host {
         pub fn take(to: *mut u8);
         /// The number a decimal text stands for.
         pub fn parse(data: *const u8, length: usize) -> f64;
+        /// 32 random bits from the page's `crypto`.
+        pub fn entropy() -> u32;
+        /// Milliseconds since the Unix epoch (`kind` 0), or since the page
+        /// started by a clock that never goes back (`kind` 1).
+        pub fn clock(kind: u32) -> f64;
         /// Forgets a JavaScript value a collected object stood for.
         pub fn drop(handle: u32);
     }
@@ -209,6 +214,45 @@ unsafe extern "C" fn codira_json_format_f64(value: f64, out: usize) -> usize {
         return 0;
     }
     format::json_float(value, out as *mut u8)
+}
+
+/// Seconds since the Unix epoch by the wall clock.
+#[no_mangle]
+extern "C" fn codira_time_now() -> f64 {
+    unsafe { host::clock(0) / 1000.0 }
+}
+
+/// Nanoseconds by a monotonic clock.
+#[no_mangle]
+extern "C" fn codira_time_monotonic_ns() -> u64 {
+    (unsafe { host::clock(1) } * 1_000_000.0) as u64
+}
+
+// The locks of `std.sync.lock`: a page runs on one thread, so a lock is
+// always free when it is asked for.
+
+#[no_mangle]
+extern "C" fn codira_lock_new(_leaf: u64) -> u64 {
+    0
+}
+
+#[no_mangle]
+extern "C" fn codira_lock_acquire(_id: u64) {}
+
+#[no_mangle]
+extern "C" fn codira_lock_release(_id: u64) {}
+
+/// A fresh hash key for a `Map`: two `u64` words written to `out`, which a
+/// page cannot guess.
+#[no_mangle]
+unsafe extern "C" fn codira_random_hash_key(out: usize) -> bool {
+    if out == 0 {
+        return false;
+    }
+    let word = || (u64::from(host::entropy()) << 32) | u64::from(host::entropy());
+    core::ptr::write_unaligned(out as *mut u64, word());
+    core::ptr::write_unaligned((out + 8) as *mut u64, word());
+    true
 }
 
 // Lazily initialised constants. A cell is a zeroed global the compiler

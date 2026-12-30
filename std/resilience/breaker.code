@@ -15,11 +15,13 @@
 // to the state it was given in: a result that arrives after the breaker has
 // moved on is ignored, so a slow old call cannot close an open circuit. A
 // probe that reports nothing for `open_millis` is given up and another is
-// let through. One thread: the breaker is not synchronised. The features
+// let through. A breaker may be shared by tasks: each method takes its lock,
+// and the operation `breaker_call` runs is not under it. The features
 // follow those of `seatbelt` in microsoft/oxidizer; the code is Codira's own.
 
 import root.result.result.{Result};
 import root.time.clock.{Clock};
+import root.sync.lock.{Lock, object_lock};
 
 public enum BreakerState {
     // Calls go through and their results are counted.
@@ -57,7 +59,11 @@ public enum BreakerError[E] {
     Failed(E)
 }
 
+// Shared between tasks: every field that changes is only touched under `lock`
+// (see `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
 public class Breaker {
+    lock: Lock,
     config: BreakerConfig,
     clock: Clock,
     phase: BreakerState,
@@ -72,7 +78,7 @@ public class Breaker {
 
 public func breaker(config: BreakerConfig, clock: Clock) -> Breaker {
     let now = clock.now_millis()
-    Breaker { config: config, clock: clock, phase: BreakerState.Closed, generation: 0, window_start: now, calls: 0, failures: 0, since: now, probing: false }
+    Breaker { lock: object_lock(), config: config, clock: clock, phase: BreakerState.Closed, generation: 0, window_start: now, calls: 0, failures: 0, since: now, probing: false }
 }
 
 extend Breaker {
@@ -89,6 +95,13 @@ extend Breaker {
 
     // The state now: an open circuit whose time is up is half open.
     public func state(self) -> BreakerState {
+        self.lock.acquire()
+        let phase = self.current()
+        self.lock.release()
+        phase
+    }
+
+    func current(self) -> BreakerState {
         match self.phase {
             BreakerState.Open -> {
                 if self.clock.now_millis() - self.since >= self.config.open_millis {
@@ -102,7 +115,14 @@ extend Breaker {
 
     // A permit to make one call, or nil if the call must not be made.
     public func admit(self) -> Permit? {
-        match self.state() {
+        self.lock.acquire()
+        let permit = self.admit_locked()
+        self.lock.release()
+        permit
+    }
+
+    func admit_locked(self) -> Permit? {
+        match self.current() {
             BreakerState.Closed -> return Permit { generation: self.generation },
             BreakerState.Open -> return nil,
             BreakerState.HalfOpen -> {
@@ -121,6 +141,12 @@ extend Breaker {
 
     // What became of the call `permit` allowed.
     public func record(self, permit: Permit, succeeded: bool) {
+        self.lock.acquire()
+        self.record_locked(permit, succeeded)
+        self.lock.release()
+    }
+
+    func record_locked(self, permit: Permit, succeeded: bool) {
         if permit.generation != self.generation {
             return
         }

@@ -44,6 +44,7 @@ mod native_process;
 pub mod native_random;
 pub mod native_sign;
 pub mod native_spawn;
+pub mod native_sync;
 pub mod native_time;
 pub mod native_tls;
 pub mod native_zone;
@@ -611,6 +612,7 @@ fn native_services() -> Vec<FunctionDefinition> {
     // Termination for `std/sys/terminate.code`, clocks and sleeping for
     // `std/time/time.code`
     functions.extend(native_process::functions());
+    functions.extend(native_sync::functions());
     functions.extend(native_time::functions());
     // The storage engine for `std/db/db.code`, tensors for
     // `std/ai/runtime.code`

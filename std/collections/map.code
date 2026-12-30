@@ -150,7 +150,11 @@ func MSB() -> u64 { 0x8080808080808080 }
 func EMPTY() -> u64 { 0xFF }
 func DELETED() -> u64 { 0x80 }
 // "No slot": larger than any slot index.
-func NONE() -> usize { 0xFFFFFFFFFFFFFFFF }
+// The largest `usize`, whichever width the target's is.
+func NONE() -> usize {
+    let zero: usize = 0
+    zero - 1
+}
 
 // The bytes of `word` equal to `tag` (a 7-bit value), as their top bits.
 // May also flag a byte just above a true match (the borrow of the

@@ -3439,6 +3439,14 @@ classes, and records, tuples, optionals and enums of those. A frozen class
 may not hold an array (it would share a mutable array), so a class with
 `let items: [i64]` is rejected with a message naming the field.
 
+Some std classes change and are shared all the same, because they hold a lock
+around what changes: `std.time.clock.Clock`, `std.resilience.limit.TokenBucket`,
+`std.resilience.breaker.Breaker`, `std.collections.lru_cache.LruCache` (when
+its keys and values are shareable) and `std.http.router.Router` (when its
+handlers are: `send func`). Eight tasks can take from one rate limiter, or a
+module-level `let` can hold one cache for the whole program. A program's own
+class cannot do this yet.
+
 - **Strings are shared** because the bytes a value covers are never
   written again and only the buffer's owner thread appends in place (see
   "String Fabric"); the argument there holds for every crossing, because

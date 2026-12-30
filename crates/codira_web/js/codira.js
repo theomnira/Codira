@@ -532,6 +532,12 @@ const print = (p, length) => {
   }
 };
 
+//@ clock
+const clock = (kind) => (kind ? performance.now() : Date.now());
+
+//@ entropy
+const entropy = () => crypto.getRandomValues(new Uint32Array(1))[0] | 0;
+
 //@ panic
 const panic = (message, length, file, fileLength, lineNumber, column) => {
   throw new CodiraPanic(text(message, length), file ? text(file, fileLength) : undefined, lineNumber, column);

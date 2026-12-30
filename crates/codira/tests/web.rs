@@ -109,6 +109,54 @@ fn calls_wait_for_promises() {
     }
 }
 
+/// `Map`, the router, the cache and the limiter need the runtime's hash keys
+/// and locks, which a page provides itself.
+#[test]
+fn std_containers_work_in_a_page() {
+    let dir = package(
+        r#"
+import std.collections.lru_cache.{LruCache}
+import std.resilience.limit.{TokenBucket, token_bucket}
+import std.time.clock.{clock_system}
+import std.http.router.{Router, router, Lookup}
+
+func routes() -> Router[send func() -> i64] {
+    let made: Router[send func() -> i64] = router()
+    let one: send func() -> i64 = func() { 1 }
+    let _ = made.add("GET", "/a", one)
+    made
+}
+
+let ROUTES: Router[send func() -> i64] = routes()
+let SEEN: LruCache[String, i64] = LruCache.new(8)
+let BUCKET: TokenBucket = token_bucket(1, 0, clock_system())
+
+@export
+public func route(name: String) -> i64 {
+    let path = f"/{name}"
+    let found = match ROUTES.lookup("GET", path) {
+        Lookup.Found(m) -> (m.handler)(),
+        _ -> 0,
+    }
+    SEEN.set(path, found)
+    found
+}
+
+// The entries in the cache, plus 10 for each of the two takes that succeed.
+@export
+public func count() -> i64 {
+    var n = SEEN.len() as i64
+    if BUCKET.try_take(1) { n += 10 }
+    if BUCKET.try_take(1) { n += 10 }
+    n
+}
+"#,
+    );
+    if let Some(module) = built(dir.path(), "dev") {
+        run("std.mjs", &module, "1 0 1 12");
+    }
+}
+
 #[test]
 fn a_javascript_module_is_imported_from_its_declarations() {
     let dir = package(

@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-107 of 128 std modules are importable from a program
+108 of 129 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -103,6 +103,7 @@ importable:
   std.resilience.limit
   std.resilience.retry
   std.result.result
+  std.sync.lock
   std.sys.arg
   std.sys.assert_compare
   std.sys.terminate

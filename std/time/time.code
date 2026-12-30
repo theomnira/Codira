@@ -239,5 +239,8 @@ extern "C" {
     // Blocks for at least `nanos` nanoseconds.
     func codira_time_sleep_ns(nanos: u64);
     // Nanoseconds by a monotonic clock, from the first call in the process.
+    // A clock read: it neither allocates nor waits, so what only reads the
+    // time may initialise a module-level `let`.
+    @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
     func codira_time_monotonic_ns() -> u64;
 }

@@ -12,14 +12,17 @@
 //     let page = cache.get_or_insert_with(url, func() { fetch(url) })
 //
 // An expired entry is dropped when it is next asked for, or when room is
-// needed and it is the oldest; until then `len` counts it. One thread: the
-// cache is not synchronised. The idea follows the `cachet` crate of
+// needed and it is the oldest; until then `len` counts it. A cache whose keys
+// and values can cross between tasks may be shared by them: each method takes
+// its lock, and the `make` of `get_or_insert_with` does not run under it.
+// The idea follows the `cachet` crate of
 // microsoft/oxidizer; the code is Codira's own.
 
 import root.hashlib.hash.{Hashable};
 import root.cmp.cmp.{Eq};
 import root.collections.map.{Map};
 import root.time.clock.{Clock, clock_system};
+import root.sync.lock.{Lock, object_lock};
 
 public class CacheEntry[K, V] {
     key: K,
@@ -30,7 +33,12 @@ public class CacheEntry[K, V] {
     older: CacheEntry[K, V]?,
 }
 
+// Shared between tasks: the map and the list are only touched under `lock`,
+// no entry leaves the cache, and no other field changes (see `std.sync.lock`
+// and `send::is_frozen_container`).
+@frozen_container
 public class LruCache[K, V] {
+    lock: Lock,
     capacity: usize,
     ttl_millis: u64,
     clock: Clock,
@@ -48,11 +56,14 @@ extend LruCache[K: Hashable + Eq, V] {
     // A cache whose entries are valid for `ttl_millis` after they are set
     // (0: for ever), by `clock`.
     public func expiring(capacity: usize, ttl_millis: u64, clock: Clock) -> LruCache[K, V] {
-        LruCache { capacity: capacity, ttl_millis: ttl_millis, clock: clock, index: Map.new(), newest: nil, oldest: nil }
+        LruCache { lock: object_lock(), capacity: capacity, ttl_millis: ttl_millis, clock: clock, index: Map.new(), newest: nil, oldest: nil }
     }
 
     public func len(self) -> usize {
-        self.index.len()
+        self.lock.acquire()
+        let n = self.index.len()
+        self.lock.release()
+        n
     }
 
     func unlink(self, entry: CacheEntry[K, V]) {
@@ -106,16 +117,14 @@ extend LruCache[K: Hashable + Eq, V] {
         nil
     }
 
-    // The value of `key`, or nil. Using an entry keeps it longer.
-    public func get(self, key: K) -> V? {
+    func value_of(self, key: K) -> V? {
         if let entry = self.touch(key) {
             return entry.value
         }
         nil
     }
 
-    // Sets `key` to `value` and starts its time again.
-    public func set(self, key: K, value: V) {
+    func put(self, key: K, value: V) {
         if self.capacity == 0 {
             return
         }
@@ -137,29 +146,57 @@ extend LruCache[K: Hashable + Eq, V] {
         let _ = self.index.insert(key, entry)
     }
 
-    // The value of `key`; if there is none, `make` is run and its answer kept.
-    public func get_or_insert_with(self, key: K, make: func() -> V) -> V {
-        if let entry = self.touch(key) {
-            return entry.value
-        }
-        let value = make()
-        self.set(key, value)
+    // The value of `key`, or nil. Using an entry keeps it longer.
+    public func get(self, key: K) -> V? {
+        self.lock.acquire()
+        let value = self.value_of(key)
+        self.lock.release()
         value
+    }
+
+    // Sets `key` to `value` and starts its time again.
+    public func set(self, key: K, value: V) {
+        self.lock.acquire()
+        self.put(key, value)
+        self.lock.release()
+    }
+
+    // The value of `key`; if there is none, `make` is run and its answer kept.
+    // Where another task has set the key while `make` ran, that value stays
+    // and is the answer.
+    public func get_or_insert_with(self, key: K, make: func() -> V) -> V {
+        if let value = self.get(key) {
+            return value
+        }
+        let made = make()
+        self.lock.acquire()
+        var answer = made
+        if let there = self.value_of(key) {
+            answer = there
+        } else {
+            self.put(key, made)
+        }
+        self.lock.release()
+        answer
     }
 
     // Removes `key`; returns whether it was there and live.
     public func remove(self, key: K) -> bool {
+        self.lock.acquire()
+        var live = false
         if let entry = self.index.remove(key) {
-            let live = !self.expired(entry)
+            live = !self.expired(entry)
             self.unlink(entry)
-            return live
         }
-        false
+        self.lock.release()
+        live
     }
 
     public func clear(self) {
+        self.lock.acquire()
         self.index.clear()
         self.newest = nil
         self.oldest = nil
+        self.lock.release()
     }
 }

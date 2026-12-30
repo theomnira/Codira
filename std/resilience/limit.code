@@ -8,14 +8,19 @@
 //   `per_second` of them each second, and a call that can pay is let through.
 //   The arithmetic is on whole thousandths of a token, so it does not drift.
 //
-// One thread: the bucket is not synchronised. `capacity` and `per_second`
-// are read as at most 1_000_000_000.
+// A bucket may be shared by tasks: each method takes its lock. `capacity` and
+// `per_second` are read as at most 1_000_000_000.
 
 import root.time.clock.{Clock};
+import root.sync.lock.{Lock, object_lock};
 
 func LARGEST() -> u64 { return 1000000000; }
 
+// Shared between tasks: `level` and `seen` are only touched under `lock`, and
+// no other field changes (see `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
 public class TokenBucket {
+    lock: Lock,
     clock: Clock,
     // In thousandths of a token.
     capacity: u64,
@@ -28,10 +33,11 @@ public class TokenBucket {
 public func token_bucket(capacity: u64, per_second: u64, clock: Clock) -> TokenBucket {
     let c = if capacity > LARGEST() { LARGEST() } else { capacity }
     let r = if per_second > LARGEST() { LARGEST() } else { per_second }
-    TokenBucket { clock: clock, capacity: c * 1000, level: c * 1000, per_second: r, seen: clock.now_millis() }
+    TokenBucket { lock: object_lock(), clock: clock, capacity: c * 1000, level: c * 1000, per_second: r, seen: clock.now_millis() }
 }
 
 extend TokenBucket {
+    // Under the lock: what has flowed in since the last look.
     func refill(self) {
         let now = self.clock.now_millis()
         let elapsed = now - self.seen
@@ -50,6 +56,13 @@ extend TokenBucket {
 
     // Takes `tokens` if the bucket has them.
     public func try_take(self, tokens: u64) -> bool {
+        self.lock.acquire()
+        let taken = self.take_locked(tokens)
+        self.lock.release()
+        taken
+    }
+
+    func take_locked(self, tokens: u64) -> bool {
         self.refill()
         if tokens > self.capacity / 1000 {
             return false
@@ -64,12 +77,22 @@ extend TokenBucket {
 
     // The whole tokens the bucket holds now.
     public func available(self) -> u64 {
+        self.lock.acquire()
         self.refill()
-        self.level / 1000
+        let held = self.level / 1000
+        self.lock.release()
+        held
     }
 
     // How long until `tokens` can be taken: 0 if now, nil if never.
     public func wait_millis(self, tokens: u64) -> u64? {
+        self.lock.acquire()
+        let wait = self.wait_locked(tokens)
+        self.lock.release()
+        wait
+    }
+
+    func wait_locked(self, tokens: u64) -> u64? {
         self.refill()
         if tokens > self.capacity / 1000 {
             return nil

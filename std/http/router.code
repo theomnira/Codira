@@ -27,12 +27,14 @@
 // splits one. A path with a segment "." or "..", a NUL, or bytes that are not
 // UTF-8 is `BadPath`. What `{name...}` gives never begins with "/" and no
 // segment in it holds a "/" or a "\", so it can be joined to a directory. A
-// trailing "/" is a different path. The features follow `routerama` of microsoft/oxidizer; the
+// trailing "/" is a different path. A router whose handlers can cross between
+// tasks (`send func`) may be shared by them. The features follow `routerama` of microsoft/oxidizer; the
 // code is Codira's own.
 
 import root.result.result.{Result};
 import root.collections.map.{Map};
 import root.http.message.{target_path};
+import root.sync.lock.{Lock, object_lock};
 
 public enum RouteError {
     // Not "/"-led, a brace that is not a whole segment, a name that is empty
@@ -104,12 +106,17 @@ func route_node[H]() -> RouteNode[H] {
     RouteNode { literals: Map.new(), param: nil, ends: [], rests: [] }
 }
 
+// Shared between tasks: the trie is only read or changed under `lock`, and
+// what leaves it is a handler, a fresh `Params` and the template (see
+// `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
 public class Router[H] {
+    lock: Lock,
     top: RouteNode[H],
 }
 
 public func router[H]() -> Router[H] {
-    Router { top: route_node() }
+    Router { lock: object_lock(), top: route_node() }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +303,13 @@ extend Router[H] {
         if !parse_template(template, names, literals, kinds) {
             return Result.Err(RouteError.BadTemplate)
         }
+        self.lock.acquire()
+        let added = self.insert(method, template, handler, names, literals, kinds)
+        self.lock.release()
+        added
+    }
+
+    func insert(self, method: String, template: String, handler: H, names: [String], literals: [String], kinds: [i64]) -> Result[bool, RouteError] {
         var node = self.top
         var rest = false
         var i: usize = 0
@@ -348,6 +362,13 @@ extend Router[H] {
                 return Lookup.BadPath
             }
         }
+        self.lock.acquire()
+        let answer = self.find(method, segments)
+        self.lock.release()
+        answer
+    }
+
+    func find(self, method: String, segments: [String]) -> Lookup[H] {
         let allowed: [String] = []
         let values: [String] = []
         if let found = search(self.top, method, segments, 0, values, allowed) {
