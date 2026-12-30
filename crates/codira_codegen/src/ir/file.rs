@@ -10,7 +10,7 @@ use codira_hir::{
     mono::{self, Instance},
     ModuleDef,
 };
-use inkwell::{module::Module, values::FunctionValue};
+use inkwell::{attributes::AttributeLoc, module::Module, values::FunctionValue};
 
 use super::body::ExternalGlobals;
 use crate::{
@@ -396,6 +396,18 @@ fn link_native_bitcode<'ink>(code_gen: &CodeGenContext<'_, 'ink>, llvm_module: &
     });
     if !calls_native {
         return;
+    }
+    if !native.target_features.is_empty() {
+        // Before the C functions arrive: only Codira's own need the attribute
+        // (see `NativeInputs::target_features`).
+        let features = code_gen
+            .context
+            .create_string_attribute("target-features", &native.target_features);
+        for function in llvm_module.get_functions() {
+            if function.count_basic_blocks() > 0 {
+                function.add_attribute(AttributeLoc::Function, features);
+            }
+        }
     }
     for path in &native.bitcode {
         let native_module = Module::parse_bitcode_from_path(path, code_gen.context)

@@ -204,13 +204,45 @@ pub fn compile_native_sources(
         });
     }
 
-    NativeInputs::new(
+    let has_bitcode = !bitcode.is_empty();
+    let mut inputs = NativeInputs::new(
         bitcode,
         objects,
         libraries,
         needs_c_runtime,
         needs_cxx_runtime,
-    )
+    )?;
+    if has_bitcode {
+        inputs.target_features = clang_target_features(&clang, target, out_dir)?;
+    }
+    Ok(inputs)
+}
+
+/// The `target-features` Clang gives a function compiled for `target` with no
+/// flags of the package's own.
+fn clang_target_features(clang: &Path, target: &Target, out_dir: &Path) -> anyhow::Result<String> {
+    let probe = out_dir.join("target-features-probe.c");
+    std::fs::write(&probe, "void codira_target_features(void) {}\n")
+        .map_err(|e| anyhow::anyhow!("could not write '{}': {e}", probe.display()))?;
+    let result = Command::new(clang)
+        .arg(format!("--target={}", target.llvm_target))
+        .args(cpu_args(target))
+        .args(["-O2", "-emit-llvm", "-S", "-o", "-"])
+        .arg(&probe)
+        .output()
+        .map_err(|e| anyhow::anyhow!("could not run Clang ('{}'): {e}", clang.display()))?;
+    if !result.status.success() {
+        anyhow::bail!(
+            "Clang could not compile for '{}':\n{}",
+            target.llvm_target,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&result.stdout)
+        .split_once("\"target-features\"=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(features, _)| features.to_owned())
+        .unwrap_or_default())
 }
 
 /// The CPU and features of `target`, as Clang takes them.

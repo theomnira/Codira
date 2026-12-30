@@ -45,7 +45,7 @@ fn c_is_inlined_into_codira_callers() {
             ),
             (
                 "c/scale.c",
-                "#include <stdint.h>\nint64_t c_scale(int64_t x) { return x * 3 + 1; }\n",
+                "long long c_scale(long long x) { return x * 3 + 1; }\n",
             ),
             (
                 "src/mod.code",
@@ -53,24 +53,31 @@ fn c_is_inlined_into_codira_callers() {
             ),
         ],
     );
-    build(project.path(), &["--emit-ir", "-O", "2"]);
+    // The host, and arm64 macOS: there Clang marks C functions with CPU
+    // features that LLVM does not assume for the CPU by name.
+    for target in [&[][..], &["--target", "aarch64-apple-darwin"]] {
+        build(
+            project.path(),
+            &[&["--emit-ir", "-O", "2"], target].concat(),
+        );
 
-    let ir = std::fs::read_to_string(project.path().join("target/mod.ll")).unwrap();
-    let scaled = ir
-        .split("\ndefine ")
-        .find(|function| function.contains("@scaled("))
-        .unwrap_or_else(|| panic!("no definition of `scaled` in:\n{ir}"));
-    let body = &scaled[..scaled.find("\n}").unwrap_or(scaled.len())];
-    assert!(
-        ir.contains("define") && ir.contains("@c_scale("),
-        "the C function was not linked into the module:\n{ir}"
-    );
-    assert!(
-        !body
-            .lines()
-            .any(|line| line.contains("call") && line.contains("@c_scale(")),
-        "`c_scale` was not inlined into `scaled`:\n{body}"
-    );
+        let ir = std::fs::read_to_string(project.path().join("target/mod.ll")).unwrap();
+        let scaled = ir
+            .split("\ndefine ")
+            .find(|function| function.contains("@scaled("))
+            .unwrap_or_else(|| panic!("no definition of `scaled` in:\n{ir}"));
+        let body = &scaled[..scaled.find("\n}").unwrap_or(scaled.len())];
+        assert!(
+            ir.contains("define") && ir.contains("@c_scale("),
+            "the C function was not linked into the module:\n{ir}"
+        );
+        assert!(
+            !body
+                .lines()
+                .any(|line| line.contains("call") && line.contains("@c_scale(")),
+            "`c_scale` was not inlined into `scaled`:\n{body}"
+        );
+    }
 }
 
 /// Imports a `.code` file into Bun through `bindings/bun` and calls it.
