@@ -442,3 +442,23 @@ fn libraries_for_every_shipped_target_are_certified_from_one_host() {
     recorded_targets.dedup();
     assert_eq!(recorded_targets.len(), 3, "{recorded_targets:?}");
 }
+
+/// A function the compiler writes itself has no text of its own: its record is
+/// the text it was made from. Certifying one used to panic.
+#[test]
+fn functions_the_compiler_wrote_are_certified_against_what_they_were_made_from() {
+    let source = "func make() -> i64 { 40 + 2 }\n\
+                  public let START: i64 = make();\n\
+                  public func start() -> i64 { START }\n";
+    let dir = tempfile::tempdir().unwrap();
+    let library = build_certified(dir.path(), source);
+    let certificate = certificate_of(&library);
+    let made = certificate
+        .functions
+        .iter()
+        .find(|f| f.name.contains("lazy_init"))
+        .unwrap();
+    let (start, end) = (made.source.start as usize, made.source.end as usize);
+    assert_eq!(&source[start..end], "make()");
+    assert_eq!(made.source.line, 2);
+}

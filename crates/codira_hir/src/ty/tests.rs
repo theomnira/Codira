@@ -1846,12 +1846,12 @@ fn infer_cast_through_type_alias() {
     90..99: cannot cast to `bool` with `as`; use a comparison instead
     45..46 'x': i32
     53..102 '{     ...lag; }': ()
-    63..64 'a': Byte
+    63..64 'a': u8
     67..68 'x': i32
-    67..76 'x as Byte': Byte
-    86..87 'b': Flag
+    67..76 'x as Byte': u8
+    86..87 'b': bool
     90..91 'x': i32
-    90..99 'x as Flag': Flag
+    90..99 'x as Flag': bool
     ");
 }
 

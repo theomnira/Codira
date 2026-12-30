@@ -1640,12 +1640,17 @@ impl InferenceResultBuilder<'_> {
             self.diagnostics.push(InferenceDiagnostic::InvalidCast {
                 id: tgt_expr,
                 from: source,
-                to: target,
+                to: target.clone(),
                 reason,
             });
         }
 
-        target_ty
+        // An alias is a name, not a type: no backend lowers it.
+        if matches!(target_ty.interned(), TyKind::TypeAlias(_)) {
+            target
+        } else {
+            target_ty
+        }
     }
 
     /// Whether `expr` is an unsuffixed number literal, possibly negated.

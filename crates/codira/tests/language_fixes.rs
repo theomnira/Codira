@@ -1675,3 +1675,24 @@ public func main() {
         assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
 }
+
+#[test]
+fn a_cast_through_a_type_alias_is_a_cast_to_what_it_names() {
+    // The alias used to reach code generation, which panicked.
+    let source = r#"
+type Small = i32
+type Smaller = Small
+type Ratio = f64
+
+func narrow(x: i64) -> i64 { let y = x as Smaller; y as i64 }
+func ratio(x: i64) -> Ratio { x as Ratio / 2.0 }
+
+public func main() {
+    println(narrow(4294967301))
+    println(ratio(5))
+}
+"#;
+    let (code, stdout, stderr) = run(&[("mod.code", source)], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "5\n2.5\n");
+}
