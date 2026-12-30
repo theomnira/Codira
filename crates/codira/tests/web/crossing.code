@@ -1,0 +1,116 @@
+import std.js.value.{Handle, Value};
+
+public struct Item { id: i64, name: String, tags: [String], parent: String?, at: (i32, String) }
+
+public enum Event { Added(item: Item), Removed(id: i64), Batch([Item]), None }
+
+public class Store { items: [Item], listeners: [func(Event) -> bool], last: Event? }
+
+public class Emitter { js: Handle }
+
+extern "js" {
+    @js("call emit")
+    func emit(e: Emitter, name: String, item: Item) -> [String];
+    @js("lookup")
+    func lookup(name: String) -> Result[Item?, String];
+    @async
+    @js("lookupLater")
+    func lookup_later(names: [String]) -> Result[[Item], String];
+    @js("call same")
+    func same(e: Emitter, other: Emitter) -> bool;
+}
+
+@export
+public func store() -> Store { Store { items: [], listeners: [], last: nil } }
+
+@export
+public func listen(s: Store, f: func(Event) -> bool) { s.listeners.push(f); }
+
+@export
+public func add(s: Store, item: Item) -> i32 {
+    s.items.push(item);
+    let e = Event.Added(item);
+    s.last = e;
+    var n = 0;
+    for f in s.listeners { if f(e) { n += 1; } }
+    n
+}
+
+@export
+public func items(s: Store) -> [Item] { s.items }
+
+@export
+public func last(s: Store) -> Event? { s.last }
+
+@export
+public func echo(e: Event) -> Event { e }
+
+@export
+public func echo_all(e: [[Event?]]) -> [[Event?]] { e }
+
+@export
+public func result(r: [Result[Item, String]]) -> [Result[Item, String]] { r }
+
+@export
+public func compose(f: func(String) -> String, g: func(String) -> String) -> func(String) -> String {
+    func(s: String) { f(g(f"({s})")) }
+}
+
+@export
+public func notify(e: Emitter, item: Item) -> String {
+    var all: String = "";
+    for s in emit(e, "x", item) { all += s; all += ";"; }
+    all
+}
+
+@export
+public func find(name: String) -> Result[Item?, String] { lookup(name) }
+
+@export
+@async
+public func find_all(s: Store, names: [String]) -> Result[i32, String] {
+    let found = lookup_later(names)?;
+    for i in found { s.items.push(i); }
+    let again = lookup_later(names)?;
+    Result.Ok((found.len() + again.len()) as i32 + s.items.len() as i32)
+}
+
+@export
+public func emitters(e: Emitter) -> [Emitter] { if same(e, e) { [e, e] } else { [] } }
+
+@export
+public func numbers(a: [i8], b: [u16], c: [i64], d: [f32], e: [bool], f: [u8]) -> ([i8], [u16], [i64], [f32], [bool], [u8]) { (a, b, c, d, e, f) }
+
+@export
+public func scalars(a: i8, b: u8, c: i16, d: u16, e: u32, f: i64, g: u64, h: i128, i: u128, j: f32, k: bool, l: usize)
+    -> (i8, u8, i16, u16, u32, i64, u64, i128, u128, f32, bool, usize) { (a, b, c, d, e, f, g, h, i, j, k, l) }
+
+@export
+public func u32_id(a: u32) -> u32 { a }
+@export
+public func u64_id(a: u64) -> u64 { a }
+@export
+public func i8_id(a: i8) -> i8 { a }
+@export
+public func u8_id(a: u8) -> u8 { a }
+@export
+public func f32_id(a: f32) -> f32 { a }
+@export
+public func bool_id(a: bool) -> bool { !!a }
+@export
+public func i128_id(a: i128) -> i128 { a }
+
+@export
+public func text(s: String) -> [String] { [s, f"{s}{s}", s.to_upper(), ""] }
+
+@export
+public func fail(n: i32) -> Result[i32, Event] { if n > 0 { Result.Ok(n) } else { Result.Err(Event.Removed(9)) } }
+
+@export
+public func panics() { let a: [i32] = []; let _ = a[0]; }
+
+@export
+public func call_twice(f: func() -> i32) -> i32 { f() + f() }
+
+@export
+public func nothing() {}

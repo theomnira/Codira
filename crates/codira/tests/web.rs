@@ -1,0 +1,175 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 30, 2026
+//!
+//! Functionality:
+//! - Builds packages with `codira build --target web` and runs the result in
+//!   Node.js and in Bun, whichever are installed: every kind of value crossing
+//!   both ways, calls that wait for promises, a collection at every
+//!   allocation, and that nothing is left behind.
+//! - Holds the generated code to its size budget.
+//! - What cannot be built for the web is refused with a reason.
+//!
+//! `scripts/web_browsers.cjs` runs the same scripts in browsers.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+/// The most JavaScript a program's module may be, gzipped.
+const GLUE_BUDGET: usize = 10 * 1024;
+
+fn package(source: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("codira_web")
+        .tempdir()
+        .unwrap();
+    std::fs::write(
+        dir.path().join("codira.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/mod.code"), source).unwrap();
+    dir
+}
+
+fn build(root: &Path, mode: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codira"))
+        .args([
+            "build", "--target", "web", "--color", "disable", "--mode", mode,
+        ])
+        .arg("--manifest-path")
+        .arg(root.join("codira.toml"))
+        .output()
+        .expect("failed to spawn codira")
+}
+
+/// The module of a package built in `root`, or `None` if this compiler was
+/// built without the web runtime.
+fn built(root: &Path, mode: &str) -> Option<PathBuf> {
+    let output = build(root, mode);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("built without the web runtime") {
+        eprintln!("skipped: the compiler was built without the `wasm32-unknown-unknown` target");
+        return None;
+    }
+    assert!(output.status.success(), "build failed:\n{stderr}");
+    Some(root.join("target/web/app.js"))
+}
+
+/// Runs `script` with each JavaScript runtime that is installed.
+fn run(script: &str, module: &Path, expected: &str) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/web")
+        .join(script);
+    for runtime in ["node", "bun"] {
+        let mut command = Command::new(runtime);
+        if runtime == "node" {
+            // For the check that nothing is left behind.
+            command.arg("--expose-gc");
+        }
+        // `import()` takes a URL; a Windows path is not one.
+        let url = format!(
+            "file:///{}",
+            module
+                .display()
+                .to_string()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let Ok(output) = command.arg(&script).arg(url).output() else {
+            eprintln!("skipped: `{runtime}` is not on PATH");
+            continue;
+        };
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == expected,
+            "{runtime} {} failed:\n{}{}",
+            script.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn every_value_crosses_and_nothing_leaks() {
+    let dir = package(include_str!("web/crossing.code"));
+    if let Some(module) = built(dir.path(), "dev") {
+        run("crossing.mjs", &module, "everything crosses");
+    }
+}
+
+#[test]
+fn calls_wait_for_promises() {
+    let dir = package(include_str!("web/waiting.code"));
+    if let Some(module) = built(dir.path(), "dev") {
+        run("waiting.mjs", &module, "calls wait and go on");
+    }
+}
+
+#[test]
+fn the_generated_code_is_small() {
+    let zipped = |path: &Path| -> Option<usize> {
+        let script = "process.stdout.write(String(require('zlib').gzipSync(\
+                      require('fs').readFileSync(process.argv[1]), { level: 9 }).length))";
+        let output = Command::new("node")
+            .args(["-e", script])
+            .arg(path)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout).parse().ok()
+    };
+    for (source, wasm_budget, glue_budget) in [
+        (
+            "@export\npublic func add(a: i32, b: i32) -> i32 { a + b }\n",
+            300,
+            2 * 1024,
+        ),
+        (include_str!("web/crossing.code"), 10 * 1024, GLUE_BUDGET),
+    ] {
+        let dir = package(source);
+        let Some(module) = built(dir.path(), "release") else {
+            return;
+        };
+        let wasm = module.with_extension("wasm");
+        let (Some(wasm), Some(glue)) = (zipped(&wasm), zipped(&module)) else {
+            eprintln!("skipped: `node` is not on PATH");
+            return;
+        };
+        eprintln!("wasm {wasm} bytes gzipped, glue {glue} bytes gzipped");
+        assert!(wasm <= wasm_budget, "the module is {wasm} bytes gzipped");
+        assert!(glue <= glue_budget, "the glue is {glue} bytes gzipped");
+    }
+}
+
+#[test]
+fn what_cannot_cross_is_refused() {
+    for (source, reason) in [
+        (
+            "@export\npublic func f(s: str) -> i32 { 0 }\n",
+            "a `str` cannot cross",
+        ),
+        ("func f() {}\n", "it has nothing a page could call"),
+        (
+            "extern \"js\" {\n    @js(\"get x\")\n    func x() -> i32;\n}\n\
+             @export\npublic func f() -> i32 { x() }\n",
+            "does not fit its parameters",
+        ),
+        (
+            "extern \"js\" {\n    @js(\"a b c\")\n    func x() -> i32;\n}\n\
+             @export\npublic func f() -> i32 { x() }\n",
+            "is not the name of anything in JavaScript",
+        ),
+    ] {
+        let dir = package(source);
+        let output = build(dir.path(), "release");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("built without the web runtime") {
+            return;
+        }
+        assert!(!output.status.success(), "{source}");
+        assert!(stderr.contains(reason), "{source}\n{stderr}");
+    }
+}

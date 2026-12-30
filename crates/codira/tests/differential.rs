@@ -12,6 +12,8 @@
 //! - On x86-64 Linux every program is also built as a standalone executable
 //!   (`codira build --exe`) and run: a small one on the tiny static runtime
 //!   when it allocates nothing, the launcher bundle otherwise.
+//! - Where Bun or Node is installed every program is also built for the web
+//!   (`codira build --target web`) and run there.
 //! - A Cranelift run that falls back to LLVM because the program uses something
 //!   Cranelift does not compile is a generator failure, not a pass: it would
 //!   compare LLVM with itself. A fallback because Cranelift's verifier rejected
@@ -38,7 +40,10 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -57,6 +62,20 @@ enum Backend {
     LlvmO0,
     Cranelift,
     Executable,
+    Web,
+}
+
+/// The JavaScript runtime the web builds run on, if one is installed.
+fn javascript() -> Option<&'static str> {
+    static FOUND: OnceLock<Option<&str>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        ["bun", "node"].into_iter().find(|name| {
+            Command::new(name)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+    })
 }
 
 impl Backend {
@@ -66,7 +85,16 @@ impl Backend {
         Backend::Cranelift,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         Backend::Executable,
+        Backend::Web,
     ];
+
+    /// Those that can run on this machine.
+    fn available() -> impl Iterator<Item = Backend> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|backend| *backend != Backend::Web || javascript().is_some())
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -74,6 +102,7 @@ impl Backend {
             Backend::LlvmO0 => "llvm -O 0",
             Backend::Cranelift => "cranelift",
             Backend::Executable => "executable",
+            Backend::Web => "web",
         }
     }
 
@@ -83,6 +112,7 @@ impl Backend {
             Backend::LlvmO0 => &["-O", "0"],
             Backend::Cranelift => &["--jit"],
             Backend::Executable => &["--exe"],
+            Backend::Web => &["--target", "web"],
         }
     }
 }
@@ -127,7 +157,7 @@ fn run(source: &str, backend: Backend) -> Outcome {
     let err_path = dir.path().join("stderr.txt");
     let mut command = Command::new(env!("CARGO_BIN_EXE_codira"));
     command
-        .arg(if backend == Backend::Executable {
+        .arg(if matches!(backend, Backend::Executable | Backend::Web) {
             "build"
         } else {
             "run"
@@ -156,6 +186,18 @@ fn run(source: &str, backend: Backend) -> Outcome {
             SMALL_EXECUTABLES.fetch_add(1, Ordering::Relaxed);
         }
         command = Command::new(exe);
+    }
+    if backend == Backend::Web {
+        let built = command.output().expect("failed to spawn codira");
+        if !built.status.success() {
+            return Outcome {
+                exit: None,
+                stdout: String::new(),
+                stderr: String::from_utf8_lossy(&built.stderr).into_owned(),
+            };
+        }
+        command = Command::new(javascript().expect("checked by `available`"));
+        command.arg(dir.path().join("target/web/app.js"));
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -223,7 +265,7 @@ fn panic_site(stderr: &str) -> Option<String> {
 
 fn compare(source: &str) -> Verdict {
     let outcomes: Vec<(Backend, Outcome)> =
-        Backend::ALL.iter().map(|&b| (b, run(source, b))).collect();
+        Backend::available().map(|b| (b, run(source, b))).collect();
     let reference = &outcomes[0].1;
     if reference.exit != Some(0) {
         return Verdict::Invalid(format!(
@@ -543,7 +585,7 @@ fn run_seeds(base: u64, count: u64, threads: usize, minimise: bool) {
     println!(
         "{count} programs agree on all {} backends (base seed {base:#x}); {} executables were \
          small ones",
-        Backend::ALL.len(),
+        Backend::available().count(),
         SMALL_EXECUTABLES.load(Ordering::Relaxed)
     );
     for (name, c) in tally {
