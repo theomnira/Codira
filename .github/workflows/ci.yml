@@ -118,6 +118,8 @@ jobs:
           profile: minimal
           override: true
           components: llvm-tools-preview
+          # For `codira build --target web`.
+          target: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         if: matrix.os != 'windows-latest'

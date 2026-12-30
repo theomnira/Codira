@@ -41,6 +41,9 @@ pub struct FileIr<'ink> {
     /// that nothing outside the assembly calls by symbol: every function
     /// and wrapper but an `@export` one. See `AssemblyBuilder::build`.
     pub local_symbols: Vec<String>,
+    /// The LLVM names of the functions a web build calls from JavaScript:
+    /// those exported with a bare `@export`, and `main`.
+    pub web_symbols: HashMap<codira_hir::Function, String>,
 }
 
 /// Adds every tuple, optional and `str` type inside `ty` (including `ty`
@@ -104,6 +107,7 @@ pub(crate) fn gen_file_ir<'ink>(
     let mut type_definitions = HashSet::new();
     let mut wrapper_functions = BTreeMap::new();
     let mut local_symbols = Vec::new();
+    let mut web_symbols = HashMap::new();
     for (index, unit) in group_ir.units.iter().enumerate() {
         let fun = function::gen_prototype(
             code_gen.db,
@@ -114,6 +118,12 @@ pub(crate) fn gen_file_ir<'ink>(
         );
         functions.insert(unit.instance.clone(), fun);
         ordered.push((index, fun));
+        let function = unit.instance.function();
+        if function.export_abi(code_gen.db).as_deref() == Some(codira_hir::JS_ABI)
+            || function.name(code_gen.db).as_str() == Some("main")
+        {
+            web_symbols.insert(function, fun.get_name().to_string_lossy().into_owned());
+        }
         if unit.instance.function().export_abi(code_gen.db).is_none() {
             local_symbols.push(fun.get_name().to_string_lossy().into_owned());
         }
@@ -360,6 +370,7 @@ pub(crate) fn gen_file_ir<'ink>(
         function_definitions,
         type_definitions,
         local_symbols,
+        web_symbols,
     }
 }
 

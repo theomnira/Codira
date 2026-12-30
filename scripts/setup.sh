@@ -12,6 +12,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --defaul
 # Make rustup available to this script
 source "$HOME/.cargo/env"
 
+# The runtime of `codira build --target web`
+rustup target add --toolchain "$rust_version" wasm32-unknown-unknown
+
 # Install nightly rustfmt
 rustup toolchain install nightly --profile minimal --component rustfmt
 

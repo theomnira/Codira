@@ -60,6 +60,7 @@ namespace {
 
 // Names shared with `src/gc_roots.rs` and the runtime.
 constexpr const char *CHAIN_FN_GLOBAL = "codira.gc.chain_fn";
+constexpr const char *WASM_CHAIN_GLOBAL = "codira_gc_chain";
 constexpr const char *POLL_BYTE_GLOBAL = "codira.gc.poll_byte";
 constexpr const char *POLL_FN_GLOBAL = "codira.gc.poll_fn";
 constexpr const char *SET_HOOKS_FN = "set_gc_hooks";
@@ -147,6 +148,36 @@ class References {
                     continue;
                 }
                 mark(&inst);
+            }
+        }
+        // An optimization may carry a pointer in an integer (a copy of a
+        // small struct is one load and one store of an integer): what an
+        // `inttoptr` is computed from holds the reference before it does.
+        SmallVector<Value *, 16> sources;
+        DenseSet<const Value *> seen;
+        for (BasicBlock &block : function) {
+            for (Instruction &inst : block) {
+                if (isa<IntToPtrInst>(inst)) {
+                    sources.push_back(inst.getOperand(0));
+                }
+            }
+        }
+        while (!sources.empty()) {
+            Value *value = sources.pop_back_val();
+            if (isa<Constant>(value) || !seen.insert(value).second) {
+                continue;
+            }
+            mark(value);
+            auto *inst = dyn_cast<Instruction>(value);
+            if (inst != nullptr &&
+                (isa<CastInst>(inst) || isa<PHINode>(inst) || isa<SelectInst>(inst) ||
+                 isa<FreezeInst>(inst) || inst->isBinaryOp())) {
+                for (Value *operand : inst->operands()) {
+                    if (operand->getType()->isIntegerTy() &&
+                        !operand->getType()->isIntegerTy(1)) {
+                        sources.push_back(operand);
+                    }
+                }
             }
         }
         while (!worklist.empty()) {
@@ -531,12 +562,28 @@ bool instrumentFunction(Function &function, const DataLayout &layout, bool knows
         return b.CreateConstInBoundsGEP1_64(i8, record, at);
     };
 
-    GlobalVariable *chainFn = getOrDeclarePointerGlobal(*function.getParent(), CHAIN_FN_GLOBAL);
-    Value *getter = builder.CreateLoad(ptrTy, chainFn, "gc.chain_fn");
-    auto *getterTy = FunctionType::get(ptrTy, false);
-    CallInst *head = builder.CreateCall(getterTy, getter, {}, "gc.chain");
-    head->addFnAttr(Attribute::get(context, LEAF_ATTR));
-    head->addFnAttr(Attribute::NoUnwind);
+    // WebAssembly has one thread and a runtime linked into the module: the
+    // chain head is a variable of its.
+    const bool wasm = Triple(function.getParent()->getTargetTriple()).isWasm();
+    Value *head = nullptr;
+    if (wasm) {
+        auto *variable = function.getParent()->getGlobalVariable(WASM_CHAIN_GLOBAL, true);
+        if (variable == nullptr) {
+            variable = new GlobalVariable(*function.getParent(), ptrTy, false,
+                                          GlobalValue::ExternalLinkage, nullptr,
+                                          WASM_CHAIN_GLOBAL);
+        }
+        head = variable;
+    } else {
+        GlobalVariable *chainFn =
+            getOrDeclarePointerGlobal(*function.getParent(), CHAIN_FN_GLOBAL);
+        Value *getter = builder.CreateLoad(ptrTy, chainFn, "gc.chain_fn");
+        auto *getterTy = FunctionType::get(ptrTy, false);
+        CallInst *call = builder.CreateCall(getterTy, getter, {}, "gc.chain");
+        call->addFnAttr(Attribute::get(context, LEAF_ATTR));
+        call->addFnAttr(Attribute::NoUnwind);
+        head = call;
+    }
     Value *prev = builder.CreateLoad(ptrTy, head, "gc.prev");
 
     // The spill words start zeroed: the collector reads every one of them.
@@ -547,16 +594,19 @@ bool instrumentFunction(Function &function, const DataLayout &layout, bool knows
     builder.CreateStore(prev, field(builder, REC_PREV));
     uint64_t header = (RECORD_MAGIC << 48) | (uint64_t(regions.size()) << 24) | words;
     builder.CreateStore(ConstantInt::get(i64, header), field(builder, REC_HEADER));
-    Value *low = builder.CreateIntrinsic(Intrinsic::stacksave,
-                                         {layout.getAllocaPtrType(context)}, {}, nullptr,
-                                         "gc.lo");
-    builder.CreateStore(low, field(builder, REC_LO));
-    Value *high = ConstantPointerNull::get(ptrTy);
-    if (knowsFrameTop) {
-        high = builder.CreateIntrinsic(Intrinsic::addressofreturnaddress, {ptrTy}, {}, nullptr,
-                                       "gc.hi");
+    // Nothing scans a WebAssembly stack, so its bounds are of no use there.
+    if (!wasm) {
+        Value *low = builder.CreateIntrinsic(Intrinsic::stacksave,
+                                             {layout.getAllocaPtrType(context)}, {}, nullptr,
+                                             "gc.lo");
+        builder.CreateStore(low, field(builder, REC_LO));
+        Value *high = ConstantPointerNull::get(ptrTy);
+        if (knowsFrameTop) {
+            high = builder.CreateIntrinsic(Intrinsic::addressofreturnaddress, {ptrTy}, {},
+                                           nullptr, "gc.hi");
+        }
+        builder.CreateStore(high, field(builder, REC_HI));
     }
-    builder.CreateStore(high, field(builder, REC_HI));
     for (size_t i = 0; i < regions.size(); ++i) {
         AllocaInst *region = regions[i];
         uint64_t size = region->getAllocationSize(layout)->getFixedValue();
@@ -753,7 +803,9 @@ void codira_gc_insert_roots(LLVMModuleRef module_ref, CodiraGcRootStats *out) {
                                function->getName() + "`");
         }
     }
-    defineHooks(module);
+    if (!Triple(module.getTargetTriple()).isWasm()) {
+        defineHooks(module);
+    }
     if (out != nullptr) {
         out->precise = stats.precise;
         out->conservative = stats.conservative;
@@ -810,5 +862,42 @@ uint32_t codira_gc_insert_polls(LLVMModuleRef module_ref, uint32_t max_unpolled_
         }
     }
     return polls;
+}
+
+/// WebAssembly: a function that uses the stack ends the call when less than
+/// the reserve below `codira_stack_limit` would be left. Runs last, when the
+/// stack slots that remain are known.
+void codira_web_check_stack(LLVMModuleRef module_ref) {
+    Module &module = *unwrap(module_ref);
+    LLVMContext &context = module.getContext();
+    Type *word = module.getDataLayout().getIntPtrType(context);
+    Constant *limit = module.getOrInsertGlobal("codira_stack_limit", word);
+    FunctionCallee overflow =
+        module.getOrInsertFunction("codira_stack_overflow", Type::getVoidTy(context));
+    for (Function &function : module) {
+        if (function.isDeclaration()) {
+            continue;
+        }
+        AllocaInst *slot = nullptr;
+        Instruction *after = nullptr;
+        for (Instruction &inst : function.getEntryBlock()) {
+            if (auto *alloca = dyn_cast<AllocaInst>(&inst)) {
+                slot = slot == nullptr ? alloca : slot;
+                after = &inst;
+            }
+        }
+        if (slot == nullptr) {
+            continue;
+        }
+        IRBuilder<> builder(after->getNextNode());
+        Value *low = builder.CreatePtrToInt(slot, word);
+        Value *full = builder.CreateICmpULT(low, builder.CreateLoad(word, limit));
+        MDBuilder md(context);
+        Instruction *then = SplitBlockAndInsertIfThen(full, builder.GetInsertPoint(), true,
+                                                      md.createUnlikelyBranchWeights());
+        IRBuilder<> cold(then);
+        CallInst *call = cold.CreateCall(overflow);
+        call->setDoesNotReturn();
+    }
 }
 }

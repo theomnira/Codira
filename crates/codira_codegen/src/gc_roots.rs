@@ -76,6 +76,15 @@
 //! (`codira_memory::gc::preempt`). Elsewhere a collection waits for such a
 //! loop or recursion to finish.
 //!
+//! # WebAssembly
+//!
+//! A WebAssembly program carries its runtime (`codira_web`), has one thread
+//! and a stack nothing can scan. Its records are the only roots, `lo` and `hi`
+//! are not written, the head of the chain is the runtime's variable
+//! `codira_gc_chain`, and there are no polls. A function the pass cannot
+//! handle is an error of the web build (see `crate::web`), and functions check
+//! that the stack has room ([`check_stack`]).
+//!
 //! # Interface for other back ends
 //!
 //! A back end that emits its own stack maps (Cranelift has
@@ -108,6 +117,7 @@ pub struct GcRootStats {
 extern "C" {
     fn codira_gc_insert_roots(module: llvm_sys::prelude::LLVMModuleRef, out: *mut GcRootStats);
     fn codira_gc_insert_polls(module: llvm_sys::prelude::LLVMModuleRef, max_unpolled: u32) -> u32;
+    fn codira_web_check_stack(module: llvm_sys::prelude::LLVMModuleRef);
 }
 
 /// Whether to emit frame records and polls. On unless `CODIRA_GC_FRAMES=0`
@@ -144,4 +154,12 @@ pub(crate) fn insert_roots(module: &Module<'_>) -> GcRootStats {
 pub(crate) fn insert_polls(module: &Module<'_>) -> u32 {
     // SAFETY: as in `insert_roots`.
     unsafe { codira_gc_insert_polls(module.as_mut_ptr(), MAX_UNPOLLED_TRIPS) }
+}
+
+/// Makes every function of a WebAssembly module that uses the stack check
+/// that there is some left. Nothing below a WebAssembly stack stops a program
+/// that runs out of it, and a call that may wait has one of 64 KiB.
+pub(crate) fn check_stack(module: &Module<'_>) {
+    // SAFETY: as in `insert_roots`.
+    unsafe { codira_web_check_stack(module.as_mut_ptr()) }
 }

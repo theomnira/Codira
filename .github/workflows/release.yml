@@ -48,6 +48,8 @@ jobs:
         with:
           profile: minimal
           override: true
+          # Without it the compiler cannot build for the web.
+          target: wasm32-unknown-unknown
 
       # The same setup as CI: the shared action installs LLVM 22 on every
       # platform, with lld@22 on macOS (codira_lld builds against its

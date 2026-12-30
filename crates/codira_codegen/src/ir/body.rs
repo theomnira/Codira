@@ -3283,7 +3283,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 // into this module (`ir::file::link_native_bitcode`) --
                 // resolves it. It never reaches the dispatch table.
                 None if self.module_group.links_natively(self.db, function) => {
-                    let name = function.name(self.db).to_string();
+                    let name = crate::ir::function::native_symbol(self.db, function);
                     self.module.get_function(&name).unwrap_or_else(|| {
                         crate::ir::function::gen_prototype(
                             self.db,

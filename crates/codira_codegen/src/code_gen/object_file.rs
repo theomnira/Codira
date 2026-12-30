@@ -145,6 +145,25 @@ impl ObjectFile {
         Ok(())
     }
 
+    /// Links the object and the static library `runtime` into a WebAssembly
+    /// module that exports `exports`; returns its bytes.
+    pub fn into_web_module(
+        self,
+        runtime: &[u8],
+        exports: &[String],
+    ) -> Result<Vec<u8>, anyhow::Error> {
+        let mut archive = tempfile::Builder::new()
+            .suffix(".a")
+            .tempfile()
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        archive
+            .write_all(runtime)
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        let output = NamedTempFile::new().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        linker::link_web_module(self.on_disk()?, archive.path(), output.path(), exports)?;
+        Ok(std::fs::read(output.path())?)
+    }
+
     fn link_with_lld(
         &self,
         output_path: &Path,

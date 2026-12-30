@@ -830,6 +830,7 @@ dependencies = [
  "codira_target",
  "codira_test",
  "codira_tv",
+ "codira_web",
  "inkwell",
  "insta",
  "itertools 0.12.1",
@@ -1371,6 +1372,10 @@ dependencies = [
  "rustc-hash 1.1.0",
  "walkdir",
 ]
+
+[[package]]
+name = "codira_web"
+version = "0.6.0-dev"
 
 [[package]]
 name = "colorchoice"

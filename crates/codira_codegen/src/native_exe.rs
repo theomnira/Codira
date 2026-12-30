@@ -168,7 +168,7 @@ fn link_dispatch_table<'ink>(module: &Module<'ink>, table: &DispatchTable<'ink>)
 }
 
 /// The pointer in a field of a constant table.
-fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
+pub(crate) fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
     use inkwell::values::AsValueRef;
     // Safety: `index` is one of the table's fields, every one of which is a
     // pointer.
@@ -181,7 +181,10 @@ fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
 }
 
 /// A constant holding the address of `code`.
-fn code_cell<'ink>(module: &Module<'ink>, code: FunctionValue<'ink>) -> PointerValue<'ink> {
+pub(crate) fn code_cell<'ink>(
+    module: &Module<'ink>,
+    code: FunctionValue<'ink>,
+) -> PointerValue<'ink> {
     let pointer = module.get_context().ptr_type(AddressSpace::default());
     let cell = module.add_global(pointer, None, "codira.fn_cell");
     cell.set_initializer(&code.as_global_value().as_pointer_value());
