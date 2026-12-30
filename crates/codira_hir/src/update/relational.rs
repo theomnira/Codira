@@ -278,6 +278,14 @@ pub enum CalleeModel {
     Contract,
 }
 
+/// Whether a constant's value is one the verifier can state.
+fn modelled_constant(value: &Literal) -> bool {
+    matches!(
+        value,
+        Literal::Bool(_) | Literal::Int(_) | Literal::String(_)
+    )
+}
+
 /// What the update says about every function a body may call, by full path.
 #[derive(Debug, Clone, Default)]
 pub struct CallEnv {
@@ -465,6 +473,10 @@ fn fragment_violation_in(db: &dyn HirDatabase, func: Function, heap: bool) -> Op
                         frame.infer[id].interned(),
                         TyKind::FnDef(crate::ty::lower::CallableDef::Function(_), _)
                     ) && is_callee_position(&frame, id))
+                    // A module-level `let` whose value is known when the
+                    // program is compiled is that value.
+                    || super::konst_of(db, &frame, id, expr)
+                        .is_some_and(|c| c.value(db).is_ok_and(|v| modelled_constant(&v)))
                 {
                     None
                 } else {
@@ -1763,22 +1775,23 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
         }
     }
 
-    fn eval(&mut self, st: &mut St<'ctx>, expr: ExprId) -> Ev<'ctx> {
-        let body = Arc::clone(&self.frame.body);
-        match &body[expr] {
-            Expr::Literal(Literal::Bool(b)) => Ok(Some(Sym::Bool(if *b {
+    /// The value of `literal`, which stands at `expr` or is the value of the
+    /// constant named there.
+    fn literal(&mut self, expr: ExprId, literal: &Literal) -> Ev<'ctx> {
+        match literal {
+            Literal::Bool(b) => Ok(Some(Sym::Bool(if *b {
                 self.ctx.bool_true()
             } else {
                 self.ctx.bool_false()
             }))),
-            Expr::Literal(Literal::Int(int)) => match kind_of(self.db, &self.frame.infer[expr]) {
+            Literal::Int(int) => match kind_of(self.db, &self.frame.infer[expr]) {
                 Kind::Int(ty) => Ok(Some(Sym::Int(
                     self.ctx.bv_lit(int.value, exec::int_width(ty)),
                     ty,
                 ))),
                 _ => Err("an integer literal of a type that is not an integer".to_string()),
             },
-            Expr::Literal(Literal::String(text)) => {
+            Literal::String(text) => {
                 // One constant per content, shared by both sides: two equal
                 // literals are one string, and different ones may still be
                 // the same in a model (only more behaviours).
@@ -1788,11 +1801,22 @@ impl<'a, 'ctx> Side<'a, 'ctx> {
                 let len = self.ctx.bv_lit(text.len() as u128, 64);
                 Ok(Some(self.values.text(data, len)))
             }
+            _ => Err("a literal that is not an integer, a `bool` or a text".to_string()),
+        }
+    }
+
+    fn eval(&mut self, st: &mut St<'ctx>, expr: ExprId) -> Ev<'ctx> {
+        let body = Arc::clone(&self.frame.body);
+        match &body[expr] {
+            Expr::Literal(literal) => self.literal(expr, literal),
             Expr::Path(path) => {
-                let pat = self
-                    .frame
-                    .resolve_local(self.db, expr, path)
-                    .ok_or("a reference to something other than a local")?;
+                let Some(pat) = self.frame.resolve_local(self.db, expr, path) else {
+                    // Each version reads its own constant.
+                    let value = super::konst_of(self.db, &self.frame, expr, &body[expr])
+                        .and_then(|c| c.value(self.db).ok())
+                        .ok_or("a reference to something other than a local")?;
+                    return self.literal(expr, &value);
+                };
                 let value = st
                     .vars
                     .get(&pat)

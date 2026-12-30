@@ -46,14 +46,19 @@ A certificate is a JSON document with `format` equal to
 ## 2. Prover revision
 
 `codira_update::PROVER_REVISION` is an integer that increases whenever what
-the update prover assumes gets stronger or more sound. It is **1** in
-26.12. The format does not change with it: a query means what it says at
+the update prover assumes gets stronger or more sound. It is **2** on
+`main` and was 1 in 26.12. The format does not change with it: a query means what it says at
 every revision.
 
 | revision | meaning |
 |---|---|
 | 0 | certificates written before the field existed (the field is absent) |
 | 1 | the premises of section 4 |
+| 2 | as 1, and: a fingerprint holds the value of every module-level `let` the function reads; an update that changes the variants of an enum is refused |
+
+**Re-prove certificates of revision 0 and 1** if the update changed a
+module-level `let`: a function that reads it was reported unchanged. A host
+that must not admit one sets the minimum below to 2.
 
 A certificate written before the field existed reads as revision 0. Because
 the field is not written at 0, such a certificate keeps its body hash.
@@ -96,12 +101,12 @@ and the recorded layouts. The certificate does not show that the intent is
 the right intent, nor that machine code matches source, and it is not
 signed.
 
-## 4. Premises of the relational prover (revision 1)
+## 4. Premises of the relational prover (since revision 1)
 
 The relational verifier (`codira_hir::update`) proves that an unchanged
 function of the new version returns the same value, and leaves the same
 heap, as the old one on every input both versions' `requires` admit. For
-functions declared changed it proves the declared contracts. At revision 1
+functions declared changed it proves the declared contracts. Since revision 1
 it assumes exactly the following.
 
 ### 4.1 `requires` that read the heap

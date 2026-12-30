@@ -593,6 +593,43 @@ fn the_fingerprint_sees_types_and_callees_not_just_text() {
     let _ = BTreeMap::<u8, u8>::new();
 }
 
+#[test]
+fn a_constant_is_part_of_what_a_function_means() {
+    let program = |limit: &str, name: &str| {
+        format!(
+            "let LIMIT: i64 = {limit};\nlet NAME: str = \"{name}\";\n\
+             func over(x: i64) -> bool {{ x > LIMIT }}\n\
+             func over_too(x: i64) -> bool {{ !(x <= LIMIT) }}\n\
+             func name() -> str {{ NAME }}\nfunc apart(x: i64) -> i64 {{ x }}"
+        )
+    };
+    let print = |text: &str, f: &str| {
+        let (db, _) = MockDatabase::with_single_file(text);
+        fingerprint(&db, function(&db, f))
+    };
+    let (a, b) = (program("0 - 1", "a"), program("0 - 2", "b"));
+    assert_ne!(print(&a, "over"), print(&b, "over"));
+    assert_ne!(print(&a, "name"), print(&b, "name"));
+    assert_eq!(print(&a, "apart"), print(&b, "apart"));
+    // The same value written another way is the same constant.
+    assert_eq!(print(&a, "over"), print(&program("1 - 2", "a"), "over"));
+}
+
+#[test]
+fn each_version_reads_its_own_constant() {
+    let old = "let LIMIT: i64 = 0 - 10;\nfunc f(x: i64) -> bool { x > LIMIT }";
+    let same = "let LIMIT: i64 = 0 - 11;\nfunc f(x: i64) -> bool { x - 1 > LIMIT || x == 9223372036854775807 }";
+    let other = "let LIMIT: i64 = 0 - 11;\nfunc f(x: i64) -> bool { x > LIMIT }";
+    // `x - 1` stops at the least `i64` where the old version answers.
+    assert!(!matches!(prove(old, same, "f"), Equivalence::Proven { .. }));
+    assert!(!matches!(
+        prove(old, other, "f"),
+        Equivalence::Proven { .. }
+    ));
+    let turned = "let LIMIT: i64 = 0 - 11;\nfunc f(x: i64) -> bool { !(x < LIMIT + 2) }";
+    assert_eq!(redecided(&prove(old, turned, "f")), 1);
+}
+
 // ---- the heap level
 // -----------------------------------------------------------
 
