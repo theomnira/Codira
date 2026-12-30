@@ -3,9 +3,10 @@
 //! Date: December 31, 2026
 //!
 //! Functionality:
-//! - Tests of `std.log.log` and `std.metrics.metrics` through the real `codira`
-//!   binary: every log line is read back with a JSON parser, and the metrics
-//!   are compared with the text written here by hand.
+//! - Tests of `std.log.log`, `std.metrics.metrics` and the path templates of
+//!   `std.http.router` through the real `codira` binary: every log line is read
+//!   back with a JSON parser, and the metrics are compared with the text
+//!   written here by hand.
 
 use std::process::{Command, Output};
 
@@ -277,4 +278,91 @@ fn metrics_are_written_in_the_prometheus_format() {
         expected.push_str(&format!("many_total{{k=\"{k}\"}} 1\n"));
     }
     assert_eq!(stdout, expected);
+}
+
+const TEMPLATES: &str = r##"
+import std.http.router.{Router, router, Lookup, QueryPair, query_pair, fill_template, with_query, query_pairs}
+
+func shown(path: String?) -> String {
+    match path {
+        nil -> "nil".to_string(),
+        _ -> path!,
+    }
+}
+
+public func main() {
+    println(shown(fill_template("/users/{id}", [query_pair("id", "a/b?c#d %")])))
+    println(shown(fill_template("/f/{name...}", [query_pair("name", "x y/é")])))
+    println(shown(fill_template("/", [])))
+    println(shown(fill_template("/a/{x}/{y}", [query_pair("y", "2"), query_pair("x", "1")])))
+    let bad = [
+        fill_template("users", []),
+        fill_template("/{id}", []),
+        fill_template("/", [query_pair("id", "1")]),
+        fill_template("/{id}", [query_pair("id", "1"), query_pair("id", "2")]),
+        fill_template("/{id}/{id}", [query_pair("id", "1")]),
+        fill_template("/{id}", [query_pair("id", "")]),
+        fill_template("/{id}", [query_pair("id", "..")]),
+        fill_template("/{id}", [query_pair("id", ".")]),
+        fill_template("/{p...}", [query_pair("p", "a/../b")]),
+        fill_template("/{p...}", [query_pair("p", "a//b")]),
+        fill_template("/{p...}", [query_pair("p", "a\\b")]),
+        fill_template("/{p...}/x", [query_pair("p", "a")]),
+        fill_template("/a{id}", [query_pair("id", "1")]),
+        fill_template("/{}", [query_pair("", "1")]),
+    ]
+    var i: usize = 0
+    var refused = 0
+    while i < bad.len() {
+        if shown(bad[i]) == "nil" { refused += 1 }
+        i += 1
+    }
+    println(f"refused {refused}")
+
+    // Whatever a value holds, the router gives it back from the built path.
+    let routes: Router[i64] = router()
+    let _ = routes.add("GET", "/u/{id}/f/{path...}", 1)
+    // All but the last may be the rest of a path; that one only one segment.
+    let odd = ["a", "a/b", "?", "#", "%2F", "%", " ", "+", "&=", "é☃", "...", ".x", "{id}", "a.b", "-_~", "\\"]
+    var same = 0
+    var a: usize = 0
+    while a < odd.len() {
+        var b: usize = 0
+        while b + 1 < odd.len() {
+            let first = odd[a].to_string()
+            let second = odd[b].to_string()
+            let built = fill_template("/u/{id}/f/{path...}", [query_pair("id", first), query_pair("path", second)])!
+            match routes.lookup("GET", built) {
+                Lookup.Found(m) -> {
+                    if m.params.at(0) == first && m.params.at(1) == second { same += 1 }
+                },
+                _ -> println(f"not found: {built}"),
+            }
+            b += 1
+        }
+        a += 1
+    }
+    println(f"same {same}")
+    let target = with_query("/s".to_string(), [query_pair("q", "a b&c=d"), query_pair("n", "1")])
+    println(target)
+    let back = query_pairs(target.slice(3, target.len()))!
+    let q = back[0].value
+    println(q)
+}
+"##;
+
+#[test]
+fn a_filled_template_means_what_its_values_say() {
+    let (stdout, _) = run(TEMPLATES);
+    assert_eq!(
+        stdout,
+        "/users/a%2Fb%3Fc%23d%20%25\n\
+         /f/x%20y/%C3%A9\n\
+         /\n\
+         /a/1/2\n\
+         refused 14\n\
+         same 240\n\
+         /s?q=a%20b%26c%3Dd&n=1\n\
+         a b&c=d\n"
+    );
 }

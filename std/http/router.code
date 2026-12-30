@@ -194,6 +194,130 @@ public struct QueryPair {
     public value: String,
 }
 
+public func query_pair(name: String, value: String) -> QueryPair {
+    QueryPair { name: name, value: value }
+}
+
+// ---------------------------------------------------------------------------
+// Building a target from a template
+// ---------------------------------------------------------------------------
+
+// A segment that may stand in a path: not empty, "." or "..", which a server
+// reads as something else, and without NUL, which this router refuses.
+func segment(value: String) -> String? {
+    if value == "" || value == "." || value == ".." {
+        return nil
+    }
+    for byte in value.bytes() {
+        if byte == 0 {
+            return nil
+        }
+    }
+    percent_encode(value)
+}
+
+// `template`, in the router's form, with each "{name}" and "{name...}"
+// replaced by the value of that name, encoded so that it stays what it is: a
+// value cannot add a segment, a query or a fragment. The value of a
+// "{name...}" is the one that may hold "/", and each part of it is encoded.
+//
+//     fill_template("/users/{id}", [query_pair("id", "a/b")])   // "/users/a%2Fb"
+//
+// Nil if a name has no value or two, a value is left over, a value or part of
+// one is "", "." or "..", or a part of a "{name...}" value holds "\".
+public func fill_template(template: String, values: [QueryPair]) -> String? {
+    if !template.starts_with("/") {
+        return nil
+    }
+    let parts = template.split("/")
+    let out: [String] = []
+    let used: [bool] = []
+    var i: usize = 0
+    while i < values.len() {
+        used.push(false)
+        i += 1
+    }
+    var p: usize = 1
+    while p < parts.len() {
+        let part = parts[p]
+        if part.starts_with("{") && part.ends_with("}") {
+            var name = part.slice(1, part.len() - 1)
+            let rest = name.ends_with("...")
+            if rest {
+                if p + 1 != parts.len() {
+                    return nil
+                }
+                name = name.slice(0, name.len() - 3)
+            }
+            var found: usize = values.len()
+            var v: usize = 0
+            while v < values.len() {
+                if values[v].name == name {
+                    if found < values.len() {
+                        return nil
+                    }
+                    found = v
+                }
+                v += 1
+            }
+            if found == values.len() || name == "" || used[found] {
+                return nil
+            }
+            used[found] = true
+            if rest {
+                let pieces = values[found].value.split("/")
+                var k: usize = 0
+                while k < pieces.len() {
+                    // The router refuses these in a "{name...}": joined to
+                    // a directory, a "\\" separates on Windows.
+                    if pieces[k].contains("\\") {
+                        return nil
+                    }
+                    out.push(segment(pieces[k])?)
+                    k += 1
+                }
+            } else {
+                out.push(segment(values[found].value)?)
+            }
+        } else {
+            if part.contains("{") || part.contains("}") {
+                return nil
+            }
+            out.push(part)
+        }
+        p += 1
+    }
+    i = 0
+    while i < used.len() {
+        if !used[i] {
+            return nil
+        }
+        i += 1
+    }
+    var path = "".to_string()
+    i = 0
+    while i < out.len() {
+        let piece = out[i]
+        path += f"/{piece}"
+        i += 1
+    }
+    path
+}
+
+// `path` with `pairs` as its query string, each name and value encoded.
+public func with_query(path: String, pairs: [QueryPair]) -> String {
+    var out = path
+    var i: usize = 0
+    while i < pairs.len() {
+        let mark = if i == 0 { "?" } else { "&" }
+        let name = percent_encode(pairs[i].name)
+        let value = percent_encode(pairs[i].value)
+        out += f"{mark}{name}={value}"
+        i += 1
+    }
+    out
+}
+
 // The names and values of a query string ("a=1&b=two+words"), in order, "+"
 // read as a space; nil if the encoding is malformed. A name without "=" has
 // the value "". Empty pieces are skipped.
