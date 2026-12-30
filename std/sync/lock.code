@@ -25,6 +25,10 @@ extern "C" {
     func codira_lock_acquire(id: u64);
     @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
     func codira_lock_release(id: u64);
+    @envelope(panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_wait(id: u64);
+    @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_notify(id: u64);
 }
 
 public struct Lock {
@@ -49,5 +53,16 @@ extend Lock {
 
     public func release(self) {
         codira_lock_release(self.id)
+    }
+
+    // Held lock only: gives it up, waits for `notify_all`, and takes it
+    // again. It may return for no reason, so wait in a loop that checks.
+    public func wait(self) {
+        codira_lock_wait(self.id)
+    }
+
+    // Held lock only: wakes whoever waits on it.
+    public func notify_all(self) {
+        codira_lock_notify(self.id)
     }
 }

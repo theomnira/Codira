@@ -3,11 +3,11 @@
 //! Date: December 31, 2026
 //!
 //! Functionality:
-//! - Tasks sharing one clock, rate limiter, circuit breaker, cache and router
-//!   through the real `codira` binary. Eight tasks work on each at once, and
-//!   the totals are exact only if no update is lost. The programs also run with
-//!   a collection every few hundred allocations, which stops tasks while one of
-//!   them holds a lock.
+//! - Tasks sharing one clock, rate limiter, circuit breaker, cache, router and
+//!   flight and health record through the real `codira` binary. Eight tasks
+//!   work on each at once, and the totals are exact only if no update is lost.
+//!   The programs also run with a collection every few hundred allocations,
+//!   which stops tasks while one of them holds a lock.
 
 use std::process::Command;
 
@@ -235,4 +235,217 @@ fn tasks_share_the_std_containers_without_losing_an_update() {
 fn tasks_share_the_std_containers_while_the_collector_interrupts_them() {
     let source = SOURCE.replace("ROUNDS_HERE", "2000");
     assert_eq!(run(&source, true), expected(2000));
+}
+
+const FLIGHTS: &str = r#"
+import std.resilience.single_flight.{Flight}
+import std.resilience.limit.{TokenBucket, token_bucket}
+import std.time.clock.{clock_system, clock_manual}
+
+let PAGES: Flight[i64, String] = Flight.new()
+
+// Each run of the work takes one token, so what is missing counts the runs.
+// The wait gives the other callers time to arrive while it runs.
+func ask(runs: TokenBucket, key: i64, task: i64, go: Channel[i64], done: Channel[String]) {
+    let _ = <-go
+    let answer = PAGES.run(key, func() {
+        let _ = runs.try_take(1)
+        clock_system().sleep_millis(500)
+        f"page {key} made by {task}"
+    })
+    done <- answer
+}
+
+public func main() {
+    let runs = token_bucket(1000, 0, clock_manual())
+    var wave = 0
+    while wave < 2 {
+        scope {
+            let go: Channel[i64] = channel(32)
+            let done: Channel[String] = channel(32)
+            var task = 0
+            while task < 32 {
+                spawn ask(runs, task % 4, task, go, done)
+                task += 1
+            }
+            var started = 0
+            while started < 32 {
+                go <- 0
+                started += 1
+            }
+            let answers: [String] = []
+            var n = 0
+            while n < 32 {
+                let answer = <-done
+                var seen = false
+                var i = 0
+                while i < answers.len() {
+                    if answers[i] == answer { seen = true }
+                    i += 1
+                }
+                if !seen { answers.push(answer) }
+                n += 1
+            }
+            let different = answers.len()
+            let left = runs.available()
+            let waiting = PAGES.in_flight()
+            println(f"wave {wave}: answers {different} left {left} running {waiting}")
+        }
+        wave += 1
+    }
+}
+"#;
+
+#[test]
+fn tasks_that_ask_for_the_same_key_share_one_run_of_the_work() {
+    // Four keys, eight askers each: four runs and four answers a wave, and
+    // nothing is kept from the first wave for the second.
+    let expected = "wave 0: answers 4 left 996 running 0\nwave 1: answers 4 left 992 running 0\n";
+    assert_eq!(run(FLIGHTS, false), expected);
+    assert_eq!(run(FLIGHTS, true), expected);
+}
+
+const HEALTH: &str = r#"
+import std.health.health.{Health, HealthState, health_checks}
+import std.time.clock.{Clock, clock_manual}
+
+func show(health: Health, step: String) {
+    let code = health.status_code()
+    let body = health.to_json()
+    println(f"{step} {code} {body}")
+}
+
+// Eight tasks report one part each, over and over.
+func report(health: Health, name: String, done: Channel[i64]) {
+    var i = 0
+    var known = 0
+    while i < 2000 {
+        if health.report(name, HealthState.Up, "") { known += 1 }
+        i += 1
+    }
+    done <- known
+}
+
+public func main() {
+    let clock = clock_manual()
+    let health = health_checks(clock)
+    show(health, "empty")
+    let added = health.add("db", true, 100)
+    let again = health.add("db", false, 0)
+    let cache = health.add("cache", false, 0)
+    println(f"added {added} {again} {cache}")
+    show(health, "silent")
+    let _ = health.report("db", HealthState.Up, "")
+    let _ = health.report("cache", HealthState.Down, "refused \"x\"\n")
+    show(health, "optional down")
+    clock.advance_millis(101)
+    show(health, "stale")
+    let _ = health.report("db", HealthState.Degraded, "slow")
+    let _ = health.report("cache", HealthState.Up, "")
+    show(health, "degraded")
+    let unknown = health.report("queue", HealthState.Up, "")
+    println(f"unknown {unknown}")
+    health.drain()
+    show(health, "draining")
+
+    let busy = health_checks(clock)
+    scope {
+        let done: Channel[i64] = channel(8)
+        var task = 0
+        while task < 8 {
+            let name = f"part {task}"
+            let _ = busy.add(name, true, 0)
+            spawn report(busy, name, done)
+            task += 1
+        }
+        var known = 0
+        var n = 0
+        while n < 8 {
+            known += <-done
+            n += 1
+        }
+        let ready = busy.ready()
+        println(f"reports {known} ready {ready}")
+    }
+}
+"#;
+
+#[test]
+fn a_service_is_ready_only_while_its_required_parts_report() {
+    let db = |status: &str, reason: &str| serde_json::json!({"name": "db", "status": status, "required": true, "reason": reason});
+    let cache = |status: &str, reason: &str| serde_json::json!({"name": "cache", "status": status, "required": false, "reason": reason});
+    let whole = |status: &str, ready: bool, parts: Vec<serde_json::Value>| serde_json::json!({"status": status, "ready": ready, "components": parts});
+    let expected = [
+        ("empty", 200, whole("up", true, vec![])),
+        (
+            "silent",
+            503,
+            whole(
+                "down",
+                false,
+                vec![db("down", "no report yet"), cache("down", "no report yet")],
+            ),
+        ),
+        (
+            "optional down",
+            200,
+            whole(
+                "degraded",
+                true,
+                vec![db("up", ""), cache("down", "refused \"x\"\n")],
+            ),
+        ),
+        (
+            "stale",
+            503,
+            whole(
+                "down",
+                false,
+                vec![
+                    db("down", "no report in time"),
+                    cache("down", "refused \"x\"\n"),
+                ],
+            ),
+        ),
+        (
+            "degraded",
+            200,
+            whole(
+                "degraded",
+                true,
+                vec![db("degraded", "slow"), cache("up", "")],
+            ),
+        ),
+        (
+            "draining",
+            503,
+            whole(
+                "degraded",
+                false,
+                vec![db("degraded", "slow"), cache("up", "")],
+            ),
+        ),
+    ];
+    let output = run(HEALTH, false);
+    let mut lines = output.lines();
+    let mut shown = expected.iter();
+    let mut check = |line: &str| {
+        let (step, code, body) = shown.next().unwrap();
+        let prefix = format!("{step} {code} ");
+        let text = line
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("expected `{prefix}..`, got `{line}`"));
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            body
+        );
+    };
+    check(lines.next().unwrap());
+    assert_eq!(lines.next(), Some("added true false true"));
+    for _ in 0..4 {
+        check(lines.next().unwrap());
+    }
+    assert_eq!(lines.next(), Some("unknown false"));
+    check(lines.next().unwrap());
+    assert_eq!(lines.next(), Some("reports 16000 ready true"));
 }

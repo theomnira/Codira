@@ -3443,7 +3443,8 @@ Some std classes change and are shared all the same, because they hold a lock
 around what changes: `std.time.clock.Clock`, `std.resilience.limit.TokenBucket`,
 `std.resilience.breaker.Breaker`, `std.collections.lru_cache.LruCache` (when
 its keys and values are shareable) and `std.http.router.Router` (when its
-handlers are: `send func`). Eight tasks can take from one rate limiter, or a
+handlers are: `send func`), `std.resilience.single_flight.Flight` and
+`std.health.health.Health`. Eight tasks can take from one rate limiter, or a
 module-level `let` can hold one cache for the whole program. A program's own
 class cannot do this yet.
 

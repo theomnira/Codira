@@ -242,6 +242,15 @@ extern "C" fn codira_lock_acquire(_id: u64) {}
 #[no_mangle]
 extern "C" fn codira_lock_release(_id: u64) {}
 
+/// Nothing else runs while a page waits, so nothing could ever wake it.
+#[no_mangle]
+extern "C" fn codira_lock_wait(_id: u64) {
+    fail("waiting for work that only the waiting code could finish")
+}
+
+#[no_mangle]
+extern "C" fn codira_lock_notify(_id: u64) {}
+
 /// A fresh hash key for a `Map`: two `u64` words written to `out`, which a
 /// page cannot guess.
 #[no_mangle]

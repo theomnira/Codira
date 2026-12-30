@@ -1,0 +1,205 @@
+// std/health/health.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - `Health`: the parts of a service report how they are, and the service
+//   answers whether it should be sent work.
+//
+// Each part is added once with a name, whether the service can work without it,
+// and how long a report stays good. A part that has not reported, or has not
+// reported for longer than that, is down: a task that hangs stops being
+// healthy without having to say so.
+//
+//     let health = health_checks(clock_system())
+//     let _ = health.add("database", true, 10000)
+//     health.report("database", HealthState.Up, "")
+//     // in a handler for /ready:
+//     text_response(health.status_code(), health.to_json())
+//
+// The service is ready when no required part is down and it has not been told
+// to drain. A service that is shutting down drains first, so that new work
+// goes elsewhere while the work in hand finishes. A `Health` may be shared by
+// tasks. The idea follows microsoft/oxidizer (`process_health` and
+// `health_probe`, MIT); the code is original.
+
+import root.json.json.{Json, JsonObject, to_string};
+import root.sync.lock.{Lock, object_lock};
+import root.time.clock.{Clock};
+
+public enum HealthState {
+    Up,
+    Degraded,
+    Down,
+}
+
+class HealthPart {
+    name: String,
+    required: bool,
+    // 0: a report never goes out of date.
+    ttl_millis: u64,
+    state: HealthState,
+    reason: String,
+    at: u64,
+    reported: bool,
+}
+
+// Shared between tasks: the parts and `draining` are only touched under
+// `lock`, no part leaves the object, and no other field changes (see
+// `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
+public class Health {
+    lock: Lock,
+    clock: Clock,
+    parts: [HealthPart],
+    draining: bool,
+}
+
+public func health_checks(clock: Clock) -> Health {
+    Health { lock: object_lock(), clock: clock, parts: [], draining: false }
+}
+
+func state_name(state: HealthState) -> String {
+    match state {
+        HealthState.Up -> "up".to_string(),
+        HealthState.Degraded -> "degraded".to_string(),
+        HealthState.Down -> "down".to_string(),
+    }
+}
+
+extend Health {
+    // Under the lock, as are the other functions here that are not public.
+    func find(self, name: String) -> HealthPart? {
+        var i: usize = 0
+        while i < self.parts.len() {
+            if self.parts[i].name == name {
+                return self.parts[i]
+            }
+            i += 1
+        }
+        nil
+    }
+
+    // Adds a part, down until it reports. False if the name is taken.
+    public func add(self, name: String, required: bool, ttl_millis: u64) -> bool {
+        self.lock.acquire()
+        var added = false
+        if let _ = self.find(name) {
+        } else {
+            let part: HealthPart = HealthPart { name: name, required: required, ttl_millis: ttl_millis, state: HealthState.Down, reason: "".to_string(), at: 0, reported: false }
+            self.parts.push(part)
+            added = true
+        }
+        self.lock.release()
+        added
+    }
+
+    // Says how a part is now. False if no part has the name.
+    public func report(self, name: String, state: HealthState, reason: String) -> bool {
+        self.lock.acquire()
+        var known = false
+        if let part = self.find(name) {
+            part.state = state
+            part.reason = reason
+            part.at = self.clock.now_millis()
+            part.reported = true
+            known = true
+        }
+        self.lock.release()
+        known
+    }
+
+    // What a part counts as now, and why.
+    func current(self, part: HealthPart, now: u64) -> (HealthState, String) {
+        if !part.reported {
+            return (HealthState.Down, "no report yet".to_string())
+        }
+        if part.ttl_millis > 0 && now - part.at > part.ttl_millis {
+            return (HealthState.Down, "no report in time".to_string())
+        }
+        (part.state, part.reason)
+    }
+
+    func summary(self, now: u64) -> HealthState {
+        var worst = HealthState.Up
+        var i: usize = 0
+        while i < self.parts.len() {
+            let part = self.parts[i]
+            let (state, _) = self.current(part, now)
+            match state {
+                HealthState.Up -> {},
+                HealthState.Degraded -> {
+                    if worst == HealthState.Up {
+                        worst = HealthState.Degraded
+                    }
+                },
+                HealthState.Down -> {
+                    if part.required {
+                        worst = HealthState.Down
+                    } else if worst == HealthState.Up {
+                        worst = HealthState.Degraded
+                    }
+                },
+            }
+            i += 1
+        }
+        worst
+    }
+
+    // `Down` when a required part is down; `Degraded` when anything else is
+    // not up.
+    public func overall(self) -> HealthState {
+        self.lock.acquire()
+        let state = self.summary(self.clock.now_millis())
+        self.lock.release()
+        state
+    }
+
+    // Whether the service should be sent work.
+    public func ready(self) -> bool {
+        self.lock.acquire()
+        let answer = !self.draining && self.summary(self.clock.now_millis()) != HealthState.Down
+        self.lock.release()
+        answer
+    }
+
+    // Stops being ready, for good: the first step of shutting down.
+    public func drain(self) {
+        self.lock.acquire()
+        self.draining = true
+        self.lock.release()
+    }
+
+    // 200 when ready and 503 when not: the status of a readiness answer.
+    public func status_code(self) -> i64 {
+        if self.ready() { 200 } else { 503 }
+    }
+
+    // The whole picture, one moment's: `status`, `ready` and each part.
+    public func to_json(self) -> String {
+        self.lock.acquire()
+        let now = self.clock.now_millis()
+        let overall = self.summary(now)
+        let parts: [Json] = []
+        var i: usize = 0
+        while i < self.parts.len() {
+            let part = self.parts[i]
+            let (state, reason) = self.current(part, now)
+            let entry = JsonObject.new()
+            let _ = entry.set("name".to_string(), Json.Str(part.name))
+            let _ = entry.set("status".to_string(), Json.Str(state_name(state)))
+            let _ = entry.set("required".to_string(), Json.Bool(part.required))
+            let _ = entry.set("reason".to_string(), Json.Str(reason))
+            parts.push(Json.Obj(entry))
+            i += 1
+        }
+        let ready = !self.draining && overall != HealthState.Down
+        self.lock.release()
+        let whole = JsonObject.new()
+        let _ = whole.set("status".to_string(), Json.Str(state_name(overall)))
+        let _ = whole.set("ready".to_string(), Json.Bool(ready))
+        let _ = whole.set("components".to_string(), Json.Arr(parts))
+        to_string(Json.Obj(whole))
+    }
+}
