@@ -115,6 +115,10 @@ fn a_javascript_module_is_imported_from_its_declarations() {
         r#"
 import root.shapes.*
 
+public class Seen {
+    var text: String,
+}
+
 @export
 @async
 public func use_library() -> String {
@@ -134,7 +138,16 @@ public func use_library() -> String {
     let x = p.x;
     let y = p.y;
     let version = VERSION();
-    f"{shouted} {total} {x} {y} {size} {count} {found} {later} {version}"
+    let plain = join(words);
+    let seen = Seen { text: "".to_string() };
+    let options = options_new("t:");
+    options_set_sep(options, "-");
+    options_set_limit(options, 2.0);
+    options_set_onPart(options, func(part) { seen.text = part });
+    let joined = join_with(words, options);
+    let sep = if let s = options_get_sep(options) { s } else { "?".to_string() };
+    let heard = seen.text;
+    f"{shouted} {total} {x} {y} {size} {count} {found} {later} {version} {plain} {joined} {sep} {heard}"
 }
 "#,
     );
@@ -163,7 +176,7 @@ public func use_library() -> String {
         run(
             "imported.mjs",
             &module,
-            "HITS! 5.0 2.0 1.0 3.0 3 none 42.0 1.0",
+            "HITS! 5.0 2.0 1.0 3.0 3 none 42.0 1.0 a+b+c t:a-b - a-b",
         );
     }
 }

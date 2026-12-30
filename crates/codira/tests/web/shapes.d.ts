@@ -15,3 +15,10 @@ export function shout(text: string, mode: Mode): string;
 export function split(text: string): string[];
 export function find(key: string): number | undefined;
 export function doubleLater(x: number): Promise<number>;
+export interface Options {
+  sep?: string;
+  limit?: number;
+  readonly tag: string | null;
+  onPart?: (part: string) => void;
+}
+export function join(parts: string[], options?: Options): string;

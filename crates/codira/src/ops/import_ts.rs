@@ -11,11 +11,14 @@
 //! approximated silently: every declaration that is left out, and every part
 //! of one that is, is listed with the reason, in the file and on stderr.
 //!
-//! - A function is a function, `Promise<T>` makes it `@async`.
-//! - An interface or object type with only data is a `struct`: it is copied.
+//! - A function is a function, `Promise<T>` makes it `@async`; one with
+//!   optional parameters is declared a second time, as `name_with`.
+//! - An interface or object type whose properties are all required data is a
+//!   `struct`: it is copied.
 //! - An interface with methods, and a class, is a `class` standing for the
 //!   object, with a function for its constructor, each method and each
-//!   property.
+//!   property. An object type with an optional property is one too, with a
+//!   constructor that takes what it must have.
 //! - A union of string literals is an `enum`.
 //! - `any`, `unknown` and the browser's own objects are `Value`.
 //!
@@ -137,6 +140,13 @@ struct Converter<'a> {
     notes: Vec<String>,
     taken: HashSet<String>,
     uses_value: bool,
+    /// Declarations in the global `extern "js"` block: blank objects.
+    globals: Vec<String>,
+    /// Codira functions that make an object and set what it must have.
+    constructors: Vec<String>,
+    /// The names the file declares functions under, which no name made up
+    /// here may take.
+    reserved: HashSet<String>,
 }
 
 /// Where a type stands.
@@ -172,6 +182,9 @@ fn convert(source: &str, module: &str) -> Converted {
         notes: Vec::new(),
         taken: HashSet::new(),
         uses_value: false,
+        globals: Vec::new(),
+        constructors: Vec::new(),
+        reserved: items.iter().map(|item| spelled(&item.name)).collect(),
     };
     converter.notes.append(&mut notes);
 
@@ -223,11 +236,21 @@ fn convert(source: &str, module: &str) -> Converted {
         code.push('\n');
         code.push_str(declaration);
     }
-    let declared = converter.declarations.len() + converter.functions.len();
+    let declared =
+        converter.declarations.len() + converter.functions.len() + converter.constructors.len();
     if !converter.functions.is_empty() {
         let _ = write!(code, "\nextern \"js:{module}\" {{\n");
         code.push_str(&converter.functions.join("\n"));
         code.push_str("}\n");
+    }
+    if !converter.globals.is_empty() {
+        code.push_str("\nextern \"js\" {\n");
+        code.push_str(&converter.globals.join("\n"));
+        code.push_str("}\n");
+    }
+    for constructor in &converter.constructors {
+        code.push('\n');
+        code.push_str(constructor);
     }
     if !converter.notes.is_empty() {
         code.push_str("\n// Left to decide:\n");
@@ -287,16 +310,75 @@ impl Converter<'_> {
         kind: Option<&str>,
     ) {
         let codira = spelled(name);
+        let binding = match kind {
+            Some(kind) => Some(format!("{kind} {path}")),
+            None => (codira != path).then(|| path.to_owned()),
+        };
         let result = self.signature(&codira, name, params, ret, None);
         match result {
-            Ok((params, ret, waits)) => {
-                let binding = match kind {
-                    Some(kind) => Some(format!("{kind} {path}")),
-                    None => (codira != path).then(|| path.to_owned()),
-                };
-                self.declare(item.doc.as_deref(), &codira, binding, &params, &ret, waits);
+            Ok((required, ret_ty, waits)) => {
+                self.declare(
+                    item.doc.as_deref(),
+                    &codira,
+                    binding,
+                    &required,
+                    &ret_ty,
+                    waits,
+                );
+                self.with_optional(&codira, name, path, params, ret, None);
             }
             Err(reason) => self.notes.push(format!("`{name}` {reason}")),
+        }
+    }
+
+    /// For a function with optional parameters, a second declaration that
+    /// takes them: `{codira}_with`. `binding` is what it calls.
+    fn with_optional(
+        &mut self,
+        codira: &str,
+        what: &str,
+        binding: &str,
+        params: &[Param],
+        ret: &Type,
+        this: Option<&str>,
+    ) {
+        let Some(first) = params.iter().position(|p| p.optional || p.rest) else {
+            return;
+        };
+        let name = format!("{codira}_with");
+        // As many optional parameters as can be typed, in order: a later one
+        // cannot be passed without those before it.
+        let mut given = params[..first].to_vec();
+        for param in &params[first..] {
+            let why = if param.rest {
+                Some("is a rest parameter".to_owned())
+            } else {
+                let inline = format!("{}{}", upper_first(&name), upper_first(&param.name));
+                self.ty(&param.ty, Position::Param, &inline, what).err()
+            };
+            if let Some(why) = why {
+                self.notes.push(format!(
+                    "`{what}`: the parameter `{}` is left out: it {why}",
+                    param.name
+                ));
+                break;
+            }
+            given.push(Param {
+                optional: false,
+                ..param.clone()
+            });
+        }
+        if given.len() == first {
+            return;
+        }
+        if self.reserved.contains(&name) {
+            self.notes.push(format!(
+                "`{what}`: its optional parameters are left out, because `{name}` is taken"
+            ));
+            return;
+        }
+        if let Ok((given, ret, waits)) = self.signature(&name, what, &given, ret, this) {
+            self.declare(None, &name, Some(binding.to_owned()), &given, &ret, waits);
         }
     }
 
@@ -309,11 +391,28 @@ impl Converter<'_> {
         ret: &str,
         waits: bool,
     ) {
+        if let Some(text) = self.declaration("public ", doc, name, binding, params, ret, waits) {
+            self.functions.push(text);
+        }
+    }
+
+    /// One function of an `extern` block, or `None` if the name is taken.
+    #[allow(clippy::too_many_arguments)]
+    fn declaration(
+        &mut self,
+        visibility: &str,
+        doc: Option<&str>,
+        name: &str,
+        binding: Option<String>,
+        params: &[String],
+        ret: &str,
+        waits: bool,
+    ) -> Option<String> {
         if !self.taken.insert(name.to_owned()) {
             self.notes.push(format!(
                 "`{name}` is declared already: the second is left out"
             ));
-            return;
+            return None;
         }
         let mut text = documentation(doc, "    ");
         if waits {
@@ -322,12 +421,12 @@ impl Converter<'_> {
         if let Some(binding) = binding {
             let _ = writeln!(text, "    @js(\"{binding}\")");
         }
-        let _ = write!(text, "    public func {name}({})", params.join(", "));
+        let _ = write!(text, "    {visibility}func {name}({})", params.join(", "));
         if ret != "()" {
             let _ = write!(text, " -> {ret}");
         }
         text.push_str(";\n");
-        self.functions.push(text);
+        Some(text)
     }
 
     /// The parameters and result of a function, and whether it returns a
@@ -345,13 +444,8 @@ impl Converter<'_> {
             .into_iter()
             .collect();
         for param in params {
+            // `with_optional` passes these, and says which it cannot.
             if param.optional || param.rest {
-                self.notes.push(format!(
-                    "`{what}`: the {} parameter `{}` is left out",
-                    if param.rest { "rest" } else { "optional" },
-                    param.name
-                ));
-                // Anything after it could only be passed with it.
                 break;
             }
             let inline = format!("{}{}", upper_first(codira), upper_first(&param.name));
@@ -507,6 +601,154 @@ impl Converter<'_> {
         })
     }
 
+    /// The getter and setter of a property of a data interface. An absent
+    /// property is read as `nil`; setting it always gives it a value, since
+    /// JavaScript tells an absent one from `null`.
+    #[allow(clippy::too_many_arguments)]
+    fn property(
+        &mut self,
+        class: &str,
+        prefix: &str,
+        property: &str,
+        ty: &Type,
+        optional: bool,
+        readonly: bool,
+        doc: Option<&str>,
+        what: &str,
+    ) {
+        let inline = format!("{class}{}", upper_first(property));
+        let this = format!("self_: {class}");
+        let read = if optional {
+            Type::Union(vec![
+                ty.clone(),
+                Type::Named("undefined".to_owned(), Vec::new()),
+            ])
+        } else {
+            ty.clone()
+        };
+        let written = self.ty(ty, Position::Field, &inline, what);
+        match self.ty(&read, Position::Field, &inline, what) {
+            Ok(read) => {
+                let getter = format!("{prefix}_get_{property}").replace('$', "_");
+                self.declare(
+                    doc,
+                    &getter,
+                    Some(format!("get {property}")),
+                    std::slice::from_ref(&this),
+                    &read,
+                    false,
+                );
+            }
+            Err(reason) if written.is_ok() => self
+                .notes
+                .push(format!("`{what}` can be set and not read: it {reason}")),
+            Err(_) => {}
+        }
+        match written {
+            // A required `readonly` property is set by the constructor alone,
+            // and an optional one by whoever builds the object.
+            Ok(written) if !readonly || optional => {
+                let setter = format!("{prefix}_set_{property}").replace('$', "_");
+                self.declare(
+                    None,
+                    &setter,
+                    Some(format!("set {property}")),
+                    &[this, format!("value: {written}")],
+                    "()",
+                    false,
+                );
+            }
+            Ok(_) => {}
+            Err(reason) => self.notes.push(format!("`{what}` {reason}")),
+        }
+    }
+
+    /// `{prefix}_new`, which makes an object with the properties it must
+    /// have.
+    fn constructor(&mut self, item: &Item, class: &str, prefix: &str, members: &[Member]) {
+        let function = format!("{prefix}_new");
+        let empty = format!("{prefix}_empty");
+        let taken = |name: &String| self.reserved.contains(name) || self.taken.contains(name);
+        if taken(&function) || taken(&empty) {
+            self.notes.push(format!(
+                "`{}`: no constructor, because `{function}` or `{empty}` is taken",
+                item.name
+            ));
+            return;
+        }
+        let mut params = Vec::new();
+        let mut sets = String::new();
+        for member in members {
+            let Member::Property {
+                name: property,
+                ty,
+                optional: false,
+                readonly,
+                is_static: false,
+                ..
+            } = member
+            else {
+                continue;
+            };
+            let what = format!("{}.{property}", item.name);
+            let inline = format!("{class}{}", upper_first(property));
+            let typed = if parse::is_identifier(property) {
+                self.ty(ty, Position::Field, &inline, &what)
+            } else {
+                Err("has a name Codira cannot spell".to_owned())
+            };
+            let typed = match typed {
+                Ok(typed) => typed,
+                Err(reason) => {
+                    self.notes.push(format!(
+                        "`{}`: no constructor, because `{property}` must be there and {reason}",
+                        item.name
+                    ));
+                    return;
+                }
+            };
+            let param = spelled(property);
+            let set = format!("{prefix}_set_{property}").replace('$', "_");
+            // A `readonly` property has no public setter: one for here only.
+            let set = if *readonly {
+                let set = format!("{prefix}_init_{property}").replace('$', "_");
+                let declared = self.declaration(
+                    "",
+                    None,
+                    &set,
+                    Some(format!("set {property}")),
+                    &[format!("self_: {class}"), format!("value: {typed}")],
+                    "()",
+                    false,
+                );
+                self.functions.extend(declared);
+                set
+            } else {
+                set
+            };
+            let _ = writeln!(sets, "    {set}(made_, {param});");
+            params.push(format!("{param}: {typed}"));
+        }
+        let declared = self.declaration(
+            "",
+            None,
+            &empty,
+            Some("new Object".to_owned()),
+            &[],
+            class,
+            false,
+        );
+        self.globals.extend(declared);
+        self.taken.insert(function.clone());
+        let mut text = documentation(item.doc.as_deref(), "");
+        let _ = write!(
+            text,
+            "public func {function}({}) -> {class} {{\n    let made_ = {empty}();\n{sets}    made_\n}}\n",
+            params.join(", ")
+        );
+        self.constructors.push(text);
+    }
+
     fn value(&mut self) -> String {
         self.uses_value = true;
         "Value".to_owned()
@@ -579,10 +821,14 @@ impl Converter<'_> {
             Shape::Class { .. } => Ok(Kind::Class),
             Shape::Interface { .. } | Shape::Alias(Type::Object(_)) => {
                 let members = self.members(&item.name, &mut HashSet::new())?;
-                if members
-                    .iter()
-                    .any(|member| matches!(member, Member::Method { .. }))
-                    || self.reaches(&item.name, &item.name, &mut HashSet::new())
+                // A struct has every field: one that may be absent needs
+                // the object itself.
+                if members.iter().any(|member| {
+                    matches!(
+                        member,
+                        Member::Method { .. } | Member::Property { optional: true, .. }
+                    )
+                }) || self.reaches(&item.name, &item.name, &mut HashSet::new())
                 {
                     Ok(Kind::Class)
                 } else {
@@ -659,21 +905,11 @@ impl Converter<'_> {
         let mut fields = 0;
         for member in &members {
             let Member::Property {
-                name: field,
-                ty,
-                optional,
-                ..
+                name: field, ty, ..
             } = member
             else {
                 continue;
             };
-            if *optional {
-                self.notes.push(format!(
-                    "`{}`: the optional property `{field}` is left out",
-                    item.name
-                ));
-                continue;
-            }
             // A field's name is the property's: it cannot be respelled.
             if !parse::is_identifier(field) || spelled(field) != *field {
                 return Err(format!(
@@ -688,7 +924,7 @@ impl Converter<'_> {
             fields += 1;
         }
         if fields == 0 {
-            return Err("has no property that must be there".to_owned());
+            return Err("has no property".to_owned());
         }
         text.push_str("}\n");
         self.declarations.push(text);
@@ -713,6 +949,14 @@ impl Converter<'_> {
                 *counts.entry(member.name()).or_default() += 1;
             }
         }
+        // An interface of properties only is data: a program can make one.
+        let data = !matches!(item.shape, Shape::Class { .. })
+            && !members
+                .iter()
+                .any(|member| matches!(member, Member::Method { .. }));
+        if data {
+            self.constructor(item, &name, &prefix, &members);
+        }
         let mut reported = HashSet::new();
         for member in &members {
             let what = format!("{}.{}", item.name, member.name());
@@ -735,7 +979,17 @@ impl Converter<'_> {
                     match self.signature(&function, &what, params, &made, None) {
                         Ok((params, ret, _)) => {
                             let binding = format!("new {}", item.path);
-                            self.declare(None, &function, Some(binding), &params, &ret, false);
+                            self.declare(
+                                None,
+                                &function,
+                                Some(binding.clone()),
+                                &params,
+                                &ret,
+                                false,
+                            );
+                            if let Member::Constructor { params } = member {
+                                self.with_optional(&function, &what, &binding, params, &made, None);
+                            }
                         }
                         Err(reason) => self.notes.push(format!("`{what}` {reason}")),
                     }
@@ -755,7 +1009,7 @@ impl Converter<'_> {
                     }
                     let this = (!is_static).then_some(name.as_str());
                     match self.signature(&function, &what, params, ret, this) {
-                        Ok((params, ret, waits)) => {
+                        Ok((required, ret_ty, waits)) => {
                             let binding = if *is_static {
                                 format!("{}.{method}", item.path)
                             } else {
@@ -764,11 +1018,12 @@ impl Converter<'_> {
                             self.declare(
                                 doc.as_deref(),
                                 &function,
-                                Some(binding),
-                                &params,
-                                &ret,
+                                Some(binding.clone()),
+                                &required,
+                                &ret_ty,
                                 waits,
                             );
+                            self.with_optional(&function, &what, &binding, params, ret, this);
                         }
                         Err(reason) => self.notes.push(format!("`{what}` {reason}")),
                     }
@@ -783,6 +1038,19 @@ impl Converter<'_> {
                 } => {
                     if *is_static {
                         self.notes.push(format!("`{what}` is a static property"));
+                        continue;
+                    }
+                    if data {
+                        self.property(
+                            &name,
+                            &prefix,
+                            property,
+                            ty,
+                            *optional,
+                            *readonly,
+                            doc.as_deref(),
+                            &what,
+                        );
                         continue;
                     }
                     let ty = if *optional {

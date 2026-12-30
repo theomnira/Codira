@@ -72,21 +72,25 @@ codira import-ts node_modules/chart/index.d.ts --module chart -o src/chart.code
 
 This writes an `extern "js:chart"` module, imported with `import root.chart.*`.
 A function stays a function (`Promise<T>` makes it `@async`); an object type
-with only data is a `struct`; a class, or an interface with methods, is a
-`class` with a function for its constructor and for each method and property; a
-union of string literals is an `enum`; `any`, `unknown` and the browser's own
-objects are `Value`.
+whose properties are all required data is a `struct`, copied; a class, or an
+interface with methods, is a `class` with a function for its constructor and
+for each method and property; a union of string literals is an `enum`; `any`,
+`unknown` and the browser's own objects are `Value`.
+
+An object type with an optional property, such as an options object, is a
+`class` too: `x_new(..)` makes one from the required properties, `x_set_p`
+sets a property and `x_get_p` reads it, `nil` if it is absent. A function with
+optional parameters comes twice: `f` without them and `f_with` with them.
 
 It never approximates a type. What has no exact form is left out and listed
 with the reason, in the file and on stderr: generics, unions of different
-types, types declared in another file, overloads, optional parameters and
-properties.
+types, types declared in another file, overloads and rest parameters.
 
-Run over the 2,182 declaration files found on the development machine, it
-crashed on none, and all 702 files it wrote declarations into passed
-`codira check`. It declared 7,133 things and listed 17,025 notes, so **expect
+Run over the 1,009 declaration files found on the development machine, it
+crashed on none, and all 236 files it wrote declarations into passed
+`codira check`. It declared 10,073 things and listed 8,881 notes, so **expect
 to write part of a real library's declarations by hand**. Following imports
-between files and optional properties are what would help most.
+between files is what would help most.
 
 A bare module name such as `chart` resolves in Bun and Node. In a browser it
 needs an import map or a path, until `codira` bundles.
@@ -244,8 +248,8 @@ needs the per-type code turned into compact tables read by shared code.
 
 - No typed bindings for the DOM, events, `fetch`, storage, history, timers or
   WebSocket. They are declared by hand, with `Value` where no class fits.
-- `import-ts` reads one file at a time and leaves out generics, overloads and
-  optional properties (see [npm modules](#npm-modules)).
+- `import-ts` reads one file at a time and leaves out generics and overloads
+  (see [npm modules](#npm-modules)).
 - No source maps. A panic names the Codira line; a debugger shows WebAssembly.
 - No tasks, groups or channels on the web, no threads, and only the runtime
   services that printing, strings, arrays and collections need. A program that
@@ -261,9 +265,8 @@ needs the per-type code turned into compact tables read by shared code.
 
 Each step is usable when it lands.
 
-1. **Interop, completed**: `import-ts` following imports and declaring
-   optional properties; compact per-type code so a large program fits the size
-   limit; source maps.
+1. **Interop, completed**: `import-ts` following imports; compact per-type
+   code so a large program fits the size limit; source maps.
 2. **Browser**: typed bindings generated from WebIDL.
 3. **UI**: first two small prototypes, fine-grained reactivity and a virtual
    DOM, measured on a table of 10,000 rows; then components, checked markup,

@@ -72,7 +72,13 @@ fn data_is_copied_and_objects_are_held() {
            get(key: string): Chart | undefined;\n  static open(path: string): Store;\n}",
         &[
             "import std.js.value.{Handle, Value};",
-            "public struct Point {\n    public x: f64,\n    public y: f64,\n}",
+            // One property may be absent, so the object is held.
+            "public class Point {\n    js: Handle,\n}",
+            "@js(\"get label\")\n    public func point_get_label(self_: Point) -> String?;",
+            "@js(\"set label\")\n    public func point_set_label(self_: Point, value: String);",
+            "@js(\"set x\")\n    func point_init_x(self_: Point, value: f64);",
+            "extern \"js\" {\n    @js(\"new Object\")\n    func point_empty() -> Point;\n}",
+            "public func point_new(x: f64, y: f64) -> Point {\n    let made_ = point_empty();\n    point_init_x(made_, x);\n    point_set_y(made_, y);\n    made_\n}",
             "public enum Mode {\n    fast,\n    exact,\n}",
             "public class Chart {\n    js: Handle,\n}",
             "@js(\"get title\")\n    public func chart_get_title(self_: Chart) -> String;",
@@ -82,10 +88,11 @@ fn data_is_copied_and_objects_are_held() {
             "@js(\"new Store\")\n    public func store_new(name: String) -> Store;",
             "public func store_get(self_: Store, key: String) -> Chart?;",
             "@js(\"Store.open\")\n    public func store_open(path: String) -> Store;",
-            "the optional property `label` is left out",
         ],
     );
     assert!(!code.contains("chart_set_size"), "{code}");
+    assert!(!code.contains("point_set_x"), "{code}");
+    assert!(!code.contains("chart_new"), "{code}");
     assert!(!code.contains("secret"), "{code}");
 }
 
@@ -160,15 +167,57 @@ fn a_declared_module_of_that_name() {
 }
 
 #[test]
-fn optional_parameters_are_left_out_and_said() {
+fn optional_parameters_have_a_second_form() {
     let code = declares(
-        "export function f(a: number, b?: number, c?: string): void;",
+        "export function f(a: number, b?: number, c?: string): void;\n\
+         export class K { m(x?: boolean): number; }",
         &[
             "public func f(a: f64);",
-            "the optional parameter `b` is left out",
+            "@js(\"f\")\n    public func f_with(a: f64, b: f64, c: String);",
+            "@js(\"call m\")\n    public func k_m(self_: K) -> f64;",
+            "@js(\"call m\")\n    public func k_m_with(self_: K, x: bool) -> f64;",
         ],
     );
-    assert!(!code.contains("b: f64"), "{code}");
+    assert!(!code.contains("public func f(a: f64, b"), "{code}");
+}
+
+#[test]
+fn what_cannot_be_passed_is_said() {
+    declares(
+        "export function f(a?: number, b?: Other): void;\n\
+         export function g(...rest: number[]): void;\n\
+         export function h(a?: number): void;\n\
+         export function h_with(): void;",
+        &["public func f_with(a: f64);", "public func g();"],
+    );
+    let converted = convert(
+        "export function g(...rest: number[]): void;\n\
+         export function h(a?: number): void;\n\
+         export function h_with(): void;",
+        "lib",
+    );
+    let notes = converted.notes.join("\n");
+    assert!(
+        notes.contains("`rest` is left out: it is a rest"),
+        "{notes}"
+    );
+    assert!(notes.contains("`h_with` is taken"), "{notes}");
+}
+
+#[test]
+fn options_with_callbacks() {
+    let code = declares(
+        "export interface Options { retries?: number; onDone?: (ok: boolean) => void; readonly tag: string | null }\n\
+         export function run(options?: Options): void;",
+        &[
+            "public func options_new(tag: String?) -> Options {",
+            "public func options_set_retries(self_: Options, value: f64);",
+            "public func options_set_onDone(self_: Options, value: func(bool));",
+            "public func run();",
+            "public func run_with(options: Options);",
+        ],
+    );
+    assert!(!code.contains("options_get_onDone"), "{code}");
 }
 
 #[test]

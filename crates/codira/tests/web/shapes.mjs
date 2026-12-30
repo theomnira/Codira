@@ -18,3 +18,8 @@ export const shout = (text, mode) => (mode === "loud" ? text.toUpperCase() + "!"
 export const split = (text) => text.split(" ");
 export const find = () => undefined;
 export const doubleLater = async (x) => x * 2;
+export const join = (parts, options = {}) => {
+  const joined = parts.slice(0, options.limit ?? parts.length).join(options.sep ?? "+");
+  options.onPart?.(joined);
+  return (options.tag ?? "") + joined;
+};
