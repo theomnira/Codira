@@ -183,6 +183,33 @@ struct Skipped {
 struct Exports {
     functions: Vec<Export>,
     skipped: Vec<Skipped>,
+    /// Functions that may panic, allocate or call out, by name. They reach
+    /// the runtime through a table only a host that has one fills in, and
+    /// `bun:ffi` is not such a host.
+    need_host: Vec<String>,
+}
+
+/// The functions of `exports` that need more of their caller than a call.
+fn need_host(db: &dyn codira_hir::HirDatabase, exports: &Exports) -> Vec<String> {
+    let exported = |f: &codira_hir::realtime::FunctionEnvelope| {
+        f.function.export_abi(db).as_deref() == Some("C")
+            && exports.functions.iter().any(|e| e.name == f.name)
+    };
+    codira_hir::realtime::envelope_report(db)
+        .into_iter()
+        .filter(exported)
+        .filter(|f| {
+            f.inferred.iter().any(|d| {
+                matches!(
+                    (d.key, d.value),
+                    ("allocation", "any" | "bounded")
+                        | ("panic" | "blocking", "true")
+                        | ("foreign", "any")
+                )
+            })
+        })
+        .map(|f| f.name)
+        .collect()
 }
 
 pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
@@ -325,6 +352,18 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
             "no `@export(\"C\")` functions found in this project -- nothing to generate \
              bindings for"
         ));
+    }
+
+    if args.runtime == Runtime::Bun {
+        exports.need_host = need_host(db, &exports);
+        if !exports.need_host.is_empty() {
+            eprintln!(
+                "warning: `{}` may panic, allocate or call other libraries. Through `bun:ffi` a \
+                 panic or an allocation ends the whole process; in an addon (`--runtime node -o \
+                 lib.node`, which Bun loads too) it works, and a panic is an exception",
+                exports.need_host.join("`, `")
+            );
+        }
     }
 
     let (bound, skipped) = partition(&exports, args.runtime);
@@ -779,6 +818,19 @@ fn render_bun(exports: &Exports, library: &str) -> String {
         out.push_str("// Not bound, because these have no Bun FFI representation:\n");
         for (name, reason) in &skipped {
             let _ = writeln!(out, "//   {name}: {reason}");
+        }
+        out.push('\n');
+    }
+
+    if !exports.need_host.is_empty() {
+        out.push_str(
+            "// These may panic, allocate or call other libraries. A library opened with\n\
+             // `bun:ffi` has no Codira runtime, so a panic or an allocation in them ends the\n\
+             // whole process. In an addon (`codira bindgen --runtime node -o lib.node`) they\n\
+             // work, and a panic is an exception:\n",
+        );
+        for name in &exports.need_host {
+            let _ = writeln!(out, "//   {}", comment_text(name));
         }
         out.push('\n');
     }

@@ -48,6 +48,47 @@ public func mixed(a: i32, b: f64, c: bool, d: i64) -> f64 {
 public func delete(x: i32) -> i32 { x + 1 }
 @export("C")
 public func wide(x: i128) -> i128 { x }
+
+// What needs a host: panics, memory, values computed once, other libraries.
+struct Break { from: i64, percent: i32 }
+public class Counter { value: i64 }
+extern "C" { func labs(x: i64) -> i64; }
+func breaks() -> [Break] { [Break { from: 10, percent: 5 }, Break { from: 50, percent: 12 }] }
+func total() -> i64 { let mut t = 0; for b in breaks() { t += b.from; } t }
+let all: i64 = total();
+let undefined: i64 = 1 / (total() - 60);
+func twice(f: func(i64) -> i64, x: i64) -> i64 { f(f(x)) }
+@export("C")
+public func percent(n: i64) -> i32 {
+    let mut p = 0i32;
+    for b in breaks() { if n >= b.from { p = b.percent; } }
+    p
+}
+@export("C")
+public func pick(i: i64) -> i64 { breaks()[i].from }
+@export("C")
+public func divide(a: i64, b: i64) -> i64 { a / b }
+@export("C")
+public func grown(n: i64) -> i64 {
+    let mut a: [i128] = [];
+    let mut i = 0;
+    while i < n { a.push(i as i128); i += 1; }
+    let mut sum = 0i128;
+    for x in a { sum += x; }
+    (sum as i64) + (a.len() as i64)
+}
+@export("C")
+public func counted(n: i64) -> i64 { let c = Counter { value: n }; let d = c; d.value += 1; c.value }
+@export("C")
+public func computed() -> i64 { all }
+@export("C")
+public func impossible() -> i64 { undefined }
+@export("C")
+public func closed(n: i64) -> i64 { twice(func(x) { x * n }, 1) }
+@export("C")
+public func absolute(x: i64) -> i64 { labs(x) }
+@export("C")
+public func written(x: i64) -> i64 { x.to_string().len() as i64 }
 "#;
 
 const SCRIPT: &str = r#"
@@ -56,7 +97,8 @@ import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import native, * as lib from "./out/lib.mjs";
 
 if (!isMainThread) {
-  parentPort.postMessage(lib.echo_i32(7));
+  assert.throws(() => lib.divide(1, 0));
+  parentPort.postMessage(lib.divide(lib.computed(), 10) + 1);
 } else {
   // Every type, at both ends of its range.
   const small = [["i8", -128, 127], ["u8", 0, 255], ["i16", -32768, 32767], ["u16", 0, 65535],
@@ -114,6 +156,25 @@ if (!isMainThread) {
   assert.ok(!("delete" in lib));
   assert.ok(!("wide" in native));
 
+  // Panics are exceptions, and the program goes on.
+  const panics = (f, text) => assert.throws(f, (e) => e.code === "CODIRA_PANIC" && text.test(e.message), String(text));
+  for (let round = 0; round < 3; round++) {
+    assert.deepEqual([5, 10, 60].map((n) => lib.percent(n)), [0, 5, 12]);
+    assert.equal(lib.pick(1), 50);
+    panics(() => lib.pick(2), /`pick` panicked: index out of bounds: the length is 2 but the index is 2 \(mod\.code:\d+:\d+\)/);
+    panics(() => lib.pick(-1), /the index is -1/);
+    panics(() => lib.divide(1, 0), /zero/);
+    assert.equal(lib.divide(7, 2), 3);
+    // More memory than one block of the arena, and none of it kept.
+    assert.equal(lib.grown(20000), 20000 * 19999 / 2 + 20000);
+    assert.equal(lib.counted(4), 5);
+    assert.equal(lib.computed(), 60);
+    panics(() => lib.impossible(), round === 0 ? /zero/ : /computing it failed before/);
+    assert.equal(lib.closed(3), 9);
+    assert.equal(lib.absolute(-4), 4);
+    panics(() => lib.written(12), /part of the Codira runtime/);
+  }
+
   const worker = new Worker(new URL(import.meta.url));
   worker.on("message", (x) => { assert.equal(x, 7); console.log("ok"); worker.terminate(); });
 }
@@ -157,7 +218,7 @@ fn an_addon_works_in_node_and_bun() {
             addon.to_str().unwrap(),
         ],
     );
-    assert!(stderr.contains("wrote 16 bindings"), "{stderr}");
+    assert!(stderr.contains("wrote 26 bindings"), "{stderr}");
     assert!(stderr.contains("skipped `wide`"), "{stderr}");
 
     let types = std::fs::read_to_string(root.join("out/lib.d.mts")).unwrap();

@@ -7014,6 +7014,12 @@ after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
 
+`bun:ffi` calls the library with nothing around it, so a function that panics
+or allocates ends the whole process there. `codira bindgen` warns about each
+exported function that may (the plugin prints the warning): keep such
+functions out of `bun:ffi`, prove them with contracts (`codira envelope` shows
+what is left), or use the addon below, where a panic is an exception.
+
 ### Node.js, and Bun without `bun:ffi`
 
 `codira bindgen --runtime node -o lib.node` compiles a Node-API addon for the
@@ -7032,6 +7038,19 @@ goes in as a number or a BigInt and comes out as a number up to 2^53 - 1 and
 as a BigInt beyond; `usize` also takes an `ArrayBuffer` or a view of one, for
 the address of its bytes. The addon looks for the library beside itself first,
 then where the project built it (`--library` names another place).
+
+The addon is also the host of the library, in the place of the Codira runtime:
+
+- A panic (an index out of bounds, a division by zero, `panic(..)`) throws an
+  `Error` with `code` `"CODIRA_PANIC"` and the place in the source. The
+  program goes on; what the call did before the panic stays done.
+- Arrays, classes, closures and module-level `let`s that are computed work.
+  Memory comes from an arena that is emptied when the call returns, so there
+  is no collector and nothing to free. A call that allocates without end
+  grows without end.
+- `extern "C"` functions are looked up in the library and in the process.
+- What needs the runtime itself (tasks, channels, building text) throws an
+  error that names it. A recursion without end still ends the process.
 
 The price is speed under Bun. One call of an `i32` function on x86-64 Linux:
 21 ns in Node.js 22, 125 ns in Bun 1.4 through Node-API, 3 ns in Bun through

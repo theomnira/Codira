@@ -8,6 +8,9 @@
  * where a number is exact and as a BigInt beyond that. A pointer-sized
  * integer (`usize`, `isize`) also takes an ArrayBuffer or a view of one, and
  * then receives the address of its bytes. The address is valid for the call.
+ *
+ * A panic in the Codira code throws an Error whose `code` is `CODIRA_PANIC`;
+ * the program goes on. What the call did before it panicked stays done.
  */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -29,6 +32,8 @@
 #define NAPI_EXPORT __attribute__((visibility("default")))
 #define NAPI_IMPORT
 #endif
+
+/* HOST */
 
 /* The part of `node_api.h` used here. Node-API is a stable binary interface:
  * these do not change. */
@@ -318,6 +323,45 @@ static void *open_library(napi_env env, const char *path) {
         napi_throw_error(env, NULL, message);
     }
     return library;
+}
+
+/* Whether the library calls anything that can end a call. */
+static bool guarded;
+
+static napi_value panicked(napi_env env, const char *name) {
+    char message[1200];
+    snprintf(message, sizeof message, "`%s` panicked: %s", name, codira_failure);
+    napi_throw_error(env, "CODIRA_PANIC", message);
+    return NULL;
+}
+
+/* Makes the library ready to be called. The addon is loaded once for every
+ * worker thread, the library once for the process. */
+static bool attach_library(napi_env env, void *library) {
+    static bool attached;
+    static char failure[sizeof codira_failure];
+#if defined(_WIN32)
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+#else
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+#endif
+    if (!attached && failure[0] == '\0') {
+        attached = codira_attach(library, &guarded);
+        if (!attached) snprintf(failure, sizeof failure, "%s", codira_failure[0] == '\0' ? "out of memory" : codira_failure);
+    }
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(&lock);
+#else
+    pthread_mutex_unlock(&lock);
+#endif
+    if (!attached) {
+        char message[1200];
+        snprintf(message, sizeof message, "the Codira library cannot be used: %s", failure);
+        napi_throw_error(env, NULL, message);
+    }
+    return attached;
 }
 
 /* Exports the library's function `name` through `callback`. */

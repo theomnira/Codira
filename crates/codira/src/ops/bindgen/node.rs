@@ -23,6 +23,45 @@ use super::{c_type, comment_text, is_ascii_identifier, Export, Exports, Runtime,
 /// here so that no headers have to be installed), and the conversions.
 const PRELUDE: &str = include_str!("node_prelude.c");
 
+/// What a Codira library needs of whoever loads it, when that is not the
+/// Codira runtime: panics that end the call and not the process, and memory.
+const HOST: &str = include_str!("host.c");
+
+/// The part of the Codira ABI that [`HOST`] is compiled against.
+fn abi_constants() -> String {
+    use codira_abi::{Guid, PrimitiveType};
+
+    fn row<T: PrimitiveType>(size: usize) -> (&'static Guid, usize) {
+        (T::guid(), size)
+    }
+    let mut out = format!(
+        "\n#define CODIRA_ABI_VERSION {}u\n\
+         static const struct {{ uint8_t guid[16]; uint8_t size; }} codira_primitives[] = {{\n",
+        codira_abi::ABI_VERSION
+    );
+    for (guid, size) in [
+        row::<i8>(1),
+        row::<i16>(2),
+        row::<i32>(4),
+        row::<i64>(8),
+        row::<i128>(16),
+        row::<u8>(1),
+        row::<u16>(2),
+        row::<u32>(4),
+        row::<u64>(8),
+        row::<u128>(16),
+        row::<f32>(4),
+        row::<f64>(8),
+        row::<bool>(1),
+        row::<()>(0),
+    ] {
+        let bytes: Vec<String> = guid.0.iter().map(u8::to_string).collect();
+        let _ = writeln!(out, "    {{{{{}}}, {size}}},", bytes.join(","));
+    }
+    out.push_str("};\n\n");
+    out
+}
+
 /// The names of an [`Export`]'s conversions in the prelude, `get_<this>` and
 /// `make_<this>`.
 const fn conversion(scalar: Scalar) -> &'static str {
@@ -128,14 +167,22 @@ fn wrapper(out: &mut String, index: usize, export: &Export) {
         .collect::<Vec<_>>()
         .join(", ");
     let call = format!("(({ret} (*)({types}))address)({arguments})");
-    match export.ret {
+    let statement = match export.ret {
         Some(scalar) => {
-            let _ = writeln!(out, "    return make_{}(env, {call});", conversion(scalar));
+            let _ = writeln!(out, "    {} result;", c_type(scalar));
+            format!("result = {call}")
         }
-        None => {
-            let _ = writeln!(out, "    {call};\n    return NULL;");
-        }
-    }
+        None => call,
+    };
+    let _ = writeln!(
+        out,
+        "    if (guarded) CODIRA_CALL({statement}, return panicked(env, name));\n    \
+         else {statement};"
+    );
+    let _ = match export.ret {
+        Some(scalar) => writeln!(out, "    return make_{}(env, result);", conversion(scalar)),
+        None => writeln!(out, "    return NULL;"),
+    };
     out.push_str("}\n");
 }
 
@@ -143,7 +190,10 @@ fn wrapper(out: &mut String, index: usize, export: &Export) {
 /// `open_library` for where it looks).
 pub(super) fn render(exports: &Exports, library: &str) -> String {
     let (bound, skipped) = super::partition(exports, Runtime::Node);
-    let mut out = String::from(PRELUDE);
+    let (declarations, functions) = PRELUDE
+        .split_once("/* HOST */\n")
+        .expect("the prelude says where the host goes");
+    let mut out = [declarations, &abi_constants(), HOST, functions].concat();
     if !skipped.is_empty() {
         out.push_str("\n/* Not bound, with the reason for each:\n");
         for (name, reason) in &skipped {
@@ -159,7 +209,7 @@ pub(super) fn render(exports: &Exports, library: &str) -> String {
         out,
         "\nNAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {{\n    \
          void *library = open_library(env, {});\n    \
-         if (library == NULL) return NULL;",
+         if (library == NULL || !attach_library(env, library)) return NULL;",
         c_string(library)
     );
     for (index, export) in bound.iter().enumerate() {

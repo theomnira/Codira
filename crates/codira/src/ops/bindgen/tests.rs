@@ -49,6 +49,7 @@ fn plain(names: &[&str]) -> Exports {
             .map(|name| export(name, &[Scalar::I32], Some(Scalar::I32)))
             .collect(),
         skipped: Vec::new(),
+        need_host: Vec::new(),
     }
 }
 
@@ -78,6 +79,7 @@ fn scalars() -> Exports {
                 },
             },
         ],
+        need_host: Vec::new(),
     }
 }
 
@@ -96,6 +98,7 @@ fn round_trips() -> Exports {
             })
             .collect(),
         skipped: Vec::new(),
+        need_host: Vec::new(),
     }
 }
 
@@ -171,6 +174,7 @@ fn bun_library_path_is_a_valid_string_literal() {
     let exports = Exports {
         functions: vec![export("no_params", &[], Some(Scalar::I32))],
         skipped: Vec::new(),
+        need_host: Vec::new(),
     };
     let rendered = render_bun(&exports, "C:\\lib\\\"odd\"\n\u{2028}.codiralib");
     assert!(
@@ -189,6 +193,7 @@ fn bun_named_exports_skip_what_javascript_cannot_bind() {
             export("delete", &[], None),
         ],
         skipped: Vec::new(),
+        need_host: Vec::new(),
     };
     let named = render_bun_named_exports(&exports);
     assert!(named.contains("export const add = symbols.add;"), "{named}");
@@ -204,6 +209,7 @@ fn bun_output_is_unchanged_without_skips() {
     let exports = Exports {
         functions: vec![export("no_params", &[], Some(Scalar::I32))],
         skipped: Vec::new(),
+        need_host: Vec::new(),
     };
     assert_eq!(
         render_bun(&exports, "mod.codiralib"),
@@ -518,6 +524,7 @@ fn go_skips_the_scalars_it_has_no_exact_type_for() {
             export("fine", &[Scalar::Usize], Some(Scalar::F32)),
         ],
         skipped: Vec::new(),
+        need_host: Vec::new(),
     };
     assert_eq!(bound_names(&exports, Runtime::Go), ["fine"]);
     assert_eq!(partition(&exports, Runtime::C).0.len(), 5);
@@ -538,6 +545,7 @@ fn go_file_with_nothing_to_bind_has_no_unused_import() {
     let exports = Exports {
         functions: vec![export("returns_bool", &[], Some(Scalar::Bool))],
         skipped: Vec::new(),
+        need_host: Vec::new(),
     };
     let rendered = render_go(&exports);
     assert!(rendered.ends_with("package bindings\n"));
