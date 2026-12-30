@@ -110,6 +110,65 @@ fn calls_wait_for_promises() {
 }
 
 #[test]
+fn a_javascript_module_is_imported_from_its_declarations() {
+    let dir = package(
+        r#"
+import root.shapes.*
+
+@export
+@async
+public func use_library() -> String {
+    let counter = counter_new("hits");
+    counter_add(counter, 2.0);
+    counter_add(counter, 3.0);
+    let name = counter_get_name(counter);
+    let total = counter_get_total(counter);
+    let p = midpoint(Point { x: 0.0, y: 2.0 }, Point { x: 4.0, y: 0.0 });
+    let tree = Tree { size: 1.0, children: [Tree { size: 2.0, children: [] }] };
+    let size = totalSize(tree);
+    let shouted = shout(name, Mode.loud);
+    let words = split("a b c");
+    let count = words.len();
+    let found = match find("x") { nil -> "none", _ -> "some" };
+    let later = doubleLater(21.0);
+    let x = p.x;
+    let y = p.y;
+    let version = VERSION();
+    f"{shouted} {total} {x} {y} {size} {count} {found} {later} {version}"
+}
+"#,
+    );
+    std::fs::write(
+        dir.path().join("shapes.d.ts"),
+        include_str!("web/shapes.d.ts"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_codira"))
+        .args(["import-ts", "--module", "../../shapes.mjs", "-o"])
+        .arg(dir.path().join("src/shapes.code"))
+        .arg(dir.path().join("shapes.d.ts"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(
+        dir.path().join("shapes.mjs"),
+        include_str!("web/shapes.mjs"),
+    )
+    .unwrap();
+    if let Some(module) = built(dir.path(), "release") {
+        run(
+            "imported.mjs",
+            &module,
+            "HITS! 5.0 2.0 1.0 3.0 3 none 42.0 1.0",
+        );
+    }
+}
+
+#[test]
 fn the_generated_code_is_small() {
     let zipped = |path: &Path| -> Option<usize> {
         let script = "process.stdout.write(String(require('zlib').gzipSync(\

@@ -64,6 +64,33 @@ tests use to find leaks and references the collector does not know about.
 - `@async` marks a declaration that returns a promise, and an export that may
   wait for one.
 
+## npm modules
+
+```bash
+codira import-ts node_modules/chart/index.d.ts --module chart -o src/chart.code
+```
+
+This writes an `extern "js:chart"` module, imported with `import root.chart.*`.
+A function stays a function (`Promise<T>` makes it `@async`); an object type
+with only data is a `struct`; a class, or an interface with methods, is a
+`class` with a function for its constructor and for each method and property; a
+union of string literals is an `enum`; `any`, `unknown` and the browser's own
+objects are `Value`.
+
+It never approximates a type. What has no exact form is left out and listed
+with the reason, in the file and on stderr: generics, unions of different
+types, types declared in another file, overloads, optional parameters and
+properties.
+
+Run over the 2,182 declaration files found on the development machine, it
+crashed on none, and all 702 files it wrote declarations into passed
+`codira check`. It declared 7,133 things and listed 17,025 notes, so **expect
+to write part of a real library's declarations by hand**. Following imports
+between files and optional properties are what would help most.
+
+A bare module name such as `chart` resolves in Bun and Node. In a browser it
+needs an import map or a path, until `codira` bundles.
+
 ## Where it started
 
 Checked in the repository before this work:
@@ -192,7 +219,7 @@ per-type code has to become compact tables read by shared code.
 ### Tests
 
 - `crates/codira/tests/web.rs`: every kind of value both ways, waiting calls,
-  refusals and sizes, in Node and Bun.
+  an imported module, refusals and sizes, in Node and Bun.
 - `scripts/web_browsers.cjs`: the same scripts in Chromium, Firefox and WebKit.
 - The stress mode collects at every allocation and overwrites what is freed. A
   planted bug (building arguments while collection is allowed) makes it fail.
@@ -207,8 +234,8 @@ per-type code has to become compact tables read by shared code.
 
 - No typed bindings for the DOM, events, `fetch`, storage, history, timers or
   WebSocket. They are declared by hand, with `Value` where no class fits.
-- No bindings generated from `.d.ts` files, so npm modules are declared by
-  hand.
+- `import-ts` reads one file at a time and leaves out generics, overloads and
+  optional properties (see [npm modules](#npm-modules)).
 - No source maps. A panic names the Codira line; a debugger shows WebAssembly.
 - No tasks, groups or channels on the web, no threads, and only the runtime
   services that printing, strings, arrays and collections need. A program that
@@ -224,8 +251,9 @@ per-type code has to become compact tables read by shared code.
 
 Each step is usable when it lands.
 
-1. **Interop, completed**: bindings from `.d.ts` for npm modules; compact
-   per-type code so the size limit holds for large programs; source maps.
+1. **Interop, completed**: `import-ts` following imports and declaring
+   optional properties; compact per-type code so the size limit holds for large
+   programs; source maps.
 2. **Browser**: typed bindings generated from WebIDL, and a size budget in the
    build itself.
 3. **UI**: first two small prototypes, fine-grained reactivity and a virtual

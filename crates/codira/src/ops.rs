@@ -21,6 +21,7 @@ pub mod envelope;
 pub use codira_launcher::{exe, heap};
 pub mod fmt;
 pub mod import_c;
+pub mod import_ts;
 pub mod infer;
 pub mod init;
 pub mod language_server;

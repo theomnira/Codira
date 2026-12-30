@@ -60,7 +60,7 @@ pub struct Args {
 
 /// Keywords that cannot name a Codira binding, including the contextual
 /// ones that are keywords where a parameter name would go.
-const CODIRA_KEYWORDS: &[&str] = &[
+pub(super) const CODIRA_KEYWORDS: &[&str] = &[
     "as",
     "borrowing",
     "break",
