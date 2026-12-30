@@ -114,7 +114,7 @@ pub fn build_native_executable(db: &dyn CodeGenDatabase) -> Result<NamedTempFile
 
     let object =
         ObjectFile::new(&target, &code_gen.target_machine, &module).map_err(|e| e.to_string())?;
-    let file = NamedTempFile::new().map_err(|e| e.to_string())?;
+    let file = crate::assembly::temp_file().map_err(|e| e.to_string())?;
     object
         .into_static_executable(file.path(), runtime)
         .map_err(|e| undefined_symbols(&e.to_string()))?;

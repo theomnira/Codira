@@ -12,7 +12,7 @@ use thiserror::Error;
 pub enum CodeGenerationError {
     #[error("error linking modules: {0}")]
     ModuleLinkerError(String),
-    #[error("error creating object file")]
+    #[error("error creating object file: {0}")]
     CouldNotCreateObjectFile(io::Error),
     #[error("error generating machine code")]
     MachineCodeError(String),

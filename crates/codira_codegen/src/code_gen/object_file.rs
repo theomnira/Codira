@@ -10,7 +10,11 @@ use codira_target::spec;
 use inkwell::targets::{FileType, TargetMachine};
 use tempfile::NamedTempFile;
 
-use crate::{code_gen::CodeGenerationError, image_link, linker};
+use crate::{
+    assembly::{retrying, temp_file},
+    code_gen::CodeGenerationError,
+    image_link, linker,
+};
 
 pub struct ObjectFile {
     target: spec::Target,
@@ -59,8 +63,7 @@ impl ObjectFile {
     /// the first time it is needed.
     fn on_disk(&self) -> Result<&Path, anyhow::Error> {
         if self.obj_file.get().is_none() {
-            let mut file = tempfile::NamedTempFile::new()
-                .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+            let mut file = temp_file().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
             file.write_all(&self.obj)
                 .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
             // Single-threaded: nothing else can have set it since the check.
@@ -134,9 +137,7 @@ impl ObjectFile {
         output_path: &Path,
         runtime: &[u8],
     ) -> Result<(), anyhow::Error> {
-        let mut archive = tempfile::Builder::new()
-            .suffix(".a")
-            .tempfile()
+        let mut archive = retrying(|| tempfile::Builder::new().suffix(".a").tempfile())
             .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
         archive
             .write_all(runtime)
@@ -152,14 +153,12 @@ impl ObjectFile {
         runtime: &[u8],
         exports: &[String],
     ) -> Result<Vec<u8>, anyhow::Error> {
-        let mut archive = tempfile::Builder::new()
-            .suffix(".a")
-            .tempfile()
+        let mut archive = retrying(|| tempfile::Builder::new().suffix(".a").tempfile())
             .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
         archive
             .write_all(runtime)
             .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
-        let output = NamedTempFile::new().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        let output = temp_file().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
         linker::link_web_module(self.on_disk()?, archive.path(), output.path(), exports)?;
         Ok(std::fs::read(output.path())?)
     }
