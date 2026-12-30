@@ -103,7 +103,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
     pub(super) fn refuse_build(&self, expr: ExprId, reason: &str) {
         let location = self.location_text(expr);
         self.external_globals
-            .safety_refusals
+            .build_refusals
             .borrow_mut()
             .push(format!("{location}: {reason}"));
     }

@@ -50,7 +50,7 @@ use inkwell::{
     AddressSpace, AtomicOrdering, AtomicRMWBinOp,
 };
 
-use super::{IntrinsicError, Scalar};
+use super::{int, IntrinsicError, Scalar};
 
 /// What a low-level intrinsic produced.
 pub(super) enum Emitted<'ink> {
@@ -94,16 +94,18 @@ pub(super) fn gen_low_level_op<'ink>(
     let ptr_type = context.ptr_type(AddressSpace::default());
     let usize_type = context.ptr_sized_int_type(target_data, None);
     let address = |index: usize| {
-        builder
-            .build_int_to_ptr(args[index].into_int_value(), ptr_type, "intrinsic.addr")
-            .expect("could not build address cast")
+        Ok::<_, IntrinsicError>(
+            builder
+                .build_int_to_ptr(int(args, index)?, ptr_type, "intrinsic.addr")
+                .expect("could not build address cast"),
+        )
     };
 
     match name {
         "stack_alloc" => {
             arity(args, 2)?;
-            let size = args[0].into_int_value();
-            let align = args[1].into_int_value();
+            let size = int(args, 0)?;
+            let align = int(args, 1)?;
             let slot = gen_stack_alloc(context, builder, size, align);
             let address = builder
                 .build_ptr_to_int(slot, usize_type, "stack_alloc.addr")
@@ -129,7 +131,7 @@ pub(super) fn gen_low_level_op<'ink>(
                 .build_direct_call(
                     prefetch,
                     &[
-                        address(0).into(),
+                        address(0)?.into(),
                         i32_type.const_int(rw, false).into(),
                         i32_type.const_int(locality, false).into(),
                         i32_type.const_int(1, false).into(),
@@ -191,7 +193,7 @@ pub(super) fn gen_low_level_op<'ink>(
         let scalar = Scalar::from_suffix(suffix).ok_or(IntrinsicError::Unknown)?;
         arity(args, 1)?;
         let loaded = builder
-            .build_load(scalar.ir_type(context), address(0), "intrinsic.load_nt")
+            .build_load(scalar.ir_type(context), address(0)?, "intrinsic.load_nt")
             .expect("could not build non-temporal load");
         let instruction = loaded
             .as_instruction_value()
@@ -210,7 +212,7 @@ pub(super) fn gen_low_level_op<'ink>(
             .try_into()
             .expect("store value must be a basic value");
         let store = builder
-            .build_store(address(0), value)
+            .build_store(address(0)?, value)
             .expect("could not build non-temporal store");
         store
             .set_alignment(scalar.alignment())
@@ -232,7 +234,7 @@ pub(super) fn gen_low_level_op<'ink>(
         "load" => {
             arity(args, 1)?;
             let loaded = builder
-                .build_load(scalar.ir_type(context), address(0), "atomic.load")
+                .build_load(scalar.ir_type(context), address(0)?, "atomic.load")
                 .expect("could not build atomic load");
             let instruction = loaded
                 .as_instruction_value()
@@ -251,7 +253,7 @@ pub(super) fn gen_low_level_op<'ink>(
                 .try_into()
                 .expect("store value must be a basic value");
             let store = builder
-                .build_store(address(0), value)
+                .build_store(address(0)?, value)
                 .expect("could not build atomic store");
             store
                 .set_alignment(scalar.alignment())
@@ -266,10 +268,15 @@ pub(super) fn gen_low_level_op<'ink>(
                 return Err(IntrinsicError::Unknown);
             }
             arity(args, 3)?;
-            let expected = args[1].into_int_value();
-            let new = args[2].into_int_value();
+            let expected = int(args, 1)?;
+            let new = int(args, 2)?;
+            if expected.get_type() != new.get_type()
+                || expected.get_type().get_bit_width() != scalar.alignment() * 8
+            {
+                return Err(IntrinsicError::Argument { index: 1 });
+            }
             let pair = builder
-                .build_cmpxchg(address(0), expected, new, seq_cst, seq_cst)
+                .build_cmpxchg(address(0)?, expected, new, seq_cst, seq_cst)
                 .expect("could not build cmpxchg");
             let old = builder
                 .build_extract_value(pair, 0, "cas.old")
@@ -296,8 +303,9 @@ pub(super) fn gen_low_level_op<'ink>(
                 return Err(IntrinsicError::Unknown);
             }
             arity(args, 2)?;
+            let value = int(args, 1)?;
             let old = builder
-                .build_atomicrmw(rmw, address(0), args[1].into_int_value(), seq_cst)
+                .build_atomicrmw(rmw, address(0)?, value, seq_cst)
                 .expect("could not build atomicrmw");
             Ok(Some(Emitted::Value(old.into())))
         }

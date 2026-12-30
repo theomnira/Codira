@@ -8,7 +8,7 @@
 use inkwell::{
     builder::Builder,
     context::Context,
-    values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum},
+    values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, IntValue},
     AddressSpace,
 };
 
@@ -159,6 +159,20 @@ pub enum IntrinsicError {
     Unknown,
     /// The name is known but the call does not match its shape.
     Arity { expected: usize, found: usize },
+    /// An argument is not the kind of value the operation takes.
+    Argument { index: usize },
+}
+
+/// Argument `index` as an integer: an address, a length or a value. A
+/// declaration can give an intrinsic any types, so none is assumed.
+fn int<'ink>(
+    args: &[BasicMetadataValueEnum<'ink>],
+    index: usize,
+) -> Result<IntValue<'ink>, IntrinsicError> {
+    match args.get(index) {
+        Some(BasicMetadataValueEnum::IntValue(value)) => Ok(*value),
+        _ => Err(IntrinsicError::Argument { index }),
+    }
 }
 
 /// Emits an `extern "codira-intrinsic"` call as inline IR.
@@ -235,7 +249,7 @@ pub fn gen_intrinsic<'ink>(
             });
         }
 
-        let address = args[0].into_int_value();
+        let address = int(args, 0)?;
         let pointer = builder
             .build_int_to_ptr(address, ptr_type, "intrinsic.addr")
             .expect("could not build address cast for intrinsic load");
@@ -259,7 +273,7 @@ pub fn gen_intrinsic<'ink>(
             });
         }
 
-        let address = args[0].into_int_value();
+        let address = int(args, 0)?;
         let pointer = builder
             .build_int_to_ptr(address, ptr_type, "intrinsic.addr")
             .expect("could not build address cast for intrinsic store");
@@ -305,6 +319,9 @@ pub fn gen_intrinsic<'ink>(
             });
         }
 
+        if int(args, 0)?.get_type() != int_type {
+            return Err(IntrinsicError::Argument { index: 0 });
+        }
         let intrinsic = inkwell::intrinsics::Intrinsic::find(llvm_name)
             .expect("LLVM always provides the bit-counting intrinsics");
         let declaration = intrinsic
@@ -387,7 +404,16 @@ fn gen_str_accessor<'ink>(
         });
     }
 
-    let value = args[0].into_struct_value();
+    // A `str` is its address and its length.
+    let value = match args[0] {
+        BasicMetadataValueEnum::StructValue(value)
+            if value.get_type().count_fields() == 2
+                && value.get_type().get_field_types()[0].is_pointer_type() =>
+        {
+            value
+        }
+        _ => return Err(IntrinsicError::Argument { index: 0 }),
+    };
     let extracted = builder
         .build_extract_value(value, field, "intrinsic.str")
         .expect("a `str` has both of its fields");
@@ -430,10 +456,12 @@ fn gen_string_data<'ink>(
         });
     }
     let BasicMetadataValueEnum::StructValue(value) = args[0] else {
-        return Err(IntrinsicError::Unknown);
+        return Err(IntrinsicError::Argument { index: 0 });
     };
-    if value.get_type().count_fields() != 3 {
-        return Err(IntrinsicError::Unknown);
+    // A `String` is its buffer, start and length.
+    let fields = value.get_type().get_field_types();
+    if fields.len() != 3 || !fields[0].is_pointer_type() || !fields[1].is_int_type() {
+        return Err(IntrinsicError::Argument { index: 0 });
     }
     let buf = builder
         .build_extract_value(value, 0, "string.buf")
@@ -494,6 +522,18 @@ fn gen_bitcast<'ink>(
     let value: BasicValueEnum<'_> = args[0]
         .try_into()
         .expect("intrinsic bitcast operand must be a basic value");
+    // The same number of bits, in the other kind of register.
+    let bits = |ty: inkwell::types::BasicTypeEnum<'_>| match ty {
+        inkwell::types::BasicTypeEnum::IntType(int) => Some((true, int.get_bit_width())),
+        inkwell::types::BasicTypeEnum::FloatType(float) => {
+            Some((false, if float == context.f32_type() { 32 } else { 64 }))
+        }
+        _ => None,
+    };
+    let wanted = bits(target).map(|(int, width)| (!int, width));
+    if bits(value.get_type()) != wanted {
+        return Err(IntrinsicError::Argument { index: 0 });
+    }
     let result = builder
         .build_bit_cast(value, target, "intrinsic.bitcast")
         .expect("could not build intrinsic bitcast");
@@ -563,6 +603,13 @@ fn gen_float_math<'ink>(
     }
 
     let float_type = width.ir_type(context);
+    for (index, arg) in args.iter().enumerate() {
+        let fits = matches!(arg, BasicMetadataValueEnum::FloatValue(value)
+            if value.get_type() == float_type.into_float_type());
+        if !fits {
+            return Err(IntrinsicError::Argument { index });
+        }
+    }
     let intrinsic = inkwell::intrinsics::Intrinsic::find(llvm_name)
         .expect("LLVM always provides the floating-point math intrinsics");
     let declaration = intrinsic
@@ -615,6 +662,13 @@ fn gen_integer_bit_op<'ink>(
         });
     }
 
+    // LLVM has no byte swap of a single byte.
+    if llvm_name == "llvm.bswap" && int_type == context.i8_type() {
+        return Err(IntrinsicError::Unknown);
+    }
+    if int(args, 0)?.get_type() != int_type {
+        return Err(IntrinsicError::Argument { index: 0 });
+    }
     let intrinsic = inkwell::intrinsics::Intrinsic::find(llvm_name)
         .expect("LLVM always provides the byte- and bit-reversal intrinsics");
     let declaration = intrinsic
@@ -660,17 +714,19 @@ fn gen_memory_op<'ink>(
     };
 
     let as_pointer = |index: usize, label: &str| {
-        builder
-            .build_int_to_ptr(args[index].into_int_value(), ptr_type, label)
-            .expect("could not build address cast for memory intrinsic")
+        Ok::<_, IntrinsicError>(
+            builder
+                .build_int_to_ptr(int(args, index)?, ptr_type, label)
+                .expect("could not build address cast for memory intrinsic"),
+        )
     };
 
     match name {
         "memcpy" | "memmove" => {
             expect_arity(3)?;
-            let destination = as_pointer(0, "intrinsic.dst");
-            let source = as_pointer(1, "intrinsic.src");
-            let length = args[2].into_int_value();
+            let destination = as_pointer(0, "intrinsic.dst")?;
+            let source = as_pointer(1, "intrinsic.src")?;
+            let length = int(args, 2)?;
 
             // `memcpy` requires the regions not to overlap; `memmove` is the
             // one that allows it. Emitting the wrong one is a miscompile
@@ -689,9 +745,13 @@ fn gen_memory_op<'ink>(
         }
         "memset" => {
             expect_arity(3)?;
-            let destination = as_pointer(0, "intrinsic.dst");
-            let byte = args[1].into_int_value();
-            let length = args[2].into_int_value();
+            let destination = as_pointer(0, "intrinsic.dst")?;
+            let byte = int(args, 1)?;
+            // The byte that is repeated.
+            if byte.get_type() != context.i8_type() {
+                return Err(IntrinsicError::Argument { index: 1 });
+            }
+            let length = int(args, 2)?;
             builder
                 .build_memset(destination, 1, byte, length)
                 .expect("could not build memset");

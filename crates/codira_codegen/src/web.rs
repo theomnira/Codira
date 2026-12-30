@@ -108,6 +108,10 @@ pub fn build_web_module(db: &dyn CodeGenDatabase, name: &str) -> Result<WebModul
     let code_gen = CodeGenContext::new(&context, db);
     let group_ir = gen_file_group_ir(&code_gen, group);
     let file_ir = gen_file_ir(&code_gen, &group_ir, group);
+    let refusals = code_gen.build_refusals.borrow().join("\n");
+    if !refusals.is_empty() {
+        return Err(refusals);
+    }
     let module = code_gen.create_module(name);
     for part in [&group_ir.llvm_module, &file_ir.llvm_module] {
         module

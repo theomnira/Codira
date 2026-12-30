@@ -227,7 +227,7 @@ pub(crate) fn build_target_assembly(
     let assembly = build_assembly(db, &code_gen_context, module_group);
 
     // Code the mode could not protect fails the build, with every place.
-    let refusals = code_gen_context.safety_refusals.borrow().clone();
+    let refusals = code_gen_context.build_refusals.borrow().clone();
     if !refusals.is_empty() {
         return Arc::new(TargetAssembly {
             file: Err(refusals.join(
@@ -365,7 +365,7 @@ pub(crate) fn build_assembly_ir(
 /// is refused with access denied until the deletion completes, and tempfile
 /// retries only names that exist, so a refused name is tried again under a
 /// new one.
-fn temp_file() -> std::io::Result<NamedTempFile> {
+pub(crate) fn temp_file() -> std::io::Result<NamedTempFile> {
     retrying(NamedTempFile::new)
 }
 
@@ -374,7 +374,7 @@ fn temp_directory() -> std::io::Result<TempDir> {
     retrying(tempfile::tempdir)
 }
 
-fn retrying<T>(mut make: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn retrying<T>(mut make: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
         match make() {

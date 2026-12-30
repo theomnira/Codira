@@ -115,7 +115,7 @@ fn build_object(
         .into_object_file()
         .expect("object file");
     let bytes = std::fs::read(object_file.path()).expect("object file was written");
-    let refusals = code_gen.safety_refusals.borrow().clone();
+    let refusals = code_gen.build_refusals.borrow().clone();
     (bytes, refusals)
 }
 

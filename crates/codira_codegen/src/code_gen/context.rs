@@ -56,9 +56,9 @@ pub struct CodeGenContext<'db, 'ink> {
     /// Whether unique objects are released at their last use
     /// ([`crate::CodeGenDatabase::cascade`]).
     pub cascade: bool,
-    /// What generating code under `hardware_safety` refused, as
-    /// `file:line:column: reason` lines; a non-empty list fails the build.
-    pub safety_refusals: std::rc::Rc<RefCell<Vec<String>>>,
+    /// What code generation refused to build (under `hardware_safety`, or a
+    /// misdeclared intrinsic), a line each; a non-empty list fails the build.
+    pub build_refusals: std::rc::Rc<RefCell<Vec<String>>>,
 }
 
 impl<'db, 'ink> CodeGenContext<'db, 'ink> {
@@ -92,7 +92,7 @@ impl<'db, 'ink> CodeGenContext<'db, 'ink> {
             frame_allocation: db.frame_allocation() && !hardware_safety.is_enabled(),
             cascade: db.cascade(),
             hardware_safety,
-            safety_refusals: std::rc::Rc::default(),
+            build_refusals: std::rc::Rc::default(),
             db,
         }
     }

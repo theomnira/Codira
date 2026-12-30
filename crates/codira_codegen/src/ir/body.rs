@@ -82,8 +82,8 @@ pub(crate) struct ExternalGlobals<'ink> {
     pub type_table: Option<Global<'ink, [*const std::ffi::c_void]>>,
     /// The experimental hardware-safety mode (see `safety`).
     pub hardware_safety: crate::HardwareSafety,
-    /// Where `safety` records code the mode refuses to build.
-    pub safety_refusals: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// Where code the build refuses is recorded (`safety`, intrinsics).
+    pub build_refusals: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// Whether non-escaping objects go to the stack frame (see `frame`).
     pub frame_allocation: bool,
     /// Whether unique objects are released at their last use (see
@@ -3090,11 +3090,42 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 TyKind::Never => None,
                 _ => Some(self.context.const_struct(&[], false).into()),
             },
-            Err(intrinsic_ops::IntrinsicError::Unknown) => panic!(
-                "`{name}` is not a known compiler intrinsic. Functions declared in an `extern \"codira-intrinsic\"` block must name an operation the compiler can emit; see `codira_codegen::ir::intrinsic_ops` for the list."
-            ),
-            Err(intrinsic_ops::IntrinsicError::Arity { expected, found }) => panic!(
-                "intrinsic `{name}` takes {expected} argument(s) but was declared with {found}"
+            Err(error) => {
+                let why = match error {
+                    intrinsic_ops::IntrinsicError::Unknown => format!(
+                        "`{name}` is not an intrinsic this compiler knows, or not at this type"
+                    ),
+                    intrinsic_ops::IntrinsicError::Arity { expected, found } => format!(
+                        "intrinsic `{name}` takes {expected} argument(s) but is declared with {found}"
+                    ),
+                    intrinsic_ops::IntrinsicError::Argument { index } => format!(
+                        "argument {} of intrinsic `{name}` is declared with a type it cannot take",
+                        index + 1
+                    ),
+                };
+                self.refuse_intrinsic(expr, &why)
+            }
+        }
+    }
+
+    /// Fails the build for a call of an intrinsic that cannot be emitted as
+    /// declared, and stands in a value of the call's type (`None` for a call
+    /// that never returns), so that generation can go on to find the rest.
+    fn refuse_intrinsic(&self, expr: ExprId, why: &str) -> Option<BasicValueEnum<'ink>> {
+        let refusal = format!("extern \"codira-intrinsic\": {why}");
+        let mut refusals = self.external_globals.build_refusals.borrow_mut();
+        if !refusals.contains(&refusal) {
+            refusals.push(refusal);
+        }
+        match self.infer[expr].interned() {
+            TyKind::Never => None,
+            _ => Some(
+                self.hir_types
+                    .get_basic_type(&self.infer[expr])
+                    .map_or_else(
+                        || self.context.const_struct(&[], false).into(),
+                        |ty| ty.const_zero(),
+                    ),
             ),
         }
     }
@@ -3125,6 +3156,32 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         }
         let target_data = self.hir_types.target_data();
         let ptr_type = self.context.ptr_type(inkwell::AddressSpace::default());
+        let takes = match op {
+            "load" => 1,
+            "store" => 2,
+            _ => 0,
+        };
+        if args.len() != takes {
+            let found = args.len();
+            return Some(self.refuse_intrinsic(
+                expr,
+                &format!(
+                    "intrinsic `{name}` takes {takes} argument(s) but is declared with {found}"
+                ),
+            ));
+        }
+        if takes > 0 && !args[0].is_int_value() {
+            return Some(self.refuse_intrinsic(
+                expr,
+                &format!("intrinsic `{name}` takes an address first, a `usize`"),
+            ));
+        }
+        if op != "store" && self.hir_types.get_basic_type(&self.infer[expr]).is_none() {
+            return Some(self.refuse_intrinsic(
+                expr,
+                &format!("intrinsic `{name}` is declared without the type it yields"),
+            ));
+        }
         let address = |args: &[BasicMetadataValueEnum<'ink>]| {
             self.builder
                 .build_int_to_ptr(args[0].into_int_value(), ptr_type, "raw.addr")

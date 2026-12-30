@@ -249,7 +249,7 @@ pub(crate) fn gen_file_ir<'ink>(
             dispatch_table,
             type_table: type_table.map(|g| unsafe { Global::from_raw(g) }),
             hardware_safety: code_gen.hardware_safety,
-            safety_refusals: code_gen.safety_refusals.clone(),
+            build_refusals: code_gen.build_refusals.clone(),
             frame_allocation: code_gen.frame_allocation,
             cascade: code_gen.cascade,
         }
