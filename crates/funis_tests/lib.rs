@@ -57,7 +57,10 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one script may run before it counts as hung. Scripts that launch
+/// app bundles or link for many platforms take over a minute on a busy macOS
+/// runner.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A configuration the scripts run in.
 #[derive(Clone)]

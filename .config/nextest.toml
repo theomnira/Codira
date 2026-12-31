@@ -6,3 +6,9 @@ fail-fast = false
 # result. (The slowest test, the iOS simulator conformance run, takes
 # about 16 minutes on macOS.)
 slow-timeout = { period = "60s", terminate-after = 20 }
+
+# A simulator's scripts are one test, run on one booted device, and can take
+# more than 20 minutes while the rest of the suite runs beside it.
+[[profile.ci.overrides]]
+filter = 'package(funis) & test(/-simulator::all$/)'
+slow-timeout = { period = "60s", terminate-after = 45 }
