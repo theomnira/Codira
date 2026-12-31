@@ -105,6 +105,16 @@ impl<P> EpochCore<P> {
         make: impl FnOnce(Handshake) -> Option<P>,
     ) -> Handshake {
         let previous = slot.announced.load(Ordering::Relaxed);
+        if previous & QUIESCENT != 0 && !quiescent {
+            // Leaving quiescence: be waited for again before handing anything
+            // over. Otherwise a boundary could apply the snapshot below, and
+            // the next one take it back, while this thread still counted as
+            // absent. The lock keeps this from falling inside the check of
+            // `try_begin_boundary`.
+            let _slots = lock(&self.slots);
+            slot.announced
+                .store(previous & !QUIESCENT, Ordering::Release);
+        }
         let epoch = self.epoch.load(Ordering::Acquire);
         let handshake = Handshake {
             segment: previous >> 1,

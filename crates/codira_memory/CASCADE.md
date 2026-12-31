@@ -339,7 +339,16 @@ whose references may all still be uncounted, and its birth reference
 (for example, while it blocks) calls `Mutator::quiescent(f)`. The thread
 hands over its root snapshot, which the collector re-applies at every
 boundary while the thread stays quiescent, so the epoch can advance without
-it. A thread that neither handshakes nor declares itself quiescent stops
+it.
+
+Leaving quiescence takes the opposite order from a handshake. The thread
+first marks itself as taking part again, keeping its old epoch, and only
+then hands over its new snapshot and announces the current epoch. In the
+other order the collector, still counting the thread as absent, could apply
+the snapshot at one boundary and take it back at the next without it, leaving
+what the thread holds unprotected.
+
+A thread that neither handshakes nor declares itself quiescent stops
 the epoch. Nothing unsafe follows: Cascade simply reclaims nothing new, and
 the tracing collector (Section 8) takes over under memory pressure.
 
