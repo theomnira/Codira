@@ -3357,6 +3357,38 @@ public func sum_of_squares(n: i32) -> i32 {
   function or `spawn`. It cannot be stored, returned, copied into another
   binding or made the value of a block -- that is what keeps it from
   outliving its scope.
+- `let inboxes = channels(count, capacity)` creates `count` channels at once,
+  a `Channels[T]`, when the number is only known as the program runs. It
+  follows the rules of a channel: it is only indexed, asked its `len()`, or
+  passed to a function or `spawn` (as `Channels[T]`), and `inboxes[i]` is a
+  `Channel[T]` used like any other. An index past the end panics as an array's
+  does. `count` may be 0; `capacity` is at least 1, the same for every
+  channel. It cannot be stored in a struct or an array, returned, or captured
+  by a closure, and its `len()` cannot yet be used in a contract clause.
+
+  ```codira
+  func subscriber(inbox: Channel[i64], done: Channel[i64]) {
+      done <- <-inbox
+  }
+
+  func broadcast(count: usize, value: i64) -> i64 {
+      scope {
+          let inboxes = channels(count, 1)
+          let done = channel(1)
+          var i: usize = 0
+          while i < inboxes.len() {
+              spawn subscriber(inboxes[i], done)
+              inboxes[i] <- value
+              i += 1
+          }
+          var total = 0
+          for _ in 0..count {
+              total += <-done
+          }
+          total
+      }
+  }
+  ```
 - Tasks share nothing mutable, so they cannot race on memory. A task
   may allocate; a collection on any thread stops it at its next allocation
   (or finds it parked in a channel operation or join) and scans its stack,

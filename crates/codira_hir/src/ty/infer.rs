@@ -1567,16 +1567,33 @@ impl InferenceResultBuilder<'_> {
                     expected.ty.clone()
                 };
 
-                let base_ty = self.infer_expr(
-                    *base,
-                    &Expectation::has_type(TyKind::Array(elem_ty).intern()),
-                );
+                // The base is normally an array, and saying so helps infer
+                // it. An array of channels is only ever a binding, so a
+                // binding is inferred first and looked at.
+                let array = Expectation::has_type(TyKind::Array(elem_ty).intern());
+                let base_ty = if matches!(self.body[*base], Expr::Path(_)) {
+                    let found = self.infer_expr(*base, &Expectation::none());
+                    let found = self.normalize(&found);
+                    if !matches!(found.interned(), TyKind::Channels(_))
+                        && !self.unify(&found, &array.ty)
+                    {
+                        self.diagnostics.push(InferenceDiagnostic::MismatchedTypes {
+                            expected: array.ty.clone(),
+                            found: found.clone(),
+                            id: *base,
+                        });
+                    }
+                    self.resolve_ty_as_far_as_possible(found)
+                } else {
+                    self.infer_expr(*base, &array)
+                };
 
                 let inner_ty = self.type_variables.new_integer_var();
                 let _index_expr = self.infer_expr(*index, &Expectation::has_type(inner_ty));
 
                 match base_ty.interned() {
                     TyKind::Array(ty) => ty.clone(),
+                    TyKind::Channels(element) => TyKind::Channel(element.clone()).intern(),
                     _ => error_type(),
                 }
             }
@@ -2799,6 +2816,7 @@ impl InferenceResultBuilder<'_> {
                 ty
             }
             BuiltinFn::Channel => self.infer_channel_new(tgt_expr, args),
+            BuiltinFn::Channels => self.infer_channels_new(tgt_expr, args),
             BuiltinFn::Cancelled => {
                 if !args.is_empty() {
                     self.diagnostics.push(InferenceDiagnostic::ExprError {
@@ -2920,6 +2938,7 @@ impl InferenceResultBuilder<'_> {
                 self.infer_string_free_fn(tgt_expr, op, args)
             }
             BuiltinFn::ArrayLen
+            | BuiltinFn::ChannelsLen
             | BuiltinFn::ArrayUncheckedGet
             | BuiltinFn::StrLen
             | BuiltinFn::Array(_)
@@ -2961,6 +2980,7 @@ impl InferenceResultBuilder<'_> {
             (TyKind::Array(_), "len") => BuiltinFn::ArrayLen,
             (TyKind::Array(_), "unchecked_get") => BuiltinFn::ArrayUncheckedGet,
             (TyKind::Str, "len") => BuiltinFn::StrLen,
+            (TyKind::Channels(_), "len") => BuiltinFn::ChannelsLen,
             _ => return None,
         };
         self.builtin_calls.insert(tgt_expr, builtin);

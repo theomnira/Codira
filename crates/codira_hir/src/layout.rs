@@ -172,7 +172,7 @@ pub fn value_layout(db: &dyn HirDatabase, ty: &Ty) -> Option<ValueLayout> {
             FloatBitness::X64 => Scalar::F64,
         }),
         TyKind::Array(_) | TyKind::Function(..) | TyKind::Dyn(..) => scalar(gc_ptr),
-        TyKind::Channel(_) | TyKind::Session(..) => scalar(usize),
+        TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => scalar(usize),
         TyKind::Struct(s, _) => match s.data(db).memory_kind {
             StructMemoryKind::Gc => scalar(gc_ptr),
             StructMemoryKind::Value => object_layout(db, ty).map(|(layout, _)| layout),

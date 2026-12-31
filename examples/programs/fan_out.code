@@ -22,7 +22,33 @@ func cheapest(item: i64) -> Quote {
     best
 }
 
+func reply(supplier: i64, item: i64, out: Channel[Quote]) {
+    out <- ask(supplier, item)
+}
+
+/// Asks five suppliers, each on a channel of its own, and waits for one that
+/// was never asked too: the deadline is what ends that wait. A channel with
+/// room for one reply lets a late supplier finish, so the scope can end.
+func answered_in_time(item: i64) -> i64 {
+    var answered = 0
+    scope {
+        let answers = channels(6, 1)
+        for s in 0..5 {
+            spawn reply(s, item, answers[s as usize])
+        }
+        for s in 0..6 {
+            let patience: u64 = if s < 5 { 60000 } else { 20 }
+            select {
+                q = <-answers[s as usize] -> if q.supplier == s { answered += 1 },
+                after(patience) -> {},
+            }
+        }
+    }
+    answered
+}
+
 public func main() -> i64 {
+    if answered_in_time(2) != 5 { return 3 }
     var total = 0
     for item in 1..=3 {
         let q = cheapest(item)

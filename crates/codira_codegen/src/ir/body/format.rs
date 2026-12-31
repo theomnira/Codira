@@ -569,6 +569,7 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                 self.debug_text(slot, &text);
             }
             TyKind::Channel(_) => self.debug_text(slot, "<channel>"),
+            TyKind::Channels(_) => self.debug_text(slot, "<channels>"),
             TyKind::Session(..) => self.debug_text(slot, "<session>"),
             _ => self.debug_text(slot, "<?>"),
         }

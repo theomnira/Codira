@@ -97,3 +97,4 @@
 95 codira.string_take_utf8 (Handle,Handle,MutHandle,MutBytes)->U8
 96 codira.bytes_format_json_f64 (F64,MutBytes)->Usize
 97 codira.channel_select_timeout (Usize,Usize,U64)->Usize
+98 codira.channel_array_new (Usize,Usize,Usize,Usize,Usize)->Usize

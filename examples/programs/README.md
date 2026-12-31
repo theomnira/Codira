@@ -17,7 +17,7 @@ To run one by hand, copy it to `src/mod.code` of a new package
 | `circuit_breaker` | stop calling a failing service, then probe it |
 | `config_loader` | parse settings and report every bad line |
 | `elevator` | serve floors in travel order |
-| `fan_out` | ask several suppliers at once |
+| `fan_out` | ask several suppliers at once, with a deadline |
 | `frame_parser` | decode a binary frame without panicking |
 | `inventory` | all-or-nothing stock reservation |
 | `job_scheduler` | priorities and retries with backoff |
@@ -25,7 +25,7 @@ To run one by hand, copy it to `src/mod.code` of a new package
 | `lru_cache` | a generic bounded cache |
 | `order_matching` | a limit order book |
 | `payments_ledger` | idempotent double-entry transfers |
-| `pub_sub` | deliver to subscriber tasks |
+| `pub_sub` | deliver to as many subscriber tasks as asked |
 | `rate_limiter` | token buckets |
 | `request_router` | route a request and build the response |
 | `retry_backoff` | retries under a deadline, with a test clock |

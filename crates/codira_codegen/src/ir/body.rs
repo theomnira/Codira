@@ -618,6 +618,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     if builtin == BuiltinFn::Channel {
                         return self.gen_channel_new(expr, args);
                     }
+                    if builtin == BuiltinFn::Channels {
+                        return self.gen_channels_new(expr, args);
+                    }
                     if builtin == BuiltinFn::ArrayFilled {
                         return self.gen_array_filled(expr, args);
                     }
@@ -722,6 +725,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     end,
                     inclusive,
                 } => self.gen_array_slice(expr, *base, start, end, inclusive),
+                _ if matches!(self.infer[*base].interned(), TyKind::Channels(_)) => {
+                    self.gen_channels_index(expr, *base, *index)
+                }
                 _ => self.gen_index(expr, *base, *index),
             },
             Expr::Cast { expr: operand, .. } => self.gen_cast(expr, *operand),
@@ -765,6 +771,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     ) -> Option<BasicValueEnum<'ink>> {
         match builtin {
             BuiltinFn::Channel => unreachable!("lowered by `gen_channel_new`"),
+            BuiltinFn::Channels => unreachable!("lowered by `gen_channels_new`"),
             BuiltinFn::Cancelled => {
                 let cancelled = self
                     .call_runtime(&intrinsics::task_cancelled, &[])
@@ -783,6 +790,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 )
             }
             BuiltinFn::ArrayLen
+            | BuiltinFn::ChannelsLen
             | BuiltinFn::ArrayUncheckedGet
             | BuiltinFn::StrLen
             | BuiltinFn::Array(_)
@@ -1103,6 +1111,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 array_tbaa::tag_value(length, ArrayAccess::Length);
                 Some(length)
             }
+            BuiltinFn::ChannelsLen => Some(
+                self.gen_channels_length(receiver_value.into_int_value())
+                    .1
+                    .into(),
+            ),
             BuiltinFn::ArrayUncheckedGet => {
                 let array = self.array_value(receiver, receiver_value);
                 let index = self.gen_expr(args[0])?.into_int_value();
@@ -1131,6 +1144,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             | BuiltinFn::Fma
             | BuiltinFn::ArrayFilled
             | BuiltinFn::Channel
+            | BuiltinFn::Channels
             | BuiltinFn::Cancelled
             | BuiltinFn::String(_) => {
                 unreachable!("free-function builtins are lowered by `gen_builtin_call`")
@@ -4988,6 +5002,34 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         array_tbaa::tag_value(length, ArrayAccess::Length);
         let length = length.into_int_value();
 
+        let index_value = self.gen_bounds_check(expr, index, index_value, length);
+        let elements = base.get_elements(&self.builder);
+        let element_basic_ty = base.element_ty();
+        // Safety: `index < len`, checked above.
+        unsafe {
+            self.builder
+                .build_gep(
+                    element_basic_ty,
+                    elements,
+                    &[index_value],
+                    &format!("{}+index", elements.get_name().to_string_lossy()),
+                )
+                .expect("failed to build GEP for array index")
+        }
+    }
+
+    /// Checks `index_value` against `length` at `expr`, panicking when it is
+    /// out of range, and returns it in the length's type. The builder is left
+    /// on the in-range side.
+    pub(super) fn gen_bounds_check(
+        &mut self,
+        expr: ExprId,
+        index: ExprId,
+        index_value: IntValue<'ink>,
+        length: IntValue<'ink>,
+    ) -> IntValue<'ink> {
+        let length_type = length.get_type();
+
         // Compare in whichever of the two widths is wider, so an `i128`
         // index is not truncated into range before it is checked.
         let signed = self.is_signed_int(index);
@@ -5064,22 +5106,9 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
             .build_unreachable()
             .expect("failed to build unreachable after a panic");
 
-        // The in-range side: the access itself.
+        // The in-range side.
         self.builder.position_at_end(ok_block);
-        let index_value = self.index_to_length_type(index, index_value, length_type);
-        let elements = base.get_elements(&self.builder);
-        let element_basic_ty = base.element_ty();
-        // Safety: `index < len`, checked above.
-        unsafe {
-            self.builder
-                .build_gep(
-                    element_basic_ty,
-                    elements,
-                    &[index_value],
-                    &format!("{}+index", elements.get_name().to_string_lossy()),
-                )
-                .expect("failed to build GEP for array index")
-        }
+        self.index_to_length_type(index, index_value, length_type)
     }
 
     /// Evaluates the operands of the place `expr` -- the array and index of

@@ -699,6 +699,95 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         }
     }
 
+    /// The `channels(count, capacity)` builtin: `count` channels owned by the
+    /// innermost scope. The value is the address of a block the scope owns,
+    /// holding their number and then their handles.
+    pub(super) fn gen_channels_new(
+        &mut self,
+        expr: ExprId,
+        args: &[ExprId],
+    ) -> Option<BasicValueEnum<'ink>> {
+        let count = self.gen_expr(args[0])?;
+        let capacity = self.gen_expr(args[1])?;
+        let TyKind::Channels(element) = self.infer[expr].interned() else {
+            unreachable!("inference types `channels(..)` as an array of channels");
+        };
+        let element_ty = self
+            .hir_types
+            .get_basic_type(element)
+            .expect("a channel element has a basic type");
+        let element_size = self.size_of(element_ty);
+        let rooted = self
+            .hir_types
+            .get_usize_type()
+            .const_int(u64::from(self.crossing(element).references), false);
+        let scope = self
+            .innermost_scope()
+            .expect("the task validator rejects channels created outside a `scope`");
+        self.call_runtime(
+            &intrinsics::channel_array_new,
+            &[
+                scope.into(),
+                count.into(),
+                capacity.into(),
+                element_size.into(),
+                rooted.into(),
+            ],
+        )
+    }
+
+    /// The block of an array of channels, and the number of channels in it.
+    pub(super) fn gen_channels_length(
+        &mut self,
+        block: IntValue<'ink>,
+    ) -> (PointerValue<'ink>, IntValue<'ink>) {
+        let usize_ty = self.hir_types.get_usize_type();
+        let block = self
+            .builder
+            .build_int_to_ptr(
+                block,
+                self.context.ptr_type(AddressSpace::default()),
+                "channels",
+            )
+            .expect("failed to address an array of channels");
+        let length = self
+            .builder
+            .build_load(usize_ty, block, "len")
+            .expect("failed to load the number of channels")
+            .into_int_value();
+        (block, length)
+    }
+
+    /// `channels[index]`: the handle of one channel, after a bounds check.
+    pub(super) fn gen_channels_index(
+        &mut self,
+        expr: ExprId,
+        base: ExprId,
+        index: ExprId,
+    ) -> Option<BasicValueEnum<'ink>> {
+        let block = self.gen_expr(base)?.into_int_value();
+        let index_value = self.gen_expr(index)?.into_int_value();
+        let (block, length) = self.gen_channels_length(block);
+        let index_value = self.gen_bounds_check(expr, index, index_value, length);
+        let usize_ty = self.hir_types.get_usize_type();
+        let word = self
+            .builder
+            .build_int_add(index_value, usize_ty.const_int(1, false), "word")
+            .expect("failed to step past the count");
+        // SAFETY: the check above put `index` below the count, so the word
+        // is one of the block's handles.
+        let handle = unsafe {
+            self.builder
+                .build_gep(usize_ty, block, &[word], "channel.ptr")
+                .expect("failed to address a channel")
+        };
+        Some(
+            self.builder
+                .build_load(usize_ty, handle, "channel")
+                .expect("failed to load a channel"),
+        )
+    }
+
     /// The element type of the channel `expr` evaluates to.
     fn channel_element(&self, expr: ExprId) -> Ty {
         match self.infer[expr].interned() {

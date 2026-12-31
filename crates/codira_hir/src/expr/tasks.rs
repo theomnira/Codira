@@ -91,9 +91,7 @@ fn timer_argument(operation: &ast::Expr) -> Option<ast::Expr> {
         return None;
     };
     let callee = call.expr()?;
-    if !matches!(callee.kind(), ast::ExprKind::PathExpr(_))
-        || callee.syntax().text().to_string() != "after"
-    {
+    if !matches!(callee.kind(), ast::ExprKind::PathExpr(_)) || callee.syntax().text() != "after" {
         return None;
     }
     let mut args = call.arg_list()?.args();

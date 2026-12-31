@@ -63,7 +63,10 @@ fn collect_structural_types(
         let holds_handle = || {
             let mut found = false;
             inner.walk(&mut |t| {
-                found |= matches!(t.interned(), TyKind::Channel(_) | TyKind::Session(..));
+                found |= matches!(
+                    t.interned(),
+                    TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..)
+                );
             });
             found
         };

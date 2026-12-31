@@ -256,7 +256,9 @@ impl<'db, 'ink, 't> TypeTableBuilder<'db, 'ink, 't> {
             }
         } else if let codira_hir::Expr::ChannelSend { channel, value } = expr {
             match infer[*channel].interned() {
-                codira_hir::TyKind::Channel(element) => self.collect_crossing_arrays(element),
+                codira_hir::TyKind::Channel(element) | codira_hir::TyKind::Channels(element) => {
+                    self.collect_crossing_arrays(element);
+                }
                 codira_hir::TyKind::Session(..) => self.collect_crossing_arrays(&infer[*value]),
                 _ => {}
             }

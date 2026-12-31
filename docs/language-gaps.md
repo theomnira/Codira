@@ -2,15 +2,15 @@
 
 The programs are in [examples/programs](../examples/programs/README.md). All
 twenty build and run. Each gap below was reproduced with a small program on
-the Linux build of December 31, 2026. Nothing here is built; the proposals are
-proposals.
+the Linux build of December 31, 2026. Gaps 1 and 2 have since been closed; the
+other proposals are proposals.
 
 ## Gaps, worst first
 
 | # | Gap | Seen in | Kind |
 |---|---|---|---|
-| 1 | A channel cannot be stored in an array or a struct, so the number of subscribers or workers that each have a queue is fixed in the source | `pub_sub` | language |
-| 2 | A receive cannot time out. `select` has `default` but no timer, and a timer task keeps its `scope` open until it fires | `retry_backoff`, `circuit_breaker` | language |
+| 1 | **Closed** by `channels(count, capacity)`. The number of channels was fixed in the source. A single channel still cannot be stored in an array or a struct | `pub_sub` | language |
+| 2 | **Closed** by `after(millis)` in `select`. A receive could not time out | `fan_out` | language |
 | 3 | No operators on your own types: `+` on a `struct` is "cannot apply binary operator", so money or decimals cannot read as arithmetic | `bank_contracts`, `order_matching` | language |
 | 4 | Integer overflow wraps without a word | every money program | setting |
 | 5 | Units are not checked through struct fields or array elements, and there are no conversions | `units_motion` | checker |
@@ -26,25 +26,13 @@ By design, and stated clearly by the compiler or the guide: no module-level
 
 ## Proposals
 
-### 1. An array of channels owned by its scope
+### 1 and 2: built
 
-- Program: a broker whose subscribers are known only at run time.
-- Why not a library: a channel's lifetime is enforced by the compiler.
-- Shape: `let inboxes = channels(n, capacity)`, used as `inboxes[i] <- v` and
-  `<-inboxes[i]`, with `inboxes[i]` passable to `spawn`. The array obeys the
-  rules of a channel: not stored, returned or copied.
-- Combines with: `select` needs an arm over one element; session types are
-  unaffected.
-- Cost: a scope-owned allocation of `n` rings; a bounds check per use.
-
-### 2. A timer arm in `select`
-
-- Program: give up on a reply after 200 ms.
-- Why not a library: waiting on a channel and a clock together has to be one
-  wait, inside the scheduler.
-- Shape: `select { v = <-replies -> .., after(200) -> .. }`.
-- Combines with: cancellation, which should wake the same wait.
-- Cost: a timed wait in the scheduler; nothing when unused.
+`channels(count, capacity)` and the `after(millis)` arm are described under
+"Structured concurrency" in [the guide](../agents/USING_CODIRA.md). Still
+missing: a channel in a struct, `len()` of an array of channels in a contract
+clause, and an overall deadline across several `select`s without computing
+what is left before each.
 
 ### 3. Operators from traits, for value types
 

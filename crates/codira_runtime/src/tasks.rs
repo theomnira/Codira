@@ -524,6 +524,9 @@ struct ScopeState {
     /// the channel's handle -- while the vector grows.
     #[allow(clippy::vec_box)]
     channels: Mutex<Vec<Box<Channel>>>,
+    /// The blocks of the arrays of channels: a count, then that many channel
+    /// handles. Compiled code holds a block's address.
+    channel_arrays: Mutex<Vec<Box<[usize]>>>,
     /// The session endpoints created in the scope, boxed for the same reason.
     #[allow(clippy::vec_box)]
     endpoints: Mutex<Vec<Box<Endpoint>>>,
@@ -672,6 +675,7 @@ extern "C" fn scope_begin() -> usize {
     let scope = Arc::into_raw(Arc::new(ScopeState {
         set: TaskSet::new(),
         channels: Mutex::new(Vec::new()),
+        channel_arrays: Mutex::new(Vec::new()),
         endpoints: Mutex::new(Vec::new()),
     })) as usize;
     note_opened(Open::Scope(scope));
@@ -858,6 +862,31 @@ fn new_channel(scope: usize, capacity: usize, element_size: usize, rooted: bool)
     // SAFETY: the compiler creates channels only inside an open scope.
     unsafe { scope_ref(scope) }.channels.lock().push(channel);
     handle
+}
+
+/// `channels(count, capacity)`: `count` channels owned by `scope`, and the
+/// block compiled code indexes -- their number, then their handles.
+extern "C" fn channel_array_new(
+    scope: usize,
+    count: usize,
+    capacity: usize,
+    element_size: usize,
+    rooted: usize,
+) -> usize {
+    let mut block = Vec::new();
+    if block.try_reserve_exact(count.saturating_add(1)).is_err() {
+        fatal(&format!("no memory for {count} channels"));
+    }
+    block.push(count);
+    block.extend((0..count).map(|_| new_channel(scope, capacity, element_size, rooted != 0)));
+    let block = block.into_boxed_slice();
+    let address = block.as_ptr() as usize;
+    // SAFETY: the compiler creates channels only inside an open scope.
+    unsafe { scope_ref(scope) }
+        .channel_arrays
+        .lock()
+        .push(block);
+    address
 }
 
 /// # Safety
@@ -1278,6 +1307,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             channel_select_timeout as extern "C" fn(usize, usize, u64) -> usize,
             "codira.channel_select_timeout",
+        ),
+        IntoFunctionDefinition::into(
+            channel_array_new as extern "C" fn(usize, usize, usize, usize, usize) -> usize,
+            "codira.channel_array_new",
         ),
         IntoFunctionDefinition::into(
             session_open as extern "C" fn(usize, usize),
@@ -1739,6 +1772,7 @@ mod tests {
                 let scope = Arc::new(ScopeState {
                     set: TaskSet::new(),
                     channels: Mutex::new(Vec::new()),
+                    channel_arrays: Mutex::new(Vec::new()),
                     endpoints: Mutex::new(Vec::new()),
                 });
                 scope.set.join();

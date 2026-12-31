@@ -103,14 +103,11 @@ impl Ty {
                 diagnostics,
             )
             .or_else(|| {
-                // `Channel[T]` is built in, but only where nothing in scope
-                // already claims the name.
+                // `Channel[T]` and `Channels[T]` are built in, but only where
+                // nothing in scope already claims the name.
+                let builtin = path.as_ident().and_then(|n| n.as_str());
                 match generic_args.as_slice() {
-                    [element]
-                        if path
-                            .as_ident()
-                            .is_some_and(|n| n.as_str() == Some("Channel")) =>
-                    {
+                    [element] if matches!(builtin, Some("Channel" | "Channels")) => {
                         let element = Self::from_hir_with_diagnostics(
                             db,
                             resolver,
@@ -118,7 +115,10 @@ impl Ty {
                             diagnostics,
                             *element,
                         );
-                        Some(TyKind::Channel(element).intern())
+                        Some(match builtin {
+                            Some("Channel") => TyKind::Channel(element).intern(),
+                            _ => TyKind::Channels(element).intern(),
+                        })
                     }
                     // A session type, by name (sessions take no arguments).
                     [] => resolver

@@ -1389,6 +1389,22 @@ pub const CHANNEL_SELECT: RuntimeFunction = task(
 )
 .allocating_system(TASKS)
 .blocking(TASKS);
+/// `codira.channel_array_new`.
+pub const CHANNEL_ARRAY_NEW: RuntimeFunction = task(
+    "codira.channel_array_new",
+    &[
+        ("scope", Usize),
+        ("count", Usize),
+        ("capacity", Usize),
+        ("element_size", Usize),
+        ("rooted", Usize),
+    ],
+    Usize,
+    "Creates `count` channels as `channel_new` does (as `channel_new_rooted` when `rooted` is \
+     not 0), owned by `scope`; returns a block of `usize`s owned by it too: the count, then \
+     the handles.",
+)
+.allocating_system(TASKS);
 /// `codira.channel_select_timeout`.
 pub const CHANNEL_SELECT_TIMEOUT: RuntimeFunction = task(
     "codira.channel_select_timeout",
@@ -1637,6 +1653,7 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     STRING_TAKE_UTF8,
     BYTES_FORMAT_JSON_F64,
     CHANNEL_SELECT_TIMEOUT,
+    CHANNEL_ARRAY_NEW,
 ];
 
 /// The core ABI slot map: a line `slot name signature` for every function,

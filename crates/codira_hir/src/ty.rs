@@ -149,6 +149,11 @@ pub enum TyKind {
     /// is the `scope` that created it.
     Channel(Ty),
 
+    /// `Channels[T]`: a fixed number of `Channel[T]`s made together by
+    /// `channels(count, capacity)` and owned by one `scope`. `channels[i]` is
+    /// a `Channel[T]`; like one, the array is only used, never copied or kept.
+    Channels(Ty),
+
     /// An endpoint of a session: `S` (`false`) or `dual S` (`true`). A
     /// runtime handle, linear and scope-bound like a channel; the point of
     /// its protocol it has reached is tracked by `expr::session`, not by
@@ -454,6 +459,7 @@ impl Ty {
             TyKind::Int(ty) => Some(format!("core::{}", ty.as_str())),
             TyKind::Array(ty) => Some(format!("[{}]", ty.display(db))),
             TyKind::Channel(ty) => Some(format!("core::Channel[{}]", ty.guid_string(db)?)),
+            TyKind::Channels(ty) => Some(format!("core::Channels[{}]", ty.guid_string(db)?)),
             TyKind::Iter(ty) => Some(format!("core::Iter[{}]", ty.guid_string(db)?)),
             TyKind::Session(session, dual) => Some(format!(
                 "{}session {}::{}",
@@ -569,6 +575,7 @@ impl Ty {
             (TyKind::Tuple(arity1, _), TyKind::Tuple(arity2, _)) => arity1 == arity2,
             (TyKind::Array(_), TyKind::Array(_))
             | (TyKind::Channel(_), TyKind::Channel(_))
+            | (TyKind::Channels(_), TyKind::Channels(_))
             | (TyKind::Iter(_), TyKind::Iter(_))
             | (TyKind::Optional(_), TyKind::Optional(_))
             | (TyKind::Bool, TyKind::Bool) => true,
@@ -791,6 +798,7 @@ impl HirDisplay for Ty {
             }
             TyKind::Array(elem_ty) => write!(f, "[{}]", elem_ty.display(f.db)),
             TyKind::Channel(elem_ty) => write!(f, "Channel[{}]", elem_ty.display(f.db)),
+            TyKind::Channels(elem_ty) => write!(f, "Channels[{}]", elem_ty.display(f.db)),
             TyKind::Iter(elem_ty) => write!(f, "Iter[{}]", elem_ty.display(f.db)),
             TyKind::Session(session, dual) => {
                 let prefix = if *dual { "dual " } else { "" };
@@ -838,6 +846,7 @@ impl TypeWalk for Ty {
             // types (`[(T, U)]`), which a resolution pass must reach too.
             TyKind::Array(elem_ty)
             | TyKind::Channel(elem_ty)
+            | TyKind::Channels(elem_ty)
             | TyKind::Iter(elem_ty)
             | TyKind::Optional(elem_ty) => {
                 elem_ty.walk(f);
@@ -855,6 +864,7 @@ impl TypeWalk for Ty {
         match self.interned_mut() {
             TyKind::Array(elem_ty)
             | TyKind::Channel(elem_ty)
+            | TyKind::Channels(elem_ty)
             | TyKind::Iter(elem_ty)
             | TyKind::Optional(elem_ty) => {
                 elem_ty.walk_mut(f);

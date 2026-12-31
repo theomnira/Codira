@@ -352,6 +352,7 @@ pub fn type_name(db: &dyn HirDatabase, ty: &Ty) -> String {
         TyKind::Optional(inner) => format!("{}?", type_name(db, inner)),
         TyKind::Array(element) => format!("[{}]", type_name(db, element)),
         TyKind::Channel(element) => format!("Channel[{}]", type_name(db, element)),
+        TyKind::Channels(element) => format!("Channels[{}]", type_name(db, element)),
         TyKind::Iter(element) => format!("Iter[{}]", type_name(db, element)),
         TyKind::Tuple(_, elements) => {
             let elements: Vec<String> = elements.iter().map(|ty| type_name(db, ty)).collect();
@@ -370,6 +371,7 @@ fn type_depth(ty: &Ty) -> usize {
     let inner = match ty.interned() {
         TyKind::Array(element)
         | TyKind::Channel(element)
+        | TyKind::Channels(element)
         | TyKind::Iter(element)
         | TyKind::Optional(element) => type_depth(element),
         TyKind::Struct(_, args)

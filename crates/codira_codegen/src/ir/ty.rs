@@ -452,7 +452,9 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::String => Some(self.get_string_type().into()),
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
-            TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => {
+                Some(self.get_usize_type().into())
+            }
             // A reference to the function value's GC object (see
             // `ir::body::closures`).
             // A function value and a trait object are references to GC
@@ -511,7 +513,9 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::String => Some(self.context.ptr_type(AddressSpace::default()).into()),
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
-            TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => {
+                Some(self.get_usize_type().into())
+            }
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
             TyKind::Function(..) | TyKind::Dyn(..) => {
@@ -542,7 +546,9 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             TyKind::String => Some(self.get_string_type().into()),
             TyKind::Array(element_ty) => Some(self.get_array_reference_type(element_ty).into()),
             // A runtime handle (see `ir::body::tasks`).
-            TyKind::Channel(_) | TyKind::Session(..) => Some(self.get_usize_type().into()),
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => {
+                Some(self.get_usize_type().into())
+            }
             // A function value and a trait object are references to GC
             // objects (see `ir::body::closures` and `ir::dyn_objects`).
             TyKind::Function(..) | TyKind::Dyn(..) => {
@@ -656,7 +662,7 @@ impl<'db, 'ink> HirTypeCache<'db, 'ink> {
             // A channel is an opaque runtime handle. It gets an id of its own
             // so a signature mentioning one still has reflection metadata;
             // the host has no way to make one.
-            TyKind::Channel(_) | TyKind::Session(..) => Arc::new(TypeId {
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => Arc::new(TypeId {
                 data: TypeIdData::Concrete(Guid::from_str(
                     &ty.guid_string(self.db)
                         .expect("a channel's element type, or a session, has a guid string"),

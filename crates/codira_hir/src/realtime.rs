@@ -1036,6 +1036,13 @@ impl Collector<'_> {
                     "`channel(..)` allocates a channel",
                 );
             }
+            BuiltinFn::Channels => {
+                self.source(
+                    expr,
+                    runtime(&[&rt::CHANNEL_ARRAY_NEW]),
+                    "`channels(..)` allocates its channels",
+                );
+            }
             BuiltinFn::ArrayFilled => {
                 self.source(
                     expr,
@@ -1057,6 +1064,7 @@ impl Collector<'_> {
             | BuiltinFn::Unlikely
             | BuiltinFn::Fma
             | BuiltinFn::ArrayLen
+            | BuiltinFn::ChannelsLen
             | BuiltinFn::ArrayUncheckedGet
             | BuiltinFn::StrLen => {}
             BuiltinFn::Array(method) => self.array_method(expr, method),
