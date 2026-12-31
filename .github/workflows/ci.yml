@@ -130,6 +130,11 @@ jobs:
       - name: Install latest nextest release
         uses: taiki-e/install-action@nextest
 
+      # For the tests that import `.code` files into Bun and load addons into
+      # it; they pass without running where it is missing.
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
       # The first run of an Xcode tool on a fresh runner can take longer than a
       # whole funis test is given, so each runs once before anything is timed.
       - name: Warm up the Xcode tools

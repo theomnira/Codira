@@ -7,7 +7,7 @@
 //!   signatures.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     path::{Path, PathBuf},
 };
@@ -88,6 +88,14 @@ pub struct Args {
     /// so `import { add } from "./mod.code"` works.
     #[clap(long)]
     named_exports: bool,
+
+    /// With `--runtime bun`, compile a Node-API addon to this `.node` file and
+    /// call through it the functions that may panic, allocate or call out, so
+    /// that a panic is an exception and not the end of the process. The other
+    /// functions are still called through `bun:ffi`. Needs clang; without it
+    /// the bindings are what they are without this option, with a warning.
+    #[clap(long)]
+    addon: Option<PathBuf>,
 }
 
 /// A type that crosses the C ABI as a single scalar.
@@ -260,6 +268,10 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         ));
     }
 
+    if args.addon.is_some() && args.runtime != Runtime::Bun {
+        return Err(anyhow!("`--addon` only applies to `--runtime bun`"));
+    }
+
     let (project, driver) = Driver::with_package_path(&manifest_path, config)?;
     let db = driver.db();
 
@@ -356,14 +368,6 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     if args.runtime == Runtime::Bun {
         exports.need_host = need_host(db, &exports);
-        if !exports.need_host.is_empty() {
-            eprintln!(
-                "warning: `{}` may panic, allocate or call other libraries. Through `bun:ffi` a \
-                 panic or an allocation ends the whole process; in an addon (`--runtime node -o \
-                 lib.node`, which Bun loads too) it works, and a panic is an exception",
-                exports.need_host.join("`, `")
-            );
-        }
     }
 
     let (bound, skipped) = partition(&exports, args.runtime);
@@ -397,10 +401,30 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         return Ok(ExitStatus::Success);
     }
 
+    let guard = match &args.addon {
+        Some(path) if !exports.need_host.is_empty() => build_guard(&exports, &library, path),
+        _ => None,
+    };
+    let unguarded: Vec<&str> = exports
+        .need_host
+        .iter()
+        .filter(|name| !guard.as_ref().is_some_and(|g| g.names.contains(*name)))
+        .map(String::as_str)
+        .collect();
+    if !unguarded.is_empty() {
+        eprintln!(
+            "warning: `{}` may panic, allocate or call other libraries. Through `bun:ffi` a \
+             panic or an allocation ends the whole process; with `--addon lib.node`, or in an \
+             addon (`--runtime node -o lib.node`, which Bun loads too), it works, and a panic \
+             is an exception",
+            unguarded.join("`, `")
+        );
+    }
+
     let rendered = match args.runtime {
         Runtime::Node => node::render(&exports, &library),
         Runtime::Bun => {
-            let mut rendered = render_bun(&exports, &library);
+            let mut rendered = render_bun(&exports, &library, guard.as_ref());
             if args.named_exports {
                 rendered.push_str(&render_bun_named_exports(&exports));
             }
@@ -795,8 +819,43 @@ fn bun_binding(scalar: Option<Scalar>) -> Binding {
     }
 }
 
-fn render_bun(exports: &Exports, library: &str) -> String {
+/// The addon that stands between JavaScript and the functions that need a
+/// host.
+struct Guard {
+    /// Its absolute path.
+    addon: String,
+    /// The functions called through it.
+    names: BTreeSet<String>,
+}
+
+/// Compiles the addon of `--addon`, or says why there is none.
+fn build_guard(exports: &Exports, library: &str, addon: &Path) -> Option<Guard> {
+    let (in_addon, _) = partition(exports, Runtime::Node);
+    let names = in_addon
+        .iter()
+        .filter(|e| exports.need_host.contains(&e.name))
+        .map(|e| e.name.clone())
+        .collect();
+    let built = std::path::absolute(addon)
+        .map_err(anyhow::Error::from)
+        .and_then(|addon| node::build_guard(exports, library, &addon).map(|()| addon));
+    match built {
+        Ok(addon) => Some(Guard {
+            addon: addon.display().to_string(),
+            names,
+        }),
+        Err(error) => {
+            eprintln!("warning: no addon guards this library: {error}");
+            None
+        }
+    }
+}
+
+fn render_bun(exports: &Exports, library: &str, guard: Option<&Guard>) -> String {
     let (bound, skipped) = partition(exports, Runtime::Bun);
+    let guarded = |name: &str| guard.is_some_and(|g| g.names.contains(name));
+    let (through_addon, direct): (Vec<&Export>, Vec<&Export>) =
+        bound.iter().copied().partition(|e| guarded(&e.name));
     let mut out = String::new();
 
     out.push_str(
@@ -822,14 +881,19 @@ fn render_bun(exports: &Exports, library: &str) -> String {
         out.push('\n');
     }
 
-    if !exports.need_host.is_empty() {
+    let unguarded: Vec<&String> = exports
+        .need_host
+        .iter()
+        .filter(|name| !guarded(name))
+        .collect();
+    if !unguarded.is_empty() {
         out.push_str(
             "// These may panic, allocate or call other libraries. A library opened with\n\
              // `bun:ffi` has no Codira runtime, so a panic or an allocation in them ends the\n\
              // whole process. In an addon (`codira bindgen --runtime node -o lib.node`) they\n\
              // work, and a panic is an exception:\n",
         );
-        for name in &exports.need_host {
+        for name in unguarded {
             let _ = writeln!(out, "//   {}", comment_text(name));
         }
         out.push('\n');
@@ -842,23 +906,53 @@ fn render_bun(exports: &Exports, library: &str) -> String {
         ts_string_contents(library)
     );
 
-    out.push_str("export function load(path: string = LIBRARY_PATH) {\n");
-    out.push_str("  return dlopen(path, {\n");
-    for export in &bound {
-        let args = export
-            .params
-            .iter()
-            .map(|p| format!("FFIType.{}", bun_binding(Some(*p)).ffi))
-            .collect::<Vec<_>>()
-            .join(", ");
+    if let Some(guard) = guard.filter(|_| !through_addon.is_empty()) {
         let _ = writeln!(
             out,
-            "    {}: {{ args: [{args}], returns: FFIType.{} }},",
-            export.name,
-            bun_binding(export.ret).ffi
+            "// These may panic, allocate or call other libraries, so they are called through\n\
+             // an addon: a panic is an `Error` with `code` \"CODIRA_PANIC\".\n\
+             const guarded = require(\"{}\");\n",
+            ts_string_contents(&guard.addon)
         );
     }
-    out.push_str("  }).symbols;\n}\n\n");
+
+    out.push_str("export function load(path: string = LIBRARY_PATH) {\n");
+    // With an addon the table has two sources; without one it is `dlopen`'s
+    // own, and the file is what it always was.
+    let (open, indent, close) = if through_addon.is_empty() {
+        ("  return dlopen(path, {\n", "    ", "  }).symbols;\n}\n\n")
+    } else {
+        out.push_str("  return {\n");
+        for export in &through_addon {
+            let name = ts_string_contents(&export.name);
+            let _ = writeln!(out, "    \"{name}\": guarded[\"{name}\"],");
+        }
+        (
+            "    ...dlopen(path, {\n",
+            "      ",
+            "    }).symbols,\n  };\n}\n\n",
+        )
+    };
+    if direct.is_empty() {
+        out.push_str("  };\n}\n\n");
+    } else {
+        out.push_str(open);
+        for export in &direct {
+            let args = export
+                .params
+                .iter()
+                .map(|p| format!("FFIType.{}", bun_binding(Some(*p)).ffi))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "{indent}{}: {{ args: [{args}], returns: FFIType.{} }},",
+                export.name,
+                bun_binding(export.ret).ffi
+            );
+        }
+        out.push_str(close);
+    }
 
     // The declared shape is what makes the caller's types survive; `dlopen`
     // on its own infers `unknown` for anything it cannot see statically.

@@ -291,6 +291,52 @@ fn named(export: &Export) -> bool {
 /// Compiles the addon to `output`, whose extension is `.node`, and writes the
 /// ES module (`.mjs`) and its declarations (`.d.mts`) beside it.
 pub(super) fn build(exports: &Exports, library: &str, output: &Path) -> Result<(), anyhow::Error> {
+    compile(&render(exports, library), output)?;
+
+    let file = output
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    for (extension, contents) in [
+        ("mjs", render_module(exports, &file)),
+        ("d.mts", render_types(exports)),
+    ] {
+        let path = output.with_extension(extension);
+        std::fs::write(&path, contents)
+            .map_err(|e| anyhow!("could not write '{}': {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Compiles the addon alone to `output`, and leaves the one there if it was
+/// compiled from the same source. The new file replaces the old one in one
+/// step: a process that has the old one loaded keeps it.
+pub(super) fn build_guard(
+    exports: &Exports,
+    library: &str,
+    output: &Path,
+) -> Result<(), anyhow::Error> {
+    let source = render(exports, library);
+    let stamp = output.with_extension("node.c");
+    if output.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|old| old == source) {
+        return Ok(());
+    }
+    let directory = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    let scratch = tempfile::tempdir_in(directory)?;
+    let built = scratch.path().join("guard.node");
+    compile(&source, &built)?;
+    std::fs::rename(&built, output)
+        .map_err(|e| anyhow!("could not write '{}': {e}", output.display()))?;
+    std::fs::write(&stamp, source)
+        .map_err(|e| anyhow!("could not write '{}': {e}", stamp.display()))?;
+    Ok(())
+}
+
+/// Compiles the C `source` of an addon to `output`.
+fn compile(source: &str, output: &Path) -> Result<(), anyhow::Error> {
     if cfg!(windows) {
         return Err(anyhow!(
             "an addon cannot be compiled here on Windows, where it has to be linked against \
@@ -298,8 +344,8 @@ pub(super) fn build(exports: &Exports, library: &str, output: &Path) -> Result<(
              node-gyp"
         ));
     }
-    let source = tempfile::Builder::new().suffix(".c").tempfile()?;
-    std::fs::write(source.path(), render(exports, library))?;
+    let file = tempfile::Builder::new().suffix(".c").tempfile()?;
+    std::fs::write(file.path(), source)?;
 
     let clang = codira_compiler::find_clang();
     let mut command = Command::new(&clang);
@@ -310,7 +356,7 @@ pub(super) fn build(exports: &Exports, library: &str, output: &Path) -> Result<(
     } else {
         command.args(["-shared", "-s"]);
     }
-    command.arg("-o").arg(output).arg(source.path());
+    command.arg("-o").arg(output).arg(file.path());
     if cfg!(target_os = "linux") {
         command.arg("-ldl");
     }
@@ -327,18 +373,6 @@ pub(super) fn build(exports: &Exports, library: &str, output: &Path) -> Result<(
             clang.display(),
             String::from_utf8_lossy(&result.stderr)
         ));
-    }
-
-    let file = output
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    for (extension, contents) in [
-        ("mjs", render_module(exports, &file)),
-        ("d.mts", render_types(exports)),
-    ] {
-        let path = output.with_extension(extension);
-        std::fs::write(&path, contents)
-            .map_err(|e| anyhow!("could not write '{}': {e}", path.display()))?;
     }
     Ok(())
 }

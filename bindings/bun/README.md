@@ -41,12 +41,25 @@ plugin(codira({ codira: "/path/to/codira", optimization: 3 }));
 The `codira` executable is taken from the `codira` option, then `$CODIRA`, then
 `PATH`.
 
+## Panics
+
+A function that may panic, allocate or call another library is called through a
+Node-API addon, compiled beside the library copy when you import it. A panic
+there (an index out of bounds, a division by zero, `panic(..)`) is an `Error`
+with `code` `"CODIRA_PANIC"`, and the program goes on. The addon checks
+argument types and counts, so a wrong one throws a `TypeError`.
+
+The addon needs clang and is not available on Windows. Without it those
+functions are bound through `bun:ffi` like the rest, the plugin warns, and a
+panic in one ends the process.
+
 ## Speed
 
-Calls go through `bun:ffi`'s JIT-compiled trampolines with nothing of this
-package in between. A call costs roughly 7 ns for `i32`/`u32`/`f64`
+Calls to the other functions go through `bun:ffi`'s JIT-compiled trampolines
+with nothing of this package in between. A call costs roughly 7 ns for `i32`/`u32`/`f64`
 signatures and about 12 ns for 64-bit integers, which bind as `i64_fast` and
-come back as a `number` while they fit and a `BigInt` beyond that. Crossing
+come back as a `number` while they fit and a `BigInt` beyond that. A call
+through the addon costs roughly 75 to 105 ns. Crossing
 the boundary per element of an array costs far more than the work, so pass a
 buffer once: a Codira function taking `(address: usize, length: usize)` can
 read a `TypedArray` passed as `ptr(array)` from `bun:ffi`, through the
