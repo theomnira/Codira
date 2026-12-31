@@ -1,0 +1,57 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Retry an operation with growing delays and an overall deadline; the
+//! operation and the clock are passed in, so a test can drive them.
+
+import std.result.result.{Result}
+
+enum CallError { Busy, Gone }
+enum RetryError { TimedOut(attempts: i64), Permanent(attempts: i64) }
+class Clock { var now: i64, waits: [i64] }
+class Service { var calls: i64, let busy_for: i64, let gone: bool }
+
+func call(s: Service) -> Result[i64, CallError] {
+    s.calls += 1
+    if s.gone { return Result.Err(CallError.Gone) }
+    if s.calls <= s.busy_for { return Result.Err(CallError.Busy) }
+    Result.Ok(s.calls * 10)
+}
+
+func with_retry(clock: Clock, deadline: i64, attempt: func() -> Result[i64, CallError]) -> Result[i64, RetryError] {
+    var delay = 1
+    var attempts = 0
+    loop {
+        attempts += 1
+        match attempt() {
+            Result.Ok(v) -> return Result.Ok(v)
+            Result.Err(CallError.Gone) -> return Result.Err(RetryError.Permanent(attempts))
+            Result.Err(CallError.Busy) -> {}
+        }
+        if clock.now + delay > deadline { return Result.Err(RetryError.TimedOut(attempts)) }
+        clock.now += delay
+        clock.waits.push(delay)
+        delay *= 2
+    }
+}
+
+public func main() -> i64 {
+    let clock = Clock { now: 0, waits: [] }
+    let flaky = Service { calls: 0, busy_for: 3, gone: false }
+    let got = with_retry(clock, 100, func() { call(flaky) })
+    if got.unwrap_or(0) != 40 { return 1 }
+    if clock.now != 7 || clock.waits.len() != 3 { return 2 }
+    let dead = Service { calls: 0, busy_for: 100, gone: false }
+    let late = Clock { now: 0, waits: [] }
+    match with_retry(late, 20, func() { call(dead) }) {
+        Result.Err(RetryError.TimedOut(n)) -> if n != 5 { return 3 }
+        _ -> return 4
+    }
+    let gone = Service { calls: 0, busy_for: 0, gone: true }
+    match with_retry(late, 100, func() { call(gone) }) {
+        Result.Err(RetryError.Permanent(n)) -> if n != 1 { return 5 }
+        _ -> return 6
+    }
+    0
+}

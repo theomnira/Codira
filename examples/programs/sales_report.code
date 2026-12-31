@@ -1,0 +1,41 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Group sales by region from CSV-like lines and rank the regions.
+
+import std.collections.map.{Map}
+
+struct Total { region: String, amount: i64 }
+
+func totals(lines: [str]) -> Map[String, i64] {
+    let by_region: Map[String, i64] = Map.new()
+    for line in lines {
+        let fields = line.split(",")
+        if fields.len() != 2 { continue }
+        if let amount = fields[1].parse_i64() {
+            by_region.insert(fields[0], by_region.get_or(fields[0], 0) + amount);
+        }
+    }
+    by_region
+}
+
+func ranked(map: Map[String, i64]) -> [Total] {
+    let out: [Total] = []
+    for (region, amount) in map.entries() {
+        var at: usize = 0
+        while at < out.len() && out[at].amount >= amount { at += 1 }
+        out.insert(at, Total { region: region, amount: amount })
+    }
+    out
+}
+
+public func main() -> i64 {
+    let lines = ["north,10", "south,25", "north,30", "east,5", "bad line", "south,x"]
+    let report = ranked(totals(lines))
+    if report.len() != 3 { return 1 }
+    if report[0].region != "north" || report[0].amount != 40 { return 2 }
+    if report[1].region != "south" || report[1].amount != 25 { return 3 }
+    if report[2].region != "east" { return 4 }
+    0
+}

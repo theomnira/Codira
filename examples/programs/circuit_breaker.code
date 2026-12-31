@@ -1,0 +1,50 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Stop calling a failing service for a while, then let one request probe it.
+
+enum State { Closed(failures: i64), Open(since: i64), HalfOpen }
+enum Outcome { Sent, Refused, Failed }
+
+struct Breaker { state: State }
+
+let THRESHOLD: i64 = 3
+let COOL: i64 = 10
+
+extend Breaker {
+    func call(inout self, now: i64, healthy: bool) -> Outcome {
+        if let State.Open(since) = self.state {
+            if now - since < COOL { return Outcome.Refused }
+            self.state = State.HalfOpen
+        }
+        if healthy {
+            self.state = State.Closed(0)
+            return Outcome.Sent
+        }
+        self.state = match self.state {
+            State.Closed(n) -> if n + 1 >= THRESHOLD { State.Open(now) } else { State.Closed(n + 1) }
+            State.HalfOpen -> State.Open(now)
+            State.Open(since) -> State.Open(since)
+        }
+        Outcome.Failed
+    }
+}
+
+func code(o: Outcome) -> i64 {
+    match o { Outcome.Sent -> 1, Outcome.Refused -> 2, Outcome.Failed -> 3 }
+}
+
+public func main() -> i64 {
+    var b = Breaker { state: State.Closed(0) }
+    for now in 0..3 {
+        if code(b.call(now, false)) != 3 { return 1 }
+    }
+    if code(b.call(5, true)) != 2 { return 2 }
+    // The probe fails: open again for another period.
+    if code(b.call(12, false)) != 3 { return 3 }
+    if code(b.call(13, true)) != 2 { return 4 }
+    if code(b.call(30, true)) != 1 { return 5 }
+    if code(b.call(31, false)) != 3 { return 6 }
+    0
+}

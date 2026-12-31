@@ -1,0 +1,75 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A limit order book: an incoming order trades against the best opposite
+//! prices first, and what is left rests in the book.
+
+enum Side { Buy, Sell }
+struct Order { id: i64, side: Side, price: i64, quantity: i64 }
+struct Trade { maker: i64, taker: i64, price: i64, quantity: i64 }
+class Book { bids: [Order], asks: [Order], trades: [Trade] }
+
+func best(book: [Order], side: Side) -> usize? {
+    var at: usize? = nil
+    var price = 0
+    for (i, o) in book.enumerate() {
+        let better = match side {
+            Side.Buy -> o.price < price
+            Side.Sell -> o.price > price
+        }
+        if at == nil || better {
+            at = i
+            price = o.price
+        }
+    }
+    at
+}
+
+func crosses(taker: Order, price: i64) -> bool {
+    match taker.side {
+        Side.Buy -> price <= taker.price
+        Side.Sell -> price >= taker.price
+    }
+}
+
+func submit(book: Book, order: Order) {
+    var taker = order
+    let other = match taker.side { Side.Buy -> book.asks, Side.Sell -> book.bids }
+    while taker.quantity > 0 {
+        if let i = best(other, taker.side) {
+            var maker = other[i]
+            if !crosses(taker, maker.price) { break }
+            let n = if maker.quantity < taker.quantity { maker.quantity } else { taker.quantity }
+            book.trades.push(Trade { maker: maker.id, taker: taker.id, price: maker.price, quantity: n })
+            taker.quantity -= n
+            maker.quantity -= n
+            if maker.quantity == 0 {
+                other.remove(i);
+            } else {
+                other[i] = maker
+            }
+        } else {
+            break
+        }
+    }
+    if taker.quantity > 0 {
+        match taker.side {
+            Side.Buy -> book.bids.push(taker)
+            Side.Sell -> book.asks.push(taker)
+        }
+    }
+}
+
+public func main() -> i64 {
+    let book = Book { bids: [], asks: [], trades: [] }
+    submit(book, Order { id: 1, side: Side.Sell, price: 105, quantity: 5 })
+    submit(book, Order { id: 2, side: Side.Sell, price: 101, quantity: 5 })
+    submit(book, Order { id: 3, side: Side.Buy, price: 103, quantity: 8 })
+    if book.trades.len() != 1 || book.trades[0].maker != 2 || book.trades[0].quantity != 5 { return 1 }
+    if book.bids.len() != 1 || book.bids[0].quantity != 3 { return 2 }
+    submit(book, Order { id: 4, side: Side.Sell, price: 100, quantity: 10 })
+    if book.trades.len() != 2 || book.trades[1].price != 103 { return 3 }
+    if book.bids.len() != 0 || book.asks.len() != 2 { return 4 }
+    0
+}

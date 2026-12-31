@@ -1,0 +1,55 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! One elevator serving requests in the direction it is travelling before it
+//! turns round; the door is never open while it moves.
+
+enum Direction { Up, Down, Still }
+
+class Lift { var floor: i64, var direction: Direction, var door_open: bool, requests: [i64] }
+
+let TOP: i64 = 9
+
+func wanted(lift: Lift, above: bool) -> bool {
+    for r in lift.requests {
+        if above && r > lift.floor { return true }
+        if !above && r < lift.floor { return true }
+    }
+    false
+}
+
+func step(lift: Lift, visited: [i64]) {
+    if lift.door_open {
+        lift.door_open = false
+        return
+    }
+    if let i = lift.requests.index_of(lift.floor) {
+        lift.requests.remove(i);
+        lift.door_open = true
+        visited.push(lift.floor)
+        return
+    }
+    let up = wanted(lift, true)
+    let down = wanted(lift, false)
+    lift.direction = match lift.direction {
+        Direction.Up -> if up { Direction.Up } else if down { Direction.Down } else { Direction.Still }
+        Direction.Down -> if down { Direction.Down } else if up { Direction.Up } else { Direction.Still }
+        Direction.Still -> if up { Direction.Up } else if down { Direction.Down } else { Direction.Still }
+    }
+    match lift.direction {
+        Direction.Up -> if lift.floor < TOP { lift.floor += 1 }
+        Direction.Down -> if lift.floor > 0 { lift.floor -= 1 }
+        Direction.Still -> {}
+    }
+}
+
+public func main() -> i64 {
+    let lift = Lift { floor: 3, direction: Direction.Up, door_open: false, requests: [1, 6, 4] }
+    let visited: [i64] = []
+    for _ in 0..40 { step(lift, visited) }
+    if visited.len() != 3 { return 1 }
+    if visited[0] != 4 || visited[1] != 6 || visited[2] != 1 { return 2 }
+    if lift.door_open || lift.requests.len() != 0 { return 3 }
+    0
+}

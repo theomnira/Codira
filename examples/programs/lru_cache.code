@@ -1,0 +1,62 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A bounded cache that drops the entry used longest ago.
+
+class Slot[V] { let key: i64, var value: V, var used: i64 }
+class Cache[V] { capacity: usize, clock: i64, slots: [Slot[V]] }
+
+extend Cache[V] {
+    func touch(self) -> i64 {
+        self.clock += 1
+        self.clock
+    }
+
+    func get(self, key: i64) -> V? {
+        for s in self.slots {
+            if s.key == key {
+                s.used = self.touch()
+                return s.value
+            }
+        }
+        nil
+    }
+
+    func put(self, key: i64, value: V) {
+        for s in self.slots {
+            if s.key == key {
+                s.value = value
+                s.used = self.touch()
+                return
+            }
+        }
+        if self.slots.len() == self.capacity {
+            var oldest: usize = 0
+            for (i, s) in self.slots.enumerate() {
+                if s.used < self.slots[oldest].used { oldest = i }
+            }
+            self.slots.remove(oldest);
+        }
+        self.slots.push(Slot { key: key, value: value, used: self.touch() })
+    }
+}
+
+public func main() -> i64 {
+    let c: Cache[i64] = Cache { capacity: 2, clock: 0, slots: [] }
+    c.put(1, 10)
+    c.put(2, 20)
+    if let v = c.get(1) {
+        if v != 10 { return 1 }
+    } else {
+        return 1
+    }
+    c.put(3, 30)
+    if let _ = c.get(2) { return 2 }
+    if let v = c.get(3) {
+        if v != 30 { return 3 }
+    } else {
+        return 4
+    }
+    0
+}

@@ -1,0 +1,58 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A token bucket per client, with the invariant that a bucket never holds
+//! more than its capacity or less than nothing.
+
+struct Bucket { client: i64, tokens: i64, updated: i64 }
+
+let CAPACITY: i64 = 5
+let PER_TICK: i64 = 1
+
+func refill(tokens: i64, elapsed: i64) -> i64
+    requires tokens >= 0 && tokens <= CAPACITY
+    requires elapsed >= 0 && elapsed < 1000000
+    ensures result >= tokens && result <= CAPACITY
+{
+    let grown = tokens + elapsed * PER_TICK
+    if grown > CAPACITY { CAPACITY } else { grown }
+}
+
+class Limiter { buckets: [Bucket] }
+
+func allow(limiter: Limiter, client: i64, now: i64) -> bool {
+    var i: usize = 0
+    while i < limiter.buckets.len() {
+        var b = limiter.buckets[i]
+        if b.client == client {
+            let elapsed = now - b.updated
+            if b.tokens >= 0 && b.tokens <= CAPACITY && elapsed >= 0 && elapsed < 1000000 {
+                b.tokens = refill(b.tokens, elapsed)
+            }
+            b.updated = now
+            let granted = b.tokens > 0
+            if granted { b.tokens -= 1 }
+            limiter.buckets[i] = b
+            return granted
+        }
+        i += 1
+    }
+    limiter.buckets.push(Bucket { client: client, tokens: CAPACITY - 1, updated: now })
+    true
+}
+
+public func main() -> i64 {
+    let limiter = Limiter { buckets: [] }
+    var granted = 0
+    for i in 0..10 {
+        if allow(limiter, 7, 0) { granted += 1 }
+    }
+    if granted != 5 { return 1 }
+    if allow(limiter, 7, 0) { return 2 }
+    if !allow(limiter, 7, 2) { return 3 }
+    if !allow(limiter, 7, 2) { return 4 }
+    if allow(limiter, 7, 2) { return 5 }
+    if !allow(limiter, 8, 2) { return 6 }
+    0
+}

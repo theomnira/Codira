@@ -1,0 +1,54 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A binary protocol frame: magic, length, payload, checksum. Bad input is an
+//! error value, never a panic.
+
+import std.result.result.{Result}
+
+enum FrameError { TooShort, BadMagic(u8), BadLength(usize), BadChecksum }
+
+struct Frame { kind: u8, payload: [u8] }
+
+func checksum(bytes: [u8]) -> u8 {
+    var sum: u8 = 0
+    for b in bytes { sum = sum ^ b }
+    sum
+}
+
+func encode(kind: u8, payload: [u8]) -> [u8] {
+    let out: [u8] = [126, kind, payload.len() as u8]
+    out.append(payload)
+    out.push(checksum(out))
+    out
+}
+
+func decode(bytes: [u8]) -> Result[Frame, FrameError] {
+    if bytes.len() < 4 { return Result.Err(FrameError.TooShort) }
+    if bytes[0] != 126 { return Result.Err(FrameError.BadMagic(bytes[0])) }
+    let n = bytes[2] as usize
+    if bytes.len() != n + 4 { return Result.Err(FrameError.BadLength(n)) }
+    if checksum(bytes[0..n + 3]) != bytes[n + 3] { return Result.Err(FrameError.BadChecksum) }
+    Result.Ok(Frame { kind: bytes[1], payload: bytes[3..n + 3] })
+}
+
+public func main() -> i64 {
+    let wire = encode(2, [10, 20, 30])
+    match decode(wire) {
+        Result.Ok(f) -> if f.kind != 2 || f.payload.len() != 3 || f.payload[2] != 30 { return 1 }
+        Result.Err(_) -> return 2
+    }
+    let flipped = wire.copy()
+    flipped[4] = 99
+    match decode(flipped) {
+        Result.Err(FrameError.BadChecksum) -> {}
+        _ -> return 3
+    }
+    if !decode([1, 2]).is_err() { return 4 }
+    // Every truncation is refused, none panics.
+    for n in 0..wire.len() {
+        if decode(wire[0..n]).is_ok() { return 5 }
+    }
+    0
+}

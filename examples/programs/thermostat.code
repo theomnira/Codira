@@ -1,0 +1,53 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A heating controller: hysteresis, a minimum off time that protects the
+//! compressor, and a latched fault when the sensor gives nonsense.
+
+enum Mode { Idle, Heating, Cooldown(since: i64), Fault(reading: i64) }
+
+struct Controller { mode: Mode, target: i64, switches: i64 }
+
+let BAND: i64 = 5
+let MIN_OFF: i64 = 3
+
+extend Controller {
+    func step(inout self, now: i64, reading: i64) -> bool {
+        if reading < -400 || reading > 1200 {
+            self.mode = Mode.Fault(reading)
+        }
+        self.mode = match self.mode {
+            Mode.Idle -> if reading < self.target - BAND {
+                self.switches += 1
+                Mode.Heating
+            } else {
+                Mode.Idle
+            }
+            Mode.Heating -> if reading > self.target + BAND { Mode.Cooldown(now) } else { Mode.Heating }
+            Mode.Cooldown(since) -> if now - since >= MIN_OFF { Mode.Idle } else { Mode.Cooldown(since) }
+            Mode.Fault(bad) -> Mode.Fault(bad)
+        }
+        self.heating()
+    }
+
+    func heating(self) -> bool {
+        match self.mode { Mode.Heating -> true, _ -> false }
+    }
+}
+
+public func main() -> i64 {
+    var c = Controller { mode: Mode.Idle, target: 200, switches: 0 }
+    let readings = [210, 190, 199, 204, 206, 150, 150, 150, 150, 150, 5000, 190]
+    var on: [bool] = []
+    for (now, r) in readings.enumerate() {
+        on.push(c.step(now as i64, r))
+    }
+    if on[0] || !on[1] || !on[3] || on[4] { return 1 }
+    // Cooldown keeps it off although the room is cold.
+    if on[5] || on[6] { return 2 }
+    if !on[8] { return 3 }
+    if on[10] || on[11] { return 4 }
+    if c.switches != 2 { return 5 }
+    0
+}

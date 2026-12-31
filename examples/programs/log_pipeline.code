@@ -1,0 +1,48 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Three stages joined by channels: parse lines, keep the errors, count them
+//! per service.
+
+struct Record { service: i64, level: i64 }
+
+func parse(lines: [str], out: Channel[Record]) {
+    for line in lines {
+        let fields = line.split(" ")
+        if fields.len() == 2 {
+            if let service = fields[0].parse_i64() {
+                let level = if fields[1] == "ERROR" { 2 } else { 1 }
+                out <- Record { service: service, level: level }
+            }
+        }
+    }
+    out <- Record { service: -1, level: 0 }
+}
+
+func keep_errors(input: Channel[Record], out: Channel[i64]) {
+    loop {
+        let r = <-input
+        if r.service < 0 { break }
+        if r.level >= 2 { out <- r.service }
+    }
+    out <- -1
+}
+
+public func main() -> i64 {
+    let lines = ["1 ERROR", "2 INFO", "2 ERROR", "1 ERROR", "garbage", "x ERROR"]
+    let counts = array_filled(0, 3)
+    scope {
+        let records = channel(2)
+        let errors = channel(2)
+        spawn parse(lines, records)
+        spawn keep_errors(records, errors)
+        loop {
+            let service = <-errors
+            if service < 0 { break }
+            counts[service as usize] += 1
+        }
+    }
+    if counts[1] != 2 || counts[2] != 1 { return 1 }
+    0
+}
