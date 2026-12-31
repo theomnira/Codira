@@ -293,11 +293,32 @@ jobs:
 
       - name: Test (debug)
         working-directory: ${{ runner.workspace }}/build/debug
-        run: ctest -C Debug
+        run: ctest -C Debug --output-on-failure --timeout 180
+
+      # Run one test by itself and, if it is still there, print what each of
+      # its threads is waiting in.
+      - name: Show where a failed Windows test waits
+        if: failure() && runner.os == 'Windows'
+        working-directory: ${{ runner.workspace }}/build/debug
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -Filter CodiraRuntimeTests.exe | Select-Object -First 1
+          $test = '"function can marshal bool"'
+          $p = Start-Process $exe.FullName -ArgumentList $test -PassThru -RedirectStandardOutput out.txt
+          Start-Sleep -Seconds 60
+          Get-Content out.txt
+          if ($p.HasExited) {
+            "the test ended with exit code $($p.ExitCode)"
+          } else {
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            $symbols = "$($exe.DirectoryName);${{ github.workspace }}\target\debug;${{ github.workspace }}\target\debug\deps"
+            & $cdb -pv -p $p.Id -y $symbols -c "~*kn 40; q"
+            Stop-Process -Id $p.Id -Force
+          }
 
       - name: Test (release)
         working-directory: ${{ runner.workspace }}/build/release
-        run: ctest -C Release
+        run: ctest -C Release --output-on-failure --timeout 180
 
   style:
     name: Check Style
