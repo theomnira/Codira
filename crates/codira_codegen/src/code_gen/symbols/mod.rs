@@ -113,8 +113,8 @@ fn gen_prototype_from_dispatch_entry<'ink>(
     }
 }
 
-/// The definition of a garbage-collected struct that has no
-/// `codira_hir::Struct` behind it: a function type or a closure environment
+/// The definition of a struct that has no `codira_hir::Struct` behind it: a
+/// function type, a closure environment, a channel or a session endpoint
 /// (see `ir::closures`).
 fn gen_synthetic_type_definition<'ink>(
     context: &IrValueContext<'ink, '_, '_>,
@@ -173,7 +173,7 @@ fn gen_synthetic_type_definition<'ink>(
                 .len()
                 .try_into()
                 .expect("could not convert num_fields to smaller bit size"),
-            memory_kind: abi::StructMemoryKind::Gc,
+            memory_kind: def.memory_kind,
         }),
     }
 }

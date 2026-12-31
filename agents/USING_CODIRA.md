@@ -3356,7 +3356,9 @@ public func sum_of_squares(n: i32) -> i32 {
   `scope` and freed when it ends. A channel is only *used*: `ch <- v`, `<-ch`, or passed to a
   function or `spawn`. It cannot be stored, returned, copied into another
   binding or made the value of a block -- that is what keeps it from
-  outliving its scope.
+  outliving its scope. A `public` function may take a channel or a session
+  endpoint, so that other modules can call it; the host cannot, since it has
+  no way to make one.
 - `let inboxes = channels(count, capacity)` creates `count` channels at once,
   a `Channels[T]`, when the number is only known as the program runs. It
   follows the rules of a channel: it is only indexed, asked its `len()`, or

@@ -139,6 +139,7 @@ impl DynImpl {
             guid: Guid::from_str(&self.guid_string(db)),
             fields,
             ir_type: self.object_type(hir_types),
+            memory_kind: codira_abi::StructMemoryKind::Gc,
         }
     }
 }

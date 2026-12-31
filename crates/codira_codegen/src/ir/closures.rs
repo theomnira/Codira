@@ -57,7 +57,7 @@ use std::{
     sync::Arc,
 };
 
-use codira_abi::Guid;
+use codira_abi::{self as abi, Guid};
 use codira_hir::{
     mono::{self, Instance},
     ExprId, HirDatabase, InferenceResult, IntTy, ModuleDef, Pat, PatId, Ty, TyKind,
@@ -120,14 +120,15 @@ pub(crate) struct FnValueTarget {
     pub creator_infer: Arc<InferenceResult>,
 }
 
-/// A garbage-collected struct the runtime needs type information for that
-/// has no `codira_hir::Struct` behind it: a function type, or a closure
-/// environment.
+/// A struct the runtime needs type information for that has no
+/// `codira_hir::Struct` behind it: a function type, a closure environment, a
+/// channel or a session endpoint.
 pub(crate) struct SyntheticStruct<'ink> {
     pub name: String,
     pub guid: Guid,
     pub fields: Vec<(String, Arc<TypeId>)>,
     pub ir_type: StructType<'ink>,
+    pub memory_kind: abi::StructMemoryKind,
 }
 
 /// Every function-value target of a module group, and every function type it
@@ -140,6 +141,8 @@ pub(crate) struct FnValueTargets {
     /// The guid strings of the function types the group mentions, sorted so
     /// their definitions come out in a stable order.
     fn_types: BTreeSet<String>,
+    /// The channel and session types the signatures name, by guid string.
+    handle_types: BTreeSet<String>,
     /// The trait object types the group mentions, by guid string, with how
     /// many methods (code cells) their objects start with.
     dyn_types: std::collections::BTreeMap<String, usize>,
@@ -253,6 +256,7 @@ impl FnValueTargets {
             let sig = unit.instance.sig(db);
             for ty in sig.params().iter().chain(std::iter::once(sig.ret())) {
                 targets.note_fn_types(db, ty);
+                targets.note_handle_types(db, ty);
             }
         }
         for def in module_group
@@ -291,6 +295,22 @@ impl FnValueTargets {
             self.note_fn_types(db, &capture.ty);
         }
         self.targets.push(target);
+    }
+
+    /// A library that exports a signature naming a channel or a session
+    /// endpoint must define that type, or it cannot be loaded.
+    fn note_handle_types(&mut self, db: &dyn HirDatabase, ty: &Ty) {
+        use codira_hir::TypeWalk;
+        ty.walk(&mut |inner| {
+            if matches!(
+                inner.interned(),
+                TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..)
+            ) {
+                if let Some(name) = inner.guid_string(db) {
+                    self.handle_types.insert(name);
+                }
+            }
+        });
     }
 
     fn note_fn_types(&mut self, db: &dyn HirDatabase, ty: &Ty) {
@@ -446,7 +466,8 @@ impl FnValueTargets {
     }
 
     /// The type definitions this group must give the runtime: one per
-    /// function type it mentions, and one per closure environment.
+    /// function, channel and session type it mentions, and one per closure
+    /// environment.
     pub fn synthetic_structs<'ink>(
         &self,
         db: &dyn HirDatabase,
@@ -464,8 +485,18 @@ impl FnValueTargets {
                 guid: Guid::from_str(name),
                 fields: vec![("cell".to_string(), usize_id.clone())],
                 ir_type: cell_only,
+                memory_kind: abi::StructMemoryKind::Gc,
             })
             .collect();
+        // A channel or session endpoint is a handle the size of a `usize`.
+        // It has no fields, so the host can neither read nor make one.
+        structs.extend(self.handle_types.iter().map(|name| SyntheticStruct {
+            name: name.clone(),
+            guid: Guid::from_str(name),
+            fields: Vec::new(),
+            ir_type: cell_only,
+            memory_kind: abi::StructMemoryKind::Value,
+        }));
         // A trait object type: one cell per method, which every object of
         // it starts with.
         for (name, &cells) in &self.dyn_types {
@@ -480,6 +511,7 @@ impl FnValueTargets {
                 guid: Guid::from_str(name),
                 fields,
                 ir_type,
+                memory_kind: abi::StructMemoryKind::Gc,
             });
         }
         // The objects made from each value type.
@@ -502,6 +534,7 @@ impl FnValueTargets {
                 guid: Guid::from_str(&env_guid_string(db, target)),
                 fields,
                 ir_type: Self::object_type(target, hir_types),
+                memory_kind: abi::StructMemoryKind::Gc,
             });
         }
         structs
