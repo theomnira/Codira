@@ -15,7 +15,10 @@
 //! mismatches it saw; every test requires zero. A collection that misses a
 //! thread's roots shows up as a mismatch (or as a crash on a reused cell).
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        PoisonError, RwLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,11 @@ use codira_runtime::Runtime;
 use codira_test::{CompileAndRunTestDriver, CompileTestDriver};
 
 const BLOCK: usize = 64 * 1024;
+
+/// A reload waits until no thread of the *process* is inside Codira code, and
+/// the tests of this file share one. The reload test runs alone, the others
+/// together.
+static PROCESS: RwLock<()> = RwLock::new(());
 
 const SOURCE: &str = r"
     public class Leaf { a: i64, b: i64, c: i64, d: i64 }
@@ -111,6 +119,7 @@ impl Drop for SetOnDrop<'_> {
 /// the tasks' live objects.
 #[test]
 fn host_collections_while_tasks_run_free_nothing_live() {
+    let _process = PROCESS.read().unwrap_or_else(PoisonError::into_inner);
     let driver = CompileAndRunTestDriver::new(SOURCE, |builder| builder)
         .expect("Failed to build test driver");
     let gc = driver.runtime.gc();
@@ -141,6 +150,7 @@ fn host_collections_while_tasks_run_free_nothing_live() {
 /// aborted the process.
 #[test]
 fn heap_limit_collections_while_tasks_run_free_nothing_live() {
+    let _process = PROCESS.read().unwrap_or_else(PoisonError::into_inner);
     let driver = CompileAndRunTestDriver::new(SOURCE, |builder| builder.heap_limit(32 * BLOCK))
         .expect("Failed to build test driver");
     for _ in 0..4 {
@@ -148,7 +158,10 @@ fn heap_limit_collections_while_tasks_run_free_nothing_live() {
         assert_eq!(bad, 0, "a collection freed an object a task still used");
     }
     let gc = driver.runtime.gc();
-    assert!(gc.emergency_collections() > 0, "the cap was never reached");
+    // In stress mode the collections it forces keep the heap below the cap.
+    if !codira_memory::gc::frames::stress() {
+        assert!(gc.emergency_collections() > 0, "the cap was never reached");
+    }
     assert!(gc.committed_bytes() <= 32 * BLOCK);
 }
 
@@ -156,6 +169,7 @@ fn heap_limit_collections_while_tasks_run_free_nothing_live() {
 /// and from a host thread.
 #[test]
 fn heap_limit_and_host_collections_together() {
+    let _process = PROCESS.read().unwrap_or_else(PoisonError::into_inner);
     let driver = CompileAndRunTestDriver::new(SOURCE, |builder| builder.heap_limit(32 * BLOCK))
         .expect("Failed to build test driver");
     let gc = driver.runtime.gc();
@@ -179,6 +193,7 @@ fn heap_limit_and_host_collections_together() {
 /// Two host threads call into Codira code at once while a third collects.
 #[test]
 fn concurrent_host_calls_and_collections() {
+    let _process = PROCESS.read().unwrap_or_else(PoisonError::into_inner);
     let driver = CompileAndRunTestDriver::new(SOURCE, |builder| builder.heap_limit(32 * BLOCK))
         .expect("Failed to build test driver");
     let gc = driver.runtime.gc();
@@ -218,6 +233,7 @@ fn concurrent_host_calls_and_collections() {
 /// update after that thread leaves performs it -- without a new file event.
 #[test]
 fn a_reload_waits_until_no_thread_runs_codira_code() {
+    let _process = PROCESS.write().unwrap_or_else(PoisonError::into_inner);
     let mut compiler = CompileTestDriver::from_file("public func value() -> i64 { 1 }");
     // Safety: we compiled the library ourselves.
     let mut runtime =

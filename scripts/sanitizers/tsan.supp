@@ -7,4 +7,4 @@
 # glibc reports it, which includes the thread's static TLS block at the
 # top; the parked thread keeps writing its own TLS (parking_lot's
 # per-thread data while it waits). TESTING.md, issue "stack scan reads TLS".
-race:*World*stack_words*
+race:*gc::frames::push_words*

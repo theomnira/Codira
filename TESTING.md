@@ -368,8 +368,8 @@ the code.
   waits (`parking_lot`'s per-thread data inside `Condvar::wait`, in a
   second collector waiting for the first), so the collector's conservative
   scan races with those writes: ThreadSanitizer reports it as a data race
-  (63 reports in one run of `codira_memory`'s tests, all with
-  `World::stack_words` on one side). A parked thread holds no GC references
+  (63 reports in one run of `codira_memory`'s tests, all with the scan's
+  `frames::push_words` on one side). A parked thread holds no GC references
   in that memory, so liveness is not affected, but it is a data race by the
   memory model. `scripts/sanitizers/tsan.supp` suppresses exactly this.
   Fix belongs to the stack-scan / stack-map work: scan from the stack
