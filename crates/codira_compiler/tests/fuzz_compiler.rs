@@ -6,7 +6,8 @@
 //! - The compiler fuzzing gate, on stable Rust: a seeded mutation fuzzer over a
 //!   corpus of real Codira sources (`std/`, `examples/`, and the seeds below).
 //!   Every mutated program goes through the parser and the type checker; those
-//!   that type-check also go through code generation. The compiler may reject a
+//!   that type-check also go through both code generators, LLVM and Cranelift.
+//!   Type checking includes the contract prover. The compiler may reject a
 //!   program with diagnostics, but must never panic. A panic is reported with
 //!   the seed, the case number and the program, written to
 //!   `CARGO_TARGET_TMPDIR/fuzz/`. What ends the process instead (a stack
@@ -301,6 +302,55 @@ func id[T](x: T) -> T { x }
 func add(a: i64, b: i64) -> i64 { a + b }
 public func main(a: i64) -> i64 requires a > 0 { id(add(a, 1)) / a }
 "#,
+    // Contracts, so that mutants drive the prover: loop invariants and
+    // measures, ghost values, refinements, the heap and quantifiers.
+    r#"
+public type Positive = i64 { v | v > 0 }
+public func half(x: Positive) -> i64
+    ensures result >= 0 && result < x
+{ x / 2 }
+public func sum_to(n: i64) -> i64
+    requires n >= 0 && n <= 1000
+    ensures result >= 0
+{
+    ghost let limit = n
+    var i = 0
+    var s = 0
+    while i < n
+        invariant i >= 0 && i <= limit
+        invariant s >= 0 && s <= i * 1000
+        decreases n - i
+    {
+        i += 1
+        s += i
+    }
+    s
+}
+public func call_half() -> i64 { half(9) }
+"#,
+    r#"
+public class Counter { n: i64 }
+public func bump(c: Counter)
+    requires c.n < 100
+    modifies c
+    ensures c.n == old(c.n) + 1
+{ c.n = c.n + 1 }
+public func put(a: [i64], i: usize, j: usize)
+    requires i < a.len() && j < a.len() && i != j
+    modifies a
+    ensures a[i] == 5 && a[j] == old(a[j]) && a.len() == old(a.len())
+{ a[i] = 5 }
+public func zero(a: [i64])
+    modifies a
+    ensures forall k in 0..a.len(): a[k] == 0
+{
+    var i: usize = 0
+    while i < a.len()
+        invariant i <= a.len()
+        invariant forall k in 0..i: a[k] == 0
+    { a[i] = 0; i += 1 }
+}
+"#,
 ];
 
 fn corpus() -> Vec<String> {
@@ -503,6 +553,11 @@ impl Compiler {
                 if codegen {
                     // A refusal to generate code is an error, not a crash.
                     let _ = driver.write_all_assemblies(false);
+                    // The development backend is a second code generator.
+                    // It compiles what one function reaches.
+                    for entry in entry_names(text) {
+                        let _ = codira_cranelift::compile(driver.db(), entry);
+                    }
                 }
                 Outcome::Compiled
             }
@@ -517,6 +572,17 @@ impl Compiler {
                 .unwrap_or_else(|| panic_message(&payload))
         })
     }
+}
+
+/// Up to four names that follow `func` in `text`, to compile from.
+fn entry_names(text: &str) -> impl Iterator<Item = &str> {
+    text.split("func ")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+            (end > 0).then(|| &rest[..end])
+        })
+        .take(4)
 }
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {

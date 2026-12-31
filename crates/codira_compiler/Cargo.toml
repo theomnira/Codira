@@ -36,6 +36,8 @@ yansi-term = { workspace = true }
 
 [dev-dependencies]
 codira_image = { path = "../codira_image" }
+# The compiler fuzzer drives the second code generator too.
+codira_cranelift = { path = "../codira_cranelift" }
 # The importability ratchet loads what it builds.
 codira_runtime = { path = "../codira_runtime" }
 tempfile = { workspace = true }
