@@ -14,8 +14,8 @@ fail and the rest to carry on.
 
 Functional:
 
-- A panic, running out of memory, stack overflow, a passed deadline and a
-  cancellation each end the call they happen in with an error that says which.
+- A panic, a failed run-time check, running out of memory, stack overflow, a
+  passed deadline and a cancellation each end the call they happen in with an error that says which.
 - The same runtime answers the next call.
 - Calls made with plain `invoke` behave as before.
 
@@ -56,6 +56,7 @@ deciding to take it.
 |---|---|---|
 | Panic in compiled code | the guarded panic entry | the panic |
 | Panic raised by a runtime function, `@budget` exhausted | `report_panic`, the fuel hooks | the runtime function, which owns nothing by then |
+| Trap: a `@runtime_checked` precondition that fails (reported as a panic; Linux) | the handler of the trap signal | the trap |
 | Out of memory | the allocator, after a full collection | the failed allocation |
 | Stack overflow | an allocation with under 96 KiB of stack left, or the fault on the protected zone | the allocation, or the faulting frame |
 | Deadline, cancellation | the caller, then the call thread | its next safe instant |
@@ -121,7 +122,8 @@ transaction, or build the new value and publish it last.
 
 - A panic in a task the call spawned still ends the process, on whichever
   thread the task ran.
-- `exit` ends the process.
+- `exit` ends the process, and so does a failed run-time check while the call
+  has a scope or transaction open, or away from Linux.
 - The collector scans stacks conservatively. The unused stack is cleared after
   a fault, but a stale word elsewhere could still keep what the failed call
   built alive until it is overwritten.

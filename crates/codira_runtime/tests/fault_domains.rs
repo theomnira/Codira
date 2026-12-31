@@ -104,6 +104,10 @@ let SLOW: i64 = churn(200000000)
 
 public func slow() -> i64 { SLOW }
 
+// A host is not held to `requires`: the entry check is what stops it.
+@runtime_checked
+public func checked(n: i64) -> i64 requires n > 0 { n }
+
 public func spin(seed: i64) -> i64 {
     var x = seed
     while x != 0 || seed != 0 {
@@ -246,6 +250,27 @@ fn a_stack_overflow_ends_the_call() {
             .unwrap_or_else(|e: codira_runtime::InvokeErr<'_, (i64, i64)>| panic!("{e}"));
         let unguarded: i64 = runtime.invoke(function, (0i64, 100i64)).unwrap();
         assert_eq!(shallow, unguarded);
+    }
+}
+
+#[test]
+fn a_failed_run_time_check_ends_the_call() {
+    // The trap is caught by the same handlers as a stack overflow.
+    if !STACK_CONTAINED {
+        return;
+    }
+    let driver = driver();
+    let runtime = &driver.runtime;
+    for limits in [Limits::new(), Limits::on_this_thread()] {
+        for _ in 0..20 {
+            let (kind, report) = fault_of(runtime, "checked", (0i64,), &limits);
+            assert_eq!(kind, FaultKind::Panic);
+            assert!(report.contains("run-time check"), "{report}");
+            let kept: i64 = runtime
+                .invoke_contained("checked", (5i64,), &limits)
+                .unwrap_or_else(|e: codira_runtime::InvokeErr<'_, (i64,)>| panic!("{e}"));
+            assert_eq!(kept, 5);
+        }
     }
 }
 

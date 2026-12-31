@@ -762,7 +762,8 @@ mod unix {
         })
     }
 
-    /// The fault on a call's protected zone.
+    /// The fault on a call's protected zone, and the trap compiled code
+    /// executes where a run-time check fails.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -780,27 +781,94 @@ mod unix {
         /// More than any signal frame the kernel pushes.
         const SIGNAL_FRAME: usize = 16 << 10;
 
-        /// The handler ours replaced, which gets every other fault. Never
+        /// The signal `llvm.trap` raises.
+        #[cfg(target_arch = "x86_64")]
+        const TRAP_SIGNAL: libc::c_int = libc::SIGILL;
+        #[cfg(target_arch = "aarch64")]
+        const TRAP_SIGNAL: libc::c_int = libc::SIGTRAP;
+
+        type Handler = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+
+        /// The handlers ours replaced, which get every other fault. Never
         /// freed.
-        static PREVIOUS: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
+        static PREVIOUS_SEGV: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
+        static PREVIOUS_TRAP: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
 
         pub(super) fn install() {
-            // Safety: a plain `sigaction`; the handler reads atomics and
-            // thread-locals this thread has already initialized, and passes
-            // what is not its own on.
+            install_one(libc::SIGSEGV, segv, &PREVIOUS_SEGV);
+            install_one(TRAP_SIGNAL, trap, &PREVIOUS_TRAP);
+        }
+
+        fn install_one(signal: libc::c_int, handler: Handler, keep: &AtomicPtr<libc::sigaction>) {
+            // Safety: a plain `sigaction`; the handlers read atomics and
+            // thread-locals this thread has already initialized, and pass
+            // what is not their own on.
             unsafe {
                 let previous = Box::into_raw(Box::new(std::mem::zeroed::<libc::sigaction>()));
-                libc::sigaction(libc::SIGSEGV, std::ptr::null(), previous);
-                PREVIOUS.store(previous, Ordering::SeqCst);
+                libc::sigaction(signal, std::ptr::null(), previous);
+                keep.store(previous, Ordering::SeqCst);
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = handler as *const () as usize;
                 action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                 libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut());
+                libc::sigaction(signal, &action, std::ptr::null_mut());
             }
         }
 
-        extern "C" fn handler(
+        /// Gives a fault that is not ours to the handler before ours.
+        fn pass_on(
+            keep: &AtomicPtr<libc::sigaction>,
+            signal: libc::c_int,
+            info: *mut libc::siginfo_t,
+            context: *mut libc::c_void,
+        ) {
+            let previous = keep.load(Ordering::SeqCst);
+            // Safety: stored before our handler was installed; what it names
+            // was a valid disposition of this signal.
+            unsafe {
+                let action = &*previous;
+                if action.sa_sigaction == libc::SIG_DFL || action.sa_sigaction == libc::SIG_IGN {
+                    libc::sigaction(signal, previous, std::ptr::null_mut());
+                } else if action.sa_flags & libc::SA_SIGINFO != 0 {
+                    let chained: Handler = std::mem::transmute(action.sa_sigaction);
+                    chained(signal, info, context);
+                } else {
+                    let chained: extern "C" fn(libc::c_int) =
+                        std::mem::transmute(action.sa_sigaction);
+                    chained(signal);
+                }
+            }
+        }
+
+        extern "C" fn trap(
+            signal: libc::c_int,
+            info: *mut libc::siginfo_t,
+            context: *mut libc::c_void,
+        ) {
+            // Safety: the kernel passes a valid `ucontext_t`.
+            let pc = unsafe {
+                let context = &*context.cast::<libc::ucontext_t>();
+                #[cfg(target_arch = "x86_64")]
+                let pc = context.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+                #[cfg(target_arch = "aarch64")]
+                let pc = context.uc_mcontext.pc as usize;
+                pc
+            };
+            if let Some(domain) = current() {
+                // As for an overflow: joining tasks or rolling back is more
+                // than a signal stack has room for.
+                if preempt::in_codira_code(pc) && domain.nothing_open() {
+                    domain
+                        .report
+                        .borrow_mut()
+                        .push_str("a run-time check failed: compiled code executed a trap");
+                    domain.throw(FaultKind::Panic);
+                }
+            }
+            pass_on(&PREVIOUS_TRAP, signal, info, context);
+        }
+
+        extern "C" fn segv(
             signal: libc::c_int,
             info: *mut libc::siginfo_t,
             context: *mut libc::c_void,
@@ -849,27 +917,7 @@ mod unix {
                     }
                 }
             }
-            // Not ours.
-            let previous = PREVIOUS.load(Ordering::SeqCst);
-            // Safety: stored before this handler was installed; what it
-            // names was a valid disposition of this signal.
-            unsafe {
-                let action = &*previous;
-                if action.sa_sigaction == libc::SIG_DFL || action.sa_sigaction == libc::SIG_IGN {
-                    libc::sigaction(signal, previous, std::ptr::null_mut());
-                } else if action.sa_flags & libc::SA_SIGINFO != 0 {
-                    let chained: extern "C" fn(
-                        libc::c_int,
-                        *mut libc::siginfo_t,
-                        *mut libc::c_void,
-                    ) = std::mem::transmute(action.sa_sigaction);
-                    chained(signal, info, context);
-                } else {
-                    let chained: extern "C" fn(libc::c_int) =
-                        std::mem::transmute(action.sa_sigaction);
-                    chained(signal);
-                }
-            }
+            pass_on(&PREVIOUS_SEGV, signal, info, context);
         }
     }
 }
