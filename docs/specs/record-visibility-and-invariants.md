@@ -164,10 +164,10 @@ public func view(data: usize, n: usize) -> View
 
 ### 2.7 Calls in contracts and one-expression functions
 
-- A **contract clause may not call a function.** The front end rejects any
-  call in one (`a call is not allowed in a contract clause or ghost code`):
-  clauses are erased before code generation. Write the field instead
-  (`requires i < self.n`, not `requires i < self.len()`).
+- A **contract clause may call a function** whose whole body is one
+  expression and which has no side effect and no `inout` parameter, so
+  `requires i < self.len()` means the same as `requires i < self.n`. Any other
+  call is rejected: clauses are erased before code generation.
 - A **call in code** of a function whose whole body is one expression (a
   field read, an `if`/`else` expression, a record literal; not generic,
   not `extern`) has that expression's value in the verifier, unfolded up to
@@ -181,8 +181,8 @@ public func view(data: usize, n: usize) -> View
   always reported unproven.
 - Region clauses in an invariant are trusted for the value's lifetime; use
   after free is not detected.
-- Calls in contract clauses are rejected, so an invariant (or any other
-  clause) cannot call helper functions.
+- A clause can call only one-expression helpers: not a function with
+  statements, a generic one, or one deeper than four calls.
 
 ## 4. Tested by
 

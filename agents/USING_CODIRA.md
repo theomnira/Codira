@@ -4098,8 +4098,26 @@ func sum_to(n: i64) -> i64
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
-  executable code may not read a ghost binding, and clauses may not call,
-  assign or loop.
+  executable code may not read a ghost binding, and clauses may not assign or
+  loop.
+- A clause may read a module-level `let` whose value is known at compile time,
+  and may call a function whose whole body is one expression and which has no
+  side effect (not generic, not `extern`, no `inout` parameter; nested at most
+  four calls deep). The clause means the value of that expression; the
+  callee's own clauses are not checked by it.
+
+  ```codira
+  let LIMIT: i64 = 100
+  func is_even(x: i64) -> bool { x % 2 == 0 }
+
+  func half(x: i64) -> i64
+      requires is_even(x)
+      requires x >= 0 && x <= LIMIT
+      ensures result * 2 == x
+  {
+      x / 2
+  }
+  ```
 - `a ==> b` is logical implication (`!a || b`) and `a <==> b` equivalence
   of two booleans. Both bind looser than every other operator (`||` and
   `&&` included), so `result == 0 ==> (has & needs) == needs` and
@@ -4264,11 +4282,10 @@ func sum_to(n: i64) -> i64
   whose whole body is one expression (`self.n`, an `if`/`else` expression, a
   record literal; not generic, not `extern`) has that expression's value, so
   `if i < v.len() { v.get(i) }` proves `get`'s `requires i < self.n` when
-  `len` is `{ self.n }`. Contract clauses themselves still may not call
-  functions (they are erased before code generation, so the front end
-  rejects any call in one); write the field instead. A read of a lazily
+  `len` is `{ self.n }`. A contract clause may call such a function too, if
+  it has no side effect (`requires i < self.len()`). A read of a lazily
   initialised `let` is not unfolded: it has its initializer's postconditions
-  and nothing more.
+  and nothing more, and a clause may not read one.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
