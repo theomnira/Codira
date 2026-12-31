@@ -49,16 +49,26 @@ fn ok(source: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// The canonical form of a scratch directory, as a program can use it: on
+/// Windows, `canonicalize` puts a `\\?\` prefix on the path, and such a path
+/// takes no `/` separators, which the path modules write; it is dropped.
+fn canonical(scratch: &tempfile::TempDir) -> PathBuf {
+    let root = scratch.path().canonicalize().unwrap();
+    match root.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) => PathBuf::from(rest),
+        None => root,
+    }
+}
+
+/// A path as the text of a Codira string literal.
+fn literal(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
 #[test]
 fn os_path_splits_joins_normalises_and_asks_the_file_system() {
     let scratch = tempfile::tempdir().unwrap();
-    // On Windows, `canonicalize` puts a `\\?\` prefix on the path, and such
-    // a path takes no `/` separators, which `join` writes; it is dropped.
-    let root = scratch.path().canonicalize().unwrap();
-    let root = match root.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        Some(rest) => std::path::PathBuf::from(rest),
-        None => root,
-    };
+    let root = canonical(&scratch);
     std::fs::create_dir(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/data.txt"), "x").unwrap();
     #[cfg(unix)]
@@ -109,7 +119,7 @@ public func main() {{
     println(f"{{link}} {{plain}}")
 }}
 "#,
-        root = root.display().to_string().replace('\\', "\\\\")
+        root = literal(&root)
     );
     let out = ok(&source);
     let expected_link = if cfg!(unix) {
@@ -131,7 +141,7 @@ public func main() {{
 #[test]
 fn a_pathlib_path_names_reads_writes_lists_and_removes_files() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let root = canonical(&scratch);
     let source = format!(
         r#"
 import std.pathlib.path.{{path_new, path_to_string, path_join, path_join_path, path_name, path_stem, path_suffix, path_suffixes, path_parent, path_exists, path_is_dir, path_is_file, path_absolute, path_cwd, path_home, path_stat, path_read_text, path_read_bytes, path_write_text, path_write_bytes, path_mkdir, path_rmdir, path_unlink, path_rename, path_iterdir, path_with_suffix, path_with_name}}
@@ -156,8 +166,8 @@ public func main() {{
     let rel = path_absolute(path_new("some/where"))
     let rel_abs = path_to_string(rel).starts_with("/")
     let cwd_abs = path_to_string(path_cwd()).starts_with("/")
-    let home_abs = path_to_string(path_home()).starts_with("/")
-    println(f"{{rel_abs}} {{cwd_abs}} {{home_abs}}")
+    println(f"{{rel_abs}} {{cwd_abs}}")
+    println(path_to_string(path_home()))
 
     // The file system.
     let root = path_new("{root}")
@@ -204,19 +214,27 @@ public func main() {{
     println(f"{{none}} {{no_stat}}")
 }}
 "#,
-        root = root.display()
+        root = literal(&root)
     );
     let out = ok(&source);
+    // The current directory starts with a drive on Windows rather than `/`.
+    let absolute = !cfg!(windows);
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .unwrap_or_else(|| "/".to_string());
     assert_eq!(
         out,
-        "archive.tar.gz\narchive.tar\n.gz\n2 .gz\n/data\n.\n/data/archive.tar.zip\n/data/other.txt\na/b\na/c\n/abs\ntrue true true\ntrue true false\ntrue héllo\nworld\ntrue 4 255\n12 true false false\ntrue true false\n2\nfalse true\ntrue true true false\ntrue true\n"
+        format!(
+            "archive.tar.gz\narchive.tar\n.gz\n2 .gz\n/data\n.\n/data/archive.tar.zip\n/data/other.txt\na/b\na/c\n/abs\n{absolute} {absolute}\n{home}\ntrue true false\ntrue héllo\nworld\ntrue 4 255\n12 true false false\ntrue true false\n2\nfalse true\ntrue true true false\ntrue true\n"
+        )
     );
 }
 
 #[test]
 fn os_lists_creates_renames_and_removes_and_reports_what_failed() {
     let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let root = canonical(&scratch);
     std::fs::write(root.join("seed.txt"), "x").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("seed.txt"), root.join("link")).unwrap();
@@ -258,11 +276,11 @@ public func main() {{
     println(f"{{bad_list}}")
     let entered = chdir(root + "/a").is_ok()
     let here = getcwd()
-    let ends = here.ends_with("/a")
+    let ends = here.ends_with("/a") || here.ends_with("\\a")
     println(f"{{entered}} {{ends}}")
 }}
 "#,
-        root = root.display()
+        root = literal(&root)
     );
     let out = ok(&source);
     // The seed file and the link, `one` (made), `a` (made): 2 directories,

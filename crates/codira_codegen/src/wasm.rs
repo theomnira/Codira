@@ -163,7 +163,7 @@ pub(crate) fn build_wasm_module(
 
     let object = ObjectFile::new(&target, &code_gen.target_machine, &module)
         .map_err(|e| refuse(e.to_string()))?;
-    let file = NamedTempFile::new().map_err(|e| refuse(e.to_string()))?;
+    let file = crate::assembly::temp_file().map_err(|e| refuse(e.to_string()))?;
     let symbols: Vec<String> = exports.iter().map(|f| f.name(db).to_string()).collect();
     object
         .into_shared_object(file.path(), &symbols, None)

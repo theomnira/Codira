@@ -7,10 +7,17 @@
 use std::{cell::OnceCell, io::Write, path::Path};
 
 use codira_target::spec;
-use inkwell::targets::{FileType, TargetMachine};
+use inkwell::{
+    attributes::AttributeLoc,
+    targets::{FileType, TargetMachine},
+};
 use tempfile::NamedTempFile;
 
-use crate::{code_gen::CodeGenerationError, image_link, linker};
+use crate::{
+    assembly::{retrying, temp_file},
+    code_gen::CodeGenerationError,
+    image_link, linker,
+};
 
 pub struct ObjectFile {
     target: spec::Target,
@@ -33,6 +40,7 @@ impl ObjectFile {
         if target.options.linker_flavor == spec::LinkerFlavor::Ld {
             ctors_to_init_array(module);
         }
+        probe_stack(target, module);
         let obj = target_machine
             .write_to_memory_buffer(module, FileType::Object)
             .map_err(|e| CodeGenerationError::MachineCodeError(e.to_string()))?;
@@ -59,8 +67,7 @@ impl ObjectFile {
     /// the first time it is needed.
     fn on_disk(&self) -> Result<&Path, anyhow::Error> {
         if self.obj_file.get().is_none() {
-            let mut file = tempfile::NamedTempFile::new()
-                .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+            let mut file = temp_file().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
             file.write_all(&self.obj)
                 .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
             // Single-threaded: nothing else can have set it since the check.
@@ -134,15 +141,30 @@ impl ObjectFile {
         output_path: &Path,
         runtime: &[u8],
     ) -> Result<(), anyhow::Error> {
-        let mut archive = tempfile::Builder::new()
-            .suffix(".a")
-            .tempfile()
+        let mut archive = retrying(|| tempfile::Builder::new().suffix(".a").tempfile())
             .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
         archive
             .write_all(runtime)
             .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
         linker::link_static_executable(self.on_disk()?, archive.path(), output_path)?;
         Ok(())
+    }
+
+    /// Links the object and the static library `runtime` into a WebAssembly
+    /// module that exports `exports`; returns its bytes.
+    pub fn into_web_module(
+        self,
+        runtime: &[u8],
+        exports: &[String],
+    ) -> Result<Vec<u8>, anyhow::Error> {
+        let mut archive = retrying(|| tempfile::Builder::new().suffix(".a").tempfile())
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        archive
+            .write_all(runtime)
+            .map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        let output = temp_file().map_err(CodeGenerationError::CouldNotCreateObjectFile)?;
+        linker::link_web_module(self.on_disk()?, archive.path(), output.path(), exports)?;
+        Ok(std::fs::read(output.path())?)
     }
 
     fn link_with_lld(
@@ -167,6 +189,25 @@ impl ObjectFile {
         linker.finalize()?;
 
         Ok(())
+    }
+}
+
+/// Has every function touch each page of a stack frame in turn.
+///
+/// A stack ends at a guard page, which turns an overflow into a fault. A
+/// frame larger than that page could step over it in one move and write into
+/// whatever lies below. Windows targets probe already.
+fn probe_stack(target: &spec::Target, module: &inkwell::module::Module<'_>) {
+    if target.options.is_like_windows || !matches!(target.arch.as_ref(), "x86_64" | "aarch64") {
+        return;
+    }
+    let probe = module
+        .get_context()
+        .create_string_attribute("probe-stack", "inline-asm");
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            function.add_attribute(AttributeLoc::Function, probe);
+        }
     }
 }
 

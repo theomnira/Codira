@@ -8,7 +8,7 @@
 //!   compiler's self-check: `validate` checks that an image is internally
 //!   consistent the way the Windows loader and `llvm-readobj` need it to be,
 //!   and `compare` says where two images differ, section by section.
-use crate::pe::{IMAGE_BASE, TIME_DATE_STAMP};
+use crate::pe::{DEBUG_TYPE_REPRO, IMAGE_BASE, TIME_DATE_STAMP};
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
     bytes
@@ -310,14 +310,28 @@ pub fn validate(bytes: &[u8]) -> Result<ImageInfo, String> {
     Ok(info)
 }
 
-/// Compares two images; `Ok` when they are the same apart from the header's
-/// time stamp. Otherwise says where they first differ.
+/// Where a reproducible image keeps its second time stamp: in the debug
+/// directory's "repro" entry.
+fn repro_stamp(image: &[u8]) -> Option<std::ops::Range<usize>> {
+    let info = parse(image).ok()?;
+    let (rva, size) = info.directories[6];
+    let at = info.rva_to_offset(rva)?;
+    let kind = u32::from_le_bytes(image.get(at + 12..at + 16)?.try_into().ok()?);
+    (size == 28 && kind == DEBUG_TYPE_REPRO).then_some(at + 4..at + 8)
+}
+
+/// Compares two images; `Ok` when they are the same apart from the time
+/// stamps, which each linker makes its own way. Otherwise says where they
+/// first differ.
 pub fn compare(expected: &[u8], actual: &[u8]) -> Result<(), String> {
     let mut a = expected.to_vec();
     let mut b = actual.to_vec();
     for image in [&mut a, &mut b] {
-        if let Some(stamp) = image.get_mut(TIME_DATE_STAMP) {
-            stamp.fill(0);
+        let repro = repro_stamp(image);
+        for stamp in [Some(TIME_DATE_STAMP), repro].into_iter().flatten() {
+            if let Some(stamp) = image.get_mut(stamp) {
+                stamp.fill(0);
+            }
         }
     }
     if a == b {

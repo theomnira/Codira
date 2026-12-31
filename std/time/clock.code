@@ -1,0 +1,71 @@
+// std/time/clock.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 30, 2026
+//
+// Functionality:
+// - `Clock`: a monotonic millisecond clock that code takes as an argument, so
+//   a test can decide what time it is. `clock_system()` reads the platform's
+//   monotonic clock and really sleeps; `clock_manual()` stands still until
+//   `advance_millis` (or `sleep_millis`, which advances it at once).
+//
+// A clock may be shared by tasks: a manual clock's time is read and moved
+// under a lock, and a system clock never changes. The idea of a
+// clock that tests control is the one of the `tick` crate of
+// microsoft/oxidizer; the code is Codira's own.
+
+import root.time.time.{duration_from_millis, duration_as_millis, instant_now, instant_elapsed, sleep, Instant};
+import root.sync.lock.{Lock, leaf_lock};
+
+// Shared between tasks: `at_millis` is only touched under `lock`, and no
+// other field changes (see `std.sync.lock` and `send::is_frozen_container`).
+@frozen_container
+public class Clock {
+    manual: bool,
+    // Guards a manual clock's time.
+    lock: Lock,
+    // A manual clock's time; a system clock does not use it.
+    at_millis: u64,
+    started: Instant,
+}
+
+// The platform's monotonic clock. It starts near zero.
+public func clock_system() -> Clock {
+    Clock { manual: false, lock: leaf_lock(), at_millis: 0, started: instant_now() }
+}
+
+// A clock that moves only when told to.
+public func clock_manual() -> Clock {
+    Clock { manual: true, lock: leaf_lock(), at_millis: 0, started: instant_now() }
+}
+
+extend Clock {
+    // Milliseconds since the clock was made.
+    public func now_millis(self) -> u64 {
+        if self.manual {
+            self.lock.acquire()
+            let at = self.at_millis
+            self.lock.release()
+            return at
+        }
+        duration_as_millis(instant_elapsed(self.started))
+    }
+
+    // Waits `millis`. A manual clock moves forward and returns at once.
+    public func sleep_millis(self, millis: u64) {
+        if self.manual {
+            self.advance_millis(millis)
+        } else {
+            sleep(duration_from_millis(millis))
+        }
+    }
+
+    // Moves a manual clock forward. A system clock is not changed.
+    public func advance_millis(self, millis: u64) {
+        if self.manual {
+            self.lock.acquire()
+            self.at_millis += millis
+            self.lock.release()
+        }
+    }
+}

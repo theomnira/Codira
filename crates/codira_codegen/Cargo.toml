@@ -60,6 +60,7 @@ bytemuck = { workspace = true }
 codira_hir = { version = "0.6.0-dev", path = "../codira_hir" }
 codira_hir_input = { version = "0.6.0-dev", path = "../codira_hir_input" }
 codira_nano = { version = "0.6.0-dev", path = "../codira_nano" }
+codira_web = { version = "0.6.0-dev", path = "../codira_web" }
 codira_mir = { version = "0.6.0-dev", path = "../codira_mir" }
 codira_egraph = { version = "0.6.0-dev", path = "../codira_egraph" }
 codira_comptime = { version = "0.6.0-dev", path = "../codira_comptime" }

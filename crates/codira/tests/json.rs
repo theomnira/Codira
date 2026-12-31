@@ -666,6 +666,23 @@ const REJECTED: &[(&str, &str, usize)] = &[
 /// accepted by `serde_json` with the same value; every rejected one gives
 /// the expected error, and `serde_json` rejects it too (but for a duplicate
 /// key, which it keeps, and a byte order mark, which it rejects too).
+/// `json` as `std.json` writes it: a positive exponent has no `+`, which
+/// `serde_json` puts there. Strings are left as they are.
+fn plain(json: &str) -> String {
+    let (mut string, mut escaped) = (false, false);
+    json.chars()
+        .filter(|&c| {
+            if string {
+                string = escaped || c != '"';
+                escaped = !escaped && c == '\\';
+                return true;
+            }
+            string = c == '"';
+            c != '+'
+        })
+        .collect()
+}
+
 #[test]
 fn conformance_with_the_standard() {
     let mut cases: Vec<Case> = ACCEPTED.iter().map(|(text, _)| Case::new(*text)).collect();
@@ -791,8 +808,8 @@ fn random_values_print_like_serde_json_and_round_trip() {
     let outcomes = run_cases(&cases);
     for (value, outcome) in values.iter().zip(&outcomes) {
         let (compact, pretty) = ok(outcome);
-        assert_eq!(compact, serde_json::to_string(value).unwrap());
-        assert_eq!(pretty, serde_json::to_string_pretty(value).unwrap());
+        assert_eq!(compact, plain(&serde_json::to_string(value).unwrap()));
+        assert_eq!(pretty, plain(&serde_json::to_string_pretty(value).unwrap()));
     }
 }
 
@@ -828,8 +845,8 @@ fn large_documents_and_long_strings_print_like_serde_json() {
     for (value, outcome) in values.iter().zip(&outcomes) {
         let (compact, pretty) = ok(outcome);
         assert!(compact.len() > 65536);
-        assert_eq!(compact, serde_json::to_string(value).unwrap());
-        assert_eq!(pretty, serde_json::to_string_pretty(value).unwrap());
+        assert_eq!(compact, plain(&serde_json::to_string(value).unwrap()));
+        assert_eq!(pretty, plain(&serde_json::to_string_pretty(value).unwrap()));
     }
 }
 

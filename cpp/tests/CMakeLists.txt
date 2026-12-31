@@ -85,6 +85,17 @@ add_custom_command(TARGET CodiraRuntimeTests POST_BUILD
         $<TARGET_FILE:CodiraRuntime>
         $<TARGET_FILE_DIR:CodiraRuntimeTests>)
 
+# On Windows the runtime library loads Z3 (libz3.dll), which Cargo puts
+# next to it but which is on no search path, so the tests could not start:
+# a missing DLL ends the process with STATUS_DLL_NOT_FOUND, or holds it at
+# the loader's error box, where every test sat until its timeout.
+if (WIN32 AND codira_library_dir AND EXISTS "${codira_library_dir}/libz3.dll")
+    add_custom_command(TARGET CodiraRuntimeTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy
+            "${codira_library_dir}/libz3.dll"
+            $<TARGET_FILE_DIR:CodiraRuntimeTests>)
+endif ()
+
 include(CTest)
 include(Catch)
 catch_discover_tests(CodiraRuntimeTests)

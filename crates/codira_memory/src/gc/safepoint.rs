@@ -543,7 +543,6 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
         UNSCANNABLE
     };
     let previous = record.low.swap(low, Ordering::Relaxed);
-    make_idle(record);
 
     /// Resumes the thread even when `f` unwinds.
     struct Resume<'a> {
@@ -557,6 +556,9 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let resume = Resume { record, previous };
+    // Only now is the thread idle: a collector may read this frame from here
+    // on, so everything this function writes in it is written before.
+    make_idle(record);
     let result = f();
     drop(resume);
     std::hint::black_box(&registers);

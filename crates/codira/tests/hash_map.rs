@@ -168,7 +168,7 @@ fn the_reference_siphash_is_siphash() {
 /// and `SipHasher13` is SipHash-1-3 of its word encoding.
 #[test]
 fn std_siphash_matches_the_reference() {
-    let mut r = Xorshift(0xC0D1_7A);
+    let mut r = Xorshift(0x00C0_D17A);
     let mut program = String::from(
         "import std.hashlib.hash.{Hashable, HashKey, SipHasher13, siphash13, siphash13_str, \
          siphash13_u64, siphash24_str, siphash24_u64}\n\npublic func main() {\n",

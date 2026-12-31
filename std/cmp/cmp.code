@@ -36,7 +36,7 @@ extern "codira-intrinsic" {
 func same_bytes(a: usize, b: usize, len: usize) -> bool
     requires readable(a, len)
     requires readable(b, len)
-    requires len <= 0x7FFFFFFFFFFFFFFF
+    requires len as isize >= 0
 {
     if a == b {
         return true

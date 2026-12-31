@@ -30,7 +30,7 @@ else
 fi
 [ "$asize" -ge 131072 ] && ok "core is $asize bytes ($((asize / 4096)) pages) >= 128 KiB" || bad "core too small"
 
-if cmp -s <(tail -c +$((aoff + 1)) "$a" | head -c "$asize") <(tail -c +$((coff + 1)) "$c" | head -c "$csize"); then
+if cmp -s <(head -c $((aoff + asize)) "$a" | tail -c "$asize") <(head -c $((coff + csize)) "$c" | tail -c "$csize"); then
     ok "core bytes identical (cmp over $asize bytes)"
 else
     bad "core bytes differ"
@@ -56,19 +56,19 @@ for f in "$a" "$c"; do
 done
 
 # The core object itself: no rodata/data/bss, no undefined symbols.
-if readelf -SW "$b/core.o" | grep -Eq ' \.rodata'; then bad "core.o has .rodata"; else ok "core.o has no .rodata section"; fi
+if grep -Eq ' \.rodata' <<<"$(readelf -SW "$b/core.o")"; then bad "core.o has .rodata"; else ok "core.o has no .rodata section"; fi
 [ -z "$(nm -u "$b/core.o")" ] && ok "core.o has no undefined symbols (no libc, no GOT)" || bad "core.o has undefined symbols"
 
 # CJT: 64 slots x 16 bytes, jmp rel32 + int3 padding.
-first="$(objdump -d --start-address="$aaddr" --stop-address=$((aaddr + 32)) "$a" | grep -E '^\s+[0-9a-f]+:' | head -3)"
+first="$(objdump -d --start-address="$aaddr" --stop-address=$((aaddr + 32)) "$a" | grep -E '^\s+[0-9a-f]+:' | sed -n '1,3p')"
 echo "$first"
-echo "$first" | head -1 | grep -qE 'e9( [0-9a-f]{2}){4}\s+jmp' && ok "CJT slot 0 is jmp rel32" || bad "CJT slot 0 encoding"
+grep -qE 'e9( [0-9a-f]{2}){4}\s+jmp' <<<"${first%%$'\n'*}" && ok "CJT slot 0 is jmp rel32" || bad "CJT slot 0 encoding"
 slots="$(objdump -d --start-address="$aaddr" --stop-address=$((aaddr + 1024)) "$a" | grep -cE '^\s+[0-9a-f]+:\s+e9 ')"
 [ "$slots" = 64 ] && ok "CJT has 64 jmp rel32 slots in the first 1024 bytes" || bad "CJT slot count $slots"
 
 # Shim pages differ.
 read -r toff _ tsize <<<"$(sec "$a" .text)"
-if cmp -s <(tail -c +$((toff + 1)) "$a" | head -c "$tsize") <(tail -c +$((toff + 1)) "$c" | head -c "$tsize"); then
+if cmp -s <(head -c $((toff + tsize)) "$a" | tail -c "$tsize") <(head -c $((toff + tsize)) "$c" | tail -c "$tsize"); then
     bad "shim .text identical"
 else
     ok "shim .text differs between v22 and v30"
@@ -80,7 +80,7 @@ for v in 22 30; do
     id_so="$(readelf -n "$so" | awk '/Build ID/ {print $3}')"
     id_dbg="$(readelf -n "$dbg" | awk '/Build ID/ {print $3}')"
     [ -n "$id_so" ] && [ "$id_so" = "$id_dbg" ] && ok "rt_v$v build-id $id_so preserved in .debug" || bad "rt_v$v build-id mismatch"
-    readelf -SW "$dbg" | grep -q '\.debug_info' && ok "rt_v$v.debug has .debug_info" || bad "rt_v$v.debug lacks DWARF"
+    grep -q '\.debug_info' <<<"$(readelf -SW "$dbg")" && ok "rt_v$v.debug has .debug_info" || bad "rt_v$v.debug lacks DWARF"
 done
 
 # Behaviour under plain dlopen.
@@ -94,7 +94,7 @@ for s in "$b"/rt_s[0-9][0-9].so; do
     [ -e "$s" ] || continue
     read -r soff saddr ssize <<<"$(sec "$s" .capsr_core)"
     if [ "$soff" = "$aoff" ] && [ "$saddr" = "$aaddr" ] && [ "$ssize" = "$asize" ] \
-        && cmp -s <(tail -c +$((aoff + 1)) "$a" | head -c "$asize") <(tail -c +$((soff + 1)) "$s" | head -c "$ssize"); then
+        && cmp -s <(head -c $((aoff + asize)) "$a" | tail -c "$asize") <(head -c $((soff + ssize)) "$s" | tail -c "$ssize"); then
         ok "$(basename "$s"): core identical to rt_v22.so"
     else
         bad "$(basename "$s"): core differs from rt_v22.so"

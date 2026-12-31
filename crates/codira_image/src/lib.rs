@@ -38,6 +38,9 @@ pub struct DllRequest<'a> {
     /// The package has native (C, C++ or assembly) objects: not modelled,
     /// always declined.
     pub has_native_code: bool,
+    /// Write what `lld-link /Brepro` writes: a debug directory saying the
+    /// image is reproducible.
+    pub reproducible: bool,
 }
 
 /// Links a Windows AMD64 object file into a DLL image, or declines.
@@ -63,6 +66,7 @@ pub fn link_windows_dll(request: &DllRequest<'_>) -> Outcome {
         &pe::PeRequest {
             exports: request.exports,
             dll_name: request.dll_name,
+            reproducible: request.reproducible,
         },
     )
     .into()

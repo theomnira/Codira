@@ -67,3 +67,4 @@ pub mod native_exe;
 mod target_cpu;
 pub(crate) mod type_info;
 mod wasm;
+pub mod web;

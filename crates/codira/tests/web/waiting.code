@@ -1,0 +1,134 @@
+import std.js.value.{Handle, Value};
+
+class Response { js: Handle }
+
+class Node { value: i32, next: Node? }
+
+extern "js" {
+    @async
+    @js("fetchText")
+    func fetch_text(url: String) -> String;
+
+    @async
+    @js("fetchText")
+    func try_fetch_text(url: String) -> Result[String, String];
+
+    @async
+    @js("sleep")
+    func sleep(ms: i32);
+
+    @js("Math.max")
+    func max(a: f64, b: f64) -> f64;
+
+    @js("makeResponse")
+    func make_response(status: i32) -> Response;
+
+    @js("get status")
+    func status(r: Response) -> i32;
+
+    @js("set status")
+    func set_status(r: Response, s: i32);
+
+    @js("call describe")
+    func describe(r: Response, prefix: String) -> String;
+
+    @js("new URL")
+    func url(text: String) -> Value;
+
+    @js("get pathname")
+    func pathname(u: Value) -> String;
+
+    @js("value navigatorName")
+    func navigator_name() -> String;
+
+    @js("callBack")
+    func call_back(f: func(i32) -> i32) -> i32;
+
+    @js("JSON.parse")
+    func parse(text: String) -> Result[Value, String];
+}
+
+func chain(n: i32) -> Node? {
+    var head: Node? = nil;
+    var i = 0;
+    while i < n { head = Node { value: i, next: head }; i += 1; }
+    head
+}
+
+func sum(list: Node?) -> i32 {
+    var total = 0;
+    var at = list;
+    while let node = at { total += node.value; at = node.next; }
+    total
+}
+
+@export
+@async
+public func load(name: String, n: i32) -> String {
+    let list = chain(n);
+    let a = fetch_text(f"/{name}/1");
+    let more = chain(n);
+    let b = fetch_text(f"/{name}/2");
+    let t = sum(list) + sum(more);
+    f"{a}+{b}:{t}"
+}
+
+@export
+@async
+public func attempt(name: String) -> String {
+    match try_fetch_text(name) {
+        Result.Ok(text) -> f"ok {text}",
+        Result.Err(e) -> f"failed: {e}",
+    }
+}
+
+@export
+@async
+public func checked(n: i32) -> Result[i32, String] {
+    sleep(1);
+    if n < 0 { Result.Err("negative") } else { Result.Ok(n * 2) }
+}
+
+@export
+@async
+public func boom_later(items: [i32], i: usize) -> i32 { sleep(1); items[i] }
+
+@export
+public func sync_wait(n: i32) -> i32 { sleep(n); n }
+
+@export
+public func hosts() -> String {
+    let r = make_response(200);
+    set_status(r, 404);
+    let u = url("https://example.com/a/b?c");
+    let m = max(1.5, 2.5);
+    let s = status(r);
+    let d = describe(r, "is");
+    let p = pathname(u);
+    let n = navigator_name();
+    let c = call_back(func(x: i32) { x + s });
+    f"{m} {s} {d} {p} {n} {c}"
+}
+
+@export
+public func bad_json(text: String) -> String {
+    match parse(text) { Result.Ok(_) -> "ok", Result.Err(e) -> e }
+}
+
+@export
+public func keep(v: Value) -> Value { v }
+
+@export
+public func deep(n: i32) -> i32 { if n == 0 { 0 } else { 1 + deep(n - 1) + sum(chain(1)) } }
+
+@export
+@async
+public func nested(f: func(i32) -> i32, n: i32) -> i32 { sleep(1); let a = f(n); sleep(1); a + f(n + 1) }
+
+@export
+public func churn(n: i32) -> i32 {
+    var t = 0;
+    var i = 0;
+    while i < n { let l = chain(100); t = (t + sum(l)) % 1000003; i += 1; }
+    t
+}

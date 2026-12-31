@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand};
 pub use ops::exe;
 use ops::{
     api_diff, attest, audit, bench, bindgen, build, certify, check, daemon, doc, doctor, envelope,
-    fmt, import_c, infer, init, language_server, lint, new, quantum, query, run, start, synth,
-    test, update,
+    fmt, import_c, import_ts, infer, init, language_server, lint, new, quantum, query, run, start,
+    synth, test, update,
 };
 
 #[derive(Parser)]
@@ -116,6 +116,10 @@ enum Command {
     /// for its functions
     ImportC(import_c::Args),
 
+    /// Read the TypeScript declarations of a JavaScript module and write
+    /// Codira `extern "js:…"` declarations for what it exports
+    ImportTs(import_ts::Args),
+
     /// Proof-gated live updates: `prove` an update between two versions of a
     /// package and write its certificate, or `check` a certificate against
     /// its two libraries with Z3 alone
@@ -180,6 +184,7 @@ where
         Command::Synth(args) => synth::synth(args),
         Command::Infer(args) => infer::infer(args),
         Command::ImportC(args) => import_c::import_c(args),
+        Command::ImportTs(args) => import_ts::import_ts(args),
     };
     // Proofs the verifier queued for the proof cache are written by worker
     // threads; the process must not end before they are.

@@ -110,6 +110,48 @@ fn quiescent_snapshot_precedes_the_boundary_relying_on_it() {
     });
 }
 
+/// A mutator leaving quiescence is waited for again before the collector can
+/// see what it hands over: after the boundary that applies its new snapshot,
+/// no further one begins until it has handshaken into that further one.
+#[test]
+fn a_boundary_after_the_one_taking_a_resuming_snapshot_waits_for_its_thread() {
+    model(|| {
+        let core = Arc::new(EpochCore::<&'static str>::new());
+        let slot = core.register();
+        core.handshake(&slot, true, |_| None);
+
+        let mutator = {
+            let core = core.clone();
+            thread::spawn(move || {
+                core.handshake(&slot, false, |_| Some("resumed"));
+                slot
+            })
+        };
+
+        // The collector runs until a boundary takes the snapshot, then tries
+        // one more.
+        let mut further = None;
+        for _ in 0..3 {
+            let Some((boundary, packets)) = core.try_begin_boundary() else {
+                thread::yield_now();
+                continue;
+            };
+            core.finish_boundary(boundary);
+            if packets.contains(&"resumed") {
+                further = core.try_begin_boundary();
+                break;
+            }
+        }
+        // The thread has not handshaken since, so it cannot have announced
+        // the further boundary.
+        assert!(
+            further.is_none(),
+            "a boundary began without the thread that had resumed"
+        );
+        mutator.join().unwrap();
+    });
+}
+
 /// Publication: the owner's last plain store of the ownership word, then
 /// the release store setting `PUBLISHED`, then the release of the object
 /// into a shared field. A thread that loads it logs an increment and hands

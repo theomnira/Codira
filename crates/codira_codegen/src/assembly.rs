@@ -4,11 +4,14 @@
 //!
 //! Functionality:
 //! - Part of the Codira compiler and runtime toolchain.
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::anyhow;
 use inkwell::context::Context;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 use crate::{
     code_gen::{AssemblyBuilder, CodeGenContext, ObjectFile},
@@ -79,14 +82,32 @@ fn build_assembly<'db, 'ink, 'ctx>(
 /// `crate::wasm`), the reason there is none.
 #[derive(Debug)]
 pub struct TargetAssembly {
-    file: Result<NamedTempFile, String>,
+    file: Result<Built, String>,
     extension: &'static str,
+}
+
+/// A finished assembly on disk, removed when this is dropped.
+#[derive(Debug)]
+struct Built {
+    path: PathBuf,
+    _file: Option<NamedTempFile>,
+    _directory: Option<TempDir>,
+}
+
+impl From<NamedTempFile> for Built {
+    fn from(file: NamedTempFile) -> Self {
+        Built {
+            path: file.path().to_owned(),
+            _file: Some(file),
+            _directory: None,
+        }
+    }
 }
 
 impl PartialEq for TargetAssembly {
     fn eq(&self, other: &Self) -> bool {
         match (&self.file, &other.file) {
-            (Ok(a), Ok(b)) => a.path() == b.path(),
+            (Ok(a), Ok(b)) => a.path == b.path,
             (Err(a), Err(b)) => a == b,
             _ => false,
         }
@@ -103,7 +124,7 @@ impl TargetAssembly {
     pub fn path(&self) -> &Path {
         self.file
             .as_ref()
-            .map_or(Path::new(""), NamedTempFile::path)
+            .map_or(Path::new(""), |built| &built.path)
     }
 
     /// Why this target refused to build the assembly, if it did.
@@ -125,7 +146,7 @@ impl TargetAssembly {
     /// that is half written. See [`replace_file`].
     pub fn copy_to<P: AsRef<Path>>(&self, destination: P) -> Result<(), std::io::Error> {
         match &self.file {
-            Ok(file) => replace_file(file.path(), destination.as_ref()),
+            Ok(built) => replace_file(&built.path, destination.as_ref()),
             Err(reason) => Err(std::io::Error::other(reason.clone())),
         }
     }
@@ -183,7 +204,7 @@ pub(crate) fn build_target_assembly(
     // by its own path.
     if crate::wasm::is_wasm_target(&db.target()) {
         return Arc::new(TargetAssembly {
-            file: crate::wasm::build_wasm_module(db, module_group),
+            file: crate::wasm::build_wasm_module(db, module_group).map(Built::from),
             extension: crate::wasm::EXTENSION,
         });
     }
@@ -206,7 +227,7 @@ pub(crate) fn build_target_assembly(
     let assembly = build_assembly(db, &code_gen_context, module_group);
 
     // Code the mode could not protect fails the build, with every place.
-    let refusals = code_gen_context.safety_refusals.borrow().clone();
+    let refusals = code_gen_context.build_refusals.borrow().clone();
     if !refusals.is_empty() {
         return Arc::new(TargetAssembly {
             file: Err(refusals.join(
@@ -221,14 +242,34 @@ pub(crate) fn build_target_assembly(
     let native = db.native_inputs();
     let native = assembly.uses_native_code(&native).then_some(&*native);
 
-    // Convert the assembly into an object file
-    let obj_file = assembly
-        .into_object_file()
-        .expect("unable to create object file")
-        .with_symbol_table(db.keep_function_symbols());
+    // A failure from here on is the build's error, not the compiler's end.
+    let refused = |reason: String| {
+        Arc::new(TargetAssembly {
+            file: Err(reason),
+            extension: TargetAssembly::EXTENSION,
+        })
+    };
 
-    // Construct a temporary file for the assembly
-    let file = temp_file().expect("could not create temp file for shared object");
+    // Convert the assembly into an object file
+    let obj_file = match assembly.into_object_file() {
+        Ok(object) => object.with_symbol_table(db.keep_function_symbols()),
+        Err(error) => return refused(format!("could not create the object file: {error}")),
+    };
+
+    // The library is linked in a directory of its own, under a name that
+    // depends on the module alone. A linker writes that name into the file
+    // (a DLL's export name, a Mach-O install name and signature identifier),
+    // so a temporary file's name would make every build of one program
+    // different, and an update certificate names a library by its hash.
+    let directory = match temp_directory() {
+        Ok(directory) => directory,
+        Err(error) => return refused(format!("could not create a temporary directory: {error}")),
+    };
+    let path = directory.path().join(format!(
+        "{}.{}",
+        db.module_partition()[module_group].relative_file_path(),
+        TargetAssembly::EXTENSION
+    ));
 
     // Every `@export("C")` function in this group must survive into the
     // assembly's export table; see `linker::Linker::build_shared_object`.
@@ -251,16 +292,20 @@ pub(crate) fn build_target_assembly(
     }
 
     // Translate the object file into a shared object
-    obj_file
-        .into_shared_object(file.path(), &exported_symbols, native)
-        .expect("could not link object file");
+    if let Err(error) = obj_file.into_shared_object(&path, &exported_symbols, native) {
+        return refused(format!("could not link object file: {error}"));
+    }
 
     // macOS libraries carry an ad-hoc code signature, written by LLD itself
     // (`-adhoc_codesign`, see the Mach-O linker), so the file needs no
     // further step here.
 
     Arc::new(TargetAssembly {
-        file: Ok(file),
+        file: Ok(Built {
+            path,
+            _file: None,
+            _directory: Some(directory),
+        }),
         extension: TargetAssembly::EXTENSION,
     })
 }
@@ -320,10 +365,19 @@ pub(crate) fn build_assembly_ir(
 /// is refused with access denied until the deletion completes, and tempfile
 /// retries only names that exist, so a refused name is tried again under a
 /// new one.
-fn temp_file() -> std::io::Result<NamedTempFile> {
+pub(crate) fn temp_file() -> std::io::Result<NamedTempFile> {
+    retrying(NamedTempFile::new)
+}
+
+/// A new temporary directory, tried again as [`temp_file`] is.
+fn temp_directory() -> std::io::Result<TempDir> {
+    retrying(tempfile::tempdir)
+}
+
+pub(crate) fn retrying<T>(mut make: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
-        match NamedTempFile::new() {
+        match make() {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 8 => {
                 attempt += 1;
             }

@@ -321,6 +321,22 @@ mod imp {
         *installed = true;
     }
 
+    /// Keeps a record of a handler that was chained to. The signal handler may
+    /// still be reading one it loaded just before it was replaced, so none is
+    /// ever freed.
+    fn retire(record: *mut libc::sigaction) {
+        // Boxed so that growing the list never moves a record a handler may
+        // still be reading.
+        #[allow(clippy::vec_box)]
+        static RETIRED: parking_lot::Mutex<Vec<Box<libc::sigaction>>> =
+            parking_lot::const_mutex(Vec::new());
+        if !record.is_null() {
+            // Safety: it came from `Box::into_raw`, and `PREVIOUS` no longer
+            // holds it, so it is retired once.
+            RETIRED.lock().push(unsafe { Box::from_raw(record) });
+        }
+    }
+
     fn install_for(signal: i32) {
         // Safety: a plain `sigaction` with a handler that only reads
         // atomics and the signal context before deciding to park.
@@ -334,7 +350,7 @@ mod imp {
             // Do not chain to ourselves (installing twice) or to the default.
             let ours = previous.sa_sigaction == handler as *const () as usize;
             let chain = !ours && previous.sa_sigaction != libc::SIG_DFL;
-            PREVIOUS.store(
+            let replaced = PREVIOUS.swap(
                 if chain {
                     Box::into_raw(previous)
                 } else {
@@ -342,6 +358,7 @@ mod imp {
                 },
                 Ordering::SeqCst,
             );
+            retire(replaced);
         }
     }
 
@@ -363,6 +380,7 @@ mod imp {
                     libc::sigaction(old, &default, std::ptr::null_mut());
                 } else {
                     libc::sigaction(old, previous, std::ptr::null_mut());
+                    retire(previous);
                 }
             }
             *installed = false;

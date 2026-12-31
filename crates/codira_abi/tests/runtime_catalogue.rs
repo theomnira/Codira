@@ -30,6 +30,19 @@ const NOT_RUNTIME_FUNCTIONS: &[&str] = &[
     "codira.fmt.pow10",
     "codira.fn_cell:",
     "codira.fn_code:",
+    "codira.fn_cell",
+    // The prefix itself, where a name is taken apart.
+    "codira.",
+    // Globals, markers and the two functions that reach the stack pointer,
+    // which the web backend emits, and the prefix of a JavaScript import.
+    "codira.js:",
+    "codira.js_value",
+    "codira.known",
+    "codira.lazy_cell",
+    "codira.stack_get",
+    "codira.stack_set",
+    "codira.type",
+    "codira.waits",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

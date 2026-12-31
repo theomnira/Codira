@@ -510,6 +510,37 @@ impl Driver {
         }
     }
 
+    /// Builds the package for the web (`codira build --target web`): writes
+    /// `<name>.wasm`, `<name>.js` and `<name>.d.ts` into `directory` and
+    /// returns their paths, or why the package cannot be built so (see
+    /// `codira_codegen::web`).
+    pub fn write_web_module(
+        &mut self,
+        directory: &Path,
+        name: &str,
+    ) -> Result<Result<Vec<PathBuf>, String>, anyhow::Error> {
+        self.set_no_hot_reload(true);
+        let built = match codira_codegen::web::build_web_module(&self.db, name) {
+            Ok(built) => built,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        std::fs::create_dir_all(directory)?;
+        let mut written = Vec::new();
+        for (extension, bytes) in [
+            ("wasm", built.wasm.as_slice()),
+            ("js", built.js.as_bytes()),
+            ("d.ts", built.types.as_bytes()),
+        ] {
+            let path = directory.join(format!("{name}.{extension}"));
+            // Beside it, then renamed: a server never sees half a file.
+            let staged = directory.join(format!(".{name}.{extension}.{}", std::process::id()));
+            std::fs::write(&staged, bytes)?;
+            std::fs::rename(&staged, &path)?;
+            written.push(path);
+        }
+        Ok(Ok(written))
+    }
+
     /// Sets the experimental hardware-safety mode for the code this driver
     /// generates (`codira build --sanitize=memtag`). Whether the target can
     /// honour it is checked when the assembly is built.

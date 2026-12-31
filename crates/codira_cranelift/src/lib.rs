@@ -239,6 +239,9 @@ pub fn compile_with(
         // Results that do not fit the return registers (a `String` is
         // three words) go through a hidden return area.
         ("enable_multi_ret_implicit_sret", "true"),
+        // A frame larger than the stack's guard page must not step over it.
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
     ] {
         flags
             .set(name, value)

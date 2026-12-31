@@ -225,6 +225,44 @@ pub(crate) fn link_static_executable(
     run_lld(LldDriver::Elf, &args).map_err(LinkerError::LinkError)
 }
 
+/// The size of the stack of a web module's calls that do not wait.
+const WEB_STACK: usize = 1 << 20;
+
+/// Links `object` and the static library `runtime` into the WebAssembly
+/// module of a program for the web. The stack lies before all data, so that a
+/// call depth that uses it up reaches the start of memory, not the data.
+pub(crate) fn link_web_module(
+    object: &Path,
+    runtime: &Path,
+    output: &Path,
+    exports: &[String],
+) -> Result<(), LinkerError> {
+    let path = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| LinkerError::PathError(path.to_owned()))
+    };
+    let mut args: Vec<String> = [
+        "--no-entry",
+        "--gc-sections",
+        "--stack-first",
+        "--strip-all",
+        "-O2",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.push(format!("-zstack-size={WEB_STACK}"));
+    args.extend(exports.iter().map(|name| format!("--export={name}")));
+    args.extend([
+        "-o".to_owned(),
+        path(output)?,
+        path(object)?,
+        path(runtime)?,
+    ]);
+    run_lld(LldDriver::Wasm, &args).map_err(LinkerError::LinkError)
+}
+
 /// Links with LLD, either in this process or by spawning the linker.
 ///
 /// # Two ways to run the same linker

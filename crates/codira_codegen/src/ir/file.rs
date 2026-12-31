@@ -10,7 +10,7 @@ use codira_hir::{
     mono::{self, Instance},
     ModuleDef,
 };
-use inkwell::{module::Module, values::FunctionValue};
+use inkwell::{attributes::AttributeLoc, module::Module, values::FunctionValue};
 
 use super::body::ExternalGlobals;
 use crate::{
@@ -41,6 +41,9 @@ pub struct FileIr<'ink> {
     /// that nothing outside the assembly calls by symbol: every function
     /// and wrapper but an `@export` one. See `AssemblyBuilder::build`.
     pub local_symbols: Vec<String>,
+    /// The LLVM names of the functions a web build calls from JavaScript:
+    /// those exported with a bare `@export`, and `main`.
+    pub web_symbols: HashMap<codira_hir::Function, String>,
 }
 
 /// Adds every tuple, optional and `str` type inside `ty` (including `ty`
@@ -104,6 +107,7 @@ pub(crate) fn gen_file_ir<'ink>(
     let mut type_definitions = HashSet::new();
     let mut wrapper_functions = BTreeMap::new();
     let mut local_symbols = Vec::new();
+    let mut web_symbols = HashMap::new();
     for (index, unit) in group_ir.units.iter().enumerate() {
         let fun = function::gen_prototype(
             code_gen.db,
@@ -114,6 +118,12 @@ pub(crate) fn gen_file_ir<'ink>(
         );
         functions.insert(unit.instance.clone(), fun);
         ordered.push((index, fun));
+        let function = unit.instance.function();
+        if function.export_abi(code_gen.db).as_deref() == Some(codira_hir::JS_ABI)
+            || function.name(code_gen.db).as_str() == Some("main")
+        {
+            web_symbols.insert(function, fun.get_name().to_string_lossy().into_owned());
+        }
         if unit.instance.function().export_abi(code_gen.db).is_none() {
             local_symbols.push(fun.get_name().to_string_lossy().into_owned());
         }
@@ -239,7 +249,7 @@ pub(crate) fn gen_file_ir<'ink>(
             dispatch_table,
             type_table: type_table.map(|g| unsafe { Global::from_raw(g) }),
             hardware_safety: code_gen.hardware_safety,
-            safety_refusals: code_gen.safety_refusals.clone(),
+            build_refusals: code_gen.build_refusals.clone(),
             frame_allocation: code_gen.frame_allocation,
             cascade: code_gen.cascade,
         }
@@ -360,6 +370,7 @@ pub(crate) fn gen_file_ir<'ink>(
         function_definitions,
         type_definitions,
         local_symbols,
+        web_symbols,
     }
 }
 
@@ -385,6 +396,18 @@ fn link_native_bitcode<'ink>(code_gen: &CodeGenContext<'_, 'ink>, llvm_module: &
     });
     if !calls_native {
         return;
+    }
+    if !native.target_features.is_empty() {
+        // Before the C functions arrive: only Codira's own need the attribute
+        // (see `NativeInputs::target_features`).
+        let features = code_gen
+            .context
+            .create_string_attribute("target-features", &native.target_features);
+        for function in llvm_module.get_functions() {
+            if function.count_basic_blocks() > 0 {
+                function.add_attribute(AttributeLoc::Function, features);
+            }
+        }
     }
     for path in &native.bitcode {
         let native_module = Module::parse_bitcode_from_path(path, code_gen.context)

@@ -1,0 +1,17 @@
+// std/compress/error.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - What can go wrong when `std.compress.{gzip, snappy}` and `std.http.compress`
+//   read compressed data.
+
+public enum CompressError {
+    // The data is not what the format says it is, or stops early.
+    Corrupt,
+    // It would expand past the size the caller allowed.
+    TooLarge,
+    // An encoding that is not one of those read here.
+    Unsupported,
+}

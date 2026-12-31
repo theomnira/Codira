@@ -437,6 +437,19 @@ fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome,
     }
 }
 
+/// How long `job` may run: `timeout`, or three times it for a script whose
+/// programs run on a simulator. A simulator starts each program as a
+/// process on its booted device, which is slower, the more so while the
+/// device is still settling after its boot: the first scripts of a run,
+/// and the heaviest ones, went past the plain limit there and nowhere else.
+fn job_timeout(job: &TestJob, timeout: Duration) -> Duration {
+    if job.target.env.iter().any(|(name, value)| *name == "SIMULATOR" && value.is_some()) {
+        timeout * 3
+    } else {
+        timeout
+    }
+}
+
 fn run_job(root: &Path, job: &TestJob, timeout: Duration) -> TestResult {
     let mut outcome = run_process(root, job, timeout).unwrap_or_else(|err| {
         eprintln!("{}: {err}", job.name);
@@ -487,7 +500,7 @@ fn run_jobs(root: &Path, jobs: Vec<TestJob>, options: &Options) -> Vec<TestResul
                     let Some(job) = jobs.get(index) else {
                         break;
                     };
-                    if sender.send(run_job(root, job, options.timeout)).is_err() {
+                    if sender.send(run_job(root, job, job_timeout(job, options.timeout))).is_err() {
                         break;
                     }
                 }

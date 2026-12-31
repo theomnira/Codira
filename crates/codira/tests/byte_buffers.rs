@@ -142,7 +142,10 @@ fn numbers_are_written_as_rust_writes_them() {
     }
     expected.push_str("-128\n255\n-32768\n4294967295\n");
     for x in &floats {
-        writeln!(expected, "{}", serde_json::to_string(x).unwrap()).unwrap();
+        // Newer `serde_json` writes a positive exponent as `e+16`; Codira
+        // writes `e16`, which is the same number.
+        let written = serde_json::to_string(x).unwrap().replace("e+", "e");
+        writeln!(expected, "{written}").unwrap();
     }
     assert_eq!(stdout, expected);
 }
@@ -189,7 +192,7 @@ fn find_json_escape_agrees_with_a_byte_scan() {
             let mut lit = String::new();
             for _ in 0..len {
                 // Mostly plain letters, so the matches fall at every offset.
-                let pick = if rng.next() % 4 == 0 {
+                let pick = if rng.next().is_multiple_of(4) {
                     rng.next() % 9
                 } else {
                     rng.next() % 2

@@ -118,6 +118,11 @@ pub fn compile_native_sources(
             // `optnone` at `-O0`, and LLVM then refuses to inline it into its
             // Codira callers, which is the point of compiling to bitcode.
             args.extend(["-O2", "-emit-llvm"].map(String::from));
+            // For the CPU Codira compiles for. LLVM does not inline a function
+            // that may use instructions its caller may not, and Clang's
+            // default CPU for a triple is not always ours (`apple-m1` against
+            // `apple-a14` on arm64 macOS).
+            args.extend(cpu_args(target));
         }
         args.extend(["-ffunction-sections", "-fdata-sections"].map(String::from));
         if is_msvc {
@@ -199,13 +204,65 @@ pub fn compile_native_sources(
         });
     }
 
-    NativeInputs::new(
+    let has_bitcode = !bitcode.is_empty();
+    let mut inputs = NativeInputs::new(
         bitcode,
         objects,
         libraries,
         needs_c_runtime,
         needs_cxx_runtime,
-    )
+    )?;
+    if has_bitcode {
+        inputs.target_features = clang_target_features(&clang, target, out_dir)?;
+    }
+    Ok(inputs)
+}
+
+/// The `target-features` Clang gives a function compiled for `target` with no
+/// flags of the package's own.
+fn clang_target_features(clang: &Path, target: &Target, out_dir: &Path) -> anyhow::Result<String> {
+    let probe = out_dir.join("target-features-probe.c");
+    std::fs::write(&probe, "void codira_target_features(void) {}\n")
+        .map_err(|e| anyhow::anyhow!("could not write '{}': {e}", probe.display()))?;
+    let result = Command::new(clang)
+        .arg(format!("--target={}", target.llvm_target))
+        .args(cpu_args(target))
+        .args(["-O2", "-emit-llvm", "-S", "-o", "-"])
+        .arg(&probe)
+        .output()
+        .map_err(|e| anyhow::anyhow!("could not run Clang ('{}'): {e}", clang.display()))?;
+    if !result.status.success() {
+        anyhow::bail!(
+            "Clang could not compile for '{}':\n{}",
+            target.llvm_target,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&result.stdout)
+        .split_once("\"target-features\"=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(features, _)| features.to_owned())
+        .unwrap_or_default())
+}
+
+/// The CPU and features of `target`, as Clang takes them.
+fn cpu_args(target: &Target) -> Vec<String> {
+    let mut args = Vec::new();
+    let cpu = &target.options.cpu;
+    if !cpu.is_empty() {
+        // x86 names a CPU with `-march`, the others with `-mcpu`.
+        let flag =
+            if target.llvm_target.starts_with("x86") || target.llvm_target.starts_with("i686") {
+                "-march"
+            } else {
+                "-mcpu"
+            };
+        args.push(format!("{flag}={cpu}"));
+    }
+    for feature in target.options.features.split(',').filter(|f| !f.is_empty()) {
+        args.extend(["-Xclang", "-target-feature", "-Xclang", feature].map(String::from));
+    }
+    args
 }
 
 /// The C++ runtime library for `target`, as a path when Clang can find one

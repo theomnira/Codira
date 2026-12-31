@@ -1,0 +1,80 @@
+// std/resilience/single_flight.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - `Flight`: tasks that ask for the same key while its work is running share
+//   that one run and its answer.
+//
+// This is for work that many callers want at once and that is costly to do
+// many times: a query behind a cache that has just expired, a token that has
+// to be fetched again. Nothing is kept afterwards: a call made once the work
+// has finished runs it again. Put a cache in front for that.
+//
+//     let users: Flight[String, User] = Flight.new()
+//     let user = users.run(name, func() { load_user(name) })
+//
+// A flight may be shared by tasks when its keys and answers can cross between
+// them. An answer that may fail is a `Result`, which the waiting callers get
+// as it is. The work of one key must not call `run` for the same key on the
+// same flight: it would wait for itself. A panic in the work ends the
+// program, as any panic in a task does. The idea follows microsoft/oxidizer
+// (`uniflight`, MIT); the code is original.
+
+import root.collections.map.{Map};
+import root.hashlib.hash.{Hashable};
+import root.cmp.cmp.{Eq};
+import root.sync.lock.{Lock, object_lock};
+
+// One run of the work, and its answer once there is one.
+class FlightCall[V] {
+    answer: [V],
+}
+
+// Shared between tasks: the map and every answer are only touched under
+// `lock`, and no other field changes (see `std.sync.lock` and
+// `send::is_frozen_container`).
+@frozen_container
+public class Flight[K, V] {
+    lock: Lock,
+    running: Map[K, FlightCall[V]],
+}
+
+extend Flight[K: Hashable + Eq, V] {
+    public func new() -> Flight[K, V] {
+        Flight { lock: object_lock(), running: Map.new() }
+    }
+
+    // The answer of `work` for `key`: `work` is run, unless it is running
+    // already, in which case its answer is waited for.
+    public func run(self, key: K, work: func() -> V) -> V {
+        self.lock.acquire()
+        if let call = self.running.get(key) {
+            while call.answer.len() == 0 {
+                self.lock.wait()
+            }
+            let shared = call.answer[0]
+            self.lock.release()
+            return shared
+        }
+        let call: FlightCall[V] = FlightCall { answer: [] }
+        let _ = self.running.insert(key, call)
+        self.lock.release()
+        let made = work()
+        self.lock.acquire()
+        call.answer.push(made)
+        let _ = self.running.remove(key)
+        self.lock.notify_all()
+        self.lock.release()
+        made
+    }
+
+    // How many keys have work running now.
+    public func in_flight(self) -> usize {
+        self.lock.acquire()
+        let n = self.running.len()
+        self.lock.release()
+        n
+    }
+}

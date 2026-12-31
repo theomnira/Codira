@@ -1,0 +1,118 @@
+// std/compress/gzip.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - Gzip, zlib and raw deflate: compressing bytes, and expanding them with a
+//   limit on how large they may become.
+//
+//     let small = gzip(body, 6)
+//     match gunzip(small, 10 * 1024 * 1024) {
+//         Result.Ok(back) -> ..,
+//         Result.Err(CompressError.TooLarge) -> ..,
+//         Result.Err(_) -> ..,
+//     }
+//
+// Data from elsewhere can expand a thousandfold, so every expansion names the
+// most it may produce, and no more than that is held. A gzip file of several
+// members is read as their contents in order; anything else after the end of
+// the data is `Corrupt`. The work is done by the runtime (the Rust `flate2`
+// crate), so these are not there in a web build.
+
+import root.result.result.{Result};
+import root.compress.error.{CompressError};
+
+extern "C" {
+    func codira_codec_new() -> i64;
+    func codira_codec_write(codec: i64, addr: usize, len: usize) -> i64;
+    func codira_codec_run(codec: i64, format: u32, expand: u32, level: u32, max_size: u64) -> i64;
+    func codira_codec_read(codec: i64, offset: u64, addr: usize, cap: usize) -> i64;
+    func codira_codec_free(codec: i64);
+}
+
+extern "codira-intrinsic" {
+    func stack_alloc(size: usize, align: usize) -> usize;
+    func load_u8(addr: usize) -> u8;
+    func store_u8(addr: usize, value: u8);
+}
+
+// The output, or the runtime's code: -1 for data that is not the format, -2
+// for too much of it.
+func through(data: [u8], format: u32, expand: u32, level: u32, max_size: u64) -> Result[[u8], CompressError] {
+    let codec = codira_codec_new()
+    let chunk: usize = 4096
+    let buf = stack_alloc(chunk, 8)
+    let size = data.len()
+    var done: usize = 0
+    while done < size {
+        let want = if size - done < chunk { size - done } else { chunk }
+        var i: usize = 0
+        while i < want {
+            store_u8(buf + i, data[done + i])
+            i += 1
+        }
+        let _ = codira_codec_write(codec, buf, want)
+        done += want
+    }
+    let produced = codira_codec_run(codec, format, expand, level, max_size)
+    if produced < 0 {
+        codira_codec_free(codec)
+        if produced == -2 {
+            return Result.Err(CompressError.TooLarge)
+        }
+        return Result.Err(CompressError.Corrupt)
+    }
+    let out: [u8] = []
+    var going = true
+    while going {
+        let got = codira_codec_read(codec, out.len() as u64, buf, chunk)
+        if got <= 0 {
+            going = false
+        } else {
+            let have = if got as usize > chunk { chunk } else { got as usize }
+            var i: usize = 0
+            while i < have {
+                out.push(load_u8(buf + i))
+                i += 1
+            }
+        }
+    }
+    codira_codec_free(codec)
+    Result.Ok(out)
+}
+
+// Compressing cannot fail: only an expansion reads data that may be wrong.
+func packed(data: [u8], format: u32, level: u32) -> [u8] {
+    match through(data, format, 0, level, 0) {
+        Result.Ok(out) -> out,
+        Result.Err(_) -> [],
+    }
+}
+
+// `level` runs from 0, no compression, to 9, the smallest; more is read as 9.
+public func gzip(data: [u8], level: u32) -> [u8] {
+    packed(data, 0, level)
+}
+
+public func gunzip(data: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    through(data, 0, 1, 0, max_size as u64)
+}
+
+// The zlib wrapping: what HTTP calls "deflate".
+public func zlib_compress(data: [u8], level: u32) -> [u8] {
+    packed(data, 1, level)
+}
+
+public func zlib_expand(data: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    through(data, 1, 1, 0, max_size as u64)
+}
+
+// Deflate with no wrapping and so no checksum.
+public func deflate(data: [u8], level: u32) -> [u8] {
+    packed(data, 2, level)
+}
+
+public func inflate(data: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    through(data, 2, 1, 0, max_size as u64)
+}

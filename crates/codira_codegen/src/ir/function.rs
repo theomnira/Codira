@@ -13,6 +13,18 @@ use inkwell::{
 
 use crate::ir::ty::HirTypeCache;
 
+/// The symbol of an `extern` function that is called directly.
+pub(crate) fn native_symbol(db: &dyn HirDatabase, function: codira_hir::Function) -> String {
+    if function.js_import(db).is_some() {
+        return format!("{JS_IMPORT_PREFIX}{}", function.full_name(db));
+    }
+    function.name(db).to_string()
+}
+
+/// What the symbol of a function declared in an `extern "js"` block starts
+/// with. A web build defines them (see `crate::web`).
+pub(crate) const JS_IMPORT_PREFIX: &str = "codira.js:";
+
 /// Generates a `FunctionValue` for a `codira_hir::Function`. This function does
 /// not generate a body for the `codira_hir::Function`. That task is left to the
 /// `gen_body` function. The reason this is split between two functions is that
@@ -37,6 +49,27 @@ pub(crate) fn gen_prototype<'db, 'ink>(
         let value = module.add_function(&instance.name(db), ir_ty, Some(Linkage::Private));
         mark_noreturn(db, func, value);
         mark_inline(db, func, value);
+        return value;
+    }
+    if func.js_import(db).is_some() {
+        let value = module.add_function(&native_symbol(db, func), ir_ty, None);
+        // A native program has no JavaScript to call: the function exists,
+        // so that code shared with a page builds, and calling it traps.
+        if !crate::wasm::is_wasm_target(&db.target()) {
+            let context = module.get_context();
+            let builder = context.create_builder();
+            builder.position_at_end(context.append_basic_block(value, "body"));
+            let trap = inkwell::intrinsics::Intrinsic::find("llvm.trap")
+                .and_then(|trap| trap.get_declaration(module, &[]))
+                .expect("llvm.trap is an intrinsic");
+            builder
+                .build_call(trap, &[], "")
+                .expect("failed to build a trap");
+            builder
+                .build_unreachable()
+                .expect("failed to build unreachable");
+            value.set_linkage(Linkage::Private);
+        }
         return value;
     }
     let name = func.name(db).to_string();

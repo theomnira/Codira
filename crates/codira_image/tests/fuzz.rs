@@ -242,6 +242,7 @@ fn mutated_objects_are_declined_or_give_images_the_tools_accept() {
                 dll_name: "fuzz.codiralib",
                 debug_info: false,
                 has_native_code: false,
+                reproducible: false,
             })
         }));
         let Ok(outcome) = outcome else {

@@ -265,7 +265,7 @@ func mix(value: u64) -> u64 {
 // FNV-1a 64 of the `len` bytes at `data`.
 func fnv1a(data: usize, len: usize) -> u64
     requires readable(data, len)
-    requires len <= 0x7FFFFFFFFFFFFFFF
+    requires len as isize >= 0
 {
     var h: u64 = 0xCBF29CE484222325;
     var i: usize = 0;
@@ -394,7 +394,7 @@ func sip13_word(k0: u64, k1: u64, m: u64) -> u64 {
 // SipHash-c-d of the `len` bytes at `data` under `(k0, k1)`.
 func sip_bytes(k0: u64, k1: u64, data: usize, len: usize, c: u32, d: u32) -> u64
     requires readable(data, len)
-    requires len <= 0x7FFFFFFFFFFFFFFF
+    requires len as isize >= 0
 {
     var s = sip_init(k0, k1);
     // A word read from an arbitrary address: copied to an aligned slot,
@@ -536,7 +536,7 @@ extend SipHasher13 {
     // The bytes at `data` in words, then the length.
     func write_raw(self, data: usize, len: usize) -> SipHasher13
     requires readable(data, len)
-    requires len <= 0x7FFFFFFFFFFFFFFF
+    requires len as isize >= 0
 {
         var s = self.state;
         var words = self.words;

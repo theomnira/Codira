@@ -117,7 +117,7 @@ fn int(rng: &mut Rng, scope: &Scope) -> String {
         0 | 1 => format!("{}", rng.below(100) as i64 - 20),
         2 if !scope.a.is_empty() => format!("{}.v", rng.pick(&scope.a)),
         3 if !scope.b.is_empty() => format!("{}.a.w", rng.pick(&scope.b)),
-        _ => format!("(total & 255)"),
+        _ => "(total & 255)".to_string(),
     }
 }
 

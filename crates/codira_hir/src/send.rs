@@ -83,6 +83,11 @@ use crate::{
 /// array or map is private; the only constructor stores a fresh copy no other
 /// code references; and no method returns, stores, passes on or writes it. A
 /// class that loses one of them must lose the attribute.
+///
+/// The other use of the attribute is a container that changes but is safe to
+/// share because every read and write of what changes holds its lock
+/// (`std.sync.lock`), and nothing mutable is handed out: the clock, the rate
+/// limiter, the circuit breaker, the cache and the router.
 pub fn is_frozen_container(db: &dyn HirDatabase, strukt: crate::Struct) -> bool {
     use ast::{AstNode, AttributeOwner};
     if !strukt.module(db).package().is_std(db) {

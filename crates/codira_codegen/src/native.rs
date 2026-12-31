@@ -46,6 +46,14 @@ pub struct NativeInputs {
     pub needs_cxx_runtime: bool,
     /// The functions the bitcode and objects define with external linkage.
     pub symbols: BTreeSet<String>,
+    /// The CPU features Clang marks a C function of this target with, as an
+    /// LLVM `target-features` value. Empty when there is no C or C++.
+    ///
+    /// Codira functions that link with C carry the same, because LLVM does
+    /// not inline a function into one that lacks a feature it has. Clang
+    /// lists features for Apple's arm64 CPUs that LLVM's own description of
+    /// those CPUs does not, so without this no C function is inlined there.
+    pub target_features: String,
 }
 
 impl NativeInputs {
@@ -71,6 +79,7 @@ impl NativeInputs {
             needs_c_runtime,
             needs_cxx_runtime,
             symbols,
+            target_features: String::new(),
         })
     }
 

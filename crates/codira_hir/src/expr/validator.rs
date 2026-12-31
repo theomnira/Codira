@@ -168,6 +168,11 @@ impl<'a> ExprValidator<'a> {
             }),
         }
 
+        // To JavaScript, values are converted.
+        if self.func.js_import(self.db).is_some() {
+            return;
+        }
+
         if let Some(sig) = self.func.ty(self.db).callable_sig(self.db) {
             let fn_data = self.func.data(self.db);
             for (arg_ty, ty_ref) in sig.params().iter().zip(fn_data.params()) {

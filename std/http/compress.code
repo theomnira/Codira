@@ -1,0 +1,122 @@
+// std/http/compress.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - Content encoding of HTTP bodies: compressing a response that the client
+//   accepts compressed, and reading a compressed body with a size limit.
+//
+//     // a server's handler:
+//     compress_response(request, reply)
+//     // a client that sent "Accept-Encoding: gzip":
+//     let body = decoded_body(reply.headers, reply.body, 10 * 1024 * 1024)?
+//
+// Neither happens by itself: `std.http.server` and `std.http.client` pass
+// bodies through as they are. Do not compress a response that holds a secret
+// next to text the requester chose: the compressed size then gives the secret
+// away a byte at a time (BREACH). The idea follows microsoft/oxidizer
+// (`http_compression`, MIT); the code is original.
+
+import root.result.result.{Result};
+import root.http.message.{Headers, Request, Response};
+import root.compress.gzip.{gzip, gunzip, zlib_expand};
+import root.compress.error.{CompressError};
+
+// A `q` of zero, which refuses the coding.
+func refused(parameters: [String]) -> bool {
+    var i: usize = 1
+    while i < parameters.len() {
+        let p = parameters[i].trim()
+        if p == "q=0" || p == "q=0." || p == "q=0.0" || p == "q=0.00" || p == "q=0.000" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Whether the request's Accept-Encoding allows gzip: by name, or by "*" when
+// gzip is not named.
+public func accepts_gzip(headers: Headers) -> bool {
+    var any = false
+    if let accepted = headers.get("Accept-Encoding") {
+        let codings = accepted.to_lower().split(",")
+        var i: usize = 0
+        while i < codings.len() {
+            let parameters = codings[i].split(";")
+            let name = parameters[0].trim()
+            if name == "gzip" || name == "x-gzip" {
+                return !refused(parameters)
+            }
+            if name == "*" {
+                any = !refused(parameters)
+            }
+            i += 1
+        }
+    }
+    any
+}
+
+// Text, and the formats that are text underneath. Images, video and archives
+// are compressed already.
+func worth_compressing(content_type: String) -> bool {
+    let kind = content_type.to_lower().split(";")[0].trim()
+    kind.starts_with("text/") || kind == "application/json" || kind == "application/javascript" || kind == "application/xml" || kind.ends_with("+json") || kind.ends_with("+xml")
+}
+
+// `reply` with its body gzipped, if the request accepts it and it is worth
+// doing: a 200 or 201 of a textual type, 1024 bytes or more, not encoded
+// already, that comes out smaller. Otherwise `reply` as it is. Either way a
+// reply that could have been compressed says that it varies by
+// Accept-Encoding, so that a cache does not give one client's form to
+// another.
+public func compress_response(request: Request, reply: Response) -> Response {
+    if (reply.status != 200 && reply.status != 201) || reply.body.len() < 1024 {
+        return reply
+    }
+    if let _ = reply.headers.get("Content-Encoding") {
+        return reply
+    }
+    var textual = false
+    if let kind = reply.headers.get("Content-Type") {
+        textual = worth_compressing(kind)
+    }
+    if !textual {
+        return reply
+    }
+    reply.headers.add("Vary", "Accept-Encoding")
+    if !accepts_gzip(request.headers) {
+        return reply
+    }
+    let packed = gzip(reply.body, 6)
+    if packed.len() >= reply.body.len() {
+        return reply
+    }
+    reply.headers.set("Content-Encoding", "gzip")
+    reply.headers.remove("Content-Length")
+    Response { status: reply.status, reason: reply.reason, headers: reply.headers, body: packed }
+}
+
+// The body as it was before it was encoded, at most `max_size` bytes: for no
+// Content-Encoding (or "identity"), "gzip" and "deflate". Anything else,
+// including several encodings, is `Unsupported`.
+public func decoded_body(headers: Headers, body: [u8], max_size: usize) -> Result[[u8], CompressError] {
+    var encoding = "identity".to_string()
+    if let named = headers.get("Content-Encoding") {
+        encoding = named.to_lower().trim()
+    }
+    if encoding == "identity" || encoding == "" {
+        if body.len() > max_size {
+            return Result.Err(CompressError.TooLarge)
+        }
+        return Result.Ok(body)
+    }
+    if encoding == "gzip" || encoding == "x-gzip" {
+        return gunzip(body, max_size)
+    }
+    if encoding == "deflate" {
+        return zlib_expand(body, max_size)
+    }
+    Result.Err(CompressError.Unsupported)
+}

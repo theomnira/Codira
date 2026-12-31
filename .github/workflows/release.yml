@@ -48,6 +48,8 @@ jobs:
         with:
           profile: minimal
           override: true
+          # Without it the compiler cannot build for the web.
+          target: wasm32-unknown-unknown
 
       # The same setup as CI: the shared action installs LLVM 22 on every
       # platform, with lld@22 on macOS (codira_lld builds against its
@@ -81,7 +83,8 @@ jobs:
         run: |
           target/release/codira --help | grep -q "Usage:"
           target/release/codira build --help | grep -q -- "--manifest-path"
-          target/release/codira biuld 2>&1 | grep -q "build"
+          # A misspelt command fails, and says what was meant.
+          { target/release/codira biuld 2>&1 || true; } | grep -q "build"
 
       - run: mkdir -p ${{ matrix.config.dir }}
 

@@ -12,8 +12,8 @@
 //!   refused alike and give the same answers.
 //! - What the two do not share: the kinds of refusals, limits on a pattern's
 //!   size and depth, and `replace_with`.
-//! - A pattern that takes a backtracking engine exponential time is matched
-//!   in time proportional to the text.
+//! - A pattern that takes a backtracking engine exponential time is matched in
+//!   time proportional to the text.
 
 use std::{
     path::Path,

@@ -119,6 +119,18 @@ pub(crate) fn stack_base() -> Option<usize> {
     }
 }
 
+/// Reads one word of a stack for a conservative scan.
+///
+/// # Safety
+///
+/// `address` must be a mapped, word-aligned address of a stack that nothing
+/// writes during the read.
+#[cfg(not(codira_asan))]
+#[inline(always)]
+pub(crate) unsafe fn read_stack_word(address: usize) -> usize {
+    std::ptr::read_volatile(address as *const usize)
+}
+
 #[cfg(target_vendor = "apple")]
 pub(crate) fn stack_base() -> Option<usize> {
     let base = unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) } as usize;
@@ -149,18 +161,6 @@ mod tests {
             assert!(seen);
         }
     }
-}
-
-/// Reads one word of a stack for a conservative scan.
-///
-/// # Safety
-///
-/// `address` must be a mapped, word-aligned address of a stack that nothing
-/// writes during the read.
-#[cfg(not(codira_asan))]
-#[inline(always)]
-pub(crate) unsafe fn read_stack_word(address: usize) -> usize {
-    std::ptr::read_volatile(address as *const usize)
 }
 
 /// Reads one word of a stack for a conservative scan, uninstrumented.

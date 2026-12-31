@@ -16,10 +16,7 @@ use codira_compiler::{
     image_link_stats, Config, Driver, Target, DIRECT_ELF_ENV, DIRECT_LINK_ENV, LINK_MODE_ENV,
     LINK_VERIFY_ENV,
 };
-use codira_image::elfinfo;
-// The PE checks run only on Windows hosts, where PE is the default output.
-#[cfg(windows)]
-use codira_image::peinfo;
+use codira_image::{elfinfo, peinfo};
 use tempfile::TempDir;
 
 static ENVIRONMENT: Mutex<()> = Mutex::new(());
@@ -79,15 +76,20 @@ fn library(dir: &TempDir) -> Vec<u8> {
 
 const SOURCE: &str = "public func answer(x: i64) -> i64 { x * 2 + 1 }\n";
 
-#[cfg(windows)]
+// The writer and `lld` both build for Windows from any host, so this runs
+// everywhere: a Windows host only differs in choosing the writer by itself.
 #[test]
 fn a_windows_build_is_written_by_the_image_writer_and_checked_against_lld() {
     with_environment(
-        &[(DIRECT_LINK_ENV, None), (LINK_VERIFY_ENV, Some("1"))],
+        &[
+            (LINK_MODE_ENV, Some("direct")),
+            (DIRECT_LINK_ENV, Some("1")),
+            (LINK_VERIFY_ENV, Some("1")),
+        ],
         || {
             let dir = package(SOURCE);
             let before = image_link_stats();
-            build(&dir, None).unwrap();
+            build(&dir, Some("x86_64-pc-windows-msvc")).unwrap();
             let after = image_link_stats();
             assert!(after.written > before.written, "{after:?}");
             assert!(after.verified > before.verified, "{after:?}");
@@ -108,7 +110,7 @@ fn a_windows_build_is_written_by_the_image_writer_and_checked_against_lld() {
             assert!(leftovers.is_empty(), "{leftovers:?}");
 
             // Building again replaces it in place, and it is still whole.
-            build(&dir, None).unwrap();
+            build(&dir, Some("x86_64-pc-windows-msvc")).unwrap();
             peinfo::validate(&library(&dir)).expect("a valid image after the rebuild");
         },
     );
@@ -174,5 +176,21 @@ fn without_the_opt_in_a_linux_build_goes_to_lld() {
             assert_eq!(image_link_stats().written, before.written);
             assert_eq!(&library(&dir)[..4], b"\x7fELF");
         },
+    );
+}
+
+/// A link that fails is reported, not a crash of the compiler. This program
+/// makes LLVM call `memset`, which a DLL takes from the Windows C runtime; a
+/// host without the Windows SDK has none to link.
+#[cfg(not(windows))]
+#[test]
+fn a_link_that_fails_is_an_error() {
+    let dir = package(include_str!("../../../examples/gc_churn/src/mod.code"));
+    let error = with_environment(&[(LINK_MODE_ENV, None), (DIRECT_LINK_ENV, None)], || {
+        build(&dir, Some("x86_64-pc-windows-msvc")).expect_err("there is no runtime to link")
+    });
+    assert!(
+        error.to_string().contains("could not link object file"),
+        "{error}"
     );
 }

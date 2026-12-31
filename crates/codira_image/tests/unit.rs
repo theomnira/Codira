@@ -23,6 +23,7 @@ fn link_with(object: &[u8], debug_info: bool, has_native_code: bool) -> Outcome 
         dll_name: "unit.codiralib",
         debug_info,
         has_native_code,
+        reproducible: false,
     })
 }
 
@@ -125,6 +126,7 @@ fn exports_are_sorted_and_carry_the_dll_name() {
         dll_name: "unit.codiralib",
         debug_info: false,
         has_native_code: false,
+        reproducible: false,
     });
     let Outcome::Image(image) = outcome else {
         panic!("declined");
@@ -240,10 +242,24 @@ fn refuses_what_it_does_not_model() {
         Outcome::Declined(d) if d.kind == DeclineKind::DebugInfo
     ));
 
-    // Linker directives.
+    // Linker directives other than exports.
+    for directives in [
+        &b"/DEFAULTLIB:msvcrt"[..],
+        b"/EXPORT:foo /INCLUDE:bar",
+        b"/EXPORT:foo=bar",
+        b"/EXPORT:foo,PRIVATE",
+        b"/EXPORT:",
+        b"/EXP",
+    ] {
+        let (mut b, _) = minimal();
+        b.section(".drectve", 0x0010_0A00, directives);
+        assert_eq!(declined(&b), DeclineKind::UnknownSection);
+    }
+
+    // An export of something the object does not define.
     let (mut b, _) = minimal();
-    b.section(".drectve", 0x0010_0A00, b"/EXPORT:foo");
-    assert_eq!(declined(&b), DeclineKind::UnknownSection);
+    b.section(".drectve", 0x0010_0A00, b" /EXPORT:foo");
+    assert_eq!(declined(&b), DeclineKind::MissingExport);
 
     // A call to something the object does not define: an import.
     let (mut b, text) = minimal();

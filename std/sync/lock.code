@@ -1,0 +1,68 @@
+// std/sync/lock.code
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - The locks behind the standard library's shared containers (the clock, the
+//   rate limiter, the circuit breaker, the cache and the router).
+//
+// The locks are a fixed set of the runtime's, handed out in turn, so a
+// container owns no memory that would have to be freed; two containers may
+// share a lock, which costs them waiting and nothing else. A waiting task does
+// not hold its worker. The order that keeps this free of deadlock: an object
+// lock may be held while a leaf lock is taken, and while a leaf lock is held no
+// other lock is taken. No code of the program's own runs under either, but for
+// the `Hash` and `Eq` of a cache's keys, which therefore must not use a shared
+// container.
+//
+// Taking a lock is not reentrant, and nothing releases one by itself.
+
+extern "C" {
+    @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_new(leaf: u64) -> u64;
+    @envelope(panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_acquire(id: u64);
+    @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_release(id: u64);
+    @envelope(panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_wait(id: u64);
+    @envelope(blocking: false, panic: false, foreign: none, concurrency: none, effects: none)
+    func codira_lock_notify(id: u64);
+}
+
+public struct Lock {
+    id: u64,
+}
+
+// The lock of a new container.
+public func object_lock() -> Lock {
+    Lock { id: codira_lock_new(0) }
+}
+
+// The lock of something a container calls while it holds its own.
+public func leaf_lock() -> Lock {
+    Lock { id: codira_lock_new(1) }
+}
+
+extend Lock {
+    // Waits until the lock is free and takes it.
+    public func acquire(self) {
+        codira_lock_acquire(self.id)
+    }
+
+    public func release(self) {
+        codira_lock_release(self.id)
+    }
+
+    // Held lock only: gives it up, waits for `notify_all`, and takes it
+    // again. It may return for no reason, so wait in a loop that checks.
+    public func wait(self) {
+        codira_lock_wait(self.id)
+    }
+
+    // Held lock only: wakes whoever waits on it.
+    public func notify_all(self) {
+        codira_lock_notify(self.id)
+    }
+}

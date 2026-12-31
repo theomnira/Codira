@@ -336,3 +336,20 @@ fn exports_class<E: Target>(ctx: &Context<E>, cls: ObjcRef) -> bool {
         && ctx.args.exported_symbols.as_ref().is_none_or(|list| list.find(name) != -1)
         && ctx.args.unexported_symbols.find(name) == -1
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ARM64_OBJECT, TABLE_SYMBOL, X86_64_OBJECT};
+
+    /// The objects are built on macOS and checked in, so nothing else
+    /// notices one that was not rebuilt after the table was renamed: the
+    /// link then fails on an undefined symbol.
+    #[test]
+    fn the_checked_in_objects_refer_to_the_table_funis_defines() {
+        let mut name = TABLE_SYMBOL.to_vec();
+        name.push(0);
+        for object in [ARM64_OBJECT, X86_64_OBJECT] {
+            assert!(object.windows(name.len()).any(|bytes| bytes == name));
+        }
+    }
+}

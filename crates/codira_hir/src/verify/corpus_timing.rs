@@ -134,7 +134,7 @@ fn corpus_proof_time() {
             }
         }
     }
-    slowest.sort_by(|a, b| b.0.cmp(&a.0));
+    slowest.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (ns, name, int) in slowest.iter().take(top) {
         let kind = if *int { "integer-only" } else { "other" };
         println!("{:9.2} ms  {kind:12}  {name}", *ns as f64 / 1e6);

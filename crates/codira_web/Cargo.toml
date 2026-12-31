@@ -1,0 +1,13 @@
+[package]
+name = "codira_web"
+description = "The runtime a Codira program compiled to WebAssembly carries, and the JavaScript that hosts it"
+keywords = ["wasm", "javascript", "language", "codira", "browser"]
+categories.workspace = true
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+documentation.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true

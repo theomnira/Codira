@@ -144,6 +144,9 @@ impl Context {
         goal: BoolExpr<'_>,
     ) -> (CheckOutcome, Vec<usize>) {
         let solver = self.solver();
+        if self.is_ill_formed() {
+            return (CheckOutcome::Unknown(solver.reason_unknown()), Vec::new());
+        }
         let mut literals: Vec<ffi::Z3_ast> = Vec::with_capacity(conjuncts.len());
         // Safety: every AST belongs to this context; names are NUL-free.
         unsafe {

@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_check_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-100 of 121 std files check clean
+116 of 137 std files check clean
 0 syntax, 1089 semantic
 
    0 syntax     0 semantic  ai/algorithm/functional.code
@@ -47,6 +47,7 @@ snapshot_kind: text
    0 syntax     0 semantic  collections/frozen.code
    0 syntax     0 semantic  collections/linked_list.code
    0 syntax     0 semantic  collections/list.code
+   0 syntax     0 semantic  collections/lru_cache.code
    0 syntax     0 semantic  collections/map.code
    0 syntax     0 semantic  collections/optional.code
    0 syntax     0 semantic  collections/set.code
@@ -54,6 +55,9 @@ snapshot_kind: text
    0 syntax     0 semantic  collections/string.code
    0 syntax     0 semantic  complex/complex.code
    0 syntax     0 semantic  complex/complex_string.code
+   0 syntax     0 semantic  compress/error.code
+   0 syntax     0 semantic  compress/gzip.code
+   0 syntax     0 semantic  compress/snappy.code
    0 syntax     0 semantic  convert/convert.code
    0 syntax     0 semantic  core/prelude.code
    0 syntax     0 semantic  crypto/aead.code
@@ -85,12 +89,17 @@ snapshot_kind: text
    0 syntax     0 semantic  hashlib/hash.code
    0 syntax     0 semantic  hashlib/hasher.code
    0 syntax     0 semantic  hashlib/string_hash.code
+   0 syntax     0 semantic  health/health.code
    0 syntax     0 semantic  http/client.code
+   0 syntax     0 semantic  http/compress.code
    0 syntax     0 semantic  http/message.code
+   0 syntax     0 semantic  http/router.code
    0 syntax     0 semantic  http/server.code
    0 syntax     0 semantic  http/wire.code
    0 syntax     0 semantic  iter/iter.code
+   0 syntax     0 semantic  js/value.code
    0 syntax     0 semantic  json/json.code
+   0 syntax     0 semantic  log/log.code
    0 syntax     0 semantic  math/constants.code
    0 syntax     0 semantic  math/fast.code
    0 syntax     0 semantic  math/math.code
@@ -104,6 +113,7 @@ snapshot_kind: text
    0 syntax     0 semantic  memory/pointer.code
    0 syntax     0 semantic  memory/region.code
    0 syntax     0 semantic  memory/unsafe_pointer.code
+   0 syntax     0 semantic  metrics/metrics.code
    0 syntax     0 semantic  net/net.code
    0 syntax     0 semantic  net/socket.code
    0 syntax     0 semantic  net/tls.code
@@ -115,7 +125,12 @@ snapshot_kind: text
    0 syntax    32 semantic  random/random.code
    0 syntax     0 semantic  random/rng.code
    0 syntax     0 semantic  regex/regex.code
+   0 syntax     0 semantic  resilience/breaker.code
+   0 syntax     0 semantic  resilience/limit.code
+   0 syntax     0 semantic  resilience/retry.code
+   0 syntax     0 semantic  resilience/single_flight.code
    0 syntax     0 semantic  result/result.code
+   0 syntax     0 semantic  sync/lock.code
    0 syntax     0 semantic  sys/arg.code
    0 syntax     0 semantic  sys/assert_compare.code
    0 syntax    54 semantic  sys/info.code
@@ -125,5 +140,6 @@ snapshot_kind: text
    0 syntax     0 semantic  testing/suite.code
    0 syntax     0 semantic  testing/testing.code
    0 syntax     0 semantic  text/ascii.code
+   0 syntax     0 semantic  time/clock.code
    0 syntax     0 semantic  time/date.code
    0 syntax     0 semantic  time/time.code

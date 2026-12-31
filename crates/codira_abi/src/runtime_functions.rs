@@ -305,6 +305,22 @@ impl RuntimeFunction {
         self
     }
 
+    /// `(parameters)->result`, in [`Repr`]s: what a caller that reaches
+    /// this function through a slot table depends on. Parameter names are not
+    /// part of it.
+    pub fn signature(&self) -> String {
+        let params: Vec<String> = self.params.iter().map(|(_, r)| format!("{r:?}")).collect();
+        format!("({})->{:?}", params.join(","), self.ret)
+    }
+
+    /// This function's core ABI slot: its permanent index in a table of
+    /// runtime functions, from [`CORE_SLOTS`].
+    pub fn slot(&self) -> Option<u16> {
+        core_slots()
+            .find(|(_, symbol, _)| *symbol == self.symbol)
+            .map(|(slot, ..)| slot)
+    }
+
     /// Whether it can end the program instead of returning normally.
     pub const fn can_panic(&self) -> bool {
         !matches!(self.panics, Panics::Never)
@@ -1611,6 +1627,29 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     STRING_TAKE_UTF8,
     BYTES_FORMAT_JSON_F64,
 ];
+
+/// The core ABI slot map: a line `slot name signature` for every function,
+/// append-only. A slot's number and meaning never change, so a table built
+/// against an older map stays right under a newer one; a new function takes
+/// the next free slot. `tests/core_slots.rs` enforces it.
+pub const CORE_SLOTS: &str = include_str!("../core_slots.lock");
+
+/// The lines of [`CORE_SLOTS`] as `(slot, name, signature)`.
+pub fn core_slots() -> impl Iterator<Item = (u16, &'static str, &'static str)> {
+    CORE_SLOTS
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut fields = line.split(' ');
+            let slot = fields.next().and_then(|s| s.parse().ok());
+            let (Some(slot), Some(symbol), Some(signature), None) =
+                (slot, fields.next(), fields.next(), fields.next())
+            else {
+                panic!("core_slots.lock: malformed line `{line}`");
+            };
+            (slot, symbol, signature)
+        })
+}
 
 /// The catalogue entry for `symbol`.
 pub fn lookup(symbol: &str) -> Option<&'static RuntimeFunction> {

@@ -3,7 +3,7 @@ source: crates/codira_compiler/tests/stdlib_import_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-100 of 121 std modules are importable from a program
+116 of 137 std modules are importable from a program
 
 importable:
   std.ai.algorithm.functional
@@ -38,6 +38,7 @@ importable:
   std.collections.frozen
   std.collections.linked_list
   std.collections.list
+  std.collections.lru_cache
   std.collections.map
   std.collections.optional
   std.collections.set
@@ -45,6 +46,9 @@ importable:
   std.collections.string
   std.complex.complex
   std.complex.complex_string
+  std.compress.error
+  std.compress.gzip
+  std.compress.snappy
   std.convert.convert
   std.core.prelude
   std.crypto.aead
@@ -71,12 +75,17 @@ importable:
   std.hashlib.hash
   std.hashlib.hasher
   std.hashlib.string_hash
+  std.health.health
   std.http.client
+  std.http.compress
   std.http.message
+  std.http.router
   std.http.server
   std.http.wire
   std.iter.iter
+  std.js.value
   std.json.json
+  std.log.log
   std.math.constants
   std.math.fast
   std.math.math
@@ -87,6 +96,7 @@ importable:
   std.memory.pointer
   std.memory.region
   std.memory.unsafe_pointer
+  std.metrics.metrics
   std.net.net
   std.net.socket
   std.net.tls
@@ -96,7 +106,12 @@ importable:
   std.process.process
   std.random.rng
   std.regex.regex
+  std.resilience.breaker
+  std.resilience.limit
+  std.resilience.retry
+  std.resilience.single_flight
   std.result.result
+  std.sync.lock
   std.sys.arg
   std.sys.assert_compare
   std.sys.terminate
@@ -104,6 +119,7 @@ importable:
   std.testing.suite
   std.testing.testing
   std.text.ascii
+  std.time.clock
   std.time.date
   std.time.time
 

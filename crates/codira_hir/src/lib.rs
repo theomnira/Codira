@@ -18,8 +18,9 @@ pub use salsa;
 
 pub use self::code_model::{
     Const, Effect, EffectData, EffectOpSig, Enum, EnumLayout, EnumSlot, EnumVariant, Field,
-    Function, FunctionData, HasSource, Module, ModuleDef, Package, PrimitiveType, Protocol,
-    ProtocolStep, Session, Struct, StructKind, StructMemoryKind, Trait, TypeAlias, VariantKind,
+    Function, FunctionData, HasSource, JsImport, Module, ModuleDef, Package, PrimitiveType,
+    Protocol, ProtocolStep, Session, Struct, StructKind, StructMemoryKind, Trait, TypeAlias,
+    VariantKind, JS_ABI,
 };
 pub use crate::{
     builtin::{

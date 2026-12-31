@@ -144,7 +144,6 @@ fn rooted_and_pinned_objects_do_not_move() {
         .into();
     let _ = &pinned_raw;
     gc.pin(handle);
-    drop(pinned);
     let _: i64 = driver.runtime.invoke("relocate", (20_000i64,)).unwrap();
     assert!(gc.last_relocation().moved > 0);
     assert!(gc.holds_object_at(pinned_address));

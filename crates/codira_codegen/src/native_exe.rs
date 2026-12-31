@@ -16,8 +16,8 @@
 //! a direct call and removes the table. What is then left undefined is what
 //! the program really needs, and decides:
 //!
-//! * everything it needs is in the tiny runtime: link the two, drop what is
-//!   not called, and the result is an executable of a few kilobytes;
+//! * everything it needs is in the tiny runtime: link the two, drop what is not
+//!   called, and the result is an executable of a few kilobytes;
 //! * anything else (an allocation, a string, a task, a foreign function): no
 //!   executable, and the reason, so that the caller can fall back to the full
 //!   runtime.
@@ -114,7 +114,7 @@ pub fn build_native_executable(db: &dyn CodeGenDatabase) -> Result<NamedTempFile
 
     let object =
         ObjectFile::new(&target, &code_gen.target_machine, &module).map_err(|e| e.to_string())?;
-    let file = NamedTempFile::new().map_err(|e| e.to_string())?;
+    let file = crate::assembly::temp_file().map_err(|e| e.to_string())?;
     object
         .into_static_executable(file.path(), runtime)
         .map_err(|e| undefined_symbols(&e.to_string()))?;
@@ -168,7 +168,7 @@ fn link_dispatch_table<'ink>(module: &Module<'ink>, table: &DispatchTable<'ink>)
 }
 
 /// The pointer in a field of a constant table.
-fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
+pub(crate) fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
     use inkwell::values::AsValueRef;
     // Safety: `index` is one of the table's fields, every one of which is a
     // pointer.
@@ -181,7 +181,10 @@ fn table_field(table: StructValue<'_>, index: u32) -> PointerValue<'_> {
 }
 
 /// A constant holding the address of `code`.
-fn code_cell<'ink>(module: &Module<'ink>, code: FunctionValue<'ink>) -> PointerValue<'ink> {
+pub(crate) fn code_cell<'ink>(
+    module: &Module<'ink>,
+    code: FunctionValue<'ink>,
+) -> PointerValue<'ink> {
     let pointer = module.get_context().ptr_type(AddressSpace::default());
     let cell = module.add_global(pointer, None, "codira.fn_cell");
     cell.set_initializer(&code.as_global_value().as_pointer_value());

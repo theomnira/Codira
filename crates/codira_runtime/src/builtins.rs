@@ -127,7 +127,7 @@ pub(crate) unsafe fn embedded_str<'a>(data: *const u8, len: usize) -> std::borro
 pub(crate) fn report_panic(message: &str, file: &str, line: u32, column: u32) -> ! {
     let _ignored = std::io::stdout().flush();
     eprintln!("panic at {file}:{line}:{column}: {message}");
-    std::process::exit(101)
+    crate::fatal_exit(101)
 }
 
 extern "C" fn panic(

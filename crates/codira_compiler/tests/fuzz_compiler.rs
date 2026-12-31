@@ -9,7 +9,9 @@
 //!   that type-check also go through code generation. The compiler may reject a
 //!   program with diagnostics, but must never panic. A panic is reported with
 //!   the seed, the case number and the program, written to
-//!   `CARGO_TARGET_TMPDIR/fuzz/`.
+//!   `CARGO_TARGET_TMPDIR/fuzz/`. What ends the process instead (a stack
+//!   overflow, an abort, a C library's `exit`) leaves its program in
+//!   `current-<seed>.code` there.
 //!
 //! # Mutations
 //!
@@ -465,7 +467,9 @@ impl Compiler {
     }
 
     fn driver(&mut self, text: &str) -> &mut Driver {
-        if self.driver.is_none() {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.set_file_text("mod.code", text).unwrap();
+        } else {
             let config = Config {
                 out_dir: Some(self.out_dir.path().to_path_buf()),
                 ..Config::default()
@@ -476,12 +480,6 @@ impl Compiler {
             };
             let (driver, _) = Driver::with_file(config, input).expect("driver");
             self.driver = Some(driver);
-        } else {
-            self.driver
-                .as_mut()
-                .unwrap()
-                .set_file_text("mod.code", text)
-                .unwrap();
         }
         self.driver.as_mut().unwrap()
     }
@@ -648,6 +646,9 @@ fn mutated_programs_never_crash_the_compiler() {
     install_quiet_panic_hook();
     let mut compiler = Compiler::new();
     let mut rng = Rng(seed);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz");
+    std::fs::create_dir_all(&dir).unwrap();
+    let current = dir.join(format!("current-{seed:x}.code"));
     let mut crashes = Vec::new();
     let (mut compiled, mut rejected) = (0u64, 0u64);
     while length.goes_on(case.load(Ordering::SeqCst)) {
@@ -660,6 +661,9 @@ fn mutated_programs_never_crash_the_compiler() {
             &corpus[rng.below(corpus.len())]
         };
         let program = mutate(&mut rng, base, &words);
+        // Kept until the case is over: a crash that ends the process leaves
+        // the program here.
+        std::fs::write(&current, &program).unwrap();
         let before = resident_bytes();
         let outcome = compiler.compile(&program, true);
         let after = resident_bytes();
@@ -691,6 +695,7 @@ fn mutated_programs_never_crash_the_compiler() {
         }
     }
     let _ = std::panic::take_hook();
+    let _ = std::fs::remove_file(&current);
     eprintln!(
         "fuzz: seed {seed:#x}, {} cases: {compiled} compiled, {rejected} rejected, {} crashed, {} MiB resident",
         case.load(Ordering::SeqCst),

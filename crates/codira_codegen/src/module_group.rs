@@ -86,15 +86,17 @@ impl ModuleGroup {
     }
 
     /// Whether `function` is an `extern` declaration of a function the
-    /// package's native code defines, which is then called directly instead
+    /// package's native code defines, or of a JavaScript function the web
+    /// build defines glue for (`web`), which is then called directly instead
     /// of through the dispatch table.
     pub fn links_natively(&self, db: &dyn HirDatabase, function: codira_hir::Function) -> bool {
         function.is_extern(db)
             && !function.is_intrinsic(db)
             && !function.is_inline_asm(db)
-            && self
-                .native_symbols
-                .contains(function.name(db).to_string().as_str())
+            && (function.js_import(db).is_some()
+                || self
+                    .native_symbols
+                    .contains(function.name(db).to_string().as_str()))
     }
 
     /// Constructs a new module group from a single module

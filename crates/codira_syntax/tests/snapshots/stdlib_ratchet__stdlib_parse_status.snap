@@ -3,7 +3,7 @@ source: crates/codira_syntax/tests/stdlib_ratchet.rs
 expression: summary
 snapshot_kind: text
 ---
-121 of 121 std files parse
+137 of 137 std files parse
 
 ok    std/ai/algorithm/functional.code
 ok    std/ai/algorithm/reduction.code
@@ -46,6 +46,7 @@ ok    std/collections/dict.code
 ok    std/collections/frozen.code
 ok    std/collections/linked_list.code
 ok    std/collections/list.code
+ok    std/collections/lru_cache.code
 ok    std/collections/map.code
 ok    std/collections/optional.code
 ok    std/collections/set.code
@@ -53,6 +54,9 @@ ok    std/collections/span.code
 ok    std/collections/string.code
 ok    std/complex/complex.code
 ok    std/complex/complex_string.code
+ok    std/compress/error.code
+ok    std/compress/gzip.code
+ok    std/compress/snappy.code
 ok    std/convert/convert.code
 ok    std/core/prelude.code
 ok    std/crypto/aead.code
@@ -84,12 +88,17 @@ ok    std/gpu/warp.code
 ok    std/hashlib/hash.code
 ok    std/hashlib/hasher.code
 ok    std/hashlib/string_hash.code
+ok    std/health/health.code
 ok    std/http/client.code
+ok    std/http/compress.code
 ok    std/http/message.code
+ok    std/http/router.code
 ok    std/http/server.code
 ok    std/http/wire.code
 ok    std/iter/iter.code
+ok    std/js/value.code
 ok    std/json/json.code
+ok    std/log/log.code
 ok    std/math/constants.code
 ok    std/math/fast.code
 ok    std/math/math.code
@@ -103,6 +112,7 @@ ok    std/memory/page.code
 ok    std/memory/pointer.code
 ok    std/memory/region.code
 ok    std/memory/unsafe_pointer.code
+ok    std/metrics/metrics.code
 ok    std/net/net.code
 ok    std/net/socket.code
 ok    std/net/tls.code
@@ -114,7 +124,12 @@ ok    std/process/process.code
 ok    std/random/random.code
 ok    std/random/rng.code
 ok    std/regex/regex.code
+ok    std/resilience/breaker.code
+ok    std/resilience/limit.code
+ok    std/resilience/retry.code
+ok    std/resilience/single_flight.code
 ok    std/result/result.code
+ok    std/sync/lock.code
 ok    std/sys/arg.code
 ok    std/sys/assert_compare.code
 ok    std/sys/info.code
@@ -124,5 +139,6 @@ ok    std/task/send.code
 ok    std/testing/suite.code
 ok    std/testing/testing.code
 ok    std/text/ascii.code
+ok    std/time/clock.code
 ok    std/time/date.code
 ok    std/time/time.code
