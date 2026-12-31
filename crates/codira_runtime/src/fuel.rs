@@ -44,6 +44,18 @@ impl FuelCounter {
         counter
     }
 
+    /// The counter as it stands.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn value(&self) -> i64 {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    /// Puts back a [`FuelCounter::value`].
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn put_back(&self, value: i64) {
+        self.counter.store(value, Ordering::Relaxed);
+    }
+
     /// The address instrumented code reads and writes.
     pub(crate) fn as_ptr(&self) -> *mut i64 {
         self.counter.as_ptr()
@@ -71,18 +83,20 @@ impl FuelCounter {
 
 /// Called by instrumented code when the counter drops below zero.
 pub(crate) extern "C" fn fuel_exhausted() {
-    let open = open_budgets();
-    if open.is_empty() {
-        eprintln!(
+    let report = {
+        let open = open_budgets();
+        let open = if open.is_empty() {
+            String::new()
+        } else {
+            format!(" (open `@budget`s: {open})")
+        };
+        format!(
             "codira runtime: fuel exhausted -- the call used up its budget of function entries \
-             and loop iterations."
-        );
-    } else {
-        eprintln!(
-            "codira runtime: fuel exhausted -- the call used up its budget of function entries \
-             and loop iterations (open `@budget`s: {open})."
-        );
-    }
+             and loop iterations{open}."
+        )
+    };
+    let report = crate::domain::raise(crate::FaultKind::Budget, report);
+    eprintln!("{report}");
     raise_fuel_exhausted();
     // Only reached if something handled the exception and resumed here.
     std::process::abort();
@@ -205,10 +219,13 @@ pub(crate) extern "C" fn budget_alloc() {
         over
     });
     if let Some((name, limit)) = over {
-        eprintln!(
+        let report = format!(
             "codira runtime: the `@budget(alloc: {limit})` of `{name}` is exhausted -- it ran more \
              than {limit} allocating operations."
         );
+        drop(name);
+        let report = crate::domain::raise(crate::FaultKind::Budget, report);
+        eprintln!("{report}");
         raise_fuel_exhausted();
         std::process::abort();
     }

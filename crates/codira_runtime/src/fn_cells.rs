@@ -99,11 +99,14 @@ impl FnCells {
 /// function that reads none of them and never returns is safe to call with
 /// any.
 extern "C" fn vanished() {
-    let _ignored = std::io::stdout().flush();
-    eprintln!(
+    let report = crate::domain::raise(
+        crate::FaultKind::Panic,
         "panic: called a function value whose code is no longer loaded: a hot reload removed \
          the closure or function it was created from, or changed its signature"
+            .to_string(),
     );
+    let _ignored = std::io::stdout().flush();
+    eprintln!("{report}");
     crate::fatal_exit(101)
 }
 

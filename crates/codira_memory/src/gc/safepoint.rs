@@ -270,7 +270,11 @@ fn registered_or_new() -> Option<Arc<Record>> {
 /// `STOP || stress`. No lock is taken, so this cannot deadlock with the
 /// registry lock `set_stop` holds.
 pub(crate) fn refresh_poll_word() {
-    let wanted = || u8::from(STOP.load(Ordering::SeqCst) || frames::stress());
+    let wanted = || {
+        u8::from(
+            STOP.load(Ordering::SeqCst) || frames::stress() || ARMED.load(Ordering::SeqCst) != 0,
+        )
+    };
     let mut on = wanted();
     loop {
         frames::store_poll_word(on);
@@ -280,6 +284,18 @@ pub(crate) fn refresh_poll_word() {
         }
         on = now;
     }
+}
+
+/// How many [`frames::arm_polls`] are in force.
+static ARMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn arm_polls(on: bool) {
+    if on {
+        ARMED.fetch_add(1, Ordering::SeqCst);
+    } else {
+        ARMED.fetch_sub(1, Ordering::SeqCst);
+    }
+    refresh_poll_word();
 }
 
 /// Sets or clears the stop flag, and the poll word with it.

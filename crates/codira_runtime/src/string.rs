@@ -389,6 +389,7 @@ extern "C" fn string_from_bytes(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes a `str` and its own handles.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
@@ -415,6 +416,7 @@ extern "C" fn string_append(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes a live `String` and a `String` or `str`.
     unsafe {
         let value = append(buf.cast(), start, len, bytes_at(data, data_len), ty, alloc);
@@ -542,6 +544,7 @@ extern "C" fn string_with_capacity(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes its handles and a `String` slot.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
@@ -620,6 +623,7 @@ extern "C" fn string_append_int(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let mut digits = [0u8; 40];
     let text = integer_text(&mut digits, low, high, signed);
     // Safety: generated code passes a live `String` and its handles.
@@ -640,6 +644,7 @@ extern "C" fn string_append_float(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let mut text = format::Small::new();
     if is_f32 != 0 {
         std::fmt::Write::write_fmt(&mut text, format_args!("{:?}", value as f32))
@@ -667,7 +672,11 @@ extern "C" fn string_find_byte(data: *const u8, len: usize, byte: u8) -> i64 {
 
 #[cold]
 fn report_capacity_overflow() -> ! {
-    eprintln!("codira runtime: a string would exceed the address space. Aborting.");
+    let report = crate::domain::raise(
+        crate::FaultKind::OutOfMemory,
+        "codira runtime: a string would exceed the address space.".to_string(),
+    );
+    eprintln!("{report} Aborting.");
     std::process::abort()
 }
 
@@ -681,6 +690,7 @@ extern "C" fn string_concat(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes two `String`s or `str`s and its handles.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
@@ -760,28 +770,6 @@ extern "C" fn string_starts_with(s: *const u8, s_len: usize, p: *const u8, p_len
 extern "C" fn string_ends_with(s: *const u8, s_len: usize, p: *const u8, p_len: usize) -> u8 {
     // Safety: generated code passes two strings.
     unsafe { u8::from(bytes_at(s, s_len).ends_with(bytes_at(p, p_len))) }
-}
-
-/// Makes a `[String]` of the pieces of `s` at the byte ranges `pieces`,
-/// which share `s`'s buffer.
-///
-/// # Safety
-///
-/// `s` must be live, every range must be within it and on character
-/// boundaries, and `ty`/`alloc` must be the handles for `[String]`.
-unsafe fn string_array(
-    s: RawString,
-    pieces: &[(usize, usize)],
-    ty: *const c_void,
-    alloc: *mut c_void,
-) -> *const *mut u8 {
-    string_array_with(
-        s,
-        pieces.len(),
-        |piece| pieces.iter().copied().for_each(piece),
-        ty,
-        alloc,
-    )
 }
 
 /// Makes a `[String]` of `count` pieces of `s`, whose byte ranges `pieces`
@@ -871,6 +859,7 @@ extern "C" fn string_split(
     line: u32,
     column: u32,
 ) -> *const c_void {
+    crate::domain::safe_point();
     let buf = buf.cast::<*mut u8>();
     // Safety: generated code passes a live `String`, a `String` or `str`
     // separator, its handles and a constant file name.
@@ -894,10 +883,15 @@ extern "C" fn string_split(
             };
             return string_array_with(value, count, pieces, ty, alloc).cast();
         }
-        let whole = text(string_bytes(buf, start, len));
-        let sep = text(bytes_at(sep, sep_len));
-        let pieces: Vec<(usize, usize)> = whole.split(sep).map(|p| range_in(whole, p)).collect();
-        string_array(value, &pieces, ty, alloc).cast()
+        let split = |piece: &mut dyn FnMut((usize, usize))| {
+            let whole = text(string_bytes(buf, start, len));
+            for part in whole.split(text(bytes_at(sep, sep_len))) {
+                piece(range_in(whole, part));
+            }
+        };
+        let mut count = 0;
+        split(&mut |_| count += 1);
+        string_array_with(value, count, split, ty, alloc).cast()
     }
 }
 
@@ -910,6 +904,7 @@ extern "C" fn string_lines(
     ty: *const c_void,
     alloc: *mut c_void,
 ) -> *const c_void {
+    crate::domain::safe_point();
     let buf = buf.cast::<*mut u8>();
     // Safety: as for `string_split`.
     unsafe {
@@ -955,6 +950,7 @@ extern "C" fn string_change_case(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes a valid `String` and its handles.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
@@ -983,12 +979,34 @@ extern "C" fn string_replace(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes three valid strings and its handles.
     unsafe {
-        let replaced = text(bytes_at(data, len))
-            .replace(text(bytes_at(from, from_len)), text(bytes_at(to, to_len)));
+        // Sized first and written straight into the new buffer: nothing owned
+        // is held across the allocation, which a contained call may not
+        // return from.
+        let whole = text(bytes_at(data, len));
+        let pattern = text(bytes_at(from, from_len));
+        let found = whole.matches(pattern).count();
+        let total = found
+            .checked_mul(to_len)
+            .and_then(|added| added.checked_add(len - found * from_len))
+            .unwrap_or_else(|| report_capacity_overflow());
         let alloc = Alloc::new(ty, alloc);
-        let value = alloc.string(&[replaced.as_bytes()], replaced.len());
+        let value = alloc.buffer(total, total);
+        let new = bytes_at(to, to_len);
+        let mut target = data_of(value);
+        let mut copy = |part: &[u8]| {
+            std::ptr::copy_nonoverlapping(part.as_ptr(), target, part.len());
+            target = target.add(part.len());
+        };
+        let mut copied = 0;
+        for (at, _) in whole.match_indices(pattern) {
+            copy(&whole.as_bytes()[copied..at]);
+            copy(new);
+            copied = at + from_len;
+        }
+        copy(&whole.as_bytes()[copied..]);
         write(out, value);
     }
 }
@@ -1004,6 +1022,7 @@ extern "C" fn string_repeat(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let count = if signed != 0 && (count as i64) < 0 {
         0
     } else {
@@ -1106,7 +1125,7 @@ extern "C" fn string_check_slice(
     if let Some(message) = slice_error(whole, start, start_signed, end, end_signed) {
         // Safety: generated code passes a constant file name.
         let file = unsafe { embedded_str(file, file_len) };
-        report_panic(&message, &file, line, column)
+        report_panic(message, &file, line, column)
     }
 }
 
@@ -1150,11 +1169,14 @@ fn formatted(args: std::fmt::Arguments<'_>, ty: *const c_void, alloc: *mut c_voi
         cursor.position() as usize
     } else {
         // Longer than any number is; format on the heap.
-        let text = std::fmt::format(args);
+        // Freed by hand: a contained call that fails to allocate is left from
+        // here, and then these few hundred bytes are leaked, not skipped over.
+        let mut text = std::mem::ManuallyDrop::new(std::fmt::format(args));
         // Safety: generated code passes its handles and a `String` slot.
         unsafe {
             let alloc = Alloc::new(ty, alloc);
             write(out, alloc.string(&[text.as_bytes()], text.len()));
+            std::mem::ManuallyDrop::drop(&mut text);
         }
         return;
     };
@@ -1166,10 +1188,12 @@ fn formatted(args: std::fmt::Arguments<'_>, ty: *const c_void, alloc: *mut c_voi
 }
 
 extern "C" fn string_from_i64(value: i64, ty: *const c_void, alloc: *mut c_void, out: *mut u8) {
+    crate::domain::safe_point();
     formatted(format_args!("{value}"), ty, alloc, out);
 }
 
 extern "C" fn string_from_u64(value: u64, ty: *const c_void, alloc: *mut c_void, out: *mut u8) {
+    crate::domain::safe_point();
     formatted(format_args!("{value}"), ty, alloc, out);
 }
 
@@ -1182,6 +1206,7 @@ extern "C" fn string_from_i128(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let bits = (u128::from(high) << 64) | u128::from(low);
     if signed != 0 {
         formatted(format_args!("{}", bits as i128), ty, alloc, out);
@@ -1191,14 +1216,17 @@ extern "C" fn string_from_i128(
 }
 
 extern "C" fn string_from_f64(value: f64, ty: *const c_void, alloc: *mut c_void, out: *mut u8) {
+    crate::domain::safe_point();
     formatted(format_args!("{value:?}"), ty, alloc, out);
 }
 
 extern "C" fn string_from_f32(value: f32, ty: *const c_void, alloc: *mut c_void, out: *mut u8) {
+    crate::domain::safe_point();
     formatted(format_args!("{value:?}"), ty, alloc, out);
 }
 
 extern "C" fn string_from_bool(value: u8, ty: *const c_void, alloc: *mut c_void, out: *mut u8) {
+    crate::domain::safe_point();
     let text = if value != 0 { "true" } else { "false" };
     formatted(format_args!("{text}"), ty, alloc, out);
 }
@@ -1210,6 +1238,7 @@ extern "C" fn string_chars(
     ty: *const c_void,
     alloc: *mut c_void,
 ) -> *const c_void {
+    crate::domain::safe_point();
     // Safety: generated code passes a valid `String` and the `[u32]` handles.
     unsafe {
         let whole = text(bytes_at(data, len));
@@ -1235,6 +1264,7 @@ extern "C" fn string_to_bytes(
     ty: *const c_void,
     alloc: *mut c_void,
 ) -> *const c_void {
+    crate::domain::safe_point();
     // Safety: generated code passes a `String` and the `[u8]` handles.
     unsafe {
         let alloc = Alloc::new(ty, alloc);
@@ -1253,6 +1283,7 @@ extern "C" fn string_from_utf8(
     alloc: *mut c_void,
     out: *mut u8,
 ) -> u8 {
+    crate::domain::safe_point();
     let array = array.cast::<*mut u8>();
     // Safety: generated code passes a live `[u8]`, its handles and a slot.
     unsafe {
@@ -1284,6 +1315,7 @@ extern "C" fn string_take_utf8(
     alloc: *mut c_void,
     out: *mut u8,
 ) -> u8 {
+    crate::domain::safe_point();
     let array = array.cast::<*mut u8>();
     // Safety: generated code passes a live `[u8]`, its handles and a slot;
     // arrays are never shared between threads.
@@ -1363,7 +1395,7 @@ impl<'r> StringRef<'r> {
     pub fn new(runtime: &'r Runtime, text: &str) -> Self {
         Self::try_new(runtime, text).unwrap_or_else(|err| {
             let ty = <u8 as HasStaticType>::type_info().array_type();
-            crate::heap_exhausted(&runtime.gc, &ty, Some(text.len()), &err)
+            crate::host_heap_exhausted(&runtime.gc, &ty, Some(text.len()), &err)
         })
     }
 
@@ -1512,7 +1544,7 @@ impl<'r> Marshal<'r> for StringRef<'r> {
         let ty = Self::string_type(self.runtime);
         let mut handle = match self.runtime.gc.try_alloc(&ty) {
             Ok(handle) => handle,
-            Err(err) => crate::heap_exhausted(&self.runtime.gc, &ty, None, &err),
+            Err(err) => crate::host_heap_exhausted(&self.runtime.gc, &ty, None, &err),
         };
         // Safety: the object was allocated with the layout of a `String`.
         unsafe { handle.deref_mut::<RawString>().write_unaligned(self.raw) };

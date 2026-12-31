@@ -124,9 +124,15 @@ pub(crate) unsafe fn embedded_str<'a>(data: *const u8, len: usize) -> std::borro
 /// code generator does not promise today. What the language guarantees is
 /// the part that matters most -- a bad index stops the program with its
 /// location instead of reading or writing memory it does not own.
-pub(crate) fn report_panic(message: &str, file: &str, line: u32, column: u32) -> ! {
+pub(crate) fn report_panic(message: impl Into<String>, file: &str, line: u32, column: u32) -> ! {
+    let report = {
+        let message = message.into();
+        format!("panic at {file}:{line}:{column}: {message}")
+    };
+    // A panic raised inside a runtime function ends a contained call too.
+    let report = crate::domain::raise(crate::FaultKind::Panic, report);
     let _ignored = std::io::stdout().flush();
-    eprintln!("panic at {file}:{line}:{column}: {message}");
+    eprintln!("{report}");
     crate::fatal_exit(101)
 }
 
@@ -145,7 +151,7 @@ extern "C" fn panic(
             embedded_str(file, file_len),
         )
     };
-    report_panic(&message, &file, line, column)
+    report_panic(&*message, &file, line, column)
 }
 
 extern "C" fn panic_index_out_of_bounds(
@@ -160,7 +166,7 @@ extern "C" fn panic_index_out_of_bounds(
     // Safety: the compiler passes a constant file name with its length.
     let file = unsafe { embedded_str(file, file_len) };
     report_panic(
-        &index_message(index, index_is_signed, len),
+        index_message(index, index_is_signed, len),
         &file,
         line,
         column,

@@ -3745,6 +3745,9 @@ func checked(n: i64) -> Result[i64, AnyError] {
 - The host cancels a call with `codira_runtime::tasks::CancelToken`:
   `token.run(|| runtime.invoke(..))` on one thread, `token.cancel()` on
   any other; every task below sees `cancelled()`.
+- To stop code that never checks, make the call with `invoke_contained` and
+  a `CancelHandle` or a deadline (see "Contained calls"): it is ended where it
+  is, without leaving through its `scope`s as written.
 - A blocked channel operation is not woken by cancellation (it would have
   to return a value it does not have); a task that may wait for a cancelled
   sibling should check `cancelled()` between waits, or use `select` with
@@ -5686,6 +5689,27 @@ gc-growth = 100         # or "off"
   `crates/codira/tests/heap.rs` (the real binary),
   `crates/codira_runtime/tests/heap_limit.rs`,
   `crates/codira_memory/tests/gc_policy.rs`.
+
+### Contained calls: a failure that ends one call
+
+By default a panic or a failed allocation ends the process. A Rust host that
+serves many requests from one process can end only the call instead:
+
+```rust
+let limits = codira_runtime::Limits::new().deadline(Duration::from_millis(250));
+match runtime.invoke_contained::<i64, _>("handle_request", (id,), &limits) {
+    Ok(status) => respond(status),
+    Err(error) => respond_failed(&error),   // error.fault() says what happened
+}
+```
+
+A panic, running out of memory, stack overflow, a passed deadline, a
+cancellation (`CancelHandle`) or an exhausted `@budget` then ends that call
+with an error, and the runtime answers the next one. What the call had already
+written stays written and `defer` blocks do not run. It is complete on Linux
+(x86-64, AArch64), partial on other Unix systems, and refused on Windows; the C
+API and the Bun and Node bindings do not offer it. The
+[specification](../docs/specs/fault-domains.md) lists every limit.
 
 ### How a library is linked
 

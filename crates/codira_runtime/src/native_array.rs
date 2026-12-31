@@ -30,6 +30,7 @@ extern "C" fn array_grow(
     min_capacity: usize,
     alloc_handle: *mut ffi::c_void,
 ) {
+    crate::domain::safe_point();
     // Safety: generated code passes the allocator handle the runtime set.
     let allocator = std::mem::ManuallyDrop::new(unsafe { crate::get_allocator(alloc_handle) });
     let handle = GcPtr::from(array);

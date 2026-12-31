@@ -187,6 +187,17 @@ const FREE: AtomicUsize = AtomicUsize::new(0);
 static LOWS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
 static HIGHS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
 
+/// What the handler calls first when it interrupted compiled code, or 0.
+static INTERRUPT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Has the signal handler call `hook` when it interrupted compiled Codira
+/// code, before it parks. The hook runs in the signal handler, on the
+/// interrupted thread, and may leave by `siglongjmp`: compiled code holds no
+/// runtime lock.
+pub fn set_interrupt_hook(hook: fn()) {
+    INTERRUPT_HOOK.store(hook as usize, Ordering::SeqCst);
+}
+
 /// Returns true if `pc` is in the code of a loaded Codira library.
 // Only the Linux signal handler interrupts compiled code.
 #[cfg_attr(
@@ -196,7 +207,7 @@ static HIGHS: [AtomicUsize; SLOTS] = [FREE; SLOTS];
     )),
     allow(dead_code)
 )]
-fn in_codira_code(pc: usize) -> bool {
+pub fn in_codira_code(pc: usize) -> bool {
     (0..SLOTS).any(|slot| {
         let hi = HIGHS[slot].load(Ordering::Acquire);
         hi != 0 && pc < hi && pc >= LOWS[slot].load(Ordering::Acquire)
@@ -416,6 +427,12 @@ mod imp {
         // Safety: the kernel passes a valid `ucontext_t`.
         let pc = unsafe { interrupted_pc(&*context.cast::<libc::ucontext_t>()) };
         if in_codira_code(pc) {
+            let hook = super::INTERRUPT_HOOK.load(Ordering::SeqCst);
+            if hook != 0 {
+                // Safety: only `set_interrupt_hook` stores it, from a `fn()`.
+                let hook: fn() = unsafe { std::mem::transmute::<usize, fn()>(hook) };
+                hook();
+            }
             // Keep errno for the interrupted code (parking may set it).
             let errno = unsafe { *libc::__errno_location() };
             crate::gc::safepoint::park_preempted();
@@ -455,14 +472,14 @@ mod imp {
     }
 
     /// The calling thread's handle, for [`interrupt`].
-    pub(crate) fn current_thread() -> usize {
+    pub fn current_thread() -> usize {
         // Safety: always callable.
         unsafe { libc::pthread_self() as usize }
     }
 
     /// Sends the preemption signal to `thread` (a [`current_thread`] of a
     /// registered, so still alive, thread).
-    pub(crate) fn interrupt(thread: usize) {
+    pub fn interrupt(thread: usize) {
         let signal = SIGNAL.load(Ordering::SeqCst);
         if thread != 0 && signal != 0 {
             // Safety: the thread is alive (it is registered).
@@ -482,11 +499,11 @@ mod imp {
         CodeRanges::default()
     }
 
-    pub(crate) fn current_thread() -> usize {
+    pub fn current_thread() -> usize {
         0
     }
 
-    pub(crate) fn interrupt(_thread: usize) {}
+    pub fn interrupt(_thread: usize) {}
 
     pub(crate) fn reconfigure(new: i32) -> Result<(), String> {
         if new == 0 {
@@ -497,7 +514,8 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{current_thread, interrupt, register_library_of};
+pub(crate) use imp::register_library_of;
+pub use imp::{current_thread, interrupt};
 
 #[cfg(test)]
 mod tests {

@@ -184,8 +184,41 @@ static WAKE: Mutex<()> = Mutex::new(());
 /// worker runs other fibers, the initializer's among them), a thread waits.
 static CHANGED: WaitQueue = WaitQueue::new();
 
-fn fatal(message: &str) -> ! {
+fn fatal(message: String) -> ! {
     crate::builtins::report_panic(message, "lazy initialisation", 0, 0)
+}
+
+thread_local! {
+    /// The cells this thread is initialising, outermost first.
+    static CLAIMED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many cells this thread is initialising.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn claimed() -> usize {
+    CLAIMED.with(|claimed| claimed.borrow().len())
+}
+
+/// A fault is abandoning the frames that initialise the cells claimed since
+/// `claimed` returned `mark`: they are not computed, and the next reader runs
+/// the initializer again, which has no effects to repeat.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn abandon_since(mark: usize) {
+    let abandoned = CLAIMED.with(|claimed| {
+        let mut claimed = claimed.borrow_mut();
+        let at = mark.min(claimed.len());
+        claimed.split_off(at)
+    });
+    if abandoned.is_empty() {
+        return;
+    }
+    let _guard = WAKE.lock();
+    for cell in abandoned {
+        header(cell as *mut u8)
+            .state
+            .store(UNINIT, Ordering::Release);
+    }
+    CHANGED.notify_all();
 }
 
 /// What a read does before it uses the value: `0` when it is there (the
@@ -195,8 +228,13 @@ fn fatal(message: &str) -> ! {
 /// panic.
 pub(crate) extern "C" fn lazy_enter(cell: *mut u8) -> u32 {
     match enter(cell) {
-        Ok(claimed) => claimed,
-        Err(message) => fatal(&message),
+        Ok(claimed) => {
+            if claimed == 1 {
+                CLAIMED.with(|cells| cells.borrow_mut().push(cell as usize));
+            }
+            claimed
+        }
+        Err(message) => fatal(message),
     }
 }
 
@@ -272,6 +310,12 @@ fn enter(cell: *mut u8) -> Result<u32, String> {
 /// The initializer's value is in the cell: publish it and wake the readers
 /// that wait.
 pub(crate) extern "C" fn lazy_done(cell: *mut u8) {
+    CLAIMED.with(|claimed| {
+        let mut claimed = claimed.borrow_mut();
+        if let Some(at) = claimed.iter().rposition(|&c| c == cell as usize) {
+            claimed.remove(at);
+        }
+    });
     let h = header(cell);
     h.state.store(DONE, Ordering::Release);
     let _guard = WAKE.lock();
@@ -376,6 +420,23 @@ mod tests {
         // Finishing B releases the first task, which then finds B done.
         lazy_done(b as *mut u8);
         assert_eq!(first.join().unwrap(), Ok(0));
+    }
+
+    #[test]
+    fn an_abandoned_initialisation_is_run_again() {
+        let mut cells = LazyCells::default();
+        let outer = cell(&mut cells, 1, 8, "m::OUTER");
+        let inner = cell(&mut cells, 1, 8, "m::INNER");
+        let mark = claimed();
+        assert_eq!(lazy_enter(outer), 1);
+        assert_eq!(lazy_enter(inner), 1);
+        abandon_since(mark);
+        // Neither is stuck as running, which this thread would report as a
+        // recursive initialisation.
+        for cell in [outer, inner] {
+            assert_eq!(enter(cell), Ok(1));
+            lazy_done(cell);
+        }
     }
 
     #[test]

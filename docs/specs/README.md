@@ -21,6 +21,7 @@ See also: [release notes for 26.12](../../RELEASE_NOTES_26.12.md) and the
 | [Tasks: what crosses, `send func`, and fibers](tasks-sending-and-fibers.md) | the crossing rules, `Send`/`Share`, moves, frozen containers, pointer crossing rules, `send func`, tasks as fibers | stable, except tasks as fibers: **experimental, off by default** (`CODIRA_TASK_FIBERS=1`, Linux x86-64 and AArch64 only) |
 | [Raw-memory intrinsics](raw-memory-intrinsics.md) | `__intrinsic_load`, `__intrinsic_store`, `__intrinsic_zeroed` and the plain-data rule | stable on the LLVM back end; unchecked addresses |
 | [Update certificates and the prover revision](update-certificates.md) | `codira-update-certificate/1`, `prover_revision`, the minimum-revision gate, the premises the prover assumes | early; the runtime gate is **opt-in** |
+| [Fault domains](fault-domains.md) | `invoke_contained`: panic, out of memory, stack overflow, deadline, cancellation and `@budget` end one call, not the process | added after the 26.12 build; Rust hosts, Linux in full, **not on Windows** |
 | [Tensor shapes and `@shape_op`](tensor-shapes.md) | `T shape(..)`, dimension variables, the shape operations, unknown shapes, strict mode | stable front-end check; strict mode **opt-in**; the tensor engine it describes is **experimental** |
 
 Codira as a whole is not yet suitable for production use. The release notes
