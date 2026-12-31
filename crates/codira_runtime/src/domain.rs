@@ -407,6 +407,18 @@ mod unix {
         pub(crate) in_budget: bool,
     }
 
+    /// Refuses, at compile time, a `call` with a destructor. (An inline
+    /// `const` block would say it in place, but the C header generator cannot
+    /// parse one.)
+    struct OwnsNothing<F>(std::marker::PhantomData<F>);
+
+    impl<F> OwnsNothing<F> {
+        const CHECKED: () = assert!(
+            !std::mem::needs_drop::<F>(),
+            "a contained call must own nothing with a destructor"
+        );
+    }
+
     /// Runs `call` in a fault domain on this thread. `zone` is the protected
     /// part of this thread's stack, `0..0` if it has none.
     ///
@@ -419,12 +431,7 @@ mod unix {
         zone: (usize, usize),
         call: F,
     ) -> Result<(), Ended> {
-        const {
-            assert!(
-                !std::mem::needs_drop::<F>(),
-                "a contained call must own nothing with a destructor"
-            );
-        }
+        let () = OwnsNothing::<F>::CHECKED;
         unsafe extern "C" fn thunk<F: FnOnce()>(data: *mut c_void) {
             // Safety: `data` is the `Option<F>` below, alive for the call.
             let slot = unsafe { &mut *(data.cast::<Option<F>>()) };
