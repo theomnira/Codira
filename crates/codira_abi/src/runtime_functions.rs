@@ -1389,6 +1389,16 @@ pub const CHANNEL_SELECT: RuntimeFunction = task(
 )
 .allocating_system(TASKS)
 .blocking(TASKS);
+/// `codira.channel_select_timeout`.
+pub const CHANNEL_SELECT_TIMEOUT: RuntimeFunction = task(
+    "codira.channel_select_timeout",
+    &[("cases", Usize), ("count", Usize), ("millis", U64)],
+    Usize,
+    "`channel_select` that waits at most `millis` milliseconds: returns `count` when none of \
+     the operations could proceed in that time. Builds its wait list on the heap.",
+)
+.allocating_system(TASKS)
+.blocking(TASKS);
 /// `codira.session_open`.
 pub const SESSION_OPEN: RuntimeFunction = task(
     "codira.session_open",
@@ -1626,6 +1636,7 @@ pub const CATALOGUE: &[RuntimeFunction] = &[
     GROUP_FREE,
     STRING_TAKE_UTF8,
     BYTES_FORMAT_JSON_F64,
+    CHANNEL_SELECT_TIMEOUT,
 ];
 
 /// The core ABI slot map: a line `slot name signature` for every function,

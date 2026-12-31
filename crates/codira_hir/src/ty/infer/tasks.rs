@@ -242,13 +242,20 @@ impl InferenceResultBuilder<'_> {
                 SelectOp::Invalid { expr } => {
                     self.infer_expr(expr, &Expectation::none());
                 }
+                SelectOp::After { millis } => {
+                    let u64_ty = TyKind::Int(IntTy::u64()).intern();
+                    self.infer_expr_coerce(millis, &Expectation::has_type(u64_ty));
+                }
                 SelectOp::Default => {}
             }
             // A binding on anything but a receive is reported by the task
             // validator; it still needs a type.
             if let (
                 Some(binding),
-                SelectOp::Send { .. } | SelectOp::Invalid { .. } | SelectOp::Default,
+                SelectOp::Send { .. }
+                | SelectOp::Invalid { .. }
+                | SelectOp::Default
+                | SelectOp::After { .. },
             ) = (arm.binding, arm.op)
             {
                 self.infer_pat(binding, error_type());

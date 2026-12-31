@@ -59,7 +59,9 @@
 //! `(channel, kind, slot address)` triples for `codira.channel_select`. The
 //! index it returns -- or the operation count, for `default` -- switches to
 //! the chosen arm, which loads its received value (if it binds one) and runs
-//! its body; the arms meet in one block with a phi of their values.
+//! its body; the arms meet in one block with a phi of their values. With an
+//! `after(millis)` arm the call is `codira.channel_select_timeout`, which
+//! returns the operation count once that long has passed.
 //!
 //! # Sessions
 //!
@@ -983,6 +985,8 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         let mut slots: Vec<Option<(BasicTypeEnum<'ink>, PointerValue<'ink>)>> =
             vec![None; arms.len()];
         let mut default_arm = None;
+        // The arm of `after(millis)`, with the milliseconds.
+        let mut timer: Option<(usize, IntValue<'ink>)> = None;
         for (idx, arm) in arms.iter().enumerate() {
             match arm.op {
                 SelectOp::Receive { channel } => {
@@ -1012,6 +1016,9 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
                     cases.push((idx, handle, 1, slot));
                 }
                 SelectOp::Default => default_arm = Some(idx),
+                SelectOp::After { millis } => {
+                    timer = Some((idx, self.gen_expr(millis)?.into_int_value()));
+                }
                 SelectOp::Invalid { .. } => {
                     unreachable!(
                         "the task validator rejects a `select` arm that is not a channel operation"
@@ -1046,23 +1053,31 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
         }
         let array_address = self.address_of(array);
         let count = usize_ty.const_int(cases.len() as u64, false);
-        let has_default = usize_ty.const_int(u64::from(default_arm.is_some()), false);
-        let chosen = self
-            .call_runtime(
+        // The validator allows a `default` or an `after` arm, not both.
+        let chosen = if let Some((_, millis)) = timer {
+            self.call_runtime(
+                &intrinsics::channel_select_timeout,
+                &[array_address.into(), count.into(), millis.into()],
+            )
+        } else {
+            let has_default = usize_ty.const_int(u64::from(default_arm.is_some()), false);
+            self.call_runtime(
                 &intrinsics::channel_select,
                 &[array_address.into(), count.into(), has_default.into()],
             )
-            .expect("`codira.channel_select` returns the chosen case")
-            .into_int_value();
+        }
+        .expect("a `select` returns the chosen case")
+        .into_int_value();
 
         // Switch to the chosen arm.
         let arm_blocks: Vec<_> = (0..arms.len())
             .map(|_| self.context.append_basic_block(self.fn_value, "select_arm"))
             .collect();
-        let otherwise = if let Some(idx) = default_arm {
+        let fallback_arm = default_arm.or(timer.map(|(idx, _)| idx));
+        let otherwise = if let Some(idx) = fallback_arm {
             arm_blocks[idx]
         } else {
-            // The runtime returns `count` only for a `default` arm.
+            // The runtime returns `count` only for a `default` or `after` arm.
             let block = self
                 .context
                 .append_basic_block(self.fn_value, "select_none");

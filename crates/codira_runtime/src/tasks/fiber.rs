@@ -844,6 +844,13 @@ impl WaitQueue {
             self.condvar.wait(guard);
         }
     }
+
+    /// [`WaitQueue::wait`] for a thread (never a fiber) that gives up at
+    /// `deadline`.
+    pub(crate) fn wait_thread_until<T>(&self, guard: &mut MutexGuard<'_, T>, deadline: Instant) {
+        debug_assert!(!on_fiber(), "a fiber waits with an alarm (`timer`)");
+        let _ = self.condvar.wait_until(guard, deadline);
+    }
 }
 
 // ---- the guard page -----------------------------------------------------

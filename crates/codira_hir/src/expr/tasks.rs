@@ -50,7 +50,10 @@
 //! group never starts cannot leave a sibling waiting, and may return any
 //! type (`ty::infer::tasks` and
 //! `expr::validator::tasks` have the rules).
-use codira_syntax::{ast, AstNode, AstPtr};
+use codira_syntax::{
+    ast::{self, ArgListOwner},
+    AstNode, AstPtr,
+};
 
 use super::{Body, Expr, ExprCollector, ExprId, SelectArm, SelectOp};
 
@@ -78,6 +81,24 @@ pub fn direct_spawns(body: &Body, owner: ExprId) -> Vec<ExprId> {
         walk(body, *inner, &mut found);
     }
     found
+}
+
+/// `x` when `operation` is written `after(x)`, the timer arm of a `select`.
+/// Only there does the name mean this: an arm's operation is otherwise a
+/// channel operation, so no function called `after` can be meant.
+fn timer_argument(operation: &ast::Expr) -> Option<ast::Expr> {
+    let ast::ExprKind::CallExpr(call) = operation.kind() else {
+        return None;
+    };
+    let callee = call.expr()?;
+    if !matches!(callee.kind(), ast::ExprKind::PathExpr(_))
+        || callee.syntax().text().to_string() != "after"
+    {
+        return None;
+    }
+    let mut args = call.arg_list()?.args();
+    let millis = args.next()?;
+    args.next().is_none().then_some(millis)
 }
 
 impl ExprCollector<'_> {
@@ -124,8 +145,13 @@ impl ExprCollector<'_> {
                                 value: self.collect_expr_opt(value),
                             }
                         }
-                        Some((_, other)) => SelectOp::Invalid {
-                            expr: self.collect_expr(other),
+                        Some((_, other)) => match timer_argument(&other) {
+                            Some(millis) => SelectOp::After {
+                                millis: self.collect_expr(millis),
+                            },
+                            None => SelectOp::Invalid {
+                                expr: self.collect_expr(other),
+                            },
                         },
                         None => SelectOp::Invalid {
                             expr: self.collect_expr_opt(None),

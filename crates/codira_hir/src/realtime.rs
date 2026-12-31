@@ -984,7 +984,16 @@ impl Collector<'_> {
             // also builds its wait list on the heap.
             Expr::Select { arms } => self.source(
                 expr,
-                runtime(&[&rt::CHANNEL_SELECT]),
+                runtime(&[
+                    if arms
+                        .iter()
+                        .any(|arm| matches!(arm.op, crate::SelectOp::After { .. }))
+                    {
+                        &rt::CHANNEL_SELECT_TIMEOUT
+                    } else {
+                        &rt::CHANNEL_SELECT
+                    },
+                ]),
                 if arms
                     .iter()
                     .any(|arm| matches!(arm.op, crate::SelectOp::Default))

@@ -469,6 +469,7 @@ impl ExprValidator<'_> {
             );
         }
         let mut seen_default = false;
+        let mut seen_after = false;
         for arm in arms {
             match arm.op {
                 SelectOp::Receive { channel } => {
@@ -492,10 +493,23 @@ impl ExprValidator<'_> {
                     }
                     seen_default = true;
                 }
+                SelectOp::After { .. } => {
+                    if seen_after {
+                        self.push_task_error(
+                            arm.body,
+                            "a `select` has at most one `after` arm: only the shortest wait \
+                             could ever run"
+                                .to_string(),
+                            sink,
+                        );
+                    }
+                    seen_after = true;
+                }
                 SelectOp::Invalid { expr } => self.push_task_error(
                     expr,
-                    "a `select` arm waits on a channel operation: `name = <-ch -> ..`, \
-                     `<-ch -> ..`, `ch <- value -> ..`, or `default -> ..`"
+                    "a `select` arm waits on a channel operation or a timer: `name = <-ch -> ..`, \
+                     `<-ch -> ..`, `ch <- value -> ..`, `after(millis) -> ..`, or \
+                     `default -> ..`"
                         .to_string(),
                     sink,
                 ),
@@ -507,6 +521,14 @@ impl ExprValidator<'_> {
                     sink,
                 );
             }
+        }
+        if seen_default && seen_after {
+            self.push_task_error(
+                select,
+                "a `select` with a `default` arm never waits, so its `after` arm could never run"
+                    .to_string(),
+                sink,
+            );
         }
     }
 
@@ -1136,5 +1158,55 @@ mod tests {
         );
         let diags = diagnostics("func f(a: Channel[i32]) { select { a <- true -> {} } }");
         assert!(!diags.is_empty(), "a `bool` sent on a `Channel[i32]`");
+    }
+
+    #[test]
+    fn a_select_may_wait_with_a_timer() {
+        assert_clean(
+            r"
+    func main(ms: u64) -> i64 {
+        scope {
+            let ch = channel(1);
+            let a = select { v = <-ch -> v, after(ms) -> 0 };
+            let b = select { after(5) -> 1 };
+            ch <- a;
+            a + b
+        }
+    }
+    ",
+        );
+    }
+
+    #[test]
+    fn a_timer_arm_has_rules() {
+        assert_reports(
+            "func main() { select { after(1) -> {}, default -> {} } }",
+            "its `after` arm could never run",
+        );
+        assert_reports(
+            "func main() { select { after(1) -> {}, after(2) -> {} } }",
+            "at most one `after` arm",
+        );
+        assert_reports(
+            "func main() { select { v = after(1) -> {} } }",
+            "only a receive arm binds a name",
+        );
+        assert_reports(
+            "func main(ms: i64) { select { after(ms) -> {} } }",
+            "mismatched type",
+        );
+    }
+
+    #[test]
+    fn a_secret_cannot_be_a_timeout() {
+        assert_reports(
+            "func main(ms: secret u64) { select { after(ms) -> {} } }",
+            "cannot be the timeout of a `select`",
+        );
+    }
+
+    #[test]
+    fn a_function_may_still_be_called_after() {
+        assert_clean("func after(x: i64) -> i64 { x }\nfunc main() -> i64 { after(1) }");
     }
 }

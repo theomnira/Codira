@@ -3879,8 +3879,27 @@ func collect(jobs: Channel[i64], results: Channel[i64], quit: Channel[bool]) -> 
 - `select` is a contextual keyword (only before `{`; `if select { .. }`
   tests a variable). Arms are separated by commas (optional after a block)
   and use `->` like `match`. An arm's operation is `name = <-ch`, `<-ch`,
-  `ch <- value` or `default`; `name` is a new binding visible only in that
-  arm's body.
+  `ch <- value`, `after(millis)` or `default`; `name` is a new binding
+  visible only in that arm's body.
+- `after(millis) -> ..` is a timeout: the arm runs if no channel operation
+  could proceed within `millis` milliseconds (a `u64`) of the `select`
+  starting to wait. An operation that becomes possible at the last moment
+  still wins. A `select` with only an `after` arm sleeps. The time is
+  measured on the monotonic clock and is a lower bound, not a deadline the
+  scheduler guarantees. In a loop each `select` starts its own time, so for
+  an overall deadline compute what is left before each one:
+
+  ```codira
+  func first_reply(replies: Channel[i64]) -> i64 {
+      select {
+          v = <-replies -> v,
+          after(200) -> -1,
+      }
+  }
+  ```
+
+  `after` means this only as an arm of a `select`; a function may still be
+  called `after`.
 - Semantics (Go's): every arm's channel and sent value is evaluated first,
   top to bottom. Then the select waits until at least one operation can
   proceed (a receive: the channel has a value; a send: it has room),
@@ -3890,8 +3909,9 @@ func collect(jobs: Channel[i64], results: Channel[i64], quit: Channel[bool]) -> 
   waits.
 - The arms' bodies have one type, which is the select's value.
 - Rejected at compile time: a select with no arms (it would wait forever),
-  more than one `default`, an arm that is not a channel operation, a binding
-  on anything but a receive, arms of different types.
+  more than one `default` or `after` arm, both of them together (`default`
+  never waits), an arm that is not a channel operation or a timer, a binding
+  on anything but a receive, a `secret` timeout, arms of different types.
 - A waiting select sleeps (no polling) and counts as blocked for the worker
   pool, like a blocked send or receive. The verifier treats the chosen arm
   as unknown and a received value as unconstrained. Cranelift (`--jit`)

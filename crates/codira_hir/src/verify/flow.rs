@@ -881,10 +881,18 @@ impl Checker<'_> {
             }
             Expr::Select { arms } => {
                 for arm in arms {
-                    if let crate::SelectOp::Send { value, .. } = arm.op {
-                        if self.tainted(value) {
+                    match arm.op {
+                        crate::SelectOp::Send { value, .. } if self.tainted(value) => {
                             self.error(value, SECRET_ON_CHANNEL);
                         }
+                        crate::SelectOp::After { millis } if self.tainted(millis) => {
+                            self.error(
+                                millis,
+                                "a secret value cannot be the timeout of a `select`: how long it \
+                                 waits reveals it",
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }

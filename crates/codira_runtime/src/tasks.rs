@@ -68,6 +68,11 @@
 //! registration from every channel. A sleeping select counts as blocked for
 //! the scheduler, exactly like a blocked send or receive.
 //!
+//! `codira.channel_select_timeout` is the same with a deadline: a thread
+//! sleeps until then at the latest, a fiber sets an alarm (`timer`). The
+//! operations are tried once more after the deadline, so one that became
+//! possible at the last moment still wins.
+//!
 //! # Collections
 //!
 //! A task runs Codira code, so it holds a mutator guard
@@ -100,6 +105,7 @@ mod group;
 mod in_flight;
 mod ring;
 mod scheduler;
+mod timer;
 
 use std::{
     cell::{Cell, RefCell},
@@ -107,6 +113,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 use codira_memory::gc::safepoint::blocking;
@@ -481,6 +488,25 @@ fn wait_on<T>(queue: &WaitQueue, guard: &mut parking_lot::MutexGuard<'_, T>) {
         scheduler().block_begin();
         queue.wait(guard);
         scheduler().block_end();
+    }
+}
+
+/// [`wait_while`] that also ends once `deadline` has passed. A fiber needs
+/// an alarm set (`timer::Alarm`) that wakes `queue` then; a thread does not.
+fn wait_until<T>(
+    queue: &WaitQueue,
+    guard: &mut parking_lot::MutexGuard<'_, T>,
+    deadline: Instant,
+    mut blocked: impl FnMut(&T) -> bool,
+) {
+    while blocked(guard) && Instant::now() < deadline {
+        if fiber::on_fiber() {
+            queue.wait(guard);
+        } else {
+            scheduler().block_begin();
+            queue.wait_thread_until(guard, deadline);
+            scheduler().block_end();
+        }
     }
 }
 
@@ -1070,11 +1096,40 @@ fn random_below(n: usize) -> usize {
     usize::try_from(scaled).expect("below n, so it fits")
 }
 
+/// How long a `select` waits for one of its operations to become possible.
+#[derive(Clone, Copy)]
+enum Patience {
+    Forever,
+    /// It has a `default` arm.
+    Never,
+    /// It has an `after` arm.
+    Until(Instant),
+}
+
 /// `select`: performs one of the `count` operations described at `cases`,
 /// waiting until one can proceed, and returns its index -- or, when
 /// `has_default` is set and none can proceed right now, returns `count`
 /// without waiting.
 extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> usize {
+    let patience = if has_default == 0 {
+        Patience::Forever
+    } else {
+        Patience::Never
+    };
+    select_cases(cases, count, patience)
+}
+
+/// `select` with an `after` arm: as [`channel_select`], but returns `count`
+/// when none of the operations could proceed within `millis` milliseconds.
+extern "C" fn channel_select_timeout(cases: usize, count: usize, millis: u64) -> usize {
+    // A time too far off to represent is never reached.
+    let patience = Instant::now()
+        .checked_add(Duration::from_millis(millis))
+        .map_or(Patience::Forever, Patience::Until);
+    select_cases(cases, count, patience)
+}
+
+fn select_cases(cases: usize, count: usize, patience: Patience) -> usize {
     let cases: &[SelectCase] = if count == 0 {
         &[]
     } else {
@@ -1089,7 +1144,7 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     let mut channels: Vec<&Channel> = cases.iter().map(channel_of).collect();
     channels.sort_by_key(|channel| std::ptr::from_ref::<Channel>(channel) as usize);
     channels.dedup_by_key(|channel| std::ptr::from_ref::<Channel>(channel) as usize);
-    if channels.is_empty() && has_default == 0 {
+    if channels.is_empty() && matches!(patience, Patience::Forever) {
         fatal("a `select` with no arms waits forever");
     }
     let waiter = Arc::new(SelectWaiter {
@@ -1100,6 +1155,8 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
     // region: an operation moves an element, which may hold references,
     // between a stack slot and a ring (see `transfer`).
     let mut registered = false;
+    // Set for a fiber that sleeps with a deadline; cancelled on return.
+    let mut alarm = None;
     let deregister = |registered: bool| {
         if registered {
             for channel in &channels {
@@ -1134,9 +1191,17 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
                 return chosen;
             }
         }
-        if has_default != 0 {
-            // A loop that polls with `default` must not keep its worker
-            // from the fibers it waits for.
+        // Looked at only after the operations were tried, so one that became
+        // possible at the last moment still wins over the timer.
+        let out_of_patience = match patience {
+            Patience::Forever => false,
+            Patience::Never => true,
+            Patience::Until(deadline) => Instant::now() >= deadline,
+        };
+        if out_of_patience {
+            deregister(registered);
+            // A loop that polls with `default` or `after(0)` must not keep
+            // its worker from the fibers it waits for.
             fiber::yield_now();
             return count;
         }
@@ -1151,9 +1216,25 @@ extern "C" fn channel_select(cases: usize, count: usize, has_default: usize) -> 
             registered = true;
             continue;
         }
+        if let Patience::Until(deadline) = patience {
+            if alarm.is_none() && fiber::on_fiber() {
+                let waiter = Arc::clone(&waiter);
+                alarm = Some(timer::Alarm::at(deadline, move || {
+                    // Under the lock, so the fiber is either already in the
+                    // queue or has yet to look at the time.
+                    let _woken = waiter.woken.lock();
+                    waiter.wake.notify_all();
+                }));
+            }
+        }
         blocking(|| {
             let mut woken = waiter.woken.lock();
-            wait_while(&waiter.wake, &mut woken, |woken| !*woken);
+            match patience {
+                Patience::Until(deadline) => {
+                    wait_until(&waiter.wake, &mut woken, deadline, |woken| !*woken);
+                }
+                _ => wait_while(&waiter.wake, &mut woken, |woken| !*woken),
+            }
         });
     }
 }
@@ -1193,6 +1274,10 @@ pub(crate) fn functions() -> Vec<FunctionDefinition> {
         IntoFunctionDefinition::into(
             channel_select as extern "C" fn(usize, usize, usize) -> usize,
             "codira.channel_select",
+        ),
+        IntoFunctionDefinition::into(
+            channel_select_timeout as extern "C" fn(usize, usize, u64) -> usize,
+            "codira.channel_select_timeout",
         ),
         IntoFunctionDefinition::into(
             session_open as extern "C" fn(usize, usize),
@@ -1780,8 +1865,8 @@ mod tests {
             "fiber-mode tests failed:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        // Five tests, and this one (which returns at once there).
-        assert!(stdout.contains("test result: ok. 6 passed"), "{stdout}");
+        // Six tests, and this one (which returns at once there).
+        assert!(stdout.contains("test result: ok. 7 passed"), "{stdout}");
     }
 
     /// Runs the `migration_*` tests of this module in a child process with
@@ -2095,6 +2180,87 @@ mod tests {
         // SAFETY: the test passes a channel handle.
         let channel = unsafe { *args.cast::<usize>() };
         send(channel, 7);
+    }
+
+    fn select_within(cases: &[SelectCase], millis: u64) -> usize {
+        channel_select_timeout(cases.as_ptr() as usize, cases.len(), millis)
+    }
+
+    /// The timer arm: it wins when nothing can proceed, only after the time
+    /// has passed, and loses to an operation that can.
+    #[test]
+    fn select_gives_up_after_its_timeout() {
+        with_timeout(|| {
+            let scope = scope_begin();
+            let channel = channel_new(scope, 1, 8);
+            let mut value = 0i64;
+            let cases = [receive_case(channel, &mut value)];
+            let started = Instant::now();
+            assert_eq!(select_within(&cases, 40), 1);
+            assert!(started.elapsed() >= Duration::from_millis(40));
+            assert_eq!(select_within(&cases, 0), 1);
+            send(channel, 5);
+            assert_eq!(select_within(&cases, 0), 0);
+            assert_eq!(value, 5);
+            // With no operation at all it is a sleep; a time too far off to
+            // represent is not one that has passed.
+            assert_eq!(select_within(&[], 5), 0);
+            send(channel, 6);
+            assert_eq!(select_within(&cases, u64::MAX), 0);
+            scope_end(scope);
+        });
+    }
+
+    #[test]
+    fn select_takes_a_value_that_arrives_before_the_timeout() {
+        with_timeout(|| {
+            let scope = scope_begin();
+            let channel = channel_new(scope, 1, 8);
+            scope_spawn(
+                scope,
+                send_seven_later as TaskEntry as usize,
+                std::ptr::from_ref(&channel) as usize,
+                std::mem::size_of::<usize>(),
+            );
+            let mut value = 0i64;
+            let cases = [receive_case(channel, &mut value)];
+            assert_eq!(select_within(&cases, 60_000), 0);
+            assert_eq!(value, 7);
+            scope_end(scope);
+        });
+    }
+
+    /// Fibers have no thread to sleep on: the timer thread wakes them.
+    #[test]
+    fn fiber_select_with_a_timeout_wakes() {
+        fiber_test(|| {
+            let scope = scope_begin();
+            let input = channel_new(scope, 1, 8);
+            let output = channel_new(scope, 1, 8);
+            let pair = (input, output);
+            scope_spawn(
+                scope,
+                time_out_then_report as TaskEntry as usize,
+                std::ptr::from_ref(&pair) as usize,
+                std::mem::size_of::<(usize, usize)>(),
+            );
+            // 2 is "timed out": nothing was ever sent on `input`.
+            assert_eq!(receive(output), 2);
+            send(input, 9);
+            assert_eq!(receive(output), 9);
+            scope_end(scope);
+        });
+    }
+
+    extern "C" fn time_out_then_report(args: *mut u8) {
+        // SAFETY: the test passes two channel handles.
+        let (input, output) = unsafe { *args.cast::<(usize, usize)>() };
+        let mut value = 0i64;
+        let cases = [receive_case(input, &mut value)];
+        assert_eq!(select_within(&cases, 20), 1);
+        send(output, 2);
+        assert_eq!(select_within(&cases, 60_000), 0);
+        send(output, value);
     }
 
     /// A fiber that polls with `select`/`default` lets the fiber it waits

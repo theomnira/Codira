@@ -171,6 +171,41 @@ const SOURCE: &str = r"
             total
         }
     }
+
+    func reply_later(out: Channel[i64], value: i64) { out <- value }
+
+    // -1 for the timeout that found nothing, then the reply.
+    public func times_out_then_receives(value: i64) -> i64 {
+        scope {
+            let replies = channel(1);
+            let first = select {
+                v = <-replies -> v,
+                after(20) -> -1,
+            };
+            spawn reply_later(replies, value);
+            let second = select {
+                v = <-replies -> v,
+                after(60000) -> -2,
+            };
+            first * 1000 + second
+        }
+    }
+
+    public func only_a_timer(millis: u64) -> u64 {
+        select { after(millis) -> millis + 1 }
+    }
+
+    // A full channel refuses the send until the timer fires.
+    public func send_times_out() -> i64 {
+        scope {
+            let a = channel(1);
+            a <- 1;
+            select {
+                a <- 2 -> 0,
+                after(10) -> <-a,
+            }
+        }
+    }
     ";
 
 /// Builds the program and runs `test` against it on another thread, failing
@@ -253,5 +288,28 @@ fn tasks_block_in_select() {
         let evens: i64 = (0..40).filter(|i| i % 2 == 0).sum();
         let odds: i64 = (0..40).filter(|i| i % 2 == 1).map(|i| i + 100).sum();
         assert_eq!(total, evens + odds);
+    });
+}
+
+/// `after` runs when nothing could proceed in time, and only then: a value
+/// that arrives first wins over a long timeout.
+#[test]
+fn select_after_times_out() {
+    with_driver(|driver| {
+        let started = std::time::Instant::now();
+        let value: i64 = driver
+            .runtime
+            .invoke("times_out_then_receives", (7i64,))
+            .unwrap();
+        assert_eq!(value, -993);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let started = std::time::Instant::now();
+        let value: u64 = driver.runtime.invoke("only_a_timer", (30u64,)).unwrap();
+        assert_eq!(value, 31);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+
+        let kept: i64 = driver.runtime.invoke("send_times_out", ()).unwrap();
+        assert_eq!(kept, 1);
     });
 }
