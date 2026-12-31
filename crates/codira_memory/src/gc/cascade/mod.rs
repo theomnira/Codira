@@ -215,13 +215,10 @@ pub struct StepReport {
 /// One handshake's hand-over to the collector (`CASCADE.md` section 5).
 pub(crate) struct Packet {
     thread: u64,
-    /// The segment of `incs`, `decs` and `checks`.
+    /// The segment of `incs` and `decs`.
     segment: u64,
     incs: Vec<usize>,
     decs: Vec<usize>,
-    /// Newly published objects to examine (publication roots and zero
-    /// counts).
-    checks: Vec<usize>,
     /// The root snapshot (published objects held locally), if any.
     roots: Option<Vec<usize>>,
     standing: Standing,
@@ -245,7 +242,6 @@ pub(crate) struct Local {
     pub holds: FxHashMap<usize, u32>,
     pub incs: Vec<usize>,
     pub decs: Vec<usize>,
-    pub checks: Vec<usize>,
     /// Unpublished objects whose count reached zero.
     pub zct: Vec<usize>,
     /// Unpublished cycle candidates.
@@ -736,7 +732,7 @@ impl Cascade {
         let mut incs = Lists::default();
         let mut decs = std::mem::take(&mut collector.delayed_decs);
         decs.append(&mut collector.root_decs);
-        let mut checks = std::mem::take(&mut collector.pending_checks);
+        let checks = std::mem::take(&mut collector.pending_checks);
         let mut next_delayed = Lists::default();
         let mut next_root_decs = Lists::default();
 
@@ -769,11 +765,6 @@ impl Cascade {
         for packet in current {
             incs.push_owned(packet.incs);
             next_delayed.push_owned(packet.decs);
-            if checks.is_empty() {
-                checks = packet.checks;
-            } else {
-                checks.extend(packet.checks);
-            }
         }
         for snapshot in collector.standing.values() {
             incs.push_shared(snapshot);
@@ -960,7 +951,11 @@ impl Cascade {
             return;
         }
         if let Some(pending) = &collector.pending_cycle {
-            if collector.completed <= pending.after {
+            // Two boundaries, not one: a store made while the set was being
+            // computed, by a thread already in the next epoch, was visible to
+            // the computation but its increment is only applied by the second
+            // (see `CASCADE.md` section 6).
+            if collector.completed <= pending.after + 1 {
                 return;
             }
             let pending = collector.pending_cycle.take().expect("pending");
@@ -1174,7 +1169,6 @@ impl Cascade {
         let packet = |packet: &mut Packet| {
             vec(&mut packet.incs);
             vec(&mut packet.decs);
-            vec(&mut packet.checks);
             if let Some(roots) = &mut packet.roots {
                 vec(roots);
             }
@@ -1217,7 +1211,6 @@ impl Cascade {
             );
             vec(&mut local.incs);
             vec(&mut local.decs);
-            vec(&mut local.checks);
             vec(&mut local.zct);
             set(&mut local.candidates);
         }
@@ -1260,13 +1253,11 @@ impl Cascade {
         // were already applied.
         for packet in collector.held.drain(..) {
             recheck.extend(packet.decs);
-            recheck.extend(packet.checks);
         }
         let mut kept_packets = Vec::new();
         for mut packet in self.epochs.drain() {
             packet.incs.clear();
             recheck.append(&mut packet.decs);
-            recheck.append(&mut packet.checks);
             if packet.roots.is_some() || packet.standing != Standing::Keep {
                 kept_packets.push(packet);
             }
@@ -1299,7 +1290,6 @@ impl Cascade {
             let local = thread.local();
             local.incs.clear();
             recheck.append(&mut local.decs);
-            recheck.append(&mut local.checks);
         }
 
         let mut tracked = Vec::new();
@@ -1402,7 +1392,6 @@ impl Cascade {
                 holds: FxHashMap::default(),
                 incs: Vec::new(),
                 decs: Vec::new(),
-                checks: Vec::new(),
                 zct: Vec::new(),
                 candidates: FxHashSet::default(),
             }),

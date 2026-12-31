@@ -214,9 +214,19 @@ reachable from `o`. Every object in it is unpublished and owned by the
 current thread (invariant 2). The walk sets `PUBLISHED` on each object with a
 release store. From then on, the object's count belongs to the collector.
 The count transfers as it is, because the owner applied its changes
-immediately. Objects with a zero count go into the thread's next packet as
-*checks*, so the collector examines them even if no count change ever
-mentions them.
+immediately.
+
+The root of the walk also gets a **birth reference**: its count is raised by
+one and a decrement is logged in the thread's current segment, so the
+collector releases it like any other reference. The thread's last root
+snapshot was taken before the object was published, so until the next one
+nothing but the count protects what the thread goes on to do with it. Without
+the birth reference another thread could store the new object into a parent
+that is already dying, the collector could count that one field, and
+reclaiming the parent (which decrements at once, Section 5) would free the
+object while the publisher's own stores of it were still waiting to be
+counted. The decrement also gets every publication root examined, even if no
+store ever mentions it.
 
 Publication must happen-before the operation that makes the object
 reachable by another thread. `Mutator::store` into a published parent
@@ -279,7 +289,7 @@ Petrank, "An On-the-fly Reference Counting Garbage Collector for Java"
   fills), the thread:
   1. reclaims its own unpublished zero-count objects;
   2. takes a *root snapshot*: the published objects it holds locally;
-  3. moves its buffers, the snapshot and the publication checks into a
+  3. moves its buffers and the snapshot into a
      packet, and pushes the packet onto the collector's inbox (one mutex
      acquisition per handshake);
   4. announces the current global epoch.
@@ -321,7 +331,9 @@ object logs nothing. It decrements its published children directly (the
 collector is their counts' single writer), and a child that drops to zero is
 reclaimed in the same pass. The child is garbage by the same argument: its
 only counted references came from a garbage parent, and the root snapshot
-of the same boundary has been applied.
+of the same boundary has been applied. A newly published object is the one
+whose references may all still be uncounted, and its birth reference
+(Section 4) keeps it away from zero until they are counted.
 
 **Quiescence.** A thread that will not touch published objects for a while
 (for example, while it blocks) calls `Mutator::quiescent(f)`. The thread
@@ -356,7 +368,8 @@ because each removes a reference that the pass would treat as external:
 - dropping the last local reference to a counted, unpublished object;
 - a queued zero count found positive again when it is re-examined (it was
   stored again while queued, possibly into a cycle through itself);
-- the collector's check of a publication root. Published candidates go to the collector's
+- the release of a publication root's birth reference, which is an ordinary
+  decrement. Published candidates go to the collector's
 candidate queue, and unpublished ones to the owner's local queue. A
 candidate is the root of a possible garbage cycle, not a member of one.
 Objects that are never decremented to a non-zero value never become
@@ -388,9 +401,11 @@ validated before it is acted on:
    real counts are not modified, and only published, allocated objects are
    traversed. The white set `G` becomes a pending cycle set. Its members get
    `CYCLE` (the retire list defers them) and lose `TOUCHED`.
-2. *Wait* for at least one full epoch boundary to complete. While applying
-   increments (operations and root snapshots), the collector sets `TOUCHED`
-   on every object it increments.
+2. *Wait* for two epoch boundaries to complete. While applying increments
+   (operations and root snapshots), the collector sets `TOUCHED` on every
+   object it increments. One boundary is not enough: a thread that entered the
+   next epoch before the set was computed may have stored a reference the
+   computation saw, and that increment is applied by the second boundary.
 3. *Validate* (the Δ-test and the Σ-test). Reject `G` if:
    - any member is `TOUCHED`, whether by an increment or by a root snapshot
      (some thread held it at its handshake); or
@@ -411,20 +426,22 @@ validated before it is acted on:
    is not queued for retirement until its set is released. Validation never
    accepts it, so it is queued exactly once.
 
-**Why validation is sound when fields change during the pass.** Suppose `G`
-is in fact reachable at the cut. Then either:
+**Why validation is sound when fields change during the pass.** MarkGray
+reads fields that mutators are writing, so it may see a reference whose
+increment has not been applied yet. Such a reference can cancel, in the trial
+count, a real reference from outside `G`, and make a live set look white.
 
-- some thread held a member at its handshake, so the member is `TOUCHED`;
-  or
-- some field outside `G` holds a member `m`. That reference was created in
-  a segment whose increment has been applied, and its decrement, if any, has
-  not yet been applied. So `count(m)` exceeds the number of edges from inside
-  `G`, the Σ-test fails at `m`, and rejecting at any member rejects the set.
+- Every store MarkGray could see happened before the computation ended, so
+  its thread had announced at most the epoch after the last completed
+  boundary. Its increment is applied within the next two boundaries, and
+  sets `TOUCHED` on its target, which rejects the set.
+- If no member is touched, MarkGray saw only counted references, so no
+  applied reference from outside `G` existed. A reference from a thread's
+  locals would be in one of its root snapshots, or was loaded from a field
+  that was counted or that MarkGray saw, which the two cases above cover.
 
-  An edge that a mutator adds *after* the cut only makes the internal
-  count of its target larger. To add it, the mutator needs the edge's source
-  in hand, and following how it got that source leads back to an external
-  reference or a handshake root, which the test catches.
+So a set that stays untouched was garbage when it was computed, and garbage
+stays garbage: the Σ-test reads fields that no mutator can change.
 
 **Bounds and the pressure valve.**
 
@@ -462,8 +479,8 @@ the budget runs out:
 
 1. continue the current boundary: apply up to `budget` increments, then
    decrements;
-2. when the boundary completes, examine the checks and the zero-count
-   objects, advance the epoch, and validate a pending cycle set;
+2. when the boundary completes, examine the checks left by a resync
+   (Section 8) and the zero-count objects, advance the epoch, and validate a pending cycle set;
 3. reclaim up to the remaining budget from the retire list;
 4. run one trial-deletion batch on the remaining budget.
 
@@ -769,7 +786,7 @@ complete reclamation:
 
 **Tracing is 30 to 60 times faster at reclaiming pure garbage.** It marks
 nothing here (no live objects) and sweeps by blocks. Trial deletion pays
-for hash-map trial counts, and for validating each set one boundary later.
+for hash-map trial counts, and for validating each set two boundaries later.
 Cascade's case for cycles is therefore not throughput. It is that the work
 is incremental and bounded per step (the next table), and that it needs no
 stop-the-world over the whole heap. Comparing against a tracing collection

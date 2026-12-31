@@ -344,7 +344,6 @@ impl Mutator {
             segment: self.slot.epoch(),
             incs: std::mem::take(&mut self.local().incs),
             decs: std::mem::take(&mut self.local().decs),
-            checks: std::mem::take(&mut self.local().checks),
             roots: None,
             standing: Standing::Keep,
         };
@@ -370,19 +369,23 @@ impl Mutator {
             if word.is(BUFFERED) {
                 local.candidates.remove(&object);
             }
-            // The collector examines the root and every zero-count object
-            // at the next boundary: a zero is retired, any other count makes
-            // the object a cycle candidate. Without this, an object
-            // published and dropped before any root snapshot named it would
-            // never be looked at again if only a cycle keeps its count up.
-            if word.count() == 0 || object == root {
-                local.checks.push(object);
-            }
             // A local zero-count entry is skipped once published.
-            let word = word
+            let mut word = word
                 .clear(ZCT | BUFFERED)
                 .set(super::word::PUBLISHED)
                 .with_state(OwnershipState::Shared);
+            if object == root {
+                // A reference from birth, released by an ordinary delayed
+                // decrement (`CASCADE.md` section 4). The owner's root
+                // snapshot was taken before the object was published, so
+                // until the next one only this count protects what the owner
+                // goes on to do with it: without it, another thread's
+                // reference could be counted first and then dropped by a dead
+                // parent's reclamation, which decrements at once. The
+                // decrement also gets the object examined at all.
+                word = word.inc();
+                local.decs.push(object);
+            }
             unsafe { children_of(object, &mut |child| stack.push(child)) };
             unsafe { publish_word(object, word) };
         }
@@ -652,7 +655,6 @@ impl Mutator {
             if roots.is_none()
                 && local.incs.is_empty()
                 && local.decs.is_empty()
-                && local.checks.is_empty()
                 && standing == Standing::Keep
             {
                 return None;
@@ -662,7 +664,6 @@ impl Mutator {
                 segment: h.segment,
                 incs: std::mem::take(&mut local.incs),
                 decs: std::mem::take(&mut local.decs),
-                checks: std::mem::take(&mut local.checks),
                 roots,
                 standing,
             })

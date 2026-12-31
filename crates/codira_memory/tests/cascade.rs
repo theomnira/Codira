@@ -966,6 +966,14 @@ fn randomized_threads_with_tracing_against_the_oracle() {
 // Unserialized concurrent stress with a use-after-reclaim detector
 // ---------------------------------------------------------------------------
 
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn concurrent_stress_never_reclaims_a_held_object() {
     // address -> canary of every live tracked object.
@@ -996,6 +1004,9 @@ fn concurrent_stress_never_reclaims_a_held_object() {
     let stop = AtomicBool::new(false);
     let threads = 4;
     std::thread::scope(|scope| {
+        // Set on every way out: the scope waits for the collector thread, so
+        // a failed assertion would otherwise look like a hang.
+        let _stop = SetOnDrop(&stop);
         let collector = scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 gc.cascade_step(500).unwrap();
@@ -1718,4 +1729,149 @@ fn a_once_rooted_object_cascade_frees_is_forgotten_by_the_collector() {
     gc.collect_blocking().unwrap();
     drop(m);
     assert_eq!(gc.stats().allocated_memory, 0);
+}
+
+/// The collector computes a cycle set while threads run, so a reference stored
+/// into the set during that time is visible to the computation but not yet
+/// counted. It can stand in the Σ-test for a real reference from outside, and
+/// the set must not be accepted before the store's increment has been applied.
+///
+/// `F` holds `a`; `a` and `b` form a cycle. A second mutator, not yet at the
+/// current epoch, keeps the boundary from advancing while the set is computed.
+#[test]
+fn a_back_edge_stored_during_a_cycle_pass_does_not_mask_a_reference() {
+    let t = types();
+    let [first, second, _] = t.offsets;
+    // The budget decides in which step the set is computed; try them all.
+    for budget in 1..=48 {
+        let reclaimed: Arc<Mutex<HashSet<usize>>> = Arc::default();
+        let hook = {
+            let reclaimed = reclaimed.clone();
+            Arc::new(move |object: GcPtr| {
+                reclaimed.lock().insert(key(object));
+            })
+        };
+        let (gc, _) = runtime(CascadeConfig {
+            on_reclaim: Some(hook),
+            ..CascadeConfig::default()
+        });
+        let mut owner = gc.cascade_mutator().unwrap();
+        let mut laggard = gc.cascade_mutator().unwrap();
+        let holder = owner.alloc(&t.node).unwrap();
+        let a = owner.alloc(&t.node).unwrap();
+        let b = owner.alloc(&t.node).unwrap();
+        owner.store(a, first, Some(b));
+        owner.store(b, first, Some(a));
+        owner.store(holder, first, Some(a));
+        owner.publish(holder);
+        for _ in 0..4 {
+            owner.safepoint();
+            laggard.safepoint();
+            gc.cascade_step(1 << 20).unwrap();
+        }
+
+        owner.drop_local(a);
+        owner.drop_local(b);
+        owner.safepoint();
+        laggard.safepoint();
+        gc.cascade_step(budget).unwrap();
+
+        // The owner reaches the current epoch, then makes a second edge back
+        // to `a`, which its next handshake will hand over.
+        owner.safepoint();
+        let a = owner.load(holder, first).unwrap();
+        let b = owner.load(a, first).unwrap();
+        owner.store(b, second, Some(a));
+        owner.drop_local(a);
+        owner.drop_local(b);
+        gc.cascade_step(1 << 20).unwrap();
+        laggard.safepoint();
+        gc.cascade_step(1 << 20).unwrap();
+        assert!(
+            !reclaimed.lock().contains(&key(a)),
+            "budget {budget}: reclaimed while `holder` refers to it"
+        );
+
+        for _ in 0..8 {
+            owner.safepoint();
+            laggard.safepoint();
+            gc.cascade_step(1 << 20).unwrap();
+        }
+        assert!(
+            !reclaimed.lock().contains(&key(a)) && !reclaimed.lock().contains(&key(b)),
+            "budget {budget}: reclaimed while `holder` refers to it"
+        );
+    }
+}
+
+/// A new object `c` is stored by its publisher into `holder`, an increment
+/// that waits for the next boundary, and by a thread one epoch behind into
+/// `p`, which is dead at this boundary. Reclaiming `p` decrements `c` at once.
+#[test]
+fn a_dead_parent_does_not_free_a_new_object_with_pending_increments() {
+    let t = types();
+    let [first, second, _] = t.offsets;
+    let reclaimed: Arc<Mutex<HashSet<usize>>> = Arc::default();
+    let hook = {
+        let reclaimed = reclaimed.clone();
+        Arc::new(move |object: GcPtr| {
+            reclaimed.lock().insert(key(object));
+        })
+    };
+    let (gc, _) = runtime(CascadeConfig {
+        on_reclaim: Some(hook),
+        ..CascadeConfig::default()
+    });
+    let mut owner = gc.cascade_mutator().unwrap();
+    let mut laggard = gc.cascade_mutator().unwrap();
+    let root = owner.alloc(&t.node).unwrap();
+    let holder = owner.alloc(&t.node).unwrap();
+    let p = owner.alloc(&t.node).unwrap();
+    owner.store(root, first, Some(holder));
+    owner.store(root, second, Some(p));
+    owner.publish(root);
+    owner.drop_local(p);
+    laggard.hold(root);
+    laggard.hold(holder);
+    for _ in 0..4 {
+        owner.safepoint();
+        laggard.safepoint();
+        gc.cascade_step(1 << 20).unwrap();
+    }
+
+    // The slower thread takes `p` as its last other reference goes away.
+    let p = laggard.load(root, second).unwrap();
+    owner.store(root, second, None);
+    owner.safepoint();
+    laggard.safepoint();
+    gc.cascade_step(1 << 20).unwrap();
+
+    // Only the owner reaches the new epoch; it publishes `c`.
+    owner.safepoint();
+    let c = owner.alloc(&t.node).unwrap();
+    owner.store(holder, first, Some(c));
+    owner.drop_local(c);
+
+    let c = laggard.load(holder, first).unwrap();
+    laggard.store(p, first, Some(c));
+    laggard.drop_local(c);
+    laggard.drop_local(p);
+    laggard.safepoint();
+    gc.cascade_step(1 << 20).unwrap();
+    assert!(
+        reclaimed.lock().contains(&key(p)),
+        "`p` was not reclaimed: the test no longer reaches the case it checks"
+    );
+    assert!(
+        !reclaimed.lock().contains(&key(c)),
+        "reclaimed while `holder` refers to it"
+    );
+
+    for _ in 0..8 {
+        owner.safepoint();
+        laggard.safepoint();
+        gc.cascade_step(1 << 20).unwrap();
+    }
+    assert!(!reclaimed.lock().contains(&key(c)));
+    assert_eq!(owner.load(holder, first).map(key), Some(key(c)));
 }
