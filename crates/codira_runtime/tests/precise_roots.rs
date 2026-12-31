@@ -11,7 +11,7 @@
 //! The root mode and stress mode are process-wide, so the tests that change
 //! them run one at a time.
 use std::sync::{
-    atomic::{AtomicPtr, Ordering},
+    atomic::{AtomicBool, AtomicPtr, Ordering},
     Mutex,
 };
 
@@ -229,8 +229,15 @@ fn frame_references_survive_collections_at_every_safepoint() {
     frames::set_root_mode(RootMode::Precise);
 }
 
+/// Whether the current call of `slow_foreign` has been entered, and whether it
+/// has finished its wait.
+static FOREIGN_ENTERED: AtomicBool = AtomicBool::new(false);
+static FOREIGN_RETURNING: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn slow_foreign(millis: i64) -> i64 {
+    FOREIGN_ENTERED.store(true, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(millis as u64));
+    FOREIGN_RETURNING.store(true, Ordering::SeqCst);
     millis
 }
 
@@ -279,14 +286,20 @@ fn collections_do_not_wait_for_foreign_calls() {
     let gc = driver.runtime.gc();
     const SLEEP: i64 = 400;
 
-    let collect_during = |function: &str| -> std::time::Duration {
+    // Collects once the call is inside the foreign function, and says whether
+    // the call had finished its wait by the time the collection was done. The
+    // order of the two is what is checked: how long either takes on a busy
+    // machine is not.
+    let collect_during = |function: &str| -> bool {
+        FOREIGN_ENTERED.store(false, Ordering::SeqCst);
+        FOREIGN_RETURNING.store(false, Ordering::SeqCst);
         std::thread::scope(|s| {
             let collector = s.spawn(|| {
-                // Let the call reach the foreign function first.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                let start = std::time::Instant::now();
+                while !FOREIGN_ENTERED.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 let _ = gc.collect_blocking();
-                start.elapsed()
+                FOREIGN_RETURNING.load(Ordering::SeqCst)
             });
             let bad: i64 = driver.runtime.invoke(function, (SLEEP,)).unwrap();
             assert_eq!(
@@ -300,15 +313,13 @@ fn collections_do_not_wait_for_foreign_calls() {
             collector.join().unwrap()
         })
     };
-    let parked = collect_during("across_foreign");
-    let running = collect_during("across_running");
     assert!(
-        parked < std::time::Duration::from_millis(100),
-        "a collection waited {parked:?} for a foreign call"
+        !collect_during("across_foreign"),
+        "a collection waited for a foreign call"
     );
     assert!(
-        running >= std::time::Duration::from_millis(200),
-        "a collection did not wait for a running call ({running:?})"
+        collect_during("across_running"),
+        "a collection did not wait for a running call"
     );
 }
 
