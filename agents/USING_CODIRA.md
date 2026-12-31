@@ -7024,11 +7024,15 @@ after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
 
-`bun:ffi` calls the library with nothing around it, so a function that panics
-or allocates ends the whole process there. `codira bindgen` warns about each
-exported function that may (the plugin prints the warning): keep such
-functions out of `bun:ffi`, prove them with contracts (`codira envelope` shows
-what is left), or use the addon below, where a panic is an exception.
+`bun:ffi` calls a library with nothing around it, so a function that panics or
+allocates would end the whole process there. The plugin therefore calls such
+functions through the addon below (`codira bindgen --runtime bun --addon
+lib.node` does the same by hand): a panic is an exception, and the functions
+that can do neither keep the direct `bun:ffi` call. The addon needs clang and
+is not available on Windows; without it `codira bindgen` warns about each
+exported function that may, and a panic in one ends the process. To have no
+such function at all, prove them with contracts (`codira envelope` shows what
+is left).
 
 ### Node.js, and Bun without `bun:ffi`
 

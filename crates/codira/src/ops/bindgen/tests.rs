@@ -164,7 +164,7 @@ fn bound_names(exports: &Exports, runtime: Runtime) -> Vec<&str> {
 #[test]
 fn bun_output_is_unchanged() {
     assert_eq!(
-        render_bun(&scalars(), "target\\mod.codiralib"),
+        render_bun(&scalars(), "target\\mod.codiralib", None),
         expected(include_str!("expected/scalars.ts"))
     );
 }
@@ -176,7 +176,7 @@ fn bun_library_path_is_a_valid_string_literal() {
         skipped: Vec::new(),
         need_host: Vec::new(),
     };
-    let rendered = render_bun(&exports, "C:\\lib\\\"odd\"\n\u{2028}.codiralib");
+    let rendered = render_bun(&exports, "C:\\lib\\\"odd\"\n\u{2028}.codiralib", None);
     assert!(
         rendered.contains(
             "export const LIBRARY_PATH = \"C:\\\\lib\\\\\\\"odd\\\"\\n\\u{2028}.codiralib\";"
@@ -212,7 +212,7 @@ fn bun_output_is_unchanged_without_skips() {
         need_host: Vec::new(),
     };
     assert_eq!(
-        render_bun(&exports, "mod.codiralib"),
+        render_bun(&exports, "mod.codiralib", None),
         expected(include_str!("expected/single.ts"))
     );
 }
@@ -425,7 +425,7 @@ fn codira_types_that_are_not_scalars_resolve_to_nothing() {
 fn output_uses_unix_line_endings_and_ends_with_one() {
     for exports in [scalars(), round_trips(), awkward_names()] {
         for rendered in [
-            render_bun(&exports, "mod.codiralib"),
+            render_bun(&exports, "mod.codiralib", None),
             render_c(&exports),
             render_rust(&exports),
             render_go(&exports),

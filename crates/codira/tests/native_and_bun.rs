@@ -142,3 +142,84 @@ fn bun_imports_a_codira_module() {
     );
     assert_eq!(stdout.trim(), "[42,25]");
 }
+
+/// Through the plugin a function that panics throws, and the process goes on;
+/// the functions that cannot are still there beside it. On Windows, where no
+/// addon can be compiled, the plugin says so and those still work. Skipped
+/// where Bun is not installed.
+#[test]
+fn bun_turns_a_panic_into_an_exception() {
+    if Command::new("bun").arg("--version").output().is_err() {
+        eprintln!("skipped: `bun` is not on PATH");
+        return;
+    }
+    // What the script does with the module, and what it then prints.
+    let (calls, expected) = if cfg!(windows) {
+        ("[m.add(40, 2)]", "[42]")
+    } else {
+        (
+            "[m.third(1), caught(() => m.third(9)), caught(() => m.over(1, 0)), \
+             m.over(9, 3), m.add(40, 2)]",
+            "[20,\"CODIRA_PANIC\",\"CODIRA_PANIC\",3,42]",
+        )
+    };
+    let project = tempfile::tempdir().unwrap();
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bindings/bun/plugin.ts")
+        .canonicalize()
+        .unwrap();
+    // `canonicalize` gives Windows' verbatim `\\?\C:\...` form, which Bun
+    // cannot open as a module specifier.
+    let plugin = plugin.display().to_string();
+    let plugin = plugin
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&plugin)
+        .replace('\\', "/");
+    write(
+        project.path(),
+        &[
+            (
+                "native/codira.toml",
+                "[package]\nname = \"bun_guard\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "native/src/mod.code",
+                "@export(\"C\")\npublic func add(a: i32, b: i32) -> i32 { a + b }\n\n\
+                 @export(\"C\")\npublic func third(i: i32) -> i32 {\n    \
+                 let xs = [10, 20, 30]\n    xs[i as usize]\n}\n\n\
+                 @export(\"C\")\npublic func over(a: i32, b: i32) -> i32 { a / b }\n",
+            ),
+            (
+                "main.ts",
+                &format!(
+                    "import {{ plugin }} from \"bun\";\n\
+                     import {{ codira }} from \"{plugin}\";\n\
+                     plugin(codira());\n\
+                     const m = await import(\"./native/src/mod.code\");\n\
+                     const caught = (f: () => unknown) => {{\n\
+                     try {{ f(); return \"no error\"; }} catch (e: any) {{ return e.code; }}\n\
+                     }};\n\
+                     console.log(JSON.stringify({calls}));\n"
+                ),
+            ),
+        ],
+    );
+
+    let output = Command::new("bun")
+        .arg("run")
+        .arg(project.path().join("main.ts"))
+        .env("CODIRA", env!("CARGO_BIN_EXE_codira"))
+        .env("TMPDIR", project.path())
+        .current_dir(project.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "bun failed:\n{stdout}\n{stderr}");
+    assert_eq!(stdout.trim(), expected);
+    assert_eq!(
+        cfg!(windows),
+        stderr.contains("no addon guards this library"),
+        "{stderr}"
+    );
+}
