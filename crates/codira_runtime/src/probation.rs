@@ -73,9 +73,9 @@
 //! running rolls back. A window that ends without a fault commits the swap
 //! at the next `update`.
 
+#[cfg(unix)]
+use std::{cell::RefCell, ffi::c_void};
 use std::{
-    cell::RefCell,
-    ffi::c_void,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -83,7 +83,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
 use crate::domain::FaultKind;
 
 /// How long a swap stays on probation.
