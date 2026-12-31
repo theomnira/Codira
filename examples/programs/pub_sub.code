@@ -18,30 +18,44 @@ func subscriber(topic: i64, inbox: Channel[Event], done: Channel[i64]) {
     done <- topic * 1000 + sum
 }
 
-public func main() -> i64 {
-    let results = array_filled(0, 3)
+/// Publishes 0..30 over three topics to `count` subscribers, whose number
+/// the program decides as it runs, and returns what they summed.
+func publish(count: usize) -> i64 {
+    var total = 0
     scope {
-        let first = channel(4)
-        let second = channel(4)
-        let third = channel(4)
-        let done = channel(3)
-        spawn subscriber(0, first, done)
-        spawn subscriber(1, second, done)
-        spawn subscriber(2, third, done)
+        let inboxes = channels(count, 4)
+        let done = channel(4)
+        var s: usize = 0
+        while s < count {
+            spawn subscriber((s % 3) as i64, inboxes[s], done)
+            s += 1
+        }
         for i in 0..30 {
             let event = Event.Value(i % 3, i)
-            first <- event
-            second <- event
-            third <- event
+            s = 0
+            while s < inboxes.len() {
+                inboxes[s] <- event
+                s += 1
+            }
         }
-        first <- Event.Stop
-        second <- Event.Stop
-        third <- Event.Stop
-        for _ in 0..3 {
-            let r = <-done
-            results[(r / 1000) as usize] = r % 1000
+        s = 0
+        while s < count {
+            inboxes[s] <- Event.Stop
+            s += 1
+        }
+        s = 0
+        while s < count {
+            total += <-done % 1000
+            s += 1
         }
     }
-    if results[0] != 135 || results[1] != 145 || results[2] != 155 { return 1 }
+    total
+}
+
+public func main() -> i64 {
+    // One subscriber per topic sees 135, 145 and 155.
+    if publish(3) != 435 { return 1 }
+    if publish(7) != 135 * 3 + 145 * 2 + 155 * 2 { return 2 }
+    if publish(0) != 0 { return 3 }
     0
 }

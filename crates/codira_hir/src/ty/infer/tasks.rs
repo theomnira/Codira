@@ -11,6 +11,8 @@
 //!   result is discarded, results travel through channels.
 //! * `channel(capacity)` takes a `usize` and is a `Channel[T]` whose `T` the
 //!   uses decide (a send, a receive, an annotation, a parameter).
+//! * `channels(count, capacity)` is a `Channels[T]`; `channels[i]` is a
+//!   `Channel[T]` and `channels.len()` a `usize`.
 //! * `ch <- v` checks `v` against the channel's element type and is `()`;
 //!   `<-ch` has the element type.
 //! * `select { .. }`: each arm's operation is typed like the operator it is
@@ -164,6 +166,27 @@ impl InferenceResultBuilder<'_> {
         TyKind::Channel(element).intern()
     }
 
+    /// `channels(count, capacity)`.
+    pub(super) fn infer_channels_new(&mut self, tgt_expr: ExprId, args: &[ExprId]) -> Ty {
+        if args.len() != 2 {
+            self.diagnostics
+                .push(InferenceDiagnostic::ParameterCountMismatch {
+                    id: tgt_expr,
+                    found: args.len(),
+                    expected: 2,
+                });
+        }
+        let usize_ty = TyKind::Int(IntTy::usize()).intern();
+        for &arg in args.iter().take(2) {
+            self.infer_expr_coerce(arg, &Expectation::has_type(usize_ty.clone()));
+        }
+        for &extra in args.iter().skip(2) {
+            self.infer_expr(extra, &Expectation::none());
+        }
+        let element = self.type_variables.new_type_var();
+        TyKind::Channels(element).intern()
+    }
+
     /// The element type of the channel `channel` evaluates to, reporting an
     /// operand that is not a channel. On a session endpoint it is the
     /// payload the session checker found the protocol to expect at `op`,
@@ -242,13 +265,20 @@ impl InferenceResultBuilder<'_> {
                 SelectOp::Invalid { expr } => {
                     self.infer_expr(expr, &Expectation::none());
                 }
+                SelectOp::After { millis } => {
+                    let u64_ty = TyKind::Int(IntTy::u64()).intern();
+                    self.infer_expr_coerce(millis, &Expectation::has_type(u64_ty));
+                }
                 SelectOp::Default => {}
             }
             // A binding on anything but a receive is reported by the task
             // validator; it still needs a type.
             if let (
                 Some(binding),
-                SelectOp::Send { .. } | SelectOp::Invalid { .. } | SelectOp::Default,
+                SelectOp::Send { .. }
+                | SelectOp::Invalid { .. }
+                | SelectOp::Default
+                | SelectOp::After { .. },
             ) = (arm.binding, arm.op)
             {
                 self.infer_pat(binding, error_type());

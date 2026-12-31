@@ -455,6 +455,8 @@ impl Collector<'_> {
             | BuiltinFn::Unlikely
             | BuiltinFn::Fma
             | BuiltinFn::Channel
+            | BuiltinFn::Channels
+            | BuiltinFn::ChannelsLen
             | BuiltinFn::Cancelled
             | BuiltinFn::ArrayLen
             | BuiltinFn::ArrayUncheckedGet

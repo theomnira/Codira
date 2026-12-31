@@ -56,11 +56,24 @@ fn collect_expr<'ink>(
             | Expr::ChannelReceive { .. }
             | Expr::Select { .. }
             | Expr::Offer { .. }
-    ) || infer.builtin_call(expr_id) == Some(codira_hir::BuiltinFn::Channel)
-        || matches!(infer[expr_id].interned(), codira_hir::TyKind::Session(..));
+    ) || matches!(
+        infer.builtin_call(expr_id),
+        Some(codira_hir::BuiltinFn::Channel | codira_hir::BuiltinFn::Channels)
+    ) || matches!(infer[expr_id].interned(), codira_hir::TyKind::Session(..));
     if uses_tasks {
         for intrinsic in intrinsics::task_functions() {
             collect_intrinsic(context, target, intrinsic, intrinsics);
+        }
+    }
+    // `channels[i]` checks the index like an array does.
+    if let Expr::Index { base, .. } = expr {
+        if matches!(infer[*base].interned(), codira_hir::TyKind::Channels(_)) {
+            collect_intrinsic(
+                context,
+                target,
+                &intrinsics::panic_index_out_of_bounds,
+                intrinsics,
+            );
         }
     }
     // A string operation calls the runtime's string functions, and most of
@@ -78,7 +91,12 @@ fn collect_expr<'ink>(
         *needs_alloc = true;
     }
     if let Some(builtin) = infer.builtin_call(expr_id) {
-        if builtin != codira_hir::BuiltinFn::Channel {
+        if !matches!(
+            builtin,
+            codira_hir::BuiltinFn::Channel
+                | codira_hir::BuiltinFn::Channels
+                | codira_hir::BuiltinFn::ChannelsLen
+        ) {
             for intrinsic in intrinsics::print_functions() {
                 collect_intrinsic(context, target, intrinsic, intrinsics);
             }

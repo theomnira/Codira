@@ -202,6 +202,8 @@ runtime_functions! {
     /// returns its index; returns `count` at once if `has_default` is set and
     /// none can proceed.
     pub fn channel_select(cases: usize, count: usize, has_default: usize) -> usize = "codira.channel_select";
+    pub fn channel_array_new(scope: usize, count: usize, capacity: usize, element_size: usize, rooted: usize) -> usize = "codira.channel_array_new";
+    pub fn channel_select_timeout(cases: usize, count: usize, millis: u64) -> usize = "codira.channel_select_timeout";
 
     /// Creates the two endpoints of a session in `scope`, writing their
     /// handles to the two `usize`s at `out`.
@@ -220,7 +222,7 @@ runtime_functions! {
 
 /// Every runtime function `scope`, `spawn` and channels lower to, collected
 /// together like [`print_functions`].
-pub fn task_functions() -> [&'static dyn Intrinsic; 21] {
+pub fn task_functions() -> [&'static dyn Intrinsic; 23] {
     [
         &scope_begin,
         &scope_spawn,
@@ -239,6 +241,8 @@ pub fn task_functions() -> [&'static dyn Intrinsic; 21] {
         &channel_send,
         &channel_receive,
         &channel_select,
+        &channel_select_timeout,
+        &channel_array_new,
         &session_open,
         &session_open_sized,
         &session_send,

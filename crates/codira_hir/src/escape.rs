@@ -1993,18 +1993,21 @@ impl Analysis<'_, '_> {
                 values.insert(Obj::Unknown);
                 values
             }
-            BuiltinFn::Print | BuiltinFn::Println | BuiltinFn::Channel | BuiltinFn::String(_) => {
-                self.unknown_call(
-                    expr,
-                    &format!(
-                        "passed to the runtime by `{}`",
-                        match builtin {
-                            BuiltinFn::String(op) => op.name(),
-                            other => other.name(),
-                        }
-                    ),
-                )
-            }
+            BuiltinFn::Print
+            | BuiltinFn::Println
+            | BuiltinFn::Channel
+            | BuiltinFn::Channels
+            | BuiltinFn::ChannelsLen
+            | BuiltinFn::String(_) => self.unknown_call(
+                expr,
+                &format!(
+                    "passed to the runtime by `{}`",
+                    match builtin {
+                        BuiltinFn::String(op) => op.name(),
+                        other => other.name(),
+                    }
+                ),
+            ),
         }
     }
 

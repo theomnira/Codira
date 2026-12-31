@@ -3356,7 +3356,41 @@ public func sum_of_squares(n: i32) -> i32 {
   `scope` and freed when it ends. A channel is only *used*: `ch <- v`, `<-ch`, or passed to a
   function or `spawn`. It cannot be stored, returned, copied into another
   binding or made the value of a block -- that is what keeps it from
-  outliving its scope.
+  outliving its scope. A `public` function may take a channel or a session
+  endpoint, so that other modules can call it; the host cannot, since it has
+  no way to make one.
+- `let inboxes = channels(count, capacity)` creates `count` channels at once,
+  a `Channels[T]`, when the number is only known as the program runs. It
+  follows the rules of a channel: it is only indexed, asked its `len()`, or
+  passed to a function or `spawn` (as `Channels[T]`), and `inboxes[i]` is a
+  `Channel[T]` used like any other. An index past the end panics as an array's
+  does. `count` may be 0; `capacity` is at least 1, the same for every
+  channel. It cannot be stored in a struct or an array, returned, or captured
+  by a closure, and its `len()` cannot yet be used in a contract clause.
+
+  ```codira
+  func subscriber(inbox: Channel[i64], done: Channel[i64]) {
+      done <- <-inbox
+  }
+
+  func broadcast(count: usize, value: i64) -> i64 {
+      scope {
+          let inboxes = channels(count, 1)
+          let done = channel(1)
+          var i: usize = 0
+          while i < inboxes.len() {
+              spawn subscriber(inboxes[i], done)
+              inboxes[i] <- value
+              i += 1
+          }
+          var total = 0
+          for _ in 0..count {
+              total += <-done
+          }
+          total
+      }
+  }
+  ```
 - Tasks share nothing mutable, so they cannot race on memory. A task
   may allocate; a collection on any thread stops it at its next allocation
   (or finds it parked in a channel operation or join) and scans its stack,
@@ -3879,8 +3913,27 @@ func collect(jobs: Channel[i64], results: Channel[i64], quit: Channel[bool]) -> 
 - `select` is a contextual keyword (only before `{`; `if select { .. }`
   tests a variable). Arms are separated by commas (optional after a block)
   and use `->` like `match`. An arm's operation is `name = <-ch`, `<-ch`,
-  `ch <- value` or `default`; `name` is a new binding visible only in that
-  arm's body.
+  `ch <- value`, `after(millis)` or `default`; `name` is a new binding
+  visible only in that arm's body.
+- `after(millis) -> ..` is a timeout: the arm runs if no channel operation
+  could proceed within `millis` milliseconds (a `u64`) of the `select`
+  starting to wait. An operation that becomes possible at the last moment
+  still wins. A `select` with only an `after` arm sleeps. The time is
+  measured on the monotonic clock and is a lower bound, not a deadline the
+  scheduler guarantees. In a loop each `select` starts its own time, so for
+  an overall deadline compute what is left before each one:
+
+  ```codira
+  func first_reply(replies: Channel[i64]) -> i64 {
+      select {
+          v = <-replies -> v,
+          after(200) -> -1,
+      }
+  }
+  ```
+
+  `after` means this only as an arm of a `select`; a function may still be
+  called `after`.
 - Semantics (Go's): every arm's channel and sent value is evaluated first,
   top to bottom. Then the select waits until at least one operation can
   proceed (a receive: the channel has a value; a send: it has room),
@@ -3890,8 +3943,9 @@ func collect(jobs: Channel[i64], results: Channel[i64], quit: Channel[bool]) -> 
   waits.
 - The arms' bodies have one type, which is the select's value.
 - Rejected at compile time: a select with no arms (it would wait forever),
-  more than one `default`, an arm that is not a channel operation, a binding
-  on anything but a receive, arms of different types.
+  more than one `default` or `after` arm, both of them together (`default`
+  never waits), an arm that is not a channel operation or a timer, a binding
+  on anything but a receive, a `secret` timeout, arms of different types.
 - A waiting select sleeps (no polling) and counts as blocked for the worker
   pool, like a blocked send or receive. The verifier treats the chosen arm
   as unknown and a received value as unconstrained. Cranelift (`--jit`)

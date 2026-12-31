@@ -419,7 +419,7 @@ impl Judge<'_> {
                     }
                 }
             }
-            TyKind::Channel(_) | TyKind::Session(..) => Err(format!(
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => Err(format!(
                 "`{}` is a channel or session endpoint, which belongs to its `scope`: pass it to \
                  a task as a parameter instead",
                 self.show(ty)

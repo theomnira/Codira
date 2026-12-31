@@ -672,6 +672,9 @@ pub enum SelectOp {
     Send { channel: ExprId, value: ExprId },
     /// `default`: runs when no other arm's operation can proceed.
     Default,
+    /// `after(millis)`: runs when no other arm's operation could proceed
+    /// within `millis` milliseconds of the `select` starting to wait.
+    After { millis: ExprId },
     /// Something other than a channel operation, kept so it is still
     /// type-checked; the task validator reports it.
     Invalid { expr: ExprId },
@@ -685,6 +688,7 @@ impl SelectArm {
             SelectOp::Receive { channel } => (Some(channel), None),
             SelectOp::Send { channel, value } => (Some(channel), Some(value)),
             SelectOp::Invalid { expr } => (Some(expr), None),
+            SelectOp::After { millis } => (Some(millis), None),
             SelectOp::Default => (None, None),
         };
         first.into_iter().chain(second)

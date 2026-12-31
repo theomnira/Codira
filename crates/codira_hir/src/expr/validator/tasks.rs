@@ -23,6 +23,10 @@
 //!   inside a `scope`, and carries values that may cross between tasks. The
 //!   channel belongs to that scope and is freed when it ends, after every task
 //!   of the scope has finished.
+//! * `channels(count, capacity)` follows the rules of `channel`: only as the
+//!   initializer of a `let` inside a `scope`. The `Channels[T]` is only
+//!   indexed, asked its `len()`, or passed to a function or to `spawn`, and
+//!   `channels[i]` is a channel like any other.
 //! * A channel value is only ever *used*: as the operand of `<-`, or as an
 //!   argument passed to a function or to `spawn`. It is never stored, returned,
 //!   copied into another binding, or made the value of a block. Bindings are
@@ -82,7 +86,10 @@ enum TaskOwner {
 fn bad_group_result(ty: &Ty) -> Option<&'static str> {
     let mut found = None;
     crate::TypeWalk::walk(ty, &mut |ty: &Ty| {
-        if matches!(ty.interned(), TyKind::Channel(_) | TyKind::Session(..)) {
+        if matches!(
+            ty.interned(),
+            TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..)
+        ) {
             found = Some("a channel or session endpoint");
         }
     });
@@ -97,14 +104,14 @@ fn task_argument_problem(
     env: &crate::traits::GenericBounds,
 ) -> Option<String> {
     match ty.interned() {
-        TyKind::Channel(_) | TyKind::Session(..) if in_group => Some(
+        TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) if in_group => Some(
             "a channel or session endpoint: the group does not start the tasks after a failed \
              one, and one that never runs must not leave another waiting on a channel (spawn \
              it in a `scope` instead)"
                 .to_string(),
         ),
         // A channel's element type is checked where the channel is made.
-        TyKind::Channel(_) | TyKind::Session(..) => None,
+        TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..) => None,
         _ => crate::send::crossing_in(db, ty, env).err(),
     }
 }
@@ -122,12 +129,13 @@ impl ExprValidator<'_> {
                     | Expr::ChannelReceive { .. }
                     | Expr::Select { .. }
                     | Expr::Offer { .. }
-            ) || self.infer.builtin_call(id) == Some(BuiltinFn::Channel)
-                || matches!(
-                    self.infer[id].interned(),
-                    TyKind::Channel(_) | TyKind::Session(..)
-                )
-                || crate::expr::opened_session(self.db, &self.body, id).is_some()
+            ) || matches!(
+                self.infer.builtin_call(id),
+                Some(BuiltinFn::Channel | BuiltinFn::Channels)
+            ) || matches!(
+                self.infer[id].interned(),
+                TyKind::Channel(_) | TyKind::Channels(_) | TyKind::Session(..)
+            ) || crate::expr::opened_session(self.db, &self.body, id).is_some()
         });
         // A function value would let an endpoint out of the checker's sight.
         for (expr, _) in self.body.exprs() {
@@ -196,6 +204,19 @@ impl ExprValidator<'_> {
                     sink,
                 );
             }
+            if matches!(self.infer[expr].interned(), TyKind::Channels(_))
+                && !allowed.contains(&expr)
+            {
+                self.push_task_error(
+                    expr,
+                    "an array of channels can only be indexed, asked its `len()`, passed to a \
+                     function or to `spawn`, or created by `let name = channels(count, \
+                     capacity)`: it lives only as long as its `scope`, so it cannot be stored, \
+                     returned or copied"
+                        .to_string(),
+                    sink,
+                );
+            }
         }
     }
 
@@ -225,6 +246,22 @@ impl ExprValidator<'_> {
                 ),
                 sink,
             );
+        }
+    }
+
+    /// Notes `expr` as a use of the channel it names: a binding of one, or
+    /// `channels[i]` of a binding of an array of them.
+    fn allow_channel(&self, expr: ExprId, allowed: &mut FxHashSet<ExprId>) {
+        let names_one = match &self.body[expr] {
+            Expr::Path(_) => true,
+            Expr::Index { base, .. } => {
+                matches!(self.infer[*base].interned(), TyKind::Channels(_))
+                    && matches!(self.body[*base], Expr::Path(_))
+            }
+            _ => false,
+        };
+        if names_one {
+            allowed.insert(expr);
         }
     }
 
@@ -292,15 +329,17 @@ impl ExprValidator<'_> {
                 self.validate_spawned_call(*call, owner == TaskOwner::Group, sink);
             }
             Expr::ChannelSend { channel, value } => {
-                if matches!(self.body[*channel], Expr::Path(_)) {
-                    allowed.insert(*channel);
-                }
+                self.allow_channel(*channel, allowed);
                 self.validate_moved_send(*channel, *value, sink);
             }
-            Expr::ChannelReceive { channel } => {
-                if matches!(self.body[*channel], Expr::Path(_)) {
-                    allowed.insert(*channel);
-                }
+            Expr::ChannelReceive { channel } => self.allow_channel(*channel, allowed),
+            // Indexing an array of channels uses it; the channel that comes
+            // out is judged by where it goes.
+            Expr::Index { base, .. }
+                if matches!(self.infer[*base].interned(), TyKind::Channels(_))
+                    && matches!(self.body[*base], Expr::Path(_)) =>
+            {
+                allowed.insert(*base);
             }
             Expr::Select { arms } => self.validate_select(expr, arms, allowed, sink),
             Expr::Offer { endpoint, .. } => {
@@ -310,14 +349,13 @@ impl ExprValidator<'_> {
             }
             Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
                 for &arg in args {
-                    if matches!(self.body[arg], Expr::Path(_)) {
-                        allowed.insert(arg);
-                    }
+                    self.allow_channel(arg, allowed);
                 }
-                // `ep.choose(k)`.
+                // `ep.choose(k)`, and `channels.len()`.
                 if let Expr::MethodCall { receiver, .. } = &self.body[expr] {
                     if matches!(self.body[*receiver], Expr::Path(_))
-                        && matches!(self.infer[*receiver].interned(), TyKind::Session(..))
+                        && (matches!(self.infer[*receiver].interned(), TyKind::Session(..))
+                            || self.infer.builtin_call(expr) == Some(BuiltinFn::ChannelsLen))
                     {
                         allowed.insert(*receiver);
                     }
@@ -342,7 +380,10 @@ impl ExprValidator<'_> {
                     else {
                         continue;
                     };
-                    if self.infer.builtin_call(*init) != Some(BuiltinFn::Channel) {
+                    if !matches!(
+                        self.infer.builtin_call(*init),
+                        Some(BuiltinFn::Channel | BuiltinFn::Channels)
+                    ) {
                         continue;
                     }
                     if !matches!(self.body[*pat], Pat::Bind { .. }) {
@@ -358,7 +399,9 @@ impl ExprValidator<'_> {
                             sink,
                         );
                     }
-                    if let TyKind::Channel(element) = self.infer[*init].interned() {
+                    if let TyKind::Channel(element) | TyKind::Channels(element) =
+                        self.infer[*init].interned()
+                    {
                         // A channel of objects that only a move may hand
                         // over: every send on it is checked to be one.
                         let movable = crate::send::crossing_moved(self.db, element).is_ok();
@@ -469,17 +512,12 @@ impl ExprValidator<'_> {
             );
         }
         let mut seen_default = false;
+        let mut seen_after = false;
         for arm in arms {
             match arm.op {
-                SelectOp::Receive { channel } => {
-                    if matches!(self.body[channel], Expr::Path(_)) {
-                        allowed.insert(channel);
-                    }
-                }
+                SelectOp::Receive { channel } => self.allow_channel(channel, allowed),
                 SelectOp::Send { channel, value } => {
-                    if matches!(self.body[channel], Expr::Path(_)) {
-                        allowed.insert(channel);
-                    }
+                    self.allow_channel(channel, allowed);
                     self.validate_moved_send(channel, value, sink);
                 }
                 SelectOp::Default => {
@@ -492,10 +530,23 @@ impl ExprValidator<'_> {
                     }
                     seen_default = true;
                 }
+                SelectOp::After { .. } => {
+                    if seen_after {
+                        self.push_task_error(
+                            arm.body,
+                            "a `select` has at most one `after` arm: only the shortest wait \
+                             could ever run"
+                                .to_string(),
+                            sink,
+                        );
+                    }
+                    seen_after = true;
+                }
                 SelectOp::Invalid { expr } => self.push_task_error(
                     expr,
-                    "a `select` arm waits on a channel operation: `name = <-ch -> ..`, \
-                     `<-ch -> ..`, `ch <- value -> ..`, or `default -> ..`"
+                    "a `select` arm waits on a channel operation or a timer: `name = <-ch -> ..`, \
+                     `<-ch -> ..`, `ch <- value -> ..`, `after(millis) -> ..`, or \
+                     `default -> ..`"
                         .to_string(),
                     sink,
                 ),
@@ -507,6 +558,14 @@ impl ExprValidator<'_> {
                     sink,
                 );
             }
+        }
+        if seen_default && seen_after {
+            self.push_task_error(
+                select,
+                "a `select` with a `default` arm never waits, so its `after` arm could never run"
+                    .to_string(),
+                sink,
+            );
         }
     }
 
@@ -1136,5 +1195,127 @@ mod tests {
         );
         let diags = diagnostics("func f(a: Channel[i32]) { select { a <- true -> {} } }");
         assert!(!diags.is_empty(), "a `bool` sent on a `Channel[i32]`");
+    }
+
+    #[test]
+    fn a_select_may_wait_with_a_timer() {
+        assert_clean(
+            r"
+    func main(ms: u64) -> i64 {
+        scope {
+            let ch = channel(1);
+            let a = select { v = <-ch -> v, after(ms) -> 0 };
+            let b = select { after(5) -> 1 };
+            ch <- a;
+            a + b
+        }
+    }
+    ",
+        );
+    }
+
+    #[test]
+    fn a_timer_arm_has_rules() {
+        assert_reports(
+            "func main() { select { after(1) -> {}, default -> {} } }",
+            "its `after` arm could never run",
+        );
+        assert_reports(
+            "func main() { select { after(1) -> {}, after(2) -> {} } }",
+            "at most one `after` arm",
+        );
+        assert_reports(
+            "func main() { select { v = after(1) -> {} } }",
+            "only a receive arm binds a name",
+        );
+        assert_reports(
+            "func main(ms: i64) { select { after(ms) -> {} } }",
+            "mismatched type",
+        );
+    }
+
+    #[test]
+    fn a_secret_cannot_be_a_timeout() {
+        assert_reports(
+            "func main(ms: secret u64) { select { after(ms) -> {} } }",
+            "cannot be the timeout of a `select`",
+        );
+    }
+
+    #[test]
+    fn a_function_may_still_be_called_after() {
+        assert_clean("func after(x: i64) -> i64 { x }\nfunc main() -> i64 { after(1) }");
+    }
+
+    #[test]
+    fn an_array_of_channels_is_used_like_channels() {
+        assert_clean(
+            r"
+    func work(jobs: Channel[i64], done: Channel[i64]) { done <- <-jobs }
+    func count[T](all: Channels[T]) -> usize { all.len() }
+    func feed(all: Channels[i64], i: usize) { all[i] <- 1 }
+    func main(n: usize) -> usize {
+        scope {
+            let jobs = channels(n, 1)
+            let done = channel(8)
+            var i: usize = 0
+            while i < jobs.len() {
+                spawn work(jobs[i], done)
+                feed(jobs, i)
+                i += 1
+            }
+            spawn feed(jobs, 0)
+            select {
+                v = <-jobs[0] -> {},
+                jobs[n - 1] <- 2 -> {},
+                after(1) -> {},
+            }
+            count(jobs)
+        }
+    }
+    ",
+        );
+    }
+
+    #[test]
+    fn a_channel_from_an_array_cannot_be_kept() {
+        let one = "a channel can only be used with `<-`";
+        let all = "an array of channels can only be indexed";
+        for (body, needle) in [
+            ("let kept = c[0]", one),
+            ("let pair = (c[0], 1)", one),
+            ("let list = [c[0]]", one),
+            ("let copy = c", all),
+            ("let either = if true { c } else { c }", all),
+        ] {
+            assert_reports(
+                &format!(
+                    "func main() {{ scope {{ let c = channels(2, 1)\n c[0] <- 1\n {body} }} }}"
+                ),
+                needle,
+            );
+        }
+        assert_reports("func f(c: Channels[i64]) -> Channels[i64] { c }", all);
+        assert_reports("func f(c: Channels[i64]) -> Channel[i64] { c[0] }", one);
+        assert_reports(
+            "struct S { c: Channels[i64] }\nfunc f(c: Channels[i64]) { let s = S { c: c } }",
+            all,
+        );
+    }
+
+    #[test]
+    fn an_array_of_channels_has_a_scope() {
+        assert_reports(
+            "func main() { let c = channels(1, 1)\n c[0] <- 1 }",
+            "must be created inside a `scope { .. }` block",
+        );
+        assert_reports(
+            "func f(c: Channels[i64]) {}\nfunc main() { scope { let c = channels(1, 1)\n let g = func() { f(c) } } }",
+            "closure cannot capture `c`",
+        );
+        assert_reports(
+            "func w(c: Channels[i64]) -> i64 { 1 }\nfunc main() { scope { let c = channels(1, 1)\n let r = group { spawn w(c) } } }",
+            "a task in a `group` cannot be given a `Channels[i64]`",
+        );
     }
 }

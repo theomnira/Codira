@@ -68,6 +68,11 @@ pub enum BuiltinFn {
     /// `channel(capacity)` creates a bounded `Channel[T]`, owned by the
     /// enclosing `scope` (see `expr::validator::tasks`).
     Channel,
+    /// `channels(count, capacity)` creates `count` channels at once, a
+    /// `Channels[T]`, owned by the innermost scope.
+    Channels,
+    /// `channels.len()`: how many channels a `Channels[T]` holds.
+    ChannelsLen,
     /// `cancelled()`: whether the running task has been cancelled (see
     /// `codira_runtime::tasks`); always `false` outside a task.
     Cancelled,
@@ -117,6 +122,7 @@ impl BuiltinFn {
         BuiltinFn::Declassify,
         BuiltinFn::CtSelect,
         BuiltinFn::Channel,
+        BuiltinFn::Channels,
         BuiltinFn::Cancelled,
         BuiltinFn::ArrayFilled,
         BuiltinFn::Select,
@@ -135,6 +141,8 @@ impl BuiltinFn {
             BuiltinFn::Declassify => "declassify",
             BuiltinFn::CtSelect => "ct_select",
             BuiltinFn::Channel => "channel",
+            BuiltinFn::Channels => "channels",
+            BuiltinFn::ChannelsLen => "len",
             BuiltinFn::Cancelled => "cancelled",
             BuiltinFn::ArrayFilled => "array_filled",
             BuiltinFn::Select => "select",
