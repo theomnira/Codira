@@ -20,6 +20,7 @@ mod builtins;
 #[cfg(test)]
 mod catalogue_tests;
 mod dispatch_table;
+pub mod domain;
 mod fn_cells;
 mod fuel;
 mod function_info;
@@ -97,6 +98,7 @@ pub use codira_memory::{
 pub type RuntimeStats = gc::GcStats;
 use codira_project::LOCKFILE_NAME;
 use dispatch_table::DispatchTable;
+pub use domain::{CancelHandle, FaultKind, Limits};
 pub use garbage_collector::GarbageCollector;
 use log::{debug, error, info};
 use notify::{
@@ -209,6 +211,7 @@ extern "C" fn new(
     type_handle: *const ffi::c_void,
     alloc_handle: *mut ffi::c_void,
 ) -> *const *mut ffi::c_void {
+    domain::safe_point();
     // SAFETY: The runtime always constructs and uses `Arc<TypeInfo>::into_raw`
     // to set the type type handles in the type LUT.
     let type_info = unsafe { Type::view_raw(type_handle) };
@@ -334,14 +337,40 @@ pub(crate) fn heap_exhausted(
     bytes: Option<usize>,
     err: &gc::AllocError,
 ) -> ! {
+    let message = {
+        let note = gc.heap_limit_note();
+        exhaustion_message(ty.name(), bytes, err, note.as_deref())
+    };
+    // A contained call ends here and the process goes on.
+    let message = domain::raise(FaultKind::OutOfMemory, message);
+    exit_out_of_memory(message)
+}
+
+/// [`heap_exhausted`] for an allocation the host's own code can reach, which
+/// ends a contained call only while its arguments are being marshalled: a
+/// host function's frames must not be jumped over.
+#[cold]
+pub(crate) fn host_heap_exhausted(
+    gc: &GarbageCollector,
+    ty: &Type,
+    bytes: Option<usize>,
+    err: &gc::AllocError,
+) -> ! {
+    if domain::marshalling() {
+        heap_exhausted(gc, ty, bytes, err)
+    }
+    let message = {
+        let note = gc.heap_limit_note();
+        exhaustion_message(ty.name(), bytes, err, note.as_deref())
+    };
+    exit_out_of_memory(message)
+}
+
+fn exit_out_of_memory(message: String) -> ! {
     drop(EMERGENCY_RESERVE.lock().take());
     use std::io::Write;
     let _ignored = std::io::stdout().flush();
-    let note = gc.heap_limit_note();
-    eprintln!(
-        "{}",
-        exhaustion_message(ty.name(), bytes, err, note.as_deref())
-    );
+    eprintln!("{message}");
     fatal_exit(HEAP_EXHAUSTED_EXIT_STATUS)
 }
 
@@ -371,6 +400,7 @@ extern "C" fn new_array(
     length: usize,
     alloc_handle: *mut ffi::c_void,
 ) -> *const *mut ffi::c_void {
+    domain::safe_point();
     // SAFETY: The runtime always constructs and uses `Arc<TypeInfo>::into_raw`
     // to set the type type handles in the type LUT.
     let type_info = unsafe { Type::view_raw(type_handle) };
@@ -455,7 +485,40 @@ extern "C" fn cascade_release_unique(
 extern "C" fn region_open(alloc_handle: *mut ffi::c_void) -> *mut ffi::c_void {
     // Safety: see `new`.
     let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
-    Box::into_raw(allocator.region_open()).cast()
+    let region: *mut ffi::c_void = Box::into_raw(allocator.region_open()).cast();
+    REGIONS.with(|regions| {
+        regions
+            .borrow_mut()
+            .push((region as usize, alloc_handle as usize));
+    });
+    region
+}
+
+thread_local! {
+    /// The regions open on this thread, outermost first, with the allocator
+    /// handle of each.
+    static REGIONS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many regions this thread has open.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn open_regions() -> usize {
+    REGIONS.with(|regions| regions.borrow().len())
+}
+
+/// Closes, innermost first, the regions opened since [`open_regions`]
+/// returned `mark`, for a call whose frames were abandoned.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn close_regions_since(mark: usize) {
+    let abandoned = REGIONS.with(|regions| {
+        let mut regions = regions.borrow_mut();
+        let at = mark.min(regions.len());
+        regions.split_off(at)
+    });
+    for (region, alloc_handle) in abandoned.into_iter().rev() {
+        region_close(region as *mut ffi::c_void, alloc_handle as *mut ffi::c_void);
+    }
 }
 
 /// Allocates an object with a zeroed `size`-byte payload in `region`.
@@ -480,6 +543,12 @@ extern "C" fn region_close(region: *mut ffi::c_void, alloc_handle: *mut ffi::c_v
     // Safety: see `new`; `region` came from `region_open`, and generated
     // code closes it exactly once.
     let allocator = ManuallyDrop::new(unsafe { get_allocator(alloc_handle) });
+    REGIONS.with(|regions| {
+        let mut regions = regions.borrow_mut();
+        if let Some(at) = regions.iter().rposition(|&(r, _)| r == region as usize) {
+            regions.remove(at);
+        }
+    });
     let region = unsafe { Box::from_raw(region.cast::<gc::Region>()) };
     if let Err(leak) = allocator.region_close(region) {
         use std::io::Write;
@@ -2240,29 +2309,22 @@ seq_macro::seq!(I in 0..N {
         unsafe fn invoke<ReturnType>(self, fn_ptr: *const c_void) -> ReturnType {
             #[allow(clippy::type_complexity)]
             let function: fn(#(T~I::CodiraType,)*) -> ReturnType = core::mem::transmute(fn_ptr);
-            function(#(self.I.marshal_into(),)*)
+            #(let a~I = self.I.marshal_into();)*
+            domain::compiled_code_starts();
+            function(#(a~I,)*)
         }
     }
 });
 )*});
 
 impl Runtime {
-    /// Invokes the Codira function called `function_name` with the specified
-    /// `arguments`.
-    pub fn invoke<
-        'runtime,
-        'ret,
-        'name,
-        ReturnType: ReturnTypeReflection + Marshal<'ret> + 'ret,
-        ArgTypes: InvokeArgs,
-    >(
-        &'runtime self,
+    /// The function `function_name`, once its signature is checked against
+    /// the arguments and the return type.
+    fn resolve<'name, ReturnType: ReturnTypeReflection, ArgTypes: InvokeArgs>(
+        &self,
         function_name: &'name str,
         arguments: ArgTypes,
-    ) -> Result<ReturnType, InvokeErr<'name, ArgTypes>>
-    where
-        'runtime: 'ret,
-    {
+    ) -> Result<(Arc<FunctionDefinition>, ArgTypes), InvokeErr<'name, ArgTypes>> {
         // Get the function information from the runtime
         let function_info = match self.get_function_definition(function_name).ok_or_else(|| {
             format!("failed to obtain function '{function_name}', no such function exists.")
@@ -2319,6 +2381,28 @@ impl Runtime {
             });
         }
 
+        Ok((function_info, arguments))
+    }
+
+    /// Invokes the Codira function called `function_name` with the specified
+    /// `arguments`.
+    pub fn invoke<
+        'runtime,
+        'ret,
+        'name,
+        ReturnType: ReturnTypeReflection + Marshal<'ret> + 'ret,
+        ArgTypes: InvokeArgs,
+    >(
+        &'runtime self,
+        function_name: &'name str,
+        arguments: ArgTypes,
+    ) -> Result<ReturnType, InvokeErr<'name, ArgTypes>>
+    where
+        'runtime: 'ret,
+    {
+        let (function_info, arguments) =
+            self.resolve::<ReturnType, ArgTypes>(function_name, arguments)?;
+
         // The thread runs Codira code until the result is marshalled: a
         // collection on another thread scans its stack meanwhile.
         let window = self.probation.clone();
@@ -2371,6 +2455,149 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// [`Runtime::invoke`] in a fault domain: a panic, running out of memory,
+    /// a stack overflow, a passed deadline or a cancellation ends the call
+    /// with an error whose [`InvokeErr::fault`] says which, and the process
+    /// goes on. See [`Limits`] and [`domain`] for what each needs.
+    ///
+    /// What the call did before it ended stays done, objects it was changing
+    /// included, and a lock it held stays held. A panic in a task the call
+    /// spawned on another thread still ends the process. On Windows the call
+    /// is refused: no guard exists there yet.
+    pub fn invoke_contained<
+        'runtime,
+        'ret,
+        'name,
+        ReturnType: ReturnTypeReflection + Marshal<'ret> + 'ret,
+        ArgTypes: InvokeArgs,
+    >(
+        &'runtime self,
+        function_name: &'name str,
+        arguments: ArgTypes,
+        limits: &Limits,
+    ) -> Result<ReturnType, InvokeErr<'name, ArgTypes>>
+    where
+        'runtime: 'ret,
+    {
+        let refuse = |msg: String, arguments| InvokeErr {
+            msg,
+            function_name,
+            arguments: Some(arguments),
+            fault: None,
+        };
+        if !cfg!(unix) {
+            return Err(refuse(
+                "contained calls are not available on this platform".to_string(),
+                arguments,
+            ));
+        }
+        if limits.stack.is_some() && !domain::STACK_CONTAINED {
+            return Err(refuse(
+                "a stack limit needs Linux on x86-64 or AArch64".to_string(),
+                arguments,
+            ));
+        }
+        let (function_info, arguments) =
+            self.resolve::<ReturnType, ArgTypes>(function_name, arguments)?;
+        self.run_contained(function_name, function_info.fn_ptr, arguments, limits)
+    }
+
+    #[cfg(unix)]
+    fn run_contained<'runtime, 'ret, 'name, ReturnType, ArgTypes>(
+        &'runtime self,
+        function_name: &'name str,
+        fn_ptr: *const std::ffi::c_void,
+        arguments: ArgTypes,
+        limits: &Limits,
+    ) -> Result<ReturnType, InvokeErr<'name, ArgTypes>>
+    where
+        'runtime: 'ret,
+        ReturnType: ReturnTypeReflection + Marshal<'ret> + 'ret,
+        ArgTypes: InvokeArgs,
+    {
+        /// Moves a value to the call's thread and back.
+        struct Carried<T>(T);
+        // Safety: the thread that owns the value waits, running nothing,
+        // until the call's thread is done with it.
+        unsafe impl<T> Send for Carried<T> {}
+        impl<T> Carried<T> {
+            fn take(self) -> T {
+                self.0
+            }
+        }
+
+        let run = move |ended: &std::sync::atomic::AtomicU8, zone| {
+            let _guard = enter_codira();
+            let mut result: Option<ReturnType::CodiraType> = None;
+            let slot = &mut result;
+            let fuel = self.fuel.value();
+            // Safety: the closure holds the arguments and a reference.
+            let outcome = unsafe {
+                domain::contained(ended, zone, move || {
+                    *slot = Some(arguments.invoke(fn_ptr));
+                })
+            };
+            if matches!(&outcome, Err(ended) if ended.in_budget) {
+                self.fuel.put_back(fuel);
+            }
+            outcome.map(|()| {
+                let result = result.expect("a call that returned has a result");
+                ReturnType::marshal_from(result, self)
+            })
+        };
+        let outcome = if limits.supervised() {
+            let run = Carried(run);
+            domain::supervise(limits, move |ended, zone| Carried(run.take()(ended, zone)))
+                .map(Carried::take)
+        } else {
+            Ok(run(&std::sync::atomic::AtomicU8::new(0), (0, 0)))
+        };
+        let failed = |msg, fault| InvokeErr {
+            msg,
+            function_name,
+            arguments: None,
+            fault,
+        };
+        match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(domain::Ended { kind, report, .. })) => {
+                let report = if report.is_empty() {
+                    kind.describe().to_string()
+                } else {
+                    report
+                };
+                Err(failed(
+                    format!("`{function_name}` faulted: {report}"),
+                    Some(Fault {
+                        kind,
+                        function: function_name.to_string(),
+                        report,
+                    }),
+                ))
+            }
+            Err(error) => Err(failed(
+                format!("could not start a thread for `{function_name}`: {error}"),
+                None,
+            )),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn run_contained<'runtime, 'ret, 'name, ReturnType, ArgTypes>(
+        &'runtime self,
+        _function_name: &'name str,
+        _fn_ptr: *const std::ffi::c_void,
+        _arguments: ArgTypes,
+        _limits: &Limits,
+    ) -> Result<ReturnType, InvokeErr<'name, ArgTypes>>
+    where
+        'runtime: 'ret,
+        ReturnType: ReturnTypeReflection + Marshal<'ret> + 'ret,
+        ArgTypes: InvokeArgs,
+    {
+        unreachable!("refused in `invoke_contained`")
     }
 }
 

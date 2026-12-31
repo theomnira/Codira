@@ -1,0 +1,49 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Who may do what: roles grant permissions as bit sets, and every decision is
+//! recorded.
+
+enum Role { Viewer, Editor, Admin }
+struct Permission { bits: i64 }
+struct Decision { user: i64, asked: i64, allowed: bool }
+class Policy { roles: [(i64, Role)], audit: [Decision] }
+
+let READ: i64 = 1
+let WRITE: i64 = 2
+let DELETE: i64 = 4
+
+func grants(role: Role) -> Permission {
+    match role {
+        Role.Viewer -> Permission { bits: READ }
+        Role.Editor -> Permission { bits: READ | WRITE }
+        Role.Admin -> Permission { bits: READ | WRITE | DELETE }
+    }
+}
+
+func allowed(policy: Policy, user: i64, asked: i64) -> bool {
+    var held = 0
+    for (who, role) in policy.roles {
+        if who == user { held = held | grants(role).bits }
+    }
+    let ok = held & asked == asked
+    policy.audit.push(Decision { user: user, asked: asked, allowed: ok })
+    ok
+}
+
+public func main() -> i64 {
+    let p = Policy { roles: [], audit: [] }
+    p.roles.push((1, Role.Viewer))
+    p.roles.push((2, Role.Editor))
+    p.roles.push((2, Role.Viewer))
+    p.roles.push((3, Role.Admin))
+    if !allowed(p, 1, READ) || allowed(p, 1, WRITE) { return 1 }
+    if !allowed(p, 2, READ | WRITE) || allowed(p, 2, DELETE) { return 2 }
+    if !allowed(p, 3, DELETE) { return 3 }
+    if allowed(p, 4, READ) { return 4 }
+    var refused = 0
+    for d in p.audit { if !d.allowed { refused += 1 } }
+    if p.audit.len() != 6 || refused != 3 { return 5 }
+    0
+}

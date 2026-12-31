@@ -415,6 +415,43 @@ thread_local! {
 /// # Safety
 ///
 /// Generated code's `String`, handles and slot.
+/// [`append_out`] for text that may have spilled to the heap. The spill is
+/// parked in a thread-local for the append, so that a contained call which
+/// fails to allocate and is left from there skips nothing that needs
+/// dropping.
+///
+/// # Safety
+///
+/// As for [`append_out`].
+unsafe fn append_text(
+    buf: *const c_void,
+    start: usize,
+    len: usize,
+    text: &mut Small,
+    ty: *const c_void,
+    alloc: *mut c_void,
+    out: *mut u8,
+) {
+    thread_local! {
+        static SPILL: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+    let Some(spilled) = text.heap.take() else {
+        // Safety: the caller's.
+        unsafe { append_out(buf, start, len, text.as_bytes(), ty, alloc, out) };
+        return;
+    };
+    let (data, size) = SPILL.with(|spill| {
+        let mut spill = spill.borrow_mut();
+        *spill = spilled;
+        (spill.as_ptr(), spill.len())
+    });
+    // Safety: nothing touches `SPILL` until the append is done.
+    let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+    // Safety: the caller's.
+    unsafe { append_out(buf, start, len, bytes, ty, alloc, out) };
+    SPILL.with(|spill| *spill.borrow_mut() = String::new());
+}
+
 unsafe fn append_out(
     buf: *const c_void,
     start: usize,
@@ -447,12 +484,13 @@ extern "C" fn string_append_format_int(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let spec = Spec::decode(fill, flags, width, precision);
     let value = (u128::from(high) << 64) | u128::from(low);
     let mut text = Small::new();
     format_int(&mut text, value, signed != 0, bits, &spec);
     // Safety: generated code passes a live `String`, its handles and a slot.
-    unsafe { append_out(buf, start, len, text.as_bytes(), ty, alloc, out) }
+    unsafe { append_text(buf, start, len, &mut text, ty, alloc, out) }
 }
 
 /// `{x:spec}` for a float (an `f32` widened to `f64` when `is_f32` is set,
@@ -472,11 +510,12 @@ extern "C" fn string_append_format_float(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let spec = Spec::decode(fill, flags, width, precision);
     let mut text = Small::new();
     format_float(&mut text, value, is_f32 != 0, &spec);
     // Safety: as for `string_append_format_int`.
-    unsafe { append_out(buf, start, len, text.as_bytes(), ty, alloc, out) }
+    unsafe { append_text(buf, start, len, &mut text, ty, alloc, out) }
 }
 
 /// `{x:spec}` for text -- a `String`, a `str`, a `bool`'s `true`/`false`,
@@ -496,6 +535,7 @@ extern "C" fn string_append_format_text(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let spec = Spec::decode(fill, flags, width, precision);
     // Safety: generated code passes valid UTF-8, a live `String`, its
     // handles and a slot.
@@ -510,7 +550,7 @@ extern "C" fn string_append_format_text(
         // before anything is allocated.
         let mut formatted = Small::new();
         format_text(&mut formatted, source, &spec);
-        append_out(buf, start, len, formatted.as_bytes(), ty, alloc, out);
+        append_text(buf, start, len, &mut formatted, ty, alloc, out);
     }
 }
 
@@ -527,12 +567,13 @@ extern "C" fn debug_quote(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let mut quoted = Small::new();
     // Safety: generated code passes a live `String`, valid UTF-8 and its
     // handles; the quoted copy is made before anything is allocated.
     unsafe {
         quote(&mut quoted, text(bytes_at(data, data_len)));
-        append_out(buf, start, len, quoted.as_bytes(), ty, alloc, out);
+        append_text(buf, start, len, &mut quoted, ty, alloc, out);
     }
 }
 
@@ -547,13 +588,14 @@ extern "C" fn debug_newline(
     alloc: *mut c_void,
     out: *mut u8,
 ) {
+    crate::domain::safe_point();
     let depth = usize::try_from(depth).unwrap_or(0);
     let mut line = Small::new();
     line.put("\n");
     fill(&mut line, ' ', 4 * depth);
     // Safety: generated code passes a live `String` and its handles.
     unsafe {
-        append_out(buf, start, len, line.as_bytes(), ty, alloc, out);
+        append_text(buf, start, len, &mut line, ty, alloc, out);
     }
 }
 

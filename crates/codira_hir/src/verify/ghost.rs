@@ -11,14 +11,15 @@
 //! takes two rules:
 //!
 //! 1. **Ghost code has no effects.** A contract clause or a ghost initializer
-//!    may not assign, call, return, break or loop. (A call could have an effect
-//!    the erased program would then skip; the verifier also has no way to
-//!    evaluate one yet.)
+//!    may not assign, return, break or loop. It may call a function whose body
+//!    is one expression and which has no side effect; any other call could have
+//!    an effect the erased program would then skip, or has no value the
+//!    verifier can read.
 //! 2. **Executable code cannot see ghost bindings.** A ghost binding has no
 //!    storage after erasure, so naming one from executable code -- reading or
 //!    assigning it -- is rejected.
 
-use super::exec::Frame;
+use super::exec::{may_call_in_clause, method_target, Frame};
 use crate::{
     code_model::Function,
     diagnostics::{DiagnosticSink, GhostRuleViolation},
@@ -71,7 +72,19 @@ pub(super) fn ghost_diagnostics(
                 {
                     continue
                 }
-                Expr::Call { .. } | Expr::MethodCall { .. } => "a call",
+                Expr::Call { callee, .. }
+                    if frame
+                        .callee(*callee)
+                        .is_some_and(|f| may_call_in_clause(db, f)) =>
+                {
+                    continue
+                }
+                Expr::MethodCall { .. }
+                    if method_target(db, &frame, id).is_some_and(|f| may_call_in_clause(db, f)) =>
+                {
+                    continue
+                }
+                Expr::Call { .. } | Expr::MethodCall { .. } => "this call",
                 Expr::Return { .. } => "a `return`",
                 Expr::Break { .. } => "a `break`",
                 Expr::Loop { .. } | Expr::While { .. } => "a loop",
@@ -81,8 +94,9 @@ pub(super) fn ghost_diagnostics(
             push(
                 id,
                 format!(
-                    "{what} is not allowed in a contract clause or ghost code: it would be erased \
-                     before code generation, so it must not have effects"
+                    "{what} is not allowed in a contract clause or ghost code: they are erased \
+                     before code generation, so they must not have effects, and a call must be \
+                     of a function whose body is one expression"
                 ),
             );
         } else if let Expr::Path(path) = expr {

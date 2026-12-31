@@ -1,0 +1,39 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Price a basket by asking several suppliers at once and taking the best
+//! answers; the tasks cannot outlive the request.
+
+struct Quote { supplier: i64, price: i64 }
+
+func ask(supplier: i64, item: i64) -> Quote {
+    Quote { supplier: supplier, price: (item * 37 + supplier * 11) % 100 + 1 }
+}
+
+func cheapest(item: i64) -> Quote {
+    let quotes = group {                // every answer, in spawn order
+        for s in 0..5 { spawn ask(s, item) }
+    }
+    var best = Quote { supplier: -1, price: 1000 }
+    for q in quotes {
+        if q.price < best.price { best = q }
+    }
+    best
+}
+
+public func main() -> i64 {
+    var total = 0
+    for item in 1..=3 {
+        let q = cheapest(item)
+        var expected = 1000
+        for s in 0..5 {
+            let p = ask(s, item).price
+            if p < expected { expected = p }
+        }
+        if q.price != expected { return 1 }
+        total += q.price
+    }
+    if total <= 0 { return 2 }
+    0
+}

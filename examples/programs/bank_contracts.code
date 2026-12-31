@@ -1,0 +1,47 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Money in minor units (there is no decimal type yet), with the rules of a
+//! withdrawal proven at compile time.
+
+struct Balance { pennies: i64 }
+
+let LIMIT: i64 = 1000000000
+
+func can_withdraw(balance: i64, amount: i64) -> bool {
+    amount > 0 && amount <= balance && balance <= LIMIT
+}
+
+func withdraw(balance: i64, amount: i64) -> i64
+    requires can_withdraw(balance, amount)
+    ensures result >= 0 && result < balance
+{
+    balance - amount
+}
+
+func fee(amount: i64) -> i64
+    requires amount >= 0 && amount <= LIMIT
+    ensures result >= 0 && result <= amount
+{
+    // One half of one percent, rounded down.
+    amount * 5 / 1000
+}
+
+func pay(balance: i64, amount: i64) -> i64? {
+    if amount <= 0 || amount > LIMIT || balance < 0 || balance > LIMIT { return nil }
+    let total = amount + fee(amount)
+    if total > balance { return nil }
+    withdraw(balance, total)
+}
+
+public func main() -> i64 {
+    if let left = pay(10000, 2000) {
+        if left != 7990 { return 1 }
+    } else {
+        return 2
+    }
+    if let _ = pay(100, 101) { return 3 }
+    if let _ = pay(100, -5) { return 4 }
+    0
+}

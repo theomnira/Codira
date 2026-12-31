@@ -398,7 +398,10 @@ fn ghost_rules_are_enforced() {
     {
         n
     }
-    func helper(n: i64) -> i64 { n }
+    func helper(n: i64) -> i64 {
+        let m = n
+        m
+    }
     "#,
     );
     assert!(
@@ -406,7 +409,7 @@ fn ghost_rules_are_enforced() {
         "{diags}"
     );
     assert!(
-        diags.contains("a call is not allowed in a contract clause or ghost code"),
+        diags.contains("this call is not allowed in a contract clause or ghost code"),
         "{diags}"
     );
 }
@@ -2818,5 +2821,59 @@ fn a_nonlinear_goal_is_tried_with_its_products_abstracted() {
     assert!(
         refuted(&wrong, &ObligationKind::Postcondition).is_some(),
         "{wrong:#?}"
+    );
+}
+
+/// A clause may call a function of one expression and read a module-level
+/// `let`: the callee proves from them, a caller is held to them, and a
+/// refuted one still comes with concrete inputs.
+#[test]
+fn a_clause_reads_constants_and_calls_one_expression_functions() {
+    const PROGRAM: &str = r#"
+    let LIMIT: i64 = 100
+
+    func is_even(x: i64) -> bool { x % 2 == 0 }
+
+    func half(x: i64) -> i64
+        requires is_even(x)
+        requires x >= 0 && x <= LIMIT
+        ensures result * 2 == x && result <= LIMIT / 2
+    {
+        x / 2
+    }
+
+    func good() -> i64 { half(10) }
+    func odd() -> i64 { half(7) }
+    func large() -> i64 { half(LIMIT + 2) }
+    "#;
+    assert!(all_proven(&report(PROGRAM, "half")));
+    assert!(all_proven(&report(PROGRAM, "good")));
+    let precondition = ObligationKind::Precondition {
+        callee: "half".to_string(),
+    };
+    assert!(refuted(&report(PROGRAM, "odd"), &precondition).is_some());
+    assert!(refuted(&report(PROGRAM, "large"), &precondition).is_some());
+
+    let diags = diagnostics(PROGRAM);
+    assert!(!diags.contains("is not allowed in a contract"), "{diags}");
+}
+
+/// A call that would be observed if the program made it, or one with no
+/// single expression to read, is still refused.
+#[test]
+fn a_clause_may_not_call_a_function_with_an_effect() {
+    let diags = diagnostics(
+        r#"
+    func record(xs: [i64]) -> bool { xs.push(1) == () }
+    func checked(xs: [i64]) -> i64
+        requires record(xs)
+    {
+        0
+    }
+    "#,
+    );
+    assert!(
+        diags.contains("this call is not allowed in a contract clause or ghost code"),
+        "{diags}"
     );
 }

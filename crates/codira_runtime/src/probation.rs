@@ -83,6 +83,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::domain::FaultKind;
+
 /// How long a swap stays on probation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probation {
@@ -93,12 +95,17 @@ pub enum Probation {
     Duration(Duration),
 }
 
-/// A panic in replaced code during a probation window.
+/// What ended a call: a panic in replaced code during a probation window, or
+/// any fault of a contained call (see [`crate::domain`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
-    /// The function the panic was in.
+    /// What happened.
+    pub kind: FaultKind,
+    /// The function the panic was in; for a contained call, the function
+    /// that was called.
     pub function: String,
-    /// The panic report, as printed.
+    /// The panic or exhaustion report, as it would have been printed; for
+    /// the other kinds, a description.
     pub report: String,
 }
 
@@ -161,29 +168,52 @@ impl Window {
 /// jump back to the guard must put back or end. See "What the jump skips"
 /// in the module documentation.
 #[cfg(unix)]
-struct ThreadMark {
+pub(crate) struct ThreadMark {
     /// Mutator mode and guard depth, stack bound, frame-record chain.
-    safepoint: codira_memory::gc::safepoint::ThreadCheckpoint,
+    pub(crate) safepoint: codira_memory::gc::safepoint::ThreadCheckpoint,
     /// Open task scopes and groups.
-    tasks: usize,
+    pub(crate) tasks: usize,
     /// `transact` marks and open transactions.
-    db: (usize, usize),
+    pub(crate) db: (usize, usize),
+    /// Lazy cells being initialised.
+    pub(crate) lazy: usize,
+    /// Open `@region` arenas.
+    regions: usize,
     /// `@budget` frames.
-    budgets: usize,
+    pub(crate) budgets: usize,
     /// Debug forms in progress.
     debug: usize,
 }
 
 #[cfg(unix)]
 impl ThreadMark {
-    fn save() -> ThreadMark {
+    pub(crate) fn save() -> ThreadMark {
         ThreadMark {
             safepoint: codira_memory::gc::safepoint::checkpoint(),
             tasks: crate::tasks::open_depth(),
             db: crate::native_db::mark(),
+            lazy: crate::lazy::claimed(),
+            regions: crate::open_regions(),
             budgets: crate::fuel::budget_depth(),
             debug: crate::string::format::debug_depth(),
         }
+    }
+
+    /// Puts back the state compiled code changes in pairs, and releases
+    /// what only the abandoned frames would have: the `let`s they were
+    /// initialising and the regions they opened. The task scopes and
+    /// transactions are ended before the jump, not here.
+    ///
+    /// # Safety
+    ///
+    /// The frames entered since the mark must be gone for good.
+    pub(crate) unsafe fn restore(&self) {
+        // Safety: the caller's.
+        unsafe { codira_memory::gc::safepoint::restore(self.safepoint) };
+        crate::fuel::truncate_budgets(self.budgets);
+        crate::string::format::truncate_debug(self.debug);
+        crate::lazy::abandon_since(self.lazy);
+        crate::close_regions_since(self.regions);
     }
 }
 
@@ -256,15 +286,14 @@ pub(crate) unsafe fn guarded<F: FnOnce()>(window: &Arc<Window>, call: F) -> Resu
     // were ended before it (`escapes`); put back the rest.
     // Safety: the frames entered since the mark are gone and are never
     // returned to.
-    unsafe { codira_memory::gc::safepoint::restore(mark.safepoint) };
-    crate::fuel::truncate_budgets(mark.budgets);
-    crate::string::format::truncate_debug(mark.debug);
+    unsafe { mark.restore() };
     crate::tasks::restore_task_context(task_context);
     // The closure was taken and abandoned mid-call: nothing to drop.
     std::mem::forget(slot);
     let fault = ESCAPED
         .with(|e| e.borrow_mut().take())
         .unwrap_or_else(|| Fault {
+            kind: FaultKind::Panic,
             function: "?".to_string(),
             report: "a panic".to_string(),
         });
@@ -321,6 +350,10 @@ fn escapes(report: String, pc: *const c_void) -> u8 {
     // ends the process, as without probation.
     let pc = pc as usize;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // The guard of a contained call takes every panic above it.
+        if let Some(taken) = crate::domain::take_panic(&report) {
+            return taken;
+        }
         decide(report, pc as *const c_void)
     }))
     .unwrap_or(0)
@@ -359,7 +392,11 @@ fn decide(report: String, pc: *const c_void) -> u8 {
     crate::tasks::abandon_since(active.tasks);
     crate::native_db::abandon_since(active.db);
     ESCAPED.with(|e| {
-        *e.borrow_mut() = Some(Fault { function, report });
+        *e.borrow_mut() = Some(Fault {
+            kind: FaultKind::Panic,
+            function,
+            report,
+        });
     });
     1
 }

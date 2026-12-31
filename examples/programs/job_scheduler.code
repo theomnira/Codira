@@ -1,0 +1,68 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Jobs run by priority; one that fails is retried with a longer delay, a
+//! limited number of times.
+
+enum State { Waiting, Done, Failed }
+
+class Job {
+    let id: i64,
+    let priority: i64,
+    let fails_until: i64,
+    var attempts: i64,
+    var ready_at: i64,
+    var state: State,
+}
+
+let MAX_ATTEMPTS: i64 = 3
+
+func job(id: i64, priority: i64, fails_until: i64) -> Job {
+    Job { id: id, priority: priority, fails_until: fails_until, attempts: 0, ready_at: 0, state: State.Waiting }
+}
+
+func next_ready(jobs: [Job], now: i64) -> Job? {
+    var best: Job? = nil
+    for j in jobs {
+        if let State.Waiting = j.state {
+            if j.ready_at <= now {
+                if let b = best {
+                    if j.priority > b.priority { best = j }
+                } else {
+                    best = j
+                }
+            }
+        }
+    }
+    best
+}
+
+func run(jobs: [Job], order: [i64]) -> i64 {
+    var now = 0
+    while now < 1000 {
+        if let j = next_ready(jobs, now) {
+            j.attempts += 1
+            if j.attempts > j.fails_until {
+                j.state = State.Done
+                order.push(j.id)
+            } else if j.attempts >= MAX_ATTEMPTS {
+                j.state = State.Failed
+            } else {
+                j.ready_at = now + (10 << j.attempts)
+            }
+        }
+        now += 1
+    }
+    now
+}
+
+public func main() -> i64 {
+    let jobs = [job(1, 1, 0), job(2, 5, 0), job(3, 9, 2), job(4, 7, 100)]
+    let order: [i64] = []
+    run(jobs, order)
+    if order.len() != 3 { return 1 }
+    if order[0] != 2 || order[1] != 1 || order[2] != 3 { return 2 }
+    if jobs[3].attempts != MAX_ATTEMPTS { return 3 }
+    0
+}

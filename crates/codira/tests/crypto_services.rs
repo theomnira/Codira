@@ -432,3 +432,41 @@ public func main() {{
         )
     );
 }
+
+#[test]
+fn xwing_agrees_on_a_secret_through_a_program() {
+    let program = format!(
+        r#"{PRELUDE}
+import std.crypto.xwing.*
+
+func same(a: usize, b: usize, len: usize) -> i32 {{
+    var i: usize = 0
+    while i < len {{
+        if load_u8(a + i) != load_u8(b + i) {{ return 0; }}
+        i += 1
+    }}
+    1
+}}
+
+public func main() {{
+    let seed = stack_alloc(XWING_SEED_LEN(), 8)
+    fill(seed, XWING_SEED_LEN(), 7)
+    let pk = stack_alloc(XWING_PUBLIC_KEY_LEN(), 8)
+    println(xwing_keygen(seed, pk))
+    let randomness = stack_alloc(XWING_RANDOMNESS_LEN(), 8)
+    fill(randomness, XWING_RANDOMNESS_LEN(), 9)
+    let ct = stack_alloc(XWING_CIPHERTEXT_LEN(), 8)
+    let sent = stack_alloc(32, 8)
+    println(xwing_encaps(pk, randomness, ct, sent))
+    let got = stack_alloc(32, 8)
+    println(xwing_decaps(seed, ct, got))
+    println(same(sent, got, 32))
+    store_u8(ct + 9, load_u8(ct + 9) ^ 1)
+    println(xwing_decaps(seed, ct, got))
+    println(same(sent, got, 32))
+    println(xwing_keygen(0, pk))
+}}
+"#
+    );
+    assert_eq!(run(&program), "0\n0\n0\n1\n0\n0\n-1\n");
+}

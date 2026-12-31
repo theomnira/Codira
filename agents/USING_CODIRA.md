@@ -3745,6 +3745,9 @@ func checked(n: i64) -> Result[i64, AnyError] {
 - The host cancels a call with `codira_runtime::tasks::CancelToken`:
   `token.run(|| runtime.invoke(..))` on one thread, `token.cancel()` on
   any other; every task below sees `cancelled()`.
+- To stop code that never checks, make the call with `invoke_contained` and
+  a `CancelHandle` or a deadline (see "Contained calls"): it is ended where it
+  is, without leaving through its `scope`s as written.
 - A blocked channel operation is not woken by cancellation (it would have
   to return a value it does not have); a task that may wait for a cancelled
   sibling should check `cancelled()` between waits, or use `select` with
@@ -4095,8 +4098,26 @@ func sum_to(n: i64) -> i64
 - A function with any contract must also prove its divisions safe (no zero
   divisor, no signed `MIN / -1`).
 - `ghost let` bindings and all clauses are erased before code generation;
-  executable code may not read a ghost binding, and clauses may not call,
-  assign or loop.
+  executable code may not read a ghost binding, and clauses may not assign or
+  loop.
+- A clause may read a module-level `let` whose value is known at compile time,
+  and may call a function whose whole body is one expression and which has no
+  side effect (not generic, not `extern`, no `inout` parameter; nested at most
+  four calls deep). The clause means the value of that expression; the
+  callee's own clauses are not checked by it.
+
+  ```codira
+  let LIMIT: i64 = 100
+  func is_even(x: i64) -> bool { x % 2 == 0 }
+
+  func half(x: i64) -> i64
+      requires is_even(x)
+      requires x >= 0 && x <= LIMIT
+      ensures result * 2 == x
+  {
+      x / 2
+  }
+  ```
 - `a ==> b` is logical implication (`!a || b`) and `a <==> b` equivalence
   of two booleans. Both bind looser than every other operator (`||` and
   `&&` included), so `result == 0 ==> (has & needs) == needs` and
@@ -4261,11 +4282,10 @@ func sum_to(n: i64) -> i64
   whose whole body is one expression (`self.n`, an `if`/`else` expression, a
   record literal; not generic, not `extern`) has that expression's value, so
   `if i < v.len() { v.get(i) }` proves `get`'s `requires i < self.n` when
-  `len` is `{ self.n }`. Contract clauses themselves still may not call
-  functions (they are erased before code generation, so the front end
-  rejects any call in one); write the field instead. A read of a lazily
+  `len` is `{ self.n }`. A contract clause may call such a function too, if
+  it has no side effect (`requires i < self.len()`). A read of a lazily
   initialised `let` is not unfolded: it has its initializer's postconditions
-  and nothing more.
+  and nothing more, and a clause may not read one.
 - `@runtime_checked` on a function makes its `requires` clauses run on entry
   (a violation traps), so a call site the solver cannot *decide* is accepted.
   A call site it *refutes* is still an error.
@@ -5686,6 +5706,27 @@ gc-growth = 100         # or "off"
   `crates/codira/tests/heap.rs` (the real binary),
   `crates/codira_runtime/tests/heap_limit.rs`,
   `crates/codira_memory/tests/gc_policy.rs`.
+
+### Contained calls: a failure that ends one call
+
+By default a panic or a failed allocation ends the process. A Rust host that
+serves many requests from one process can end only the call instead:
+
+```rust
+let limits = codira_runtime::Limits::new().deadline(Duration::from_millis(250));
+match runtime.invoke_contained::<i64, _>("handle_request", (id,), &limits) {
+    Ok(status) => respond(status),
+    Err(error) => respond_failed(&error),   // error.fault() says what happened
+}
+```
+
+A panic, running out of memory, stack overflow, a passed deadline, a
+cancellation (`CancelHandle`) or an exhausted `@budget` then ends that call
+with an error, and the runtime answers the next one. What the call had already
+written stays written and `defer` blocks do not run. It is complete on Linux
+(x86-64, AArch64), partial on other Unix systems, and refused on Windows; the C
+API and the Bun and Node bindings do not offer it. The
+[specification](../docs/specs/fault-domains.md) lists every limit.
 
 ### How a library is linked
 

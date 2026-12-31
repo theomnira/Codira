@@ -1,0 +1,69 @@
+// =============================================================================
+// std/crypto/xwing.code — X-Wing hybrid key encapsulation
+// =============================================================================
+//
+// Copyright (c) 2026 Omnira CJSC
+// Author: Tunjay Akbarli
+// Date: December 31, 2026
+//
+// Functionality:
+// - X-Wing (draft-connolly-cfrg-xwing-kem): key encapsulation with ML-KEM-768
+//   and X25519 together, over the runtime's services
+//   (codira_runtime::native_pq). The shared secret stays secret while either
+//   of the two does.
+//
+// Prefer this to std.crypto.mlkem for key agreement. The ML-KEM code under
+// both is UNAUDITED; here a flaw in it, or a break of ML-KEM itself, leaves
+// X25519, and a quantum computer that breaks X25519 leaves ML-KEM. It does
+// not make the ML-KEM code audited: a bug that leaks memory or crashes does
+// so here too.
+//
+// The runtime calls the RustCrypto `ml-kem` and `sha3` crates and
+// `x25519-dalek`; only the joining of the two secrets is written there. It is
+// checked against the draft's test vectors, which is not an audit either, and
+// the draft is not yet an RFC.
+//
+// A decapsulation key is its 32-byte seed. Draw the seed and the 64 bytes of
+// randomness for `xwing_encaps` with `std.random.rng.os_random_bytes`.
+// `xwing_decaps` never fails on a well-formed ciphertext: a forged one gives a
+// secret the sender does not have. The secret is not yet a key (use
+// std.crypto.kdf) and nothing here says who the peer is (authenticate the
+// exchange). Results are 0 or XWING_ERR_INVALID_ARGUMENT (-1: a null pointer,
+// or a public key that fails the ML-KEM check).
+//
+// Capabilities: a pure computation over memory the caller owns. Secrets: raw
+// memory, not `secret`-typed, not wiped by the runtime.
+// =============================================================================
+
+
+extern "C" {
+    func codira_xwing_keygen(seed_addr: usize, pk_addr: usize) -> i32;
+    func codira_xwing_encaps(pk_addr: usize, randomness_addr: usize, ct_addr: usize, ss_addr: usize) -> i32;
+    func codira_xwing_decaps(seed_addr: usize, ct_addr: usize, ss_addr: usize) -> i32;
+}
+
+public func XWING_ERR_INVALID_ARGUMENT() -> i32 { return -1; }
+
+// Sizes in bytes.
+public func XWING_SEED_LEN() -> usize { return 32; }
+public func XWING_PUBLIC_KEY_LEN() -> usize { return 1216; }
+public func XWING_CIPHERTEXT_LEN() -> usize { return 1120; }
+public func XWING_RANDOMNESS_LEN() -> usize { return 64; }
+public func XWING_SECRET_LEN() -> usize { return 32; }
+
+// Writes the public key of the 32-byte seed at `seed` to `pk`.
+public func xwing_keygen(seed: usize, pk: usize) -> i32 {
+    return codira_xwing_keygen(seed, pk);
+}
+
+// Encapsulates to `pk` with the 64 random bytes at `randomness`: writes the
+// ciphertext to `ct` and the 32-byte shared secret to `ss`.
+public func xwing_encaps(pk: usize, randomness: usize, ct: usize, ss: usize) -> i32 {
+    return codira_xwing_encaps(pk, randomness, ct, ss);
+}
+
+// Decapsulates the ciphertext at `ct` with the key of the seed at `seed`;
+// writes the 32-byte shared secret to `ss`.
+public func xwing_decaps(seed: usize, ct: usize, ss: usize) -> i32 {
+    return codira_xwing_decaps(seed, ct, ss);
+}

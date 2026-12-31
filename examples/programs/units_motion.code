@@ -1,0 +1,26 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Stopping distance of a vehicle, with units the compiler checks. Units are
+//! checked on parameters, results and locals, not through struct fields.
+
+func stop_time(speed: f64 unit(m / s), braking: f64 unit(m / (s * s))) -> f64 unit(s) {
+    speed / braking
+}
+
+func stop_distance(speed: f64 unit(m / s), braking: f64 unit(m / (s * s))) -> f64 unit(m) {
+    0.5 * speed * stop_time(speed, braking)
+}
+
+func safe(speed: f64 unit(m / s), braking: f64 unit(m / (s * s)), gap: f64 unit(m)) -> bool {
+    stop_distance(speed, braking) < gap
+}
+
+public func main() -> i64 {
+    if !safe(30.0, 6.0, 80.0) { return 1 }
+    if safe(30.0, 6.0, 50.0) { return 2 }
+    let time = stop_time(30.0, 6.0)
+    if time > 5.1 || time < 4.9 { return 3 }
+    0
+}

@@ -33,6 +33,13 @@
 //!   zero bytes is the deterministic variant). `verify` checks a signature
 //!   under a verifying key and a context.
 //!
+//! - X-Wing (`draft-connolly-cfrg-xwing-kem`): ML-KEM-768 and X25519 together,
+//!   so that the shared secret stays secret while either of them does. This is
+//!   what to use for key agreement while the ML-KEM code is unaudited. The
+//!   decapsulation key is a 32-byte seed; `encaps` takes 64 bytes of
+//!   randomness. Only the joining of the two is written here, checked against
+//!   the draft's test vectors.
+//!
 //! The level is the numeric parameter-set name (768 or 1024 for ML-KEM, 65 or
 //! 87 for ML-DSA). Addresses are `usize`; a result of 0 or a negative
 //! `SIGN_ERR_*` as in `native_sign`. A pointer must be non-null and the
@@ -399,9 +406,165 @@ pub extern "C" fn codira_mldsa_verify(
     }
 }
 
+/// Bytes of an X-Wing public key: the ML-KEM-768 key, then the X25519 key.
+pub const XWING_PK: usize = MLKEM768_EK + 32;
+/// Bytes of an X-Wing ciphertext.
+pub const XWING_CT: usize = MLKEM768_CT + 32;
+/// Bytes of an X-Wing seed, which is the decapsulation key.
+pub const XWING_SEED: usize = 32;
+/// Bytes of randomness `codira_xwing_encaps` takes.
+pub const XWING_RANDOMNESS: usize = 64;
+/// The domain separator of X-Wing's combiner: `\.//^\`.
+const XWING_LABEL: [u8; 6] = *b"\\.//^\\";
+
+/// The two private keys a seed stands for.
+struct XWingKeys {
+    kem: DecapsulationKey<MlKem768>,
+    dh: [u8; 32],
+    dh_public: [u8; 32],
+}
+
+fn xwing_expand(seed: &[u8]) -> XWingKeys {
+    use shake::{ExtendableOutput, Update, XofReader};
+
+    let mut xof = shake::Shake256::default();
+    xof.update(seed);
+    let mut expanded = [0u8; 96];
+    xof.finalize_xof().read(&mut expanded);
+    let mut kem_seed = ml_kem::Seed::default();
+    kem_seed.copy_from_slice(&expanded[..64]);
+    let mut dh = [0u8; 32];
+    dh.copy_from_slice(&expanded[64..]);
+    XWingKeys {
+        kem: DecapsulationKey::from_seed(kem_seed),
+        dh,
+        dh_public: x25519_dalek::x25519(dh, x25519_dalek::X25519_BASEPOINT_BYTES),
+    }
+}
+
+/// `SHA3-256(ss_M || ss_X || ct_X || pk_X || label)`.
+fn xwing_combine(ss_kem: &[u8], ss_dh: &[u8; 32], ct_dh: &[u8], pk_dh: &[u8]) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+
+    let mut hash = Sha3_256::new();
+    for part in [ss_kem, ss_dh, ct_dh, pk_dh, &XWING_LABEL] {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+
+/// Writes the public key of the 32-byte seed to `pk_addr` (1216 bytes).
+pub extern "C" fn codira_xwing_keygen(seed_addr: usize, pk_addr: usize) -> i32 {
+    // Safety: the program passes memory it owns (module docs).
+    let Some(seed) = (unsafe { exact(seed_addr, XWING_SEED) }) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    if pk_addr == 0 {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    }
+    let keys = xwing_expand(seed);
+    let ek = keys.kem.encapsulation_key().to_bytes();
+    // Safety: the caller checked `pk_addr` and passes `XWING_PK` writable
+    // bytes.
+    unsafe {
+        put(pk_addr, ek.as_slice());
+        put(pk_addr + MLKEM768_EK, &keys.dh_public);
+    }
+    0
+}
+
+/// Encapsulates to the public key at `pk_addr` with the 64 random bytes at
+/// `randomness_addr`; writes the ciphertext (1120 bytes) to `ct_addr` and the
+/// shared secret to `ss_addr`. A public key whose ML-KEM half fails the
+/// FIPS 203 check is refused.
+pub extern "C" fn codira_xwing_encaps(
+    pk_addr: usize,
+    randomness_addr: usize,
+    ct_addr: usize,
+    ss_addr: usize,
+) -> i32 {
+    // Safety: the program passes memory it owns (module docs).
+    let (Some(pk), Some(randomness)) = (unsafe { exact(pk_addr, XWING_PK) }, unsafe {
+        exact(randomness_addr, XWING_RANDOMNESS)
+    }) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    if ct_addr == 0 || ss_addr == 0 {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    }
+    let (kem_pk, dh_pk) = pk.split_at(MLKEM768_EK);
+    let Ok(kem_pk) = ml_kem::Key::<EncapsulationKey<MlKem768>>::try_from(kem_pk) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    let Ok(kem_pk) = EncapsulationKey::<MlKem768>::new(&kem_pk) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    let (m, ephemeral) = randomness.split_at(MLKEM_MESSAGE);
+    let (Ok(m), Ok(ephemeral), Ok(peer)) = (
+        ml_kem::B32::try_from(m),
+        <[u8; 32]>::try_from(ephemeral),
+        <[u8; 32]>::try_from(dh_pk),
+    ) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    let (ct_kem, ss_kem) = kem_pk.encapsulate_deterministic(&m);
+    let ct_dh = x25519_dalek::x25519(ephemeral, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let ss_dh = x25519_dalek::x25519(ephemeral, peer);
+    let ss = xwing_combine(ss_kem.as_slice(), &ss_dh, &ct_dh, &peer);
+    // Safety: the caller checked both addresses and passes `XWING_CT` and 32
+    // writable bytes.
+    unsafe {
+        put(ct_addr, ct_kem.as_slice());
+        put(ct_addr + MLKEM768_CT, &ct_dh);
+        put(ss_addr, &ss);
+    }
+    0
+}
+
+/// Decapsulates the ciphertext at `ct_addr` (1120 bytes) with the key of the
+/// 32-byte seed; writes the 32-byte secret to `ss_addr`. A forged ciphertext
+/// gives a secret the other side does not have, not an error.
+pub extern "C" fn codira_xwing_decaps(seed_addr: usize, ct_addr: usize, ss_addr: usize) -> i32 {
+    // Safety: the program passes memory it owns (module docs).
+    let (Some(seed), Some(ct)) = (unsafe { exact(seed_addr, XWING_SEED) }, unsafe {
+        exact(ct_addr, XWING_CT)
+    }) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    if ss_addr == 0 {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    }
+    let (ct_kem, ct_dh) = ct.split_at(MLKEM768_CT);
+    let (Ok(ct_kem), Ok(ct_dh)) = (
+        ml_kem::Ciphertext::<MlKem768>::try_from(ct_kem),
+        <[u8; 32]>::try_from(ct_dh),
+    ) else {
+        return SIGN_ERR_INVALID_ARGUMENT;
+    };
+    let keys = xwing_expand(seed);
+    let ss_kem = keys.kem.decapsulate(&ct_kem);
+    let ss_dh = x25519_dalek::x25519(keys.dh, ct_dh);
+    let ss = xwing_combine(ss_kem.as_slice(), &ss_dh, &ct_dh, &keys.dh_public);
+    // Safety: the caller checked `ss_addr` and passes 32 writable bytes.
+    unsafe { put(ss_addr, &ss) };
+    0
+}
+
 /// The definitions of every function in this module.
 pub(crate) fn functions() -> Vec<FunctionDefinition> {
     vec![
+        IntoFunctionDefinition::into(
+            codira_xwing_keygen as extern "C" fn(usize, usize) -> i32,
+            "codira_xwing_keygen",
+        ),
+        IntoFunctionDefinition::into(
+            codira_xwing_encaps as extern "C" fn(usize, usize, usize, usize) -> i32,
+            "codira_xwing_encaps",
+        ),
+        IntoFunctionDefinition::into(
+            codira_xwing_decaps as extern "C" fn(usize, usize, usize) -> i32,
+            "codira_xwing_decaps",
+        ),
         IntoFunctionDefinition::into(
             codira_mlkem_keygen as extern "C" fn(i32, usize, usize) -> i32,
             "codira_mlkem_keygen",
@@ -793,5 +956,65 @@ mod tests {
             }
             assert_eq!(verify(level, &pk, &msg, &ctx, &sig), 0);
         }
+    }
+
+    /// The vectors of draft-connolly-cfrg-xwing-kem: key generation,
+    /// encapsulation with the draft's randomness, and decapsulation.
+    #[test]
+    fn xwing_matches_the_draft_vectors() {
+        let mut seen = 0;
+        for line in include_str!("../tests/data/xwing_kat.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let fields: Vec<Vec<u8>> = line.split(' ').map(unhex).collect();
+            let [seed, randomness, pk, ct, ss] = &fields[..] else {
+                panic!("five fields");
+            };
+            let address = |bytes: &[u8]| bytes.as_ptr() as usize;
+            let mut made_pk = vec![0u8; XWING_PK];
+            let mut made_ct = vec![0u8; XWING_CT];
+            let mut sent = [0u8; 32];
+            let mut received = [0u8; 32];
+            assert_eq!(
+                codira_xwing_keygen(address(seed), made_pk.as_mut_ptr() as usize),
+                0
+            );
+            assert_eq!(&made_pk, pk);
+            assert_eq!(
+                codira_xwing_encaps(
+                    address(pk),
+                    address(randomness),
+                    made_ct.as_mut_ptr() as usize,
+                    sent.as_mut_ptr() as usize,
+                ),
+                0
+            );
+            assert_eq!(&made_ct, ct);
+            assert_eq!(&sent[..], &ss[..]);
+            assert_eq!(
+                codira_xwing_decaps(address(seed), address(ct), received.as_mut_ptr() as usize),
+                0
+            );
+            assert_eq!(received, sent);
+
+            // A change in either half of the ciphertext changes the secret.
+            for at in [0, MLKEM768_CT] {
+                let mut forged = ct.clone();
+                forged[at] ^= 1;
+                let mut other = [0u8; 32];
+                assert_eq!(
+                    codira_xwing_decaps(
+                        address(seed),
+                        address(&forged),
+                        other.as_mut_ptr() as usize
+                    ),
+                    0
+                );
+                assert_ne!(other, sent);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
     }
 }

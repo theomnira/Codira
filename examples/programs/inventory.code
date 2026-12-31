@@ -1,0 +1,59 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Stock reservations that are all-or-nothing across several items, and
+//! released when an order is abandoned.
+
+import std.result.result.{Result}
+
+enum StockError { Short(sku: i64, have: i64), Missing(sku: i64) }
+
+struct Line { sku: i64, quantity: i64 }
+class Item { let sku: i64, var on_hand: i64, var reserved: i64 }
+class Warehouse { items: [Item] }
+
+func item(w: Warehouse, sku: i64) -> Result[Item, StockError] {
+    for i in w.items {
+        if i.sku == sku { return Result.Ok(i) }
+    }
+    Result.Err(StockError.Missing(sku))
+}
+
+func check(w: Warehouse, lines: [Line]) -> Result[bool, StockError] {
+    for line in lines {
+        let found = item(w, line.sku)?
+        let free = found.on_hand - found.reserved
+        if free < line.quantity { return Result.Err(StockError.Short(line.sku, free)) }
+    }
+    Result.Ok(true)
+}
+
+func reserve(w: Warehouse, lines: [Line]) -> Result[bool, StockError] {
+    check(w, lines)?
+    for line in lines { item(w, line.sku)?.reserved += line.quantity }
+    Result.Ok(true)
+}
+
+func release(w: Warehouse, lines: [Line]) -> Result[bool, StockError] {
+    for line in lines { item(w, line.sku)?.reserved -= line.quantity }
+    Result.Ok(true)
+}
+
+public func main() -> i64 {
+    let w = Warehouse { items: [] }
+    w.items.push(Item { sku: 1, on_hand: 10, reserved: 0 })
+    w.items.push(Item { sku: 2, on_hand: 2, reserved: 0 })
+    let first = [Line { sku: 1, quantity: 4 }, Line { sku: 2, quantity: 2 }]
+    if !reserve(w, first).unwrap_or(false) { return 1 }
+    let second = [Line { sku: 1, quantity: 1 }, Line { sku: 2, quantity: 1 }]
+    match reserve(w, second) {
+        Result.Err(StockError.Short(sku, have)) -> if sku != 2 || have != 0 { return 2 }
+        _ -> return 3
+    }
+    // The failed order reserved nothing.
+    if w.items[0].reserved != 4 { return 4 }
+    release(w, first).unwrap()
+    if !reserve(w, second).unwrap_or(false) { return 5 }
+    0
+}

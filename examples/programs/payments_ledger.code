@@ -1,0 +1,66 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A double-entry ledger: every transfer is balanced, and a retried request
+//! with the same key is applied once.
+
+import std.result.result.{Result}
+
+enum PayError { Unknown(i64), Insufficient(i64), BadAmount(i64) }
+
+class Account { let id: i64, var balance: i64 }
+struct Entry { key: i64, from: i64, to: i64, amount: i64 }
+class Ledger { accounts: [Account], journal: [Entry] }
+
+func find(ledger: Ledger, id: i64) -> Result[Account, PayError] {
+    for a in ledger.accounts {
+        if a.id == id { return Result.Ok(a) }
+    }
+    Result.Err(PayError.Unknown(id))
+}
+
+func applied(ledger: Ledger, key: i64) -> bool {
+    for e in ledger.journal {
+        if e.key == key { return true }
+    }
+    false
+}
+
+func transfer(ledger: Ledger, key: i64, from: i64, to: i64, amount: i64) -> Result[bool, PayError] {
+    if applied(ledger, key) { return Result.Ok(false) }
+    if amount <= 0 { return Result.Err(PayError.BadAmount(amount)) }
+    let source = find(ledger, from)?
+    let target = find(ledger, to)?
+    if source.balance < amount { return Result.Err(PayError.Insufficient(source.balance)) }
+    source.balance -= amount
+    target.balance += amount
+    ledger.journal.push(Entry { key: key, from: from, to: to, amount: amount })
+    Result.Ok(true)
+}
+
+func total(ledger: Ledger) -> i64 {
+    var sum = 0
+    for a in ledger.accounts { sum += a.balance }
+    sum
+}
+
+public func main() -> i64 {
+    let ledger = Ledger { accounts: [], journal: [] }
+    ledger.accounts.push(Account { id: 1, balance: 500 })
+    ledger.accounts.push(Account { id: 2, balance: 100 })
+    if !transfer(ledger, 10, 1, 2, 200).unwrap_or(false) { return 1 }
+    // A retry of the same request changes nothing.
+    if transfer(ledger, 10, 1, 2, 200).unwrap_or(true) { return 2 }
+    if total(ledger) != 600 { return 3 }
+    match transfer(ledger, 11, 2, 1, 1000) {
+        Result.Err(PayError.Insufficient(had)) -> if had != 300 { return 4 }
+        _ -> return 5
+    }
+    match transfer(ledger, 12, 9, 1, 5) {
+        Result.Err(PayError.Unknown(id)) -> if id != 9 { return 6 }
+        _ -> return 7
+    }
+    if total(ledger) != 600 || ledger.journal.len() != 1 { return 8 }
+    0
+}

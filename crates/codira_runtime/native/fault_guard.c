@@ -44,7 +44,8 @@ extern void codira_report_index_panic(uint64_t index, uint8_t index_is_signed,
 int codira_guard_run(void (*thunk)(void *), void *data) {
     sigjmp_buf buf;
     sigjmp_buf *volatile previous = codira_guard_current;
-    if (sigsetjmp(buf, 0) != 0) {
+    /* The signal mask is saved: a jump out of a signal handler puts it back. */
+    if (sigsetjmp(buf, 1) != 0) {
         codira_guard_current = previous;
         return 1;
     }
@@ -52,6 +53,14 @@ int codira_guard_run(void (*thunk)(void *), void *data) {
     thunk(data);
     codira_guard_current = previous;
     return 0;
+}
+
+/* Ends the innermost guarded call of this thread. The caller has checked that
+ * only Codira frames, and Rust frames holding nothing, are above its guard. */
+void codira_guard_throw(void) {
+    if (codira_guard_current != NULL) {
+        siglongjmp(*codira_guard_current, 1);
+    }
 }
 
 void codira_guarded_panic(const uint8_t *message, size_t message_len,

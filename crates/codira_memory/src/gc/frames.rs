@@ -180,6 +180,32 @@ pub fn hooks() -> GcHooks {
 /// conservatively: spill words need not be up to date at a poll.
 pub extern "C" fn codira_gc_poll() {
     super::safepoint::poll_from_code();
+    let hook = POLL_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // Safety: only `set_poll_hook` stores it, from a `fn()`.
+        let hook: fn() = unsafe { std::mem::transmute::<usize, fn()>(hook) };
+        hook();
+    }
+}
+
+/// What every poll calls after the collector's part, or 0.
+static POLL_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Has compiled code call `hook` at its polls while they are armed (see
+/// [`arm_polls`]). The hook may leave by `siglongjmp`: a poll holds no lock
+/// and nothing with a destructor.
+pub fn set_poll_hook(hook: fn()) {
+    POLL_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Makes compiled code poll until the matching [`disarm_polls`].
+pub fn arm_polls() {
+    super::safepoint::arm_polls(true);
+}
+
+/// Undoes one [`arm_polls`].
+pub fn disarm_polls() {
+    super::safepoint::arm_polls(false);
 }
 
 /// How stacks are scanned for roots.

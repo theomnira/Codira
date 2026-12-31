@@ -1,0 +1,55 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A small web service's core: route a request line to a handler and build
+//! the response, without a socket.
+
+struct Request { method: str, path: str, body: str }
+struct Response { status: i64, body: String }
+class Store { names: [String] }
+
+func ok(body: String) -> Response { Response { status: 200, body: body } }
+func failed(status: i64, why: str) -> Response { Response { status: status, body: f"{why}" } }
+
+func user_id(path: str) -> i64? {
+    let prefix = "/users/"
+    if !path.starts_with(prefix) { return nil }
+    path.slice(prefix.len(), path.len()).parse_i64()
+}
+
+func route(store: Store, r: Request) -> Response {
+    if r.path == "/health" { return ok(f"up") }
+    if r.method == "POST" && r.path == "/users" {
+        if r.body.len() == 0 { return failed(400, "empty name") }
+        store.names.push(f"{r.body}")
+        let id = store.names.len() - 1
+        return Response { status: 201, body: f"{id}" }
+    }
+    if r.method == "GET" {
+        if let id = user_id(r.path) {
+            if id >= 0 && (id as usize) < store.names.len() {
+                return ok(store.names[id as usize])
+            }
+            return failed(404, "no such user")
+        }
+    }
+    failed(404, "no such route")
+}
+
+public func main() -> i64 {
+    let store = Store { names: [] }
+    let r1 = route(store, Request { method: "GET", path: "/health", body: "" })
+    if r1.status != 200 { return 1 }
+    let r2 = route(store, Request { method: "POST", path: "/users", body: "" })
+    if r2.status != 400 { return 2 }
+    let made = route(store, Request { method: "POST", path: "/users", body: "ada" })
+    if made.status != 201 || made.body != "0" { return 3 }
+    let got = route(store, Request { method: "GET", path: "/users/0", body: "" })
+    if got.status != 200 || got.body != "ada" { return 4 }
+    let r3 = route(store, Request { method: "GET", path: "/users/7", body: "" })
+    if r3.status != 404 { return 5 }
+    let r4 = route(store, Request { method: "GET", path: "/users/x", body: "" })
+    if r4.status != 404 { return 6 }
+    0
+}

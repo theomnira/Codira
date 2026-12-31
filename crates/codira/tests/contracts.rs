@@ -44,6 +44,24 @@ public func call_half() -> i64 {
     half(9)
 }
 
+let LIMIT: i64 = 100
+
+func is_even(x: i64) -> bool { x % 2 == 0 }
+
+// A clause reads a constant and calls a function; the entry check of a
+// `@runtime_checked` function runs both.
+@runtime_checked
+public func halve(x: i64) -> i64
+    requires is_even(x) && x <= LIMIT
+    ensures result * 2 == x
+{
+    x / 2
+}
+
+public func call_halve() -> i64 {
+    halve(LIMIT)
+}
+
 @runtime_checked
 public func checked_inverse(x: i64) -> i64
     requires x != 0 && x != -1
@@ -87,6 +105,8 @@ fn verified_contracts_build_and_run_with_the_contracts_erased() {
     assert_eq!(half, 4);
     let inverse: i64 = runtime.invoke("checked_inverse", (8i64,)).unwrap();
     assert_eq!(inverse, 125);
+    let halved: i64 = runtime.invoke("call_halve", ()).unwrap();
+    assert_eq!(halved, 50);
 
     // A host call bypasses every static check; the `@runtime_checked`
     // precondition is what stops it, with a trap rather than a division by

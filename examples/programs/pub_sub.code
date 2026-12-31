@@ -1,0 +1,47 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! A broker delivers each message to every subscriber of its topic; each
+//! subscriber is a task with its own queue.
+
+enum Event { Value(topic: i64, value: i64), Stop }
+
+func subscriber(topic: i64, inbox: Channel[Event], done: Channel[i64]) {
+    var sum = 0
+    loop {
+        match <-inbox {
+            Event.Value(t, v) -> if t == topic { sum += v }
+            Event.Stop -> break
+        }
+    }
+    done <- topic * 1000 + sum
+}
+
+public func main() -> i64 {
+    let results = array_filled(0, 3)
+    scope {
+        let first = channel(4)
+        let second = channel(4)
+        let third = channel(4)
+        let done = channel(3)
+        spawn subscriber(0, first, done)
+        spawn subscriber(1, second, done)
+        spawn subscriber(2, third, done)
+        for i in 0..30 {
+            let event = Event.Value(i % 3, i)
+            first <- event
+            second <- event
+            third <- event
+        }
+        first <- Event.Stop
+        second <- Event.Stop
+        third <- Event.Stop
+        for _ in 0..3 {
+            let r = <-done
+            results[(r / 1000) as usize] = r % 1000
+        }
+    }
+    if results[0] != 135 || results[1] != 145 || results[2] != 155 { return 1 }
+    0
+}

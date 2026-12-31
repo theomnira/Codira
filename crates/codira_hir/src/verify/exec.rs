@@ -955,7 +955,16 @@ fn calls_contracted_function(db: &dyn HirDatabase, frame: &Frame) -> bool {
 /// method on a concrete type, the implementation that type selects. `None`
 /// for a trait method on a generic type, whose implementation is chosen per
 /// instantiation and is unknown here.
-fn method_target(db: &dyn HirDatabase, frame: &Frame, call: ExprId) -> Option<Function> {
+/// Whether a contract clause may call `func`: its body is one expression,
+/// which the clause reads in place of the call, and running it would change
+/// nothing, so erasing the clause changes nothing either.
+pub(super) fn may_call_in_clause(db: &dyn HirDatabase, func: Function) -> bool {
+    invariant::unfolding(db, func).is_some()
+        && !func.data(db).has_inout_params()
+        && super::side_effects::public_side_effect(db, func).is_none()
+}
+
+pub(super) fn method_target(db: &dyn HirDatabase, frame: &Frame, call: ExprId) -> Option<Function> {
     let f = Function::from(frame.infer.method_resolution(call)?);
     crate::traits::concrete_target(db, f, frame.infer.instantiation(call))
 }
@@ -1398,6 +1407,23 @@ impl<'ctx> Exec<'_, 'ctx> {
 
     // ---- pure evaluation (contract clauses, any frame) ----------------------
 
+    /// The value of the module-level `let` that `path` names, unless it is
+    /// computed at run time.
+    fn constant(&self, frame: &Frame, expr: ExprId, path: &crate::Path) -> Option<Sym<'ctx>> {
+        let resolver = crate::resolve::resolver_for_expr(self.db, frame.owner, expr);
+        let (crate::resolve::ValueNs::ConstId(id), _) =
+            resolver.resolve_path_as_value_fully(self.db, path)?
+        else {
+            return None;
+        };
+        let constant = crate::Const::from(id);
+        if constant.is_lazy(self.db) {
+            return None;
+        }
+        let value = constant.value(self.db).ok()?;
+        self.literal(frame, expr, &value)
+    }
+
     /// Evaluates a side-effect-free expression -- a contract clause or a
     /// ghost initializer -- of `frame`'s body over `vars`.
     fn pure(&self, frame: &Frame, env: Env<'_, 'ctx>, expr: ExprId) -> Result<Sym<'ctx>, String> {
@@ -1419,7 +1445,12 @@ impl<'ctx> Exec<'_, 'ctx> {
                     )),
                     Some(value) => Ok(*value),
                 },
-                None => Err(unsupported("a name that is not a local or parameter")),
+                None => self.constant(frame, expr, path).ok_or_else(|| {
+                    unsupported(
+                        "a name that is not a local, a parameter or a module-level `let` \
+                         known at compile time",
+                    )
+                }),
             },
             Expr::UnaryOp { expr: inner, op } => {
                 let value = self.pure(frame, env, *inner)?;

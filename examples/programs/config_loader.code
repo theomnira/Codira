@@ -1,0 +1,57 @@
+//! Copyright (c) 2026 Omnira CJSC
+//! Author: Tunjay Akbarli
+//! Date: December 31, 2026
+//!
+//! Settings from `key = value` text: defaults, types checked, and every
+//! problem reported with its line, not just the first.
+
+struct Config { port: i64, workers: i64, debug: bool }
+struct Problem { line: i64, what: String }
+
+func set(c: Config, key: String, value: String) -> Config? {
+    var next = c
+    if key == "port" {
+        let n = value.parse_i64()?
+        if n < 1 || n > 65535 { return nil }
+        next.port = n
+    } else if key == "workers" {
+        next.workers = value.parse_i64()?
+    } else if key == "debug" {
+        if value != "true" && value != "false" { return nil }
+        next.debug = value == "true"
+    } else {
+        return nil
+    }
+    next
+}
+
+func load(text: str, problems: [Problem]) -> Config {
+    var config = Config { port: 80, workers: 4, debug: false }
+    var number = 0
+    for line in text.lines() {
+        number += 1
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let parts = trimmed.split("=")
+        if parts.len() != 2 {
+            problems.push(Problem { line: number, what: f"expected key = value" })
+            continue
+        }
+        if let changed = set(config, parts[0].trim(), parts[1].trim()) {
+            config = changed
+        } else {
+            problems.push(Problem { line: number, what: f"bad setting" })
+        }
+    }
+    config
+}
+
+public func main() -> i64 {
+    let problems: [Problem] = []
+    let text = "# service\nport = 8080\nworkers=16\n\nnonsense\ndebug = yes\ndebug = true\n"
+    let c = load(text, problems)
+    if c.port != 8080 || c.workers != 16 || !c.debug { return 1 }
+    if problems.len() != 2 { return 2 }
+    if problems[0].line != 5 || problems[1].line != 6 { return 3 }
+    0
+}
