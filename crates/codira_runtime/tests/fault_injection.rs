@@ -21,9 +21,11 @@
 //!
 //! `CODIRA_FAULT_BOUND` raises the cap on `N` per program (default 3000).
 use std::{
+    io::Read,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use codira_runtime::{Runtime, FAIL_NTH_ALLOCATION_ENV, HEAP_EXHAUSTED_EXIT_STATUS};
@@ -187,15 +189,58 @@ fn classify(output: &Output, n: u64) -> Outcome {
     );
 }
 
+/// Reads `pipe` to its end on a thread of its own.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// How long one child may run: a run takes well under a second, so one
+/// that is still going after this has hung.
+const CHILD_TIME_LIMIT: Duration = Duration::from_secs(60);
+
 fn run_child(lib: &Path, arg: i64, n: u64) -> Output {
-    Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "fault_child", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, lib)
         .env(ARG_ENV, arg.to_string())
         .env(FAIL_NTH_ALLOCATION_ENV, n.to_string())
         .env("RUST_BACKTRACE", "0")
-        .output()
-        .expect("failed to run the child test")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the child test");
+    // Read both pipes while waiting, so a full pipe cannot stall the child.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("failed to wait for the child test") {
+            break status;
+        }
+        if started.elapsed() > CHILD_TIME_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stdout = stdout.join().unwrap_or_default();
+            let stderr = stderr.join().unwrap_or_default();
+            panic!(
+                "allocation {n}: the child hung for {CHILD_TIME_LIMIT:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }
 }
 
 fn bound() -> u64 {
