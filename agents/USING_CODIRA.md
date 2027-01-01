@@ -3130,11 +3130,16 @@ match n {
 
 match (a, b) { (0, _) -> 0, (1, y) -> y, (x, y) -> x + y }
 match name { "alice" -> 1, _ -> 2 }      // string literals compare bytes
+match byte { 48u8..=57u8 -> "digit", _ -> "other" } // both ends included
 match maybe { nil -> 0, 1 -> 10, v -> v } // other patterns match the value inside
 ```
 
-Patterns: literals (integer, float, `bool`, string, `nil`), names, `_`,
-tuples, and enum variants (`Shape.Circle(r)`, `Shape.Point`), nested. A
+Patterns: literals (integer, float, `bool`, string, `nil`), inclusive ranges
+of integers or floats (`a..=b`; there is no `a..b`), names, `_`,
+tuples, and enum variants (`Shape.Circle(r)`, `Shape.Point`), nested. A range
+does not count towards exhaustiveness, so an integer `match` still needs a
+`_`/name arm, and a range whose first bound is above its second matches
+nothing. A
 `match` must be exhaustive -- both `bool`s, `nil` plus the present values of
 an optional, every variant of an enum, and a `_`/name arm for integers,
 floats and strings -- and the error names a value that is not covered. A
