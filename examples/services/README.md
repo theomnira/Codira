@@ -34,3 +34,12 @@ python3 scripts/loadrun.py segment --ledger ledger --cache cache --seconds 300 -
 The `Load relay` workflow runs segments one after another on hosted runners,
 which stop a job after six hours, and joins their reports. No process in it
 lives longer than a segment, so it is not a run of the total length.
+
+## Measured
+
+One eight-minute segment on x86-64 Linux, January 1, 2027, with a debug build
+of the runtime: 1.43 million requests with faults injected, no crash, no hang,
+no unexpected status, and the ledger's total unchanged at each of its checks.
+Resident memory reached 102 MiB (ledger) and 379 MiB (cache); see
+[docs/limits.md](../../docs/limits.md) for what is open there. No 72-hour run
+has been made.

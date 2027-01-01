@@ -31,6 +31,19 @@ Still open:
   unwinds through structured exception handling unless the buffer says not to.
 - A stack overflow ends the process.
 
+## A server's memory grew far past its heap (built, partly)
+
+Under eight minutes of load the example cache reached 1.3 GiB of resident
+memory for some 35 MiB of entries, still rising: glibc keeps an arena for each
+thread, and what the collector frees stays in the arena it came from. A built
+executable now caps glibc at two arenas, and the same run ended at 379 MiB
+(the ledger: 102 MiB instead of 280), at the same request rate, on x86-64
+Linux. `MALLOC_ARENA_MAX` overrides it.
+
+Still open: 379 MiB is still ten times the data, `codira run` and hosts that
+load a Codira library keep their own allocator settings, and whether the level
+holds for hours has not been measured.
+
 ## Hosted CI runners stop a job after six hours (built, partly)
 
 A 72-hour load run does not fit one job on a hosted runner.
