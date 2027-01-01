@@ -40,6 +40,15 @@ mod type_lut;
 #[cfg(test)]
 mod test_utils;
 
+/// The prefix of the second entry a library gives an exported function it
+/// guards itself: the same parameters and then a pointer to eight `u64`s,
+/// where a failure is reported instead of ending the process. The first is 0
+/// after a call that returned, 1 after a panic (message address and length,
+/// file address and length, line, column follow) and 2 after a violated
+/// precondition of a `@runtime_checked` function (message address and length
+/// follow).
+pub const GUARDED_EXPORT_PREFIX: &str = "codira_guarded_";
+
 /// Defines the current ABI version
 #[allow(clippy::zero_prefixed_literal)]
 pub const ABI_VERSION: u32 = 00_04_00;
