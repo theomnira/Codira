@@ -185,6 +185,76 @@ fn moved_objects_survive_relocation_on_fibers() {
     });
 }
 
+const WAITING: &str = r#"
+    func wait_one(ready: Channel[i64], go: Channel[i64], done: Channel[i64]) {
+        ready <- 1
+        let x = <-go
+        done <- x
+    }
+
+    // `n` tasks that all wait at once, then are released.
+    public func waiting(n: i64) -> i64 {
+        scope {
+            let ready = channel(1024)
+            let go = channel(1024)
+            let done = channel(1024)
+            var i: i64 = 0
+            while i < n { spawn wait_one(ready, go, done); i += 1 }
+            var up: i64 = 0
+            while up < n { up += <-ready }
+            var sum: i64 = 0
+            var sent: i64 = 0
+            var got: i64 = 0
+            while got < n {
+                var b = 0
+                while b < 512 && sent < n { go <- 1; sent += 1; b += 1 }
+                while got < sent { sum += <-done; got += 1 }
+            }
+            sum
+        }
+    }
+"#;
+
+/// Whether the kernel can put a guard page inside a mapping (Linux 6.13).
+/// Without that every fiber's stack costs two of the process's mappings.
+#[cfg(target_os = "linux")]
+fn guards_inside_mappings() -> bool {
+    const MADV_GUARD_INSTALL: libc::c_int = 102;
+    // SAFETY: the page is a new mapping of this function's own, unmapped
+    // before it returns.
+    unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        let installed = libc::madvise(page, 4096, MADV_GUARD_INSTALL) == 0;
+        libc::munmap(page, 4096);
+        installed
+    }
+}
+
+/// More tasks wait at once than the process could map two mappings for
+/// (`vm.max_map_count` is about 65,530).
+#[cfg(target_os = "linux")]
+#[test]
+fn forty_thousand_tasks_can_wait_at_once() {
+    if !supported() || !guards_inside_mappings() {
+        return;
+    }
+    let _fibers = fibers();
+    with_timeout(300, || {
+        let driver =
+            CompileAndRunTestDriver::new(WAITING, |builder| builder).expect("Failed to build");
+        let sum: i64 = driver.runtime.invoke("waiting", (40_000i64,)).unwrap();
+        assert_eq!(sum, 40_000);
+    });
+}
+
 const RELOAD_V1: &str = r#"
     extern "C" {
         func codira_time_sleep_ns(nanos: u64);

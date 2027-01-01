@@ -3,11 +3,12 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - Tasks as fibers (`CODIRA_TASK_FIBERS=1`; off by default): each task a
-//!   stack of its own, switched in user space, so a task that waits gives its
-//!   worker to another task instead of parking an OS thread, and a task readied
-//!   by a send runs next on the sender's worker -- moving there if it last ran
-//!   on another (a *migration*). Idle workers steal ready fibers.
+//! - Tasks as fibers (the default on Linux x86-64 and AArch64;
+//!   `CODIRA_TASK_FIBERS=0` runs tasks on threads): each task a stack of its
+//!   own, switched in user space, so a task that waits gives its worker to
+//!   another task instead of parking an OS thread, and a task readied by a send
+//!   runs next on the sender's worker -- moving there if it last ran on another
+//!   (a *migration*). Idle workers steal ready fibers.
 //! - [`WaitQueue`], the wait primitive of channels, `select` and joins in both
 //!   modes: a fiber suspends on it, a thread waits on its condition variable.
 //! - The fiber's guard page, which turns a stack overflow into the same error
@@ -98,10 +99,7 @@ use std::{
 };
 
 use codira_memory::gc::safepoint::{self, FiberMutator};
-use corosensei::{
-    stack::{DefaultStack, Stack},
-    Coroutine, CoroutineResult, Yielder,
-};
+use corosensei::{stack::Stack, Coroutine, CoroutineResult, Yielder};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use super::{scheduler, Job, TaskCtx};
@@ -109,6 +107,37 @@ use super::{scheduler, Job, TaskCtx};
 /// Stack size of a fiber: a worker thread's (`scheduler`), so a task
 /// recurses as deep as it would on a thread.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "fiber_stack.rs"]
+mod fiber_stack;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type TaskStack = fiber_stack::FiberStack;
+/// Elsewhere fiber mode is never on (`supported`).
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+type TaskStack = corosensei::stack::DefaultStack;
+
+fn new_stack() -> std::io::Result<TaskStack> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    return TaskStack::new(STACK_SIZE, page_size());
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    return TaskStack::new(STACK_SIZE);
+}
 
 /// Stacks a worker keeps for its next fibers.
 const STACK_POOL: usize = 16;
@@ -195,7 +224,7 @@ impl Fiber {
 }
 
 struct Body {
-    coroutine: Coroutine<(), (), (), DefaultStack>,
+    coroutine: Coroutine<(), (), (), TaskStack>,
     mutator: FiberMutator,
     task: TaskTls,
     /// The fiber's yielder, once it has started.
@@ -303,7 +332,7 @@ struct FiberWorker {
     streak: u32,
     streak_started: Instant,
     picks: u32,
-    stacks: Vec<DefaultStack>,
+    stacks: Vec<TaskStack>,
     /// Where the next forced migration looks first.
     rotor: usize,
 }
@@ -520,7 +549,7 @@ pub(super) fn start(job: Job) {
     });
     let stack = match stack {
         Some(stack) => stack,
-        None => DefaultStack::new(STACK_SIZE)
+        None => new_stack()
             .unwrap_or_else(|e| super::fatal(&format!("could not allocate a task stack: {e}"))),
     };
     let base = stack.base().get();
