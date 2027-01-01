@@ -3836,16 +3836,16 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
 
 #### Tasks as fibers
 
-On by default on Linux on x86-64 and AArch64; `CODIRA_TASK_FIBERS=0` in the
-environment (read once per process) runs tasks on threads instead, as
-other platforms always do. A task runs on a stack of its own (8 MiB
+Off by default. With `CODIRA_TASK_FIBERS=1` in the environment (read once
+per process, Linux on x86-64 and AArch64), a task runs on a stack of its own (8 MiB
 reserved, committed as used, pooled per worker) switched in user space.
 A task readied by another may move to that task's worker, and idle workers
 steal ready tasks.
 
 Foreign code that blocks its thread without going through `blocking_io`
-blocks the worker it runs on. A program that depends on such a call being
-unblocked by another task may need `CODIRA_TASK_FIBERS=0`.
+blocks the worker it runs on. A socket call on a fiber goes through an I/O
+thread, so an HTTP server answers far fewer requests than on threads: use
+fibers for programs with many tasks waiting on channels.
 
 On Linux 6.13 and later, the number of waiting tasks is bounded by memory
 (each costs about 5 KiB of it). On older kernels each stack takes two of

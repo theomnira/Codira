@@ -8,7 +8,7 @@
 | `send func` | stable since 26.12 |
 | frozen containers (`FrozenArray`, `FrozenMap`) | stable since 26.12 |
 | pointer crossing rules (`std.memory`) | stable since 26.12 |
-| tasks as fibers | on by default on Linux x86-64 and AArch64 (`CODIRA_TASK_FIBERS=0` for threads) |
+| tasks as fibers | **off by default** (`CODIRA_TASK_FIBERS=1`; Linux x86-64 and AArch64 only) |
 
 **Implementation:** `crates/codira_hir/src/send.rs` (the crossing judgement),
 `crates/codira_hir/src/moves.rs` (moves), `crates/codira_hir/src/ty.rs` and
@@ -184,11 +184,12 @@ public func main() {
 
 ### 3.1 Enabling
 
-On by default on Linux on x86-64 and AArch64. `CODIRA_TASK_FIBERS=0` in the
-environment, read once per process, runs tasks on threads instead; other
-platforms always do (asked for fibers with `CODIRA_TASK_FIBERS=1`, the
-runtime logs "CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks
-run on threads").
+`CODIRA_TASK_FIBERS=1` in the environment, read once per process. It is
+honoured on Linux on x86-64 and AArch64 only; elsewhere the runtime logs
+"CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks run on
+threads" and tasks run on threads. **Off by default:** every socket call on
+a fiber goes through an I/O thread, and an HTTP server answers far fewer
+requests than on threads.
 
 ### 3.2 Behaviour
 

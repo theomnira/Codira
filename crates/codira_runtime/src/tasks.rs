@@ -122,7 +122,7 @@ use parking_lot::Mutex;
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
 
-/// Whether tasks run as fibers in this process (unless `CODIRA_TASK_FIBERS=0`,
+/// Whether tasks run as fibers in this process (`CODIRA_TASK_FIBERS=1`,
 /// read once; see `fiber`).
 pub fn fibers_enabled() -> bool {
     fiber::enabled()

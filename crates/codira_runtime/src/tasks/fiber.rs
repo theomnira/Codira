@@ -3,12 +3,11 @@
 //! Date: December 15, 2026
 //!
 //! Functionality:
-//! - Tasks as fibers (the default on Linux x86-64 and AArch64;
-//!   `CODIRA_TASK_FIBERS=0` runs tasks on threads): each task a stack of its
-//!   own, switched in user space, so a task that waits gives its worker to
-//!   another task instead of parking an OS thread, and a task readied by a send
-//!   runs next on the sender's worker -- moving there if it last ran on another
-//!   (a *migration*). Idle workers steal ready fibers.
+//! - Tasks as fibers (`CODIRA_TASK_FIBERS=1`; off by default): each task a
+//!   stack of its own, switched in user space, so a task that waits gives its
+//!   worker to another task instead of parking an OS thread, and a task readied
+//!   by a send runs next on the sender's worker -- moving there if it last ran
+//!   on another (a *migration*). Idle workers steal ready fibers.
 //! - [`WaitQueue`], the wait primitive of channels, `select` and joins in both
 //!   modes: a fiber suspends on it, a thread waits on its condition variable.
 //! - The fiber's guard page, which turns a stack overflow into the same error
@@ -151,18 +150,19 @@ pub(super) const RUN_NEXT_SLICE: Duration = Duration::from_millis(1);
 /// Every this many picks, a worker looks for a new task before its fibers.
 const NEW_TASK_EVERY: u32 = 61;
 
-/// Whether tasks run as fibers: they do where fibers are supported, unless
-/// `CODIRA_TASK_FIBERS=0`. Read once.
+/// Whether tasks run as fibers: `CODIRA_TASK_FIBERS=1`, read once. Off by
+/// default, because a socket call on a fiber is handed to an I/O thread,
+/// which costs an HTTP server much of its throughput.
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let value = std::env::var("CODIRA_TASK_FIBERS").ok();
-        if value.as_deref() == Some("1") && !supported() {
+        let on = std::env::var("CODIRA_TASK_FIBERS").is_ok_and(|value| value == "1");
+        if on && !supported() {
             log::warn!(
                 "CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks run on threads"
             );
         }
-        value.as_deref() != Some("0") && supported()
+        on && supported()
     })
 }
 

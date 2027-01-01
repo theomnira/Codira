@@ -67,7 +67,7 @@ Every module-level `let` is one of:
   and a load of the value; a field of a record `let` is read in place.
 - Because the value is shared by every task, its type must be
   **shareable** (section 4.1).
-- **With tasks as fibers** (the default on Linux x86-64 and AArch64): a reader
+- **With tasks as fibers** (`CODIRA_TASK_FIBERS=1`): a reader
   that finds the initialisation running elsewhere *suspends* (its worker
   runs other fibers) instead of blocking its worker, and an initialisation
   is owned by the running fiber, not by the thread. See
