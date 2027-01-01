@@ -1099,6 +1099,7 @@ dependencies = [
  "clap",
  "codira_project",
  "codira_runtime",
+ "libc",
  "tempfile",
 ]
 

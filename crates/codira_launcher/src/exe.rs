@@ -220,8 +220,24 @@ pub enum Launched {
     Exited(i32),
 }
 
+/// Caps glibc's allocator at two arenas. The collector frees on one thread
+/// what others allocated, and with an arena a thread the freed memory stays in
+/// each: a server under load held several times what its heap did. A limit set
+/// in the environment (`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES`) wins.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_allocator_arenas() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        // Safety: sets an allocator parameter, before any other thread exists.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+}
+
 /// Runs the package embedded in this executable.
 pub fn run_embedded() -> anyhow::Result<Launched> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_allocator_arenas();
     let exe = std::env::current_exe().context("could not locate this executable")?;
     let Some(payload) = read_payload(&exe)? else {
         return Ok(Launched::NoPayload);

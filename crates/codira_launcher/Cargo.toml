@@ -20,6 +20,9 @@ clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-
 codira_project = { version = "0.6.0-dev", path = "../codira_project" }
 codira_runtime = { version = "0.6.0-dev", path = "../codira_runtime" }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { workspace = true }
+
 [features]
 # The heap flags as `clap` arguments, for the `codira` command line.
 cli = ["dep:clap"]
