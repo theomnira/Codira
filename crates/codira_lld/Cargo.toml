@@ -5,7 +5,7 @@ authors = ["Omnira"]
 edition = "2021"
 description = "Bindings for LLVM's LLD in Rust"
 repository = "https://github.com/theomnira/codira"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 categories = ["linkers", "compilers"]
 
 [dependencies]

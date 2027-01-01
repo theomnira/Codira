@@ -12,7 +12,7 @@ readme = "README.md"
 documentation = "https://github.com/theomnira/codira"
 repository = "https://github.com/theomnira/codira"
 homepage = "https://github.com/theomnira/codira"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 categories = ["high-performance", "ai"]
 
 [workspace.dependencies]
