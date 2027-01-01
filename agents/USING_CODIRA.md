@@ -1336,7 +1336,7 @@ before this change; every check value is the same before and after.
 (The last three are `examples/string_retention`; their time is the median
 of 7 rounds inside the program.) Two rows rise, and both are the
 collector's pacing, not what is held: it collects after an amount of
-*payload* has been allocated (at least 4 MiB), and its heap is cells with
+*payload* has been allocated (at least 4 MiB then, 32 MiB now), and its heap is cells with
 a 32-byte header each. `gc_churn quick` now allocates small objects, whose
 cells are about twice their payload rather than 1.1 times a 256-byte
 chunk's, so its default run peaks higher between collections while it
@@ -5743,7 +5743,8 @@ gc-growth = 100         # or "off"
   or `codira_alloc`.
 - **Pacing**: the collector runs when the heap has grown by `gc-growth`
   percent (default 100) over what the previous collection left live, and
-  not below 4 MiB of objects, like Go's `GOGC`; so a program that allocates
+  not below 32 MiB of objects (a quarter of a smaller limit, at least
+  4 MiB), like Go's `GOGC`; so a program that allocates
   far more than the limit in total, with a small live set, runs in a small
   heap. The limit stays the hard cap: an allocation that would exceed it
   collects first. `gc-growth` takes the same three sources as the limit;
@@ -7766,7 +7767,7 @@ Runtime (hosts embedding `codira_runtime`):
   requests coalesce into one collection.
 - **Pacing** is on in every runtime, `Runtime::builder` included:
   `GcPolicy::default()` collects once the heap's objects exceed twice what
-  the previous collection kept, from 4 MiB; `RuntimeBuilder::gc_growth(None)`
+  the previous collection kept, from 32 MiB; `RuntimeBuilder::gc_growth(None)`
   turns it off, `gc_policy` sets all of it. The check is made where an
   allocation takes the heap lock; the next allocation by Codira code (or by
   the host) collects.

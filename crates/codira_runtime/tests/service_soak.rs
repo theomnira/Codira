@@ -154,7 +154,11 @@ fn soak_time() -> Duration {
 fn soak(heap_limit: Option<usize>) {
     let driver = CompileAndRunTestDriver::new(SERVICE, |builder| match heap_limit {
         Some(limit) => builder.heap_limit(limit),
-        None => builder,
+        // The peak this checks for is that of a 4 MiB pacing floor.
+        None => builder.gc_policy(codira_runtime::GcPolicy {
+            min_heap: 4 << 20,
+            ..Default::default()
+        }),
     })
     .expect("Failed to build test driver");
     let runtime = &driver.runtime;

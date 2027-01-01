@@ -78,8 +78,14 @@ fn rounds(driver: &CompileAndRunTestDriver) -> Duration {
 /// without the collecting thread.
 #[test]
 fn host_collections_keep_live_strings_intact() {
-    let driver = CompileAndRunTestDriver::new(STRESS, |builder| builder)
-        .expect("Failed to build test driver");
+    // A small pacing floor, so that the churn itself collects often.
+    let driver = CompileAndRunTestDriver::new(STRESS, |builder| {
+        builder.gc_policy(codira_runtime::GcPolicy {
+            min_heap: 4 << 20,
+            ..Default::default()
+        })
+    })
+    .expect("Failed to build test driver");
     // Warm up (first-call costs), then time the rounds with nobody else
     // collecting.
     rounds(&driver);

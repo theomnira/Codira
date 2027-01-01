@@ -57,7 +57,8 @@ pub struct GcPolicy {
     /// limit and on request.
     pub growth_percent: Option<u32>,
     /// Pacing does not collect while the heap holds fewer payload bytes than
-    /// this.
+    /// this. Under a heap limit it is at most a quarter of the limit (or
+    /// 4 MiB, if that is more).
     pub min_heap: usize,
     /// The least time Codira code runs between a collection and the next one
     /// requested from outside.
@@ -71,10 +72,12 @@ impl GcPolicy {
     /// The default growth: the heap may double over its live set, as with
     /// Go's default `GOGC=100`.
     pub const DEFAULT_GROWTH_PERCENT: u32 = 100;
-    /// The default floor of pacing: 4 MiB, Go's minimum heap goal. Below it
-    /// a collection would cost more than the memory it could give back is
-    /// worth.
-    pub const DEFAULT_MIN_HEAP: usize = 4 << 20;
+    /// The default floor of pacing: 32 MiB. A collection stops the program,
+    /// so collecting a small heap often costs more time than the memory it
+    /// gives back is worth: at 4 MiB (Go's minimum, whose collector runs
+    /// beside the program) a benchmark building binary trees spent over half
+    /// its time in 92 collections.
+    pub const DEFAULT_MIN_HEAP: usize = 32 << 20;
     /// The default least time Codira code runs between a collection and the
     /// next one requested from outside.
     pub const DEFAULT_MIN_MUTATOR_WINDOW: Duration = Duration::from_millis(1);
@@ -135,6 +138,13 @@ mod tests {
             policy.mutator_window(Duration::from_millis(3)),
             Duration::from_millis(12)
         );
+    }
+
+    #[test]
+    fn pacing_starts_at_thirty_two_mebibytes() {
+        let policy = GcPolicy::default();
+        assert_eq!(policy.growth_percent, Some(100));
+        assert_eq!(policy.min_heap, 32 << 20);
     }
 
     #[test]

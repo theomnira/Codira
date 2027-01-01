@@ -281,6 +281,31 @@ pub(crate) struct PayloadMigration {
     release: Option<(NonNull<u8>, Layout, bool)>,
 }
 
+/// The least the heap holds before pacing collects: `min_heap`, but under a
+/// heap limit no more than a quarter of it (and never forced below 4 MiB),
+/// or a small limit would be reached before pacing ever ran.
+fn pacing_floor(min_heap: usize, limit: Option<usize>) -> usize {
+    match limit {
+        Some(limit) => min_heap.min((limit / 4).max(4 << 20)),
+        None => min_heap,
+    }
+}
+
+#[cfg(test)]
+mod pacing_floor_tests {
+    use super::pacing_floor;
+
+    #[test]
+    fn a_small_limit_lowers_the_floor() {
+        const M: usize = 1 << 20;
+        assert_eq!(pacing_floor(32 * M, None), 32 * M);
+        assert_eq!(pacing_floor(32 * M, Some(1024 * M)), 32 * M);
+        assert_eq!(pacing_floor(32 * M, Some(64 * M)), 16 * M);
+        assert_eq!(pacing_floor(32 * M, Some(8 * M)), 4 * M);
+        assert_eq!(pacing_floor(M, Some(8 * M)), M);
+    }
+}
+
 /// A block of equally sized cells.
 struct Block {
     base: NonNull<u8>,
@@ -498,7 +523,7 @@ impl HeapInner {
                 let goal = self.live_after_sweep as u128 * (100 + u128::from(percent)) / 100;
                 usize::try_from(goal)
                     .unwrap_or(usize::MAX)
-                    .max(self.min_heap)
+                    .max(pacing_floor(self.min_heap, self.limit))
             }
         };
     }
@@ -662,6 +687,9 @@ impl HeapInner {
     /// lower limit is not released; further growth fails until it is.
     pub(crate) fn set_limit(&mut self, limit: Option<usize>) {
         self.limit = limit;
+        // The pacing floor depends on the limit.
+        self.recompute_trigger();
+        self.check_trigger();
     }
 
     /// Ensures the type is owned by the registry.

@@ -607,6 +607,15 @@ fn codira_graphs_survive_collections_at_a_heap_limit() {
     assert_no_leak(&driver);
 }
 
+/// The pacing floor these tests are written for, set explicitly: they check
+/// that pacing collects, whatever floor a runtime starts with.
+fn small_pacing_floor() -> codira_runtime::GcPolicy {
+    codira_runtime::GcPolicy {
+        min_heap: 4 << 20,
+        ..Default::default()
+    }
+}
+
 /// The bound pacing must keep a graph run's heap under: the live graph is
 /// a few hundred KiB, pacing collects from 4 MiB of payload at 100%
 /// growth, and size classes and block granularity add slack.
@@ -618,7 +627,7 @@ const PACED_PEAK_BOUND: usize = 32 * 1024 * 1024;
 #[test]
 fn pacing_alone_keeps_codira_graphs_bounded() {
     let _serial = serial();
-    let driver = build(|builder| builder);
+    let driver = build(|builder| builder.gc_policy(small_pacing_floor()));
     run_graphs(&driver, false, 0, None, 0, 24, 3_000);
     let stats = driver.runtime.gc().heap_stats();
     eprintln!(

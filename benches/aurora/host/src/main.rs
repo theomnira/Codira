@@ -11,7 +11,7 @@
 //! - Caps the GC heap at `AURORA_HEAP_LIMIT_MB` mebibytes (1024 by default,
 //!   `0` for no cap): without a cap the collector never runs.
 //! - The collector paces itself with the runtime's default policy (the next
-//!   collection at 100% growth over the live data, from 4 MiB), as under
+//!   collection at 100% growth over the live data, from 32 MiB), as under
 //!   `codira run`.
 //! - Afterwards prints one more `@@` line with what the runtime and the
 //!   operating system say about memory: `Runtime::stats()` (heap size now

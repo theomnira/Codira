@@ -785,7 +785,7 @@ impl RuntimeBuilder {
 
     /// Sets when the collector runs besides at the heap limit (pacing), and
     /// how collections requested from outside share time with Codira code.
-    /// The default paces at 100% growth over the live data, from 4 MiB; see
+    /// The default paces at 100% growth over the live data, from 32 MiB; see
     /// [`GcPolicy`].
     pub fn gc_policy(mut self, policy: GcPolicy) -> Self {
         self.options.gc_policy = policy;

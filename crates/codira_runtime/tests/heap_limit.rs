@@ -69,14 +69,25 @@ fn without_a_cap_nothing_is_collected_at_a_limit() {
     assert_eq!(driver.runtime.gc().heap_limit(), None);
 }
 
+/// The pacing floor these tests are written for, set explicitly: they check
+/// that pacing collects, whatever floor a runtime starts with.
+fn small_pacing_floor() -> codira_runtime::GcPolicy {
+    codira_runtime::GcPolicy {
+        min_heap: 4 << 20,
+        ..Default::default()
+    }
+}
+
 /// Without any cap, pacing collects from the allocations of Codira code:
 /// the heap stays near its 4 MiB floor while the program allocates 32 MB.
 #[test]
 fn without_a_cap_pacing_collects() {
     // The collector's own behaviour is under test: its garbage must reach it,
     // so Cascade (`CODIRA_CASCADE=1`) must not release it first.
-    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| builder)
-        .expect("Failed to build test driver");
+    let driver = CompileAndRunTestDriver::with_cascade(CHURN, false, |builder| {
+        builder.gc_policy(small_pacing_floor())
+    })
+    .expect("Failed to build test driver");
     let n = 2_000_000i64; // 16-byte payloads: 32 MB in total
     let total: i64 = driver.runtime.invoke("churn", (n,)).unwrap();
     assert_eq!(total, n * (n - 1) / 2 + 7 * n + 14);
