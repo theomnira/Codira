@@ -278,7 +278,12 @@ pub(crate) fn build_target_assembly(
         .iter()
         .flat_map(|module| module.all_functions(db))
         .filter(|f| f.export_abi(db).as_deref() == Some("C"))
-        .map(|f| f.name(db).to_string())
+        .flat_map(|f| {
+            let name = f.name(db).to_string();
+            let guarded = codira_hir::realtime::is_self_guarded(db, f)
+                .then(|| format!("{}{name}", codira_abi::GUARDED_EXPORT_PREFIX));
+            std::iter::once(name).chain(guarded)
+        })
         .collect();
     // A fuel-instrumented assembly also exports the hook the runtime uses to
     // point it at its fuel counter.

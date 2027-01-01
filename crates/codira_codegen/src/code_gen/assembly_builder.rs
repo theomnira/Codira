@@ -202,6 +202,16 @@ impl<'db, 'ink, 'ctx, 't> AssemblyBuilder<'db, 'ink, 'ctx, 't> {
             }
         }
 
+        // A second entry for each export the library guards itself, for a
+        // host without the runtime. After the passes above: they are not
+        // Codira code.
+        crate::self_guard::add_guarded_exports(
+            self.code_gen.db,
+            self.code_gen.context,
+            &self.assembly_module,
+            module_group,
+        )?;
+
         // Debug print the IR
         //println!("{}", assembly_module.print_to_string().to_string());
 

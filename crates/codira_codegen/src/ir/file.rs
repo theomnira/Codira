@@ -368,6 +368,8 @@ pub(crate) fn gen_file_ir<'ink>(
         })
         .collect();
 
+    crate::self_guard::unmark_unless_guarding(code_gen.db, &llvm_module, module_group);
+
     FileIr {
         llvm_module,
         function_definitions,

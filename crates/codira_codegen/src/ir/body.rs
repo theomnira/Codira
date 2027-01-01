@@ -18,8 +18,8 @@ use inkwell::{
     context::Context,
     types::{BasicMetadataTypeEnum, BasicType},
     values::{
-        AggregateValueEnum, BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue,
-        GlobalValue, IntValue, PointerValue, StructValue,
+        AggregateValueEnum, BasicMetadataValueEnum, BasicValueEnum, CallSiteValue, FloatValue,
+        FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
     },
     AddressSpace, FloatPredicate, InlineAsmDialect, IntPredicate,
 };
@@ -427,9 +427,20 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .build_conditional_branch(condition, holds, violated)
                 .expect("failed to build precondition branch");
             self.builder.position_at_end(violated);
-            self.builder
+            let call = self
+                .builder
                 .build_call(trap, &[], "")
                 .expect("failed to build precondition trap");
+            // A library that guards itself reports this one (`self_guard`).
+            let message = format!(
+                "precondition of `{}` violated",
+                self.hir_function.name(self.db)
+            );
+            call.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context
+                    .create_string_attribute(crate::self_guard::CONTRACT_ATTRIBUTE, &message),
+            );
             self.builder
                 .build_unreachable()
                 .expect("failed to build unreachable after trap");
@@ -1310,7 +1321,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         &mut self,
         function: &impl intrinsics::Intrinsic,
         args: &[BasicMetadataValueEnum<'ink>],
-    ) {
+    ) -> CallSiteValue<'ink> {
         let (fn_ty, fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
             self.external_globals.dispatch_table,
             &self.builder,
@@ -1318,7 +1329,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         );
         self.builder
             .build_indirect_call(fn_ty, fn_ptr, args, "")
-            .expect("failed to build call to a runtime function");
+            .expect("failed to build call to a runtime function")
     }
 
     /// Generates IR for an `as` cast.
@@ -3801,7 +3812,13 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let u32_type = self.context.i32_type();
         args.push(u32_type.const_int(u64::from(line), false).into());
         args.push(u32_type.const_int(u64::from(column), false).into());
-        self.gen_runtime_call(&intrinsics::panic, &args);
+        let call = self.gen_runtime_call(&intrinsics::panic, &args);
+        // A library that guards itself reports this one (`self_guard`).
+        call.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context
+                .create_string_attribute(crate::self_guard::PANIC_ATTRIBUTE, ""),
+        );
         self.builder
             .build_unreachable()
             .expect("failed to build unreachable after a panic");
