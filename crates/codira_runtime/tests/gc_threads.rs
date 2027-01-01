@@ -120,8 +120,15 @@ impl Drop for SetOnDrop<'_> {
 #[test]
 fn host_collections_while_tasks_run_free_nothing_live() {
     let _process = PROCESS.read().unwrap_or_else(PoisonError::into_inner);
-    let driver = CompileAndRunTestDriver::new(SOURCE, |builder| builder)
-        .expect("Failed to build test driver");
+    // Collect as often as a 4 MiB floor does: with the default one, the
+    // collections of this program are too large and few to overlap its tasks.
+    let driver = CompileAndRunTestDriver::new(SOURCE, |builder| {
+        builder.gc_policy(codira_runtime::GcPolicy {
+            min_heap: 4 << 20,
+            ..Default::default()
+        })
+    })
+    .expect("Failed to build test driver");
     let gc = driver.runtime.gc();
     let done = AtomicBool::new(false);
     let collections = AtomicUsize::new(0);
