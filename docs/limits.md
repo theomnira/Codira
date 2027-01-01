@@ -17,19 +17,19 @@ help against a memory-safety or crash bug in that code, and it is not an
 audit. Signatures have no hybrid yet: the same idea is to require both an
 Ed25519 and an ML-DSA signature over the same message.
 
-## Containing a Bun panic needs a C compiler on the user's machine
+## Containing a Bun panic needed a C compiler (built, partly)
 
-`codira bindgen --runtime bun --addon` compiles a guard when the bindings are
-made, so without a compiler, and on Windows, a panic ends the process.
+A library now guards its own exported functions of scalars that can only
+panic: each has a second entry that marks the point to return to and reports
+the failure, and the `bun:ffi` bindings call it. No addon and no C compiler.
 
-Design: self-guarding libraries. The compiler gives each exported function a
-second entry of one fixed shape, `(arguments, result) -> fault`, which sets the
-guard inside the library and calls the function. `bun:ffi` calls that entry, so
-no addon and no C compiler are needed, on any target the compiler builds for.
+Still open:
 
-To settle first: the jump on Windows x86-64, where `longjmp` unwinds through
-structured exception handling unless the buffer says not to; and how the guard
-composes with a host runtime's own.
+- Functions that allocate or call other libraries still need the addon, and so
+  a compiler: the guard gives them no memory and no host.
+- Windows. The second entry is not built there, because `longjmp` on x86-64
+  unwinds through structured exception handling unless the buffer says not to.
+- A stack overflow ends the process.
 
 ## Hosted CI runners stop a job after six hours
 

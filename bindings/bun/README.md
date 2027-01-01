@@ -43,15 +43,18 @@ The `codira` executable is taken from the `codira` option, then `$CODIRA`, then
 
 ## Panics
 
-A function that may panic, allocate or call another library is called through a
-Node-API addon, compiled beside the library copy when you import it. A panic
-there (an index out of bounds, a division by zero, `panic(..)`) is an `Error`
-with `code` `"CODIRA_PANIC"`, and the program goes on. The addon checks
-argument types and counts, so a wrong one throws a `TypeError`.
+A panic (a division by zero, `panic(..)`, a violated contract) is an `Error`
+with `code` `"CODIRA_PANIC"`, and the program goes on.
 
-The addon needs clang and is not available on Windows. Without it those
-functions are bound through `bun:ffi` like the rest, the plugin warns, and a
-panic in one ends the process.
+A function of scalars that can only panic is guarded by the library itself and
+called through `bun:ffi`. One that allocates or calls another library is called
+through a Node-API addon, compiled beside the library copy when you import it.
+The addon checks argument types and counts, so a wrong one throws a
+`TypeError`.
+
+The addon needs clang. On Windows there is neither it nor the library's own
+guard: those functions are bound through `bun:ffi` like the rest, the plugin
+warns, and a panic in one ends the process.
 
 ## Speed
 
