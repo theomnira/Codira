@@ -35,8 +35,9 @@ is the release label used by the README.
 
 Codira is now declared under the GNU Affero General Public License, version 3,
 throughout: 26.12 carried the AGPL text while its package manifests said
-Apache-2.0. The runtime and standard library are included, and programs built
-with Codira contain or load them. [NOTICE](NOTICE) keeps the notices of Mun,
+Apache-2.0. A [runtime exception](RUNTIME-EXCEPTION.md) lets programs written
+in Codira, or hosting it, use a licence of your choice; changes to the runtime
+and standard library themselves stay under the AGPL. [NOTICE](NOTICE) keeps the notices of Mun,
 Funis and the other third-party work.
 
 ## Language

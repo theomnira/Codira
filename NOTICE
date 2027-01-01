@@ -2,7 +2,9 @@ Codira
 Copyright (c) 2026-2027 Omnira CJSC. All rights reserved.
 
 Codira is licensed under the GNU Affero General Public License, version 3
-(AGPL-3.0-only); see LICENSE. It contains the following third-party work, whose
+(AGPL-3.0-only); see LICENSE. The runtime, the standard library and what the
+compiler puts into its output carry an additional permission: see
+RUNTIME-EXCEPTION.md. Codira contains the following third-party work, whose
 notices and terms continue to apply to it.
 
 Mun

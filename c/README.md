@@ -13,5 +13,6 @@ C headers for the Codira ABI.
 ## License
 
 Codira is licensed under the GNU Affero General Public License,
-version 3 ([LICENSE](../LICENSE)). The notices of the third-party work it
+version 3 ([LICENSE](../LICENSE)), with the
+[runtime exception](../RUNTIME-EXCEPTION.md). The notices of the third-party work it
 contains are in [NOTICE](../NOTICE).
