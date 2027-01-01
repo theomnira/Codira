@@ -1,0 +1,153 @@
+// A key-value cache over HTTP, one task per connection.
+//
+//   PUT    /kv/{key}     stores the body (text, at most 64 KiB)
+//   GET    /kv/{key}     the value, or 404
+//   DELETE /kv/{key}
+//   GET    /compute/{n}  a slow, sometimes failing computation, cached
+//   GET    /metrics, GET /healthz
+//
+// The store holds a bounded number of entries and forgets them after a while,
+// so memory stops growing however many keys are written. Requests for the
+// same computation at once share one run, and a circuit breaker stops calling
+// a backend that keeps failing.
+
+import std.net.socket.*
+import std.http.message.*
+import std.http.server.*
+import std.collections.lru_cache.{LruCache}
+import std.resilience.breaker.{Breaker, breaker, breaker_config, breaker_call, BreakerError}
+import std.resilience.single_flight.{Flight}
+import std.metrics.metrics.{Metrics, metrics_registry, Label, label}
+import std.time.clock.{clock_system}
+import std.time.time.{sleep_ms}
+import std.env.env.{var_or}
+import std.result.result.{Result}
+
+struct State {
+    store: LruCache[String, String],
+    computed: LruCache[i64, i64],
+    flights: Flight[i64, i64],
+    backend: Breaker,
+    metrics: Metrics,
+}
+
+func count(metrics: Metrics, outcome: String) {
+    let labels: [Label] = [label("outcome".to_string(), outcome)]
+    if let counter = metrics.counter("cache_requests_total".to_string(), "Requests by outcome".to_string(), labels) {
+        counter.add(1)
+    }
+}
+
+// The work behind /compute: takes a moment, and fails for some inputs.
+func slow_square(n: i64) -> Result[i64, String] {
+    sleep_ms(2)
+    if n % 13 == 0 {
+        return Result.Err("backend failed".to_string())
+    }
+    Result.Ok(n * n)
+}
+
+// -1 where the backend failed or the breaker refused.
+func compute(state: State, n: i64) -> i64 {
+    let computed = state.computed
+    let backend = state.backend
+    state.flights.run(n, func() -> i64 {
+        if let earlier = computed.get(n) {
+            return earlier
+        }
+        match breaker_call(backend, func() -> Result[i64, String] { slow_square(n) }) {
+            Result.Ok(value) -> {
+                computed.set(n, value)
+                value
+            },
+            Result.Err(_) -> -1,
+        }
+    })
+}
+
+func answer(status: i64, text: String) -> Response {
+    text_response(status, text)
+}
+
+func keyed(state: State, req: Request, key: String) -> Response {
+    if key.len() == 0 || key.len() > 128 {
+        return answer(400, "bad key\n".to_string())
+    }
+    if req.method == "PUT" {
+        let value = if let text = body_text(req.body) { text } else { return answer(400, "not text\n".to_string()) }
+        state.store.set(key, value)
+        count(state.metrics, "stored".to_string())
+        return answer(204, "".to_string())
+    }
+    if req.method == "GET" {
+        if let value = state.store.get(key) {
+            count(state.metrics, "hit".to_string())
+            return answer(200, value)
+        }
+        count(state.metrics, "miss".to_string())
+        return answer(404, "no such key\n".to_string())
+    }
+    if req.method == "DELETE" {
+        let removed = state.store.remove(key)
+        return answer(if removed { 204 } else { 404 }, "".to_string())
+    }
+    answer(405, "method not allowed\n".to_string())
+}
+
+func handle_request(state: State, req: Request) -> Response {
+    let path = target_path(req.target)
+    if path.starts_with("/kv/") {
+        let key = path.slice(4, path.len())
+        return keyed(state, req, key)
+    }
+    if path.starts_with("/compute/") {
+        let text = path.slice(9, path.len())
+        let n = if let n = text.parse_i64() { n } else { return answer(400, "bad number\n".to_string()) }
+        if n < 0 || n > 1000000 {
+            return answer(400, "bad number\n".to_string())
+        }
+        let value = compute(state, n)
+        if value < 0 {
+            count(state.metrics, "backend_failed".to_string())
+            return answer(503, "unavailable\n".to_string())
+        }
+        return answer(200, f"{value}\n")
+    }
+    if path == "/metrics" {
+        return answer(200, state.metrics.render())
+    }
+    if path == "/healthz" {
+        return answer(200, "ok\n".to_string())
+    }
+    answer(404, "not found\n".to_string())
+}
+
+public func main() {
+    let clock = clock_system()
+    let state = State {
+        store: LruCache.expiring(4096, 60000, clock),
+        computed: LruCache.expiring(2048, 30000, clock),
+        flights: Flight.new(),
+        backend: breaker(breaker_config(), clock),
+        metrics: metrics_registry(),
+    }
+    let port = if let p = var_or("CACHE_PORT", "8081".to_string()).parse_i64() { p } else { 8081 }
+    match tcp_listen("127.0.0.1", port as u32) {
+        Result.Ok(listener) -> {
+            println(f"cache listening on {port}")
+            let app: send func(Request) -> Response = func(req: Request) -> Response { handle_request(state, req) }
+            let config = ServerConfig {
+                max_body: 65536,
+                read_timeout_ms: 5000,
+                write_timeout_ms: 5000,
+                request_timeout_ms: 5000,
+                max_requests: 1000,
+            }
+            match serve_concurrently(listener, app, config, 9000000000000000) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> println("accept failed"),
+            }
+        },
+        Result.Err(_) -> println(f"cannot listen on {port}"),
+    }
+}
