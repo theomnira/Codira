@@ -1,0 +1,28 @@
+Codira
+Copyright (c) 2026-2027 Omnira CJSC. All rights reserved.
+
+Codira is licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0-only); see LICENSE. It contains the following third-party work, whose
+notices and terms continue to apply to it.
+
+Mun
+---
+Codira began as a copy of Mun (https://github.com/mun-lang/mun) and has been
+changed since. The LLD bindings in crates/codira_lld likewise began as Mun's
+lld_rs (https://github.com/mun-lang/lld-rs).
+
+    Copyright 2019 The Mun Development Team
+
+Licensed under the Apache License, Version 2.0 (LICENSES/Mun-Apache-2.0.txt)
+or the MIT license (LICENSES/Mun-MIT.txt), at your option.
+
+Funis
+-----
+crates/funis* are a fork of mold by Rui Ueyama and remain under the MIT
+license: crates/funis/LICENSE-MIT and crates/funis/NOTICE.
+
+CityHash and constexpr-md5
+--------------------------
+crates/funis_common/cityhash.rs (MIT, Google) and cpp/include/codira/md5.h
+(MIT, https://github.com/Wodann/constexpr-md5-cpp) carry their notices in the
+files themselves.
