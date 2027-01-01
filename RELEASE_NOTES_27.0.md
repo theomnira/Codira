@@ -31,6 +31,15 @@ is the release label used by the README.
 - **More of the standard library imports:** 117 of 138 modules, against 86 of
   120 in 26.12 (`std/STATUS.md`).
 
+## Licence
+
+Codira is now declared under the GNU Affero General Public License, version 3,
+throughout: 26.12 carried the AGPL text while its package manifests said
+Apache-2.0. A [runtime exception](RUNTIME-EXCEPTION.md) lets programs written
+in Codira, or hosting it, use a licence of your choice; changes to the runtime
+and standard library themselves stay under the AGPL. [NOTICE](NOTICE) keeps the notices of Mun,
+Funis and the other third-party work.
+
 ## Language
 
 - Inclusive range patterns: `match x { 1..=9 -> ..., }` (integers and floats;

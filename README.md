@@ -916,3 +916,13 @@ To run them:
 cargo build --release -p codira
 python3 scripts/bench.py --only strings.
 ```
+
+## Licence
+
+Codira is licensed under the
+[GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only), with
+a [runtime exception](RUNTIME-EXCEPTION.md): programs written in Codira, and
+programs that host or call Codira code, may use a licence of your choice.
+Changes to the compiler, the runtime and the standard library themselves stay
+under the AGPL. [NOTICE](NOTICE) lists the third-party work it
+contains, among it Mun, which Codira began from, and Funis, which stays MIT.

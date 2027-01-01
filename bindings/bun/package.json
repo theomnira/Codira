@@ -9,5 +9,5 @@
     "./register": "./register.ts"
   },
   "files": ["plugin.ts", "register.ts", "README.md"],
-  "license": "SEE LICENSE IN ../../LICENSE"
+  "license": "AGPL-3.0-only"
 }

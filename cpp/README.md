@@ -20,11 +20,7 @@ You can specify where those are located by specifying either of the CMake option
 
 ## License
 
-The Codira Runtime is licensed under either of
-
- * Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE) or 
-   http://www.apache.org/licenses/LICENSE-2.0)
- * MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
- 
- at your option.
-
+The Codira Runtime is licensed under the GNU Affero General Public License,
+version 3 ([LICENSE](../LICENSE)), with the
+[runtime exception](../RUNTIME-EXCEPTION.md). The notices of the third-party work it
+contains are in [NOTICE](../NOTICE).
