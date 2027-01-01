@@ -8,7 +8,7 @@
 | `send func` | stable since 26.12 |
 | frozen containers (`FrozenArray`, `FrozenMap`) | stable since 26.12 |
 | pointer crossing rules (`std.memory`) | stable since 26.12 |
-| tasks as fibers | **experimental, off by default** (`CODIRA_TASK_FIBERS=1`; Linux x86-64 and AArch64 only) |
+| tasks as fibers | on by default on Linux x86-64 and AArch64 (`CODIRA_TASK_FIBERS=0` for threads) |
 
 **Implementation:** `crates/codira_hir/src/send.rs` (the crossing judgement),
 `crates/codira_hir/src/moves.rs` (moves), `crates/codira_hir/src/ty.rs` and
@@ -180,40 +180,42 @@ public func main() {
 }
 ```
 
-## 3. Tasks as fibers (experimental)
+## 3. Tasks as fibers
 
 ### 3.1 Enabling
 
-`CODIRA_TASK_FIBERS=1` in the environment, read once per process. It is
-honoured on Linux on x86-64 and AArch64 only; elsewhere the runtime logs
-"CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks run on
-threads" and tasks run on threads. **Off by default.**
+On by default on Linux on x86-64 and AArch64. `CODIRA_TASK_FIBERS=0` in the
+environment, read once per process, runs tasks on threads instead; other
+platforms always do (asked for fibers with `CODIRA_TASK_FIBERS=1`, the
+runtime logs "CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks
+run on threads").
 
 ### 3.2 Behaviour
 
 - A task runs on a stack of its own (8 MiB reserved, committed as used,
-  pooled per worker), switched in user space on the worker that started it,
-  and stays on that worker (*pinned*; there is no migration).
+  pooled per worker), switched in user space.
 - A task that waits (a channel operation, `select`, a join, a lazy `let`
   being initialised elsewhere) suspends, and its worker runs another task.
-- A send or receive that readies a task waiting on the same worker runs it
-  next (a run-next slot). The slot is bounded (64 picks in a row or 1 ms),
-  and every 61st pick starts a new task.
+- A send or receive that readies a waiting task runs it next on the same
+  worker (a run-next slot), even if it last ran on another. The slot is
+  bounded (64 picks in a row or 1 ms), and every 61st pick starts a new
+  task. Idle workers steal ready tasks.
 - For the collector a suspended task is a parked mutator of its own: its
   stack and frame records are scanned, it is never waited for, and it counts
   as inside Codira code (a reload or an update waits for it).
 - A blocking runtime call (file and network operations, sleeps, child
   processes) runs on an I/O thread while the task is suspended. Foreign
-  code that blocks without going through it blocks the worker and every
-  task pinned to it.
+  code that blocks without going through it blocks the worker it runs on.
 - A stack overflow stops the process with the standard library's
   stack-overflow error (the fiber's guard page).
 - Per-task state that the runtime used to keep per thread (open scopes and
   groups, open database transactions, the TLS library's last error) is
   exchanged at every switch. `agents/FIBERS_TLS_AUDIT.md` lists every
-  thread-local and whether it would stay correct if a fiber moved to
-  another worker; the entries marked NEEDS-MIGRATION must change before
-  migration is implemented.
+  thread-local and how each stays correct when a task changes worker.
+- On Linux 6.13 and later the guard page is inside the stack's mapping, and
+  the number of waiting tasks is bounded by memory. On older kernels each
+  stack takes two of the process's `vm.max_map_count` mappings, and the
+  program stops at about 32,000 waiting tasks.
 
 ### 3.3 Measured
 
@@ -224,7 +226,6 @@ workers, pipeline stages spread over workers and stay there.
 
 ### 3.4 Limitations
 
-- No migration of a suspended fiber to another worker.
 - Linux x86-64 and AArch64 only.
 - Foreign code that blocks outside the runtime's blocking calls blocks
   the worker.

@@ -151,17 +151,18 @@ pub(super) const RUN_NEXT_SLICE: Duration = Duration::from_millis(1);
 /// Every this many picks, a worker looks for a new task before its fibers.
 const NEW_TASK_EVERY: u32 = 61;
 
-/// Whether tasks run as fibers: `CODIRA_TASK_FIBERS=1`, read once.
+/// Whether tasks run as fibers: they do where fibers are supported, unless
+/// `CODIRA_TASK_FIBERS=0`. Read once.
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = std::env::var("CODIRA_TASK_FIBERS").is_ok_and(|value| value == "1");
-        if on && !supported() {
+        let value = std::env::var("CODIRA_TASK_FIBERS").ok();
+        if value.as_deref() == Some("1") && !supported() {
             log::warn!(
                 "CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks run on threads"
             );
         }
-        on && supported()
+        value.as_deref() != Some("0") && supported()
     })
 }
 

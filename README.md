@@ -395,7 +395,7 @@ flowchart TD
         RootRegion["root_region<br/>conservatively scanned words: task-group<br/>results, region chunks"]
         StringRT["String runtime<br/>owner word per buffer (thread pointer);<br/>views, Rust str algorithms, ryu floats"]
         Sched["Fabric scheduler<br/>per-worker deques, work stealing,<br/>blocking-I/O pool, task tree with<br/>cooperative cancellation, group results;<br/>lock-free bounded channel rings"]
-        Fibers["Tasks as fibers<br/>(off by default, CODIRA_TASK_FIBERS=1;<br/>Linux x86-64 and AArch64): pinned to<br/>their worker, run-next slot; no migration"]
+        Fibers["Tasks as fibers<br/>(default on Linux x86-64 and AArch64;<br/>CODIRA_TASK_FIBERS=0 for threads):<br/>run-next slot, work stealing"]
         LazyCells["Lazy let cells<br/>one initializer run per process; readers wait<br/>(fibers suspend); cycles are panics;<br/>kept across a reload by hash"]
         Regions["Region arenas with quotas<br/>W^X OS pages (std.memory)"]
         EffRT["Effect handlers<br/>resume, abort across frames"]

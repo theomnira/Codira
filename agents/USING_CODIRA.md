@@ -3834,12 +3834,23 @@ Speedup from 1 to 4 workers on the CPU-bound workload: Codira 3.89x, Rust
   microseconds before it sleeps (before that change the queue took 534 ms
   and 400,000 futex calls; then 68).
 
-#### Tasks as fibers (`CODIRA_TASK_FIBERS=1`, experimental)
+#### Tasks as fibers
 
-Off by default. With `CODIRA_TASK_FIBERS=1` in the environment (read once
-per process, Linux on x86-64 and AArch64), a task runs on a stack of its
-own (8 MiB reserved, committed as used, pooled per worker) switched in
-user space on the worker that started it, and stays on that worker:
+On by default on Linux on x86-64 and AArch64; `CODIRA_TASK_FIBERS=0` in the
+environment (read once per process) runs tasks on threads instead, as
+other platforms always do. A task runs on a stack of its own (8 MiB
+reserved, committed as used, pooled per worker) switched in user space.
+A task readied by another may move to that task's worker, and idle workers
+steal ready tasks.
+
+Foreign code that blocks its thread without going through `blocking_io`
+blocks the worker it runs on. A program that depends on such a call being
+unblocked by another task may need `CODIRA_TASK_FIBERS=0`.
+
+On Linux 6.13 and later, the number of waiting tasks is bounded by memory
+(each costs about 5 KiB of it). On older kernels each stack takes two of
+the process's `vm.max_map_count` mappings, and the program stops at about
+32,000 waiting tasks.
 
 - A task that waits -- a channel operation, `select`, a join -- suspends
   and its worker runs another task, instead of parking an OS thread. A
@@ -3863,7 +3874,7 @@ user space on the worker that started it, and stays on that worker:
 - A task that polls (`select` with `default`, `cancelled()`) lets the
   other tasks of its worker run between looks.
 
-**Measured** against the default (threads), same machine, the
+**Measured** against threads, same machine, the
 `examples/fabric_bench` host with `CODIRA_TASK_FIBERS=0` and `=1`
 alternately, 7 runs each, median, milliseconds, 1 / 4 workers; peak RSS
 of the process running the one workload:
@@ -3884,9 +3895,8 @@ Losses first:
 - **With four workers, a pipeline spreads out.** Tasks spawned by the host
   go to the shared queue and idle workers take them, so the stages of one
   pipeline start on different workers and stay there: 72.5 ms with every
-  stage a task, against 22.8 ms on one worker (Go: 26-41 ms). Keeping a
-  scope's tasks together, or moving a suspended task to its waker's
-  worker, is not done.
+  stage a task, against 22.8 ms on one worker (Go: 26-41 ms). Moving a
+  readied task to its waker's worker was added after these measurements.
 - The object pipeline as benchmarked ends in the host thread, which is
   not a fiber: every element still crosses to it (57.7 ms, against 22.8 ms
   when the last stage is a task).
