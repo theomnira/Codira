@@ -1,0 +1,4 @@
+[package]
+name = "ledger_service"
+authors = []
+version = "0.1.0"
