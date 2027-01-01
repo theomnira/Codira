@@ -2183,34 +2183,6 @@ impl LiteralPat {
     }
 }
 
-// RangePat
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RangePat {
-    pub(crate) syntax: SyntaxNode,
-}
-
-impl AstNode for RangePat {
-    fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, RANGE_PAT)
-    }
-    fn cast(syntax: SyntaxNode) -> Option<Self> {
-        if Self::can_cast(syntax.kind()) {
-            Some(RangePat { syntax })
-        } else {
-            None
-        }
-    }
-    fn syntax(&self) -> &SyntaxNode {
-        &self.syntax
-    }
-}
-impl RangePat {
-    pub fn bounds(&self) -> impl Iterator<Item = LiteralPat> {
-        super::children(self)
-    }
-}
-
 // LoopExpr
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3276,6 +3248,34 @@ impl AstNode for RangeExpr {
     }
 }
 impl RangeExpr {}
+
+// RangePat
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangePat {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl AstNode for RangePat {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, RANGE_PAT)
+    }
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(RangePat { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+impl RangePat {
+    pub fn bounds(&self) -> impl Iterator<Item = LiteralPat> {
+        super::children(self)
+    }
+}
 
 // RecordField
 
