@@ -1,3 +1,9 @@
+<!--
+Copyright (c) 2027 Omnira CJSC. All rights reserved.
+Author: Tunjay Akbarli
+Date: January 1, 2027
+-->
+
 # Two long-running services
 
 | service | what it does | shared between its tasks |

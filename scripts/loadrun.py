@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Omnira CJSC
+# Copyright (c) 2027 Omnira CJSC. All rights reserved.
 # Author: Tunjay Akbarli
 # Date: January 1, 2027
 """Runs the two services of examples/services under load and injected faults.
