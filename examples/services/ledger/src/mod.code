@@ -1,0 +1,180 @@
+// Copyright (c) 2027 Omnira CJSC. All rights reserved.
+// Author: Tunjay Akbarli
+// Date: January 1, 2027
+
+// A payments ledger over HTTP, one task per connection.
+//
+//   POST /transfer?from=&to=&amount=&key=   moves money once per key
+//   GET  /balance?account=
+//   GET  /total                             the sum of all balances
+//   GET  /metrics, GET /healthz
+//
+// The tasks share the balances (atomics), the answers already given to keys
+// (a bounded cache behind a per-key single flight, so a retry does not move
+// money twice), a rate limiter and the metrics. Money is never created or
+// destroyed: once no transfer is running, /total is what it was at the start.
+
+import std.net.socket.*
+import std.http.message.*
+import std.http.server.*
+import std.http.router.{QueryPair, query_pairs, query_get}
+import std.atomic.atomic.{AtomicI64, MemoryOrder}
+import std.memory.region.{region_new}
+import std.collections.frozen.{FrozenArray, freeze_array}
+import std.collections.lru_cache.{LruCache}
+import std.resilience.limit.{TokenBucket, token_bucket}
+import std.resilience.single_flight.{Flight}
+import std.metrics.metrics.{Metrics, metrics_registry, Label, label}
+import std.time.clock.{clock_system}
+import std.env.env.{var_or}
+import std.result.result.{Result}
+
+func ACCOUNTS() -> i64 { 1024 }
+func OPENING() -> i64 { 1000000 }
+
+struct State {
+    balances: FrozenArray[AtomicI64],
+    answers: LruCache[String, i64],
+    flights: Flight[String, i64],
+    limiter: TokenBucket,
+    metrics: Metrics,
+}
+
+func count(metrics: Metrics, outcome: String) {
+    let labels: [Label] = [label("outcome".to_string(), outcome)]
+    if let counter = metrics.counter("ledger_requests_total".to_string(), "Requests by outcome".to_string(), labels) {
+        counter.add(1)
+    }
+}
+
+// Takes `amount` from `from` if it holds that much, then gives it to `to`.
+// The HTTP status of the outcome.
+func move_money(balances: FrozenArray[AtomicI64], from: i64, to: i64, amount: i64) -> i64 {
+    let source = balances.get(from as usize)
+    var held = source.load(MemoryOrder.SeqCst)
+    while true {
+        if held < amount {
+            return 409
+        }
+        let swapped = source.compare_exchange(held, held - amount, MemoryOrder.SeqCst, MemoryOrder.SeqCst)
+        if swapped.success {
+            break
+        }
+        held = swapped.old_value
+    }
+    let _ = balances.get(to as usize).fetch_add(amount, MemoryOrder.SeqCst)
+    200
+}
+
+func number(pairs: [QueryPair], name: String) -> i64? {
+    let text = query_get(pairs, name)?
+    text.parse_i64()
+}
+
+func account(pairs: [QueryPair], name: String) -> i64? {
+    let n = number(pairs, name)?
+    if n < 0 || n >= ACCOUNTS() {
+        return nil
+    }
+    n
+}
+
+func answer(status: i64, text: String) -> Response {
+    text_response(status, text)
+}
+
+func transfer(state: State, pairs: [QueryPair]) -> Response {
+    let from = if let n = account(pairs, "from".to_string()) { n } else { return answer(400, "bad from\n".to_string()) }
+    let to = if let n = account(pairs, "to".to_string()) { n } else { return answer(400, "bad to\n".to_string()) }
+    let amount = if let n = number(pairs, "amount".to_string()) { n } else { return answer(400, "bad amount\n".to_string()) }
+    if amount <= 0 {
+        return answer(400, "bad amount\n".to_string())
+    }
+    let key = if let k = query_get(pairs, "key".to_string()) { k } else { return answer(400, "no key\n".to_string()) }
+    if key.len() == 0 || key.len() > 64 {
+        return answer(400, "bad key\n".to_string())
+    }
+    let answers = state.answers
+    let balances = state.balances
+    // Two requests with one key at once share one run.
+    let status = state.flights.run(key, func() -> i64 {
+        if let earlier = answers.get(key) {
+            return earlier
+        }
+        let status = move_money(balances, from, to, amount)
+        answers.set(key, status)
+        status
+    })
+    count(state.metrics, if status == 200 { "moved".to_string() } else { "refused".to_string() })
+    answer(status, if status == 200 { "ok\n".to_string() } else { "insufficient funds\n".to_string() })
+}
+
+func handle_request(state: State, req: Request) -> Response {
+    if !state.limiter.try_take(1) {
+        count(state.metrics, "limited".to_string())
+        return answer(429, "slow down\n".to_string())
+    }
+    let path = target_path(req.target)
+    let pairs = if let p = query_pairs(target_query(req.target)) { p } else { return answer(400, "bad query\n".to_string()) }
+    if path == "/transfer" && req.method == "POST" {
+        return transfer(state, pairs)
+    }
+    if path == "/balance" {
+        let n = if let n = account(pairs, "account".to_string()) { n } else { return answer(400, "bad account\n".to_string()) }
+        let held = state.balances.get(n as usize).load(MemoryOrder.SeqCst)
+        return answer(200, f"{held}\n")
+    }
+    if path == "/total" {
+        var total: i64 = 0
+        var i: usize = 0
+        while i < state.balances.len() {
+            total += state.balances.get(i).load(MemoryOrder.SeqCst)
+            i += 1
+        }
+        return answer(200, f"{total}\n")
+    }
+    if path == "/metrics" {
+        return answer(200, state.metrics.render())
+    }
+    if path == "/healthz" {
+        return answer(200, "ok\n".to_string())
+    }
+    count(state.metrics, "unknown".to_string())
+    answer(404, "not found\n".to_string())
+}
+
+public func main() {
+    let region = region_new()
+    let cells: [AtomicI64] = []
+    var i: i64 = 0
+    while i < ACCOUNTS() {
+        cells.push(AtomicI64.new_in(region, OPENING()))
+        i += 1
+    }
+    let state = State {
+        balances: freeze_array(cells),
+        answers: LruCache.new(20000),
+        flights: Flight.new(),
+        limiter: token_bucket(100000, 100000, clock_system()),
+        metrics: metrics_registry(),
+    }
+    let port = if let p = var_or("LEDGER_PORT", "8080".to_string()).parse_i64() { p } else { 8080 }
+    match tcp_listen("127.0.0.1", port as u32) {
+        Result.Ok(listener) -> {
+            println(f"ledger listening on {port}")
+            let app: send func(Request) -> Response = func(req: Request) -> Response { handle_request(state, req) }
+            let config = ServerConfig {
+                max_body: 65536,
+                read_timeout_ms: 5000,
+                write_timeout_ms: 5000,
+                request_timeout_ms: 5000,
+                max_requests: 1000,
+            }
+            match serve_concurrently(listener, app, config, 9000000000000000) {
+                Result.Ok(_) -> {},
+                Result.Err(_) -> println("accept failed"),
+            }
+        },
+        Result.Err(_) -> println(f"cannot listen on {port}"),
+    }
+}

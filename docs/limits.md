@@ -17,30 +17,44 @@ help against a memory-safety or crash bug in that code, and it is not an
 audit. Signatures have no hybrid yet: the same idea is to require both an
 Ed25519 and an ML-DSA signature over the same message.
 
-## Containing a Bun panic needs a C compiler on the user's machine
+## Containing a Bun panic needed a C compiler (built, partly)
 
-`codira bindgen --runtime bun --addon` compiles a guard when the bindings are
-made, so without a compiler, and on Windows, a panic ends the process.
+A library now guards its own exported functions of scalars that can only
+panic: each has a second entry that marks the point to return to and reports
+the failure, and the `bun:ffi` bindings call it. No addon and no C compiler.
 
-Design: self-guarding libraries. The compiler gives each exported function a
-second entry of one fixed shape, `(arguments, result) -> fault`, which sets the
-guard inside the library and calls the function. `bun:ffi` calls that entry, so
-no addon and no C compiler are needed, on any target the compiler builds for.
+Still open:
 
-To settle first: the jump on Windows x86-64, where `longjmp` unwinds through
-structured exception handling unless the buffer says not to; and how the guard
-composes with a host runtime's own.
+- Functions that allocate or call other libraries still need the addon, and so
+  a compiler: the guard gives them no memory and no host.
+- Windows. The second entry is not built there, because `longjmp` on x86-64
+  unwinds through structured exception handling unless the buffer says not to.
+- A stack overflow ends the process.
 
-## Hosted CI runners stop a job after six hours
+## A server's memory grew far past its heap (built, partly)
+
+Under eight minutes of load the example cache reached 1.3 GiB of resident
+memory for some 35 MiB of entries, still rising: glibc keeps an arena for each
+thread, and what the collector frees stays in the arena it came from. A built
+executable now caps glibc at two arenas, and the same run ended at 379 MiB
+(the ledger: 102 MiB instead of 280), at the same request rate, on x86-64
+Linux. `MALLOC_ARENA_MAX` overrides it.
+
+Still open: 379 MiB is still ten times the data, `codira run` and hosts that
+load a Codira library keep their own allocator settings, and whether the level
+holds for hours has not been measured.
+
+## Hosted CI runners stop a job after six hours (built, partly)
 
 A 72-hour load run does not fit one job on a hosted runner.
 
-Design: a relay. A workflow runs 5.5-hour segments one after another, each
-starting the services fresh, driving load with injected faults, and saving
-memory, latency and crash counts; a last job joins them.
+A relay runs it in pieces: the `Load relay` workflow runs segments of up to 5.5
+hours one after another, each starting the two services of
+[examples/services](../examples/services/README.md) fresh, driving load with
+injected faults (`scripts/loadrun.py`), and saving memory, latency and crash
+counts; a last job joins them.
 
-What it cannot show: no process in it lives longer than 5.5 hours, so a leak or
+What it cannot show: no process in it lives longer than a segment, so a leak or
 a counter overflow that needs longer would be missed. It is evidence about
 crash rate and memory slope, not a 72-hour run, and must not be reported as
-one. A real one needs a machine that stays up. Neither can start until the two
-services exist.
+one. A real one needs a machine that stays up.

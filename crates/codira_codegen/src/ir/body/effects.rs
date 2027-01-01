@@ -780,7 +780,11 @@ impl<'ink> BodyIrGenerator<'_, 'ink, '_> {
             }
             Pat::Tuple(_) => self.bind_pattern_to_value(pat, param),
             Pat::Wild => {}
-            Pat::Missing | Pat::Path(_) | Pat::Literal(_) | Pat::TupleStruct { .. } => {
+            Pat::Missing
+            | Pat::Path(_)
+            | Pat::Literal(_)
+            | Pat::Range { .. }
+            | Pat::TupleStruct { .. } => {
                 unreachable!("the effect validator rejects refutable handler arm parameters")
             }
         }

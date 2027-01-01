@@ -1,0 +1,150 @@
+# Copyright (c) 2027 Omnira CJSC. All rights reserved.
+# Author: Tunjay Akbarli
+# Date: January 1, 2027
+
+# Runs the services of examples/services under load and injected faults for
+# longer than a hosted runner allows one job: segments one after another, each
+# starting the services fresh, then a job that joins their reports.
+#
+# No process lives longer than one segment (at most 5.5 hours here), so this is
+# evidence about crashes and memory growth over that long. It is not a run of
+# the total length, and must not be reported as one.
+#
+# Start the full relay from the Actions tab. A push that changes the services,
+# the driver or this file runs one short segment, to show that they work.
+name: Load relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      segments:
+        description: "Number of segments"
+        default: "13"
+      minutes:
+        description: "Minutes a segment (at most 330)"
+        default: "330"
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/load-relay.yml
+      - scripts/loadrun.py
+      - examples/services/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the services
+    runs-on: ubuntu-22.04
+    outputs:
+      segments: ${{ steps.plan.outputs.segments }}
+      seconds: ${{ steps.plan.outputs.seconds }}
+    steps:
+      - name: Plan the segments
+        id: plan
+        env:
+          SEGMENTS: ${{ inputs.segments || '1' }}
+          MINUTES: ${{ inputs.minutes || '5' }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          count, minutes = int(os.environ["SEGMENTS"]), int(os.environ["MINUTES"])
+          if not (1 <= count <= 100 and 1 <= minutes <= 330):
+              raise SystemExit("segments must be 1..100 and minutes 1..330")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("segments=" + json.dumps([f"{n:02}" for n in range(1, count + 1)]), file=out)
+              print(f"seconds={minutes * 60}", file=out)
+          EOF
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          override: true
+
+      - name: Install LLVM
+        uses: ./.github/actions/install-llvm
+
+      - name: Install Z3
+        uses: ./.github/actions/install-z3
+
+      - name: Build the compiler
+        run: cargo build --release -p codira -p codira_launcher
+
+      - name: Build the services
+        run: |
+          mkdir -p "$RUNNER_TEMP/services"
+          for service in ledger cache; do
+            target/release/codira build --exe \
+              --manifest-path "examples/services/$service/codira.toml" \
+              -o "$RUNNER_TEMP/services/$service"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: services
+          path: ${{ runner.temp }}/services
+
+  segment:
+    name: Segment ${{ matrix.segment }}
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        segment: ${{ fromJSON(needs.build.outputs.segments) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: services
+          path: services
+
+      - name: Run under load and faults
+        env:
+          SECONDS_TO_RUN: ${{ needs.build.outputs.seconds }}
+          SEGMENT: ${{ matrix.segment }}
+        run: |
+          chmod +x services/ledger services/cache
+          python3 scripts/loadrun.py segment \
+            --ledger services/ledger --cache services/cache \
+            --seconds "$SECONDS_TO_RUN" --seed "$((10#$SEGMENT * 10000))" \
+            --out "report/segment-$SEGMENT"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: segment-${{ matrix.segment }}
+          path: report
+
+  join:
+    name: Join the reports
+    needs: segment
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: segment-*
+          path: reports
+          merge-multiple: true
+
+      - name: Join
+        run: |
+          python3 scripts/loadrun.py join reports --out load-relay.md
+          cat load-relay.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: load-relay
+          path: load-relay.md

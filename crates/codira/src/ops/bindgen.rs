@@ -90,10 +90,11 @@ pub struct Args {
     named_exports: bool,
 
     /// With `--runtime bun`, compile a Node-API addon to this `.node` file and
-    /// call through it the functions that may panic, allocate or call out, so
-    /// that a panic is an exception and not the end of the process. The other
-    /// functions are still called through `bun:ffi`. Needs clang; without it
-    /// the bindings are what they are without this option, with a warning.
+    /// call through it the functions that allocate or call out, so that they
+    /// work and a panic in them is an exception. The other functions are
+    /// still called through `bun:ffi`, including those that can only panic,
+    /// which the library guards itself. Needs clang; without it the bindings
+    /// are what they are without this option, with a warning.
     #[clap(long)]
     addon: Option<PathBuf>,
 }
@@ -195,6 +196,10 @@ struct Exports {
     /// the runtime through a table only a host that has one fills in, and
     /// `bun:ffi` is not such a host.
     need_host: Vec<String>,
+    /// Those of `need_host` that only need their panics caught, which the
+    /// library does itself through a second entry
+    /// (`codira_hir::realtime::is_self_guarded`).
+    self_guarded: BTreeSet<String>,
 }
 
 /// The functions of `exports` that need more of their caller than a call.
@@ -217,6 +222,19 @@ fn need_host(db: &dyn codira_hir::HirDatabase, exports: &Exports) -> Vec<String>
             })
         })
         .map(|f| f.name)
+        .collect()
+}
+
+/// The functions of `exports.need_host` that the built library guards
+/// itself.
+fn self_guarded(db: &dyn codira_hir::HirDatabase, exports: &Exports) -> BTreeSet<String> {
+    codira_hir::Package::all(db)
+        .into_iter()
+        .flat_map(|package| package.modules(db))
+        .flat_map(|module| module.all_functions(db))
+        .filter(|&function| codira_hir::realtime::is_self_guarded(db, function))
+        .map(|function| function.name(db).to_string())
+        .filter(|name| exports.need_host.contains(name))
         .collect()
 }
 
@@ -368,6 +386,7 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
 
     if args.runtime == Runtime::Bun {
         exports.need_host = need_host(db, &exports);
+        exports.self_guarded = self_guarded(db, &exports);
     }
 
     let (bound, skipped) = partition(&exports, args.runtime);
@@ -401,14 +420,21 @@ pub fn bindgen(args: Args) -> Result<ExitStatus, anyhow::Error> {
         return Ok(ExitStatus::Success);
     }
 
+    // An addon is only needed for what the library cannot guard itself.
+    let needs_addon = exports
+        .need_host
+        .iter()
+        .any(|name| !exports.self_guarded.contains(name));
     let guard = match &args.addon {
-        Some(path) if !exports.need_host.is_empty() => build_guard(&exports, &library, path),
+        Some(path) if needs_addon => build_guard(&exports, &library, path),
         _ => None,
     };
     let unguarded: Vec<&str> = exports
         .need_host
         .iter()
         .filter(|name| !guard.as_ref().is_some_and(|g| g.names.contains(*name)))
+        // `bun:ffi` calls the library's own guarded entry for these.
+        .filter(|name| !(args.runtime == Runtime::Bun && exports.self_guarded.contains(*name)))
         .map(String::as_str)
         .collect();
     if !unguarded.is_empty() {
@@ -833,7 +859,7 @@ fn build_guard(exports: &Exports, library: &str, addon: &Path) -> Option<Guard> 
     let (in_addon, _) = partition(exports, Runtime::Node);
     let names = in_addon
         .iter()
-        .filter(|e| exports.need_host.contains(&e.name))
+        .filter(|e| exports.need_host.contains(&e.name) && !exports.self_guarded.contains(&e.name))
         .map(|e| e.name.clone())
         .collect();
     let built = std::path::absolute(addon)
@@ -851,11 +877,37 @@ fn build_guard(exports: &Exports, library: &str, addon: &Path) -> Option<Guard> 
     }
 }
 
+/// Reads what a guarded entry reported into `report`, as an `Error`. The
+/// words are laid out as `codira_abi::GUARDED_EXPORT_PREFIX` says.
+const BUN_PANIC_REPORT: &str = "\
+// These can panic and need nothing else from a host, so the library guards
+// them itself: a panic is an `Error` with `code` \"CODIRA_PANIC\".
+const codiraReport = new BigUint64Array(8);
+
+function codiraText(address: bigint, length: bigint): string {
+  return new CString(Number(address) as Pointer, 0, Number(length)).toString();
+}
+
+function codiraPanic(): Error {
+  const [kind, first, second, third, fourth, fifth, sixth] = codiraReport;
+  const message =
+    kind === 1n
+      ? `${codiraText(first, second)} (${codiraText(third, fourth)}:${fifth}:${sixth})`
+      : codiraText(first, second);
+  return Object.assign(new Error(message), { code: \"CODIRA_PANIC\" });
+}
+
+";
+
 fn render_bun(exports: &Exports, library: &str, guard: Option<&Guard>) -> String {
     let (bound, skipped) = partition(exports, Runtime::Bun);
     let guarded = |name: &str| guard.is_some_and(|g| g.names.contains(name));
     let (through_addon, direct): (Vec<&Export>, Vec<&Export>) =
         bound.iter().copied().partition(|e| guarded(&e.name));
+    // Called through the library's own second entry.
+    let (twins, direct): (Vec<&Export>, Vec<&Export>) = direct
+        .into_iter()
+        .partition(|e| exports.self_guarded.contains(&e.name));
     let mut out = String::new();
 
     out.push_str(
@@ -884,7 +936,7 @@ fn render_bun(exports: &Exports, library: &str, guard: Option<&Guard>) -> String
     let unguarded: Vec<&String> = exports
         .need_host
         .iter()
-        .filter(|name| !guarded(name))
+        .filter(|name| !guarded(name) && !exports.self_guarded.contains(*name))
         .collect();
     if !unguarded.is_empty() {
         out.push_str(
@@ -899,7 +951,11 @@ fn render_bun(exports: &Exports, library: &str, guard: Option<&Guard>) -> String
         out.push('\n');
     }
 
-    out.push_str("import { dlopen, FFIType } from \"bun:ffi\";\n\n");
+    if twins.is_empty() {
+        out.push_str("import { dlopen, FFIType } from \"bun:ffi\";\n\n");
+    } else {
+        out.push_str("import { CString, dlopen, FFIType, type Pointer } from \"bun:ffi\";\n\n");
+    }
     let _ = writeln!(
         out,
         "export const LIBRARY_PATH = \"{}\";\n",
@@ -916,42 +972,92 @@ fn render_bun(exports: &Exports, library: &str, guard: Option<&Guard>) -> String
         );
     }
 
+    if !twins.is_empty() {
+        out.push_str(BUN_PANIC_REPORT);
+    }
+
     out.push_str("export function load(path: string = LIBRARY_PATH) {\n");
     // With an addon the table has two sources; without one it is `dlopen`'s
     // own, and the file is what it always was.
-    let (open, indent, close) = if through_addon.is_empty() {
-        ("  return dlopen(path, {\n", "    ", "  }).symbols;\n}\n\n")
-    } else {
-        out.push_str("  return {\n");
+    let entry = |name: &str, export: &Export, report: bool| {
+        let args = export
+            .params
+            .iter()
+            .map(|p| format!("FFIType.{}", bun_binding(Some(*p)).ffi))
+            .chain(report.then(|| "FFIType.ptr".to_owned()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{name}: {{ args: [{args}], returns: FFIType.{} }},",
+            bun_binding(export.ret).ffi
+        )
+    };
+    if !twins.is_empty() {
+        out.push_str("  const library = dlopen(path, {\n");
+        for export in &direct {
+            let _ = writeln!(out, "    {}", entry(&export.name, export, false));
+        }
+        for export in &twins {
+            let name = format!("{}{}", codira_abi::GUARDED_EXPORT_PREFIX, export.name);
+            let _ = writeln!(out, "    {}", entry(&name, export, true));
+        }
+        out.push_str("  }).symbols;\n  return {\n");
         for export in &through_addon {
             let name = ts_string_contents(&export.name);
             let _ = writeln!(out, "    \"{name}\": guarded[\"{name}\"],");
         }
-        (
-            "    ...dlopen(path, {\n",
-            "      ",
-            "    }).symbols,\n  };\n}\n\n",
-        )
-    };
-    if direct.is_empty() {
-        out.push_str("  };\n}\n\n");
-    } else {
-        out.push_str(open);
         for export in &direct {
-            let args = export
+            let _ = writeln!(out, "    {0}: library.{0},", export.name);
+        }
+        for export in &twins {
+            let parameters = (0..export.params.len())
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>();
+            let typed = export
                 .params
                 .iter()
-                .map(|p| format!("FFIType.{}", bun_binding(Some(*p)).ffi))
+                .zip(&parameters)
+                .map(|(p, a)| format!("{a}: {}", bun_binding(Some(*p)).ts))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let passed = parameters
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once("codiraReport"))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(
                 out,
-                "{indent}{}: {{ args: [{args}], returns: FFIType.{} }},",
-                export.name,
-                bun_binding(export.ret).ffi
+                "    {name}: ({typed}) => {{\n      const result = library.{prefix}{name}({passed});\n      if (codiraReport[0] !== 0n) throw codiraPanic();\n      return result;\n    }},",
+                name = export.name,
+                prefix = codira_abi::GUARDED_EXPORT_PREFIX,
             );
         }
-        out.push_str(close);
+        out.push_str("  };\n}\n\n");
+    } else {
+        let (open, indent, close) = if through_addon.is_empty() {
+            ("  return dlopen(path, {\n", "    ", "  }).symbols;\n}\n\n")
+        } else {
+            out.push_str("  return {\n");
+            for export in &through_addon {
+                let name = ts_string_contents(&export.name);
+                let _ = writeln!(out, "    \"{name}\": guarded[\"{name}\"],");
+            }
+            (
+                "    ...dlopen(path, {\n",
+                "      ",
+                "    }).symbols,\n  };\n}\n\n",
+            )
+        };
+        if direct.is_empty() {
+            out.push_str("  };\n}\n\n");
+        } else {
+            out.push_str(open);
+            for export in &direct {
+                let _ = writeln!(out, "{indent}{}", entry(&export.name, export, false));
+            }
+            out.push_str(close);
+        }
     }
 
     // The declared shape is what makes the caller's types survive; `dlopen`

@@ -8,10 +8,11 @@ Functionality: Codira Programming Language
 
 # Codira Programming Language
 ### Stable Version: 26.12
-### Build: December 15, 2026.
+### Preview: 27.0 Preview 1
+### Build: January 1, 2027.
 
-Release notes: [RELEASE_NOTES_26.12.md](RELEASE_NOTES_26.12.md)
-(previous: [26.11](RELEASE_NOTES_26.11.md))
+Release notes: [27.0 Preview 1](RELEASE_NOTES_27.0.md),
+[26.12](RELEASE_NOTES_26.12.md), [26.11](RELEASE_NOTES_26.11.md)
 
 Specifications of the language and runtime features added in 26.12:
 [`docs/specs/`](docs/specs/README.md)
@@ -119,16 +120,15 @@ hardware; CHERI targets are refused) are in progress.
 Each stage is a group of crates in `crates/`. Arrows into `codira_smt` (Z3)
 and `codira_tv` are proofs the compiler asks for before it trusts a
 contract, a transformation, a rewrite rule or a replacement instruction
-sequence. This is the compiler as of 15 December 2026, at release 26.12.
-Plain outlines mark what was already in 26.11; amber outlines mark what was
-added or changed in 26.12 (from the AURORA memory and runtime work to
-in-place parameters, lazily initialised `let`s, the tensor-shape, budget,
-table, domain and capability checks, proof-gated updates and the network
-and cryptography services); dashed outlines mark parts that are
-experimental, opt-in, off by default or unfinished (amber and dashed: added
-in 26.12 and opt-in). Grey dashed nodes are roadmap items that are not on
-`main`, and sections 9 to 16 (violet) are a proposed architecture, not
-code. Stage 8 works on machine code: it reads the instructions the back
+sequence. This is the compiler as of 1 January 2027, at 27.0 Preview 1.
+Plain outlines mark what was already in 26.12; amber outlines mark what was
+added or changed since (web builds and `import-ts`, contained calls and
+self-guarding libraries, small executables, channel arrays and timeouts,
+range patterns, the standard library and the example services); dashed
+outlines mark parts that are experimental, opt-in, off by default or
+unfinished (amber and dashed: added since 26.12 and unfinished or opt-in).
+Grey dashed nodes are roadmap items that are not on `main`, and sections 9
+to 16 (violet) are a proposed architecture, not code. Stage 8 works on machine code: it reads the instructions the back
 ends produce.
 
 ```mermaid
@@ -136,10 +136,10 @@ flowchart TD
     %% ---------------------------------------------------------------- legend
     subgraph LEGEND [" Legend "]
         direction LR
-        L1["in 26.11<br/>(plain outline)"]
-        L2["added or changed in 26.12<br/>(amber outline)"]
+        L1["in 26.12<br/>(plain outline)"]
+        L2["added or changed in 27.0 Preview 1<br/>(amber outline)"]
         L3["experimental, opt-in<br/>or unfinished (dashed)"]
-        L5["added in 26.12, opt-in or<br/>off by default (amber dashed)"]
+        L5["added in 27.0 Preview 1,<br/>unfinished or opt-in (amber dashed)"]
         L4["roadmap: not on main yet<br/>(grey dashed node + links)"]
         L6["proposal: sections 9-16<br/>(violet dashed)"]
     end
@@ -187,7 +187,7 @@ flowchart TD
     subgraph FRONTEND [" 1. Front end: codira_syntax, codira_hir (salsa) "]
         direction TB
         Src["Codira source<br/>*.code, codira.toml"] --> Parse["codira_syntax<br/>lexer, parser, lossless CST<br/>contextual keywords, f-strings"]
-        StdLib["std package: 86 of 120 modules importable<br/>std.core.prelude, std.json, std.collections (map, set,<br/>frozen, ...), std.net (TCP, UDP, TLS), std.http<br/>(HTTP/1.1, HTTPS), std.process, std.env, std.time.date,<br/>std.crypto (AEAD, HMAC, HKDF, Ed25519, X25519;<br/>ML-KEM and ML-DSA unaudited), std.atomic,<br/>std.hashlib.hasher, std.memory pointers, std.ai, ...;<br/>ratchet tests record which modules check clean"]
+        StdLib["std package: 117 of 138 modules importable<br/>std.regex, std.http.router, std.resilience (retry,<br/>breaker, limiter), LRU cache, logging, metrics,<br/>std.core.prelude, std.json, std.collections (map, set,<br/>frozen, ...), std.net (TCP, UDP, TLS), std.http<br/>(HTTP/1.1, HTTPS), std.process, std.env, std.time.date,<br/>std.crypto (AEAD, HMAC, HKDF, Ed25519, X25519;<br/>ML-KEM and ML-DSA unaudited), std.atomic,<br/>std.hashlib.hasher, std.memory pointers, std.ai, ...;<br/>ratchet tests record which modules check clean"]
         StdLib --> Parse
         Parse --> ItemTree["Item tree and name resolution<br/>modules, visibility, imports,<br/>names across packages"]
         ItemTree --> Infer["Type inference<br/>generics, optionals, generic enums,<br/>closures, effect rows"]
@@ -341,7 +341,10 @@ flowchart TD
         Asm["@asm inline assembly<br/>machine memory intrinsics"]
         MTE["--sanitize=memtag (AArch64)<br/>experimental, never run on MTE hardware;<br/>CHERI / Morello targets refused"]
         Funis["funis_* crates (mold fork, MIT)<br/>ELF + Mach-O linker; library mode unfinished,<br/>not used by the compiler yet"]
-        Bindgen["codira bindgen<br/>C, Rust, Go, TypeScript,<br/>Node-API addons"]
+        Bindgen["codira bindgen<br/>C, Rust, Go, TypeScript, Node-API addons;<br/>bun:ffi calls guarded exports, so a panic<br/>is an exception without an addon"]
+        Web["codira build --target web<br/>.wasm, .js and .d.ts for browsers, Node, Bun;<br/>extern js; codira import-ts"]
+        Nano["codira_nano<br/>executables of a few KB on x86-64 Linux<br/>when a program needs no runtime"]
+        SelfGuard["self-guarded exports<br/>a second entry that a panic or a<br/>failed check returns from; not on Windows"]
         Bun["Bun plugin<br/>import a .code file"]
 
         Fabric --> LLVMGen
@@ -450,7 +453,9 @@ flowchart TD
         Diff["Differential testing<br/>seeded random programs on LLVM -O2,<br/>LLVM -O0 and Cranelift, arrays included;<br/>frame-alloc and @region differentials"]
         Bench["AURORA benchmark suite (benches/aurora)<br/>Codira vs Rust and C/C++, bootstrap intervals,<br/>heap floor tracked per commit; regression gate<br/>refuses a baseline from another machine"]
         Gates["AURORA gates (TESTING.md)<br/>GC stress with shadow models, fault injection<br/>at every allocation, loom models of the safepoint<br/>protocol, ASan / TSan, fuzzers, soak; gc-modes<br/>with minor collections; cascade; proofs"]
-        CI["CI on Linux, Windows and macOS<br/>plus opt-in aurora-gates and aurora-bench<br/>workflows; no per-OS results for 26.12<br/>are recorded in the repository"]
+        CI["CI on Linux, Windows and macOS<br/>plus opt-in aurora-gates and aurora-bench<br/>workflows"]
+        Contain["Runtime::invoke_contained<br/>a failed call returns its reason<br/>and the process goes on"]
+        Services["examples/services: ledger, cache<br/>Load relay: load and injected faults<br/>in segments; no 72-hour run yet"]
         Supply["Supply chain<br/>cargo audit: 1 open advisory<br/>(tracing-subscriber 0.2 via arkworks)"]
     end
     Diff -.->|checks| LLVMGen
@@ -722,16 +727,15 @@ flowchart TD
     class SMT,TV smt;
     class LEGEND legend;
     class L1 old;
-    class L2 added;
     class L3 wip;
     class L4 next;
     class L5 addedwip;
+    class StdLib,Tasks,Bindgen,Web,Nano,Contain,CI added;
+    class SelfGuard,Services addedwip;
     class L6 pieta;
     class N2,N3,N7 next;
-    class MTE,Funis,Ueval,Superopt,Profiles,CI wip;
-    class FrameAlloc,Relocate,Cascade,N1,N6,N8Cap,Minor,Fibers,ProofOps addedwip;
-    class DevTools,RunFlags,StdLib,Parse,Infer,Results,Strings,Pipelines,Tasks,Realtime,Escape,LLVMGen,Fabric,Roots,Catalogue,CL,GC,Policy,Arenas,RootRegion,StringRT,Sched,RandSvc,Diff,Bench,Gates added;
-    class CLI,InferCLI,UpdateCLI,Traits,Enums,Closures,InPlace,ModLets,Bindings,RawMem,N8Budget,N8Table,N8Shape,N8Domain,Contracts,InferEngine,ArrayAlias,Reload,LazyCells,AiSvc,NetSvc,CryptoSvc,OsSvc,DbSvc added;
+    class MTE,Funis,Ueval,Superopt,Profiles wip;
+    class FrameAlloc,Relocate,Cascade,N1,N6,N8Cap,Minor,Fibers,ProofOps wip;
     classDef pieta fill:#241b3c,stroke:#bd9bff,color:#f6f0ff,stroke-width:2px,stroke-dasharray:6 4;
     class Atlas,AtlasFacts,Loom,LoomVerifier,ProofBroker,ProofKernel,ProofCache,OptReceipt,Aurora,LoopIntel,GuardedSpec,PassContracts,Aegis,Ownership,Allocate,FramePath,RegionPath,CascadePath,TracePath,PinnedPath,CompactPolicy,PietaFabric,Placement,Transfer,CpuExec,GpuExec,QpuExec,FpgaExec,WasmExec,Lens,Explain,Forge,Chronicle,Phoenix,Rollback,Property,FuzzIR,ModelCheck,ShadowHeap,Deterministic,Telemetry pieta;
     linkStyle default stroke:#94a3b8,stroke-width:1.5px;

@@ -50,6 +50,7 @@ fn plain(names: &[&str]) -> Exports {
             .collect(),
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     }
 }
 
@@ -80,6 +81,7 @@ fn scalars() -> Exports {
             },
         ],
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     }
 }
 
@@ -99,6 +101,7 @@ fn round_trips() -> Exports {
             .collect(),
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     }
 }
 
@@ -175,6 +178,7 @@ fn bun_library_path_is_a_valid_string_literal() {
         functions: vec![export("no_params", &[], Some(Scalar::I32))],
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     };
     let rendered = render_bun(&exports, "C:\\lib\\\"odd\"\n\u{2028}.codiralib", None);
     assert!(
@@ -194,6 +198,7 @@ fn bun_named_exports_skip_what_javascript_cannot_bind() {
         ],
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     };
     let named = render_bun_named_exports(&exports);
     assert!(named.contains("export const add = symbols.add;"), "{named}");
@@ -210,6 +215,7 @@ fn bun_output_is_unchanged_without_skips() {
         functions: vec![export("no_params", &[], Some(Scalar::I32))],
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     };
     assert_eq!(
         render_bun(&exports, "mod.codiralib", None),
@@ -525,6 +531,7 @@ fn go_skips_the_scalars_it_has_no_exact_type_for() {
         ],
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     };
     assert_eq!(bound_names(&exports, Runtime::Go), ["fine"]);
     assert_eq!(partition(&exports, Runtime::C).0.len(), 5);
@@ -546,6 +553,7 @@ fn go_file_with_nothing_to_bind_has_no_unused_import() {
         functions: vec![export("returns_bool", &[], Some(Scalar::Bool))],
         skipped: Vec::new(),
         need_host: Vec::new(),
+        self_guarded: BTreeSet::new(),
     };
     let rendered = render_go(&exports);
     assert!(rendered.ends_with("package bindings\n"));
@@ -658,4 +666,34 @@ fn library_is_refused_where_it_would_be_ignored() {
         .expect_err("`--library` has no meaning outside Bun");
         assert!(error.to_string().contains("`--library` only applies"));
     }
+}
+
+#[test]
+fn bun_calls_a_self_guarded_function_through_its_second_entry() {
+    let exports = Exports {
+        functions: vec![
+            export("add", &[Scalar::I32, Scalar::I32], Some(Scalar::I32)),
+            export("divide", &[Scalar::I64, Scalar::I64], Some(Scalar::I64)),
+        ],
+        skipped: Vec::new(),
+        need_host: vec!["divide".to_owned()],
+        self_guarded: BTreeSet::from(["divide".to_owned()]),
+    };
+    let rendered = render_bun(&exports, "mod.codiralib", None);
+    assert!(
+        rendered.contains(
+            "codira_guarded_divide: { args: [FFIType.i64_fast, FFIType.i64_fast, FFIType.ptr],"
+        ),
+        "{rendered}"
+    );
+    assert!(rendered.contains("add: library.add,"), "{rendered}");
+    assert!(
+        rendered.contains("if (codiraReport[0] !== 0n) throw codiraPanic();"),
+        "{rendered}"
+    );
+    // Nothing is left to warn about.
+    assert!(
+        !rendered.contains("ends the\n// whole process"),
+        "{rendered}"
+    );
 }

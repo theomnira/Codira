@@ -143,8 +143,10 @@ fn bun_imports_a_codira_module() {
     assert_eq!(stdout.trim(), "[42,25]");
 }
 
-/// Through the plugin a function that panics throws, and the process goes on;
-/// the functions that cannot are still there beside it. On Windows, where no
+/// Through the plugin a function that panics throws, and the process goes on,
+/// whether the library guards it itself (`over`) or the addon does (`third`,
+/// which allocates), in either order; the functions that cannot panic are
+/// still there beside them. On Windows, where no
 /// addon can be compiled, the plugin says so and those still work. Skipped
 /// where Bun is not installed.
 #[test]
@@ -158,9 +160,9 @@ fn bun_turns_a_panic_into_an_exception() {
         ("[m.add(40, 2)]", "[42]")
     } else {
         (
-            "[m.third(1), caught(() => m.third(9)), caught(() => m.over(1, 0)), \
-             m.over(9, 3), m.add(40, 2)]",
-            "[20,\"CODIRA_PANIC\",\"CODIRA_PANIC\",3,42]",
+            "[caught(() => m.over(1, 0)), m.third(1), caught(() => m.third(9)), \
+             caught(() => m.over(1, 0)), m.over(9, 3), m.add(40, 2)]",
+            "[\"CODIRA_PANIC\",20,\"CODIRA_PANIC\",\"CODIRA_PANIC\",3,42]",
         )
     };
     let project = tempfile::tempdir().unwrap();

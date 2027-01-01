@@ -18,8 +18,8 @@ use inkwell::{
     context::Context,
     types::{BasicMetadataTypeEnum, BasicType},
     values::{
-        AggregateValueEnum, BasicMetadataValueEnum, BasicValueEnum, FloatValue, FunctionValue,
-        GlobalValue, IntValue, PointerValue, StructValue,
+        AggregateValueEnum, BasicMetadataValueEnum, BasicValueEnum, CallSiteValue, FloatValue,
+        FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
     },
     AddressSpace, FloatPredicate, InlineAsmDialect, IntPredicate,
 };
@@ -335,7 +335,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 Pat::Path(_) => unreachable!(
                     "Path patterns are not supported as parameters, are we missing a diagnostic?"
                 ),
-                Pat::Literal(_) | Pat::TupleStruct { .. } => unreachable!(
+                Pat::Literal(_) | Pat::Range { .. } | Pat::TupleStruct { .. } => unreachable!(
                     "refutable patterns are not supported as parameters, are we missing a \
                      diagnostic?"
                 ),
@@ -427,9 +427,20 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 .build_conditional_branch(condition, holds, violated)
                 .expect("failed to build precondition branch");
             self.builder.position_at_end(violated);
-            self.builder
+            let call = self
+                .builder
                 .build_call(trap, &[], "")
                 .expect("failed to build precondition trap");
+            // A library that guards itself reports this one (`self_guard`).
+            let message = format!(
+                "precondition of `{}` violated",
+                self.hir_function.name(self.db)
+            );
+            call.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context
+                    .create_string_attribute(crate::self_guard::CONTRACT_ATTRIBUTE, &message),
+            );
             self.builder
                 .build_unreachable()
                 .expect("failed to build unreachable after trap");
@@ -1310,7 +1321,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         &mut self,
         function: &impl intrinsics::Intrinsic,
         args: &[BasicMetadataValueEnum<'ink>],
-    ) {
+    ) -> CallSiteValue<'ink> {
         let (fn_ty, fn_ptr) = self.dispatch_table.gen_intrinsic_lookup(
             self.external_globals.dispatch_table,
             &self.builder,
@@ -1318,7 +1329,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         );
         self.builder
             .build_indirect_call(fn_ty, fn_ptr, args, "")
-            .expect("failed to build call to a runtime function");
+            .expect("failed to build call to a runtime function")
     }
 
     /// Generates IR for an `as` cast.
@@ -1988,7 +1999,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     self.bind_pattern_to_value(*arg, element);
                 }
             }
-            Pat::Missing | Pat::Path(_) | Pat::Literal(_) | Pat::TupleStruct { .. } => {
+            Pat::Missing
+            | Pat::Path(_)
+            | Pat::Literal(_)
+            | Pat::Range { .. }
+            | Pat::TupleStruct { .. } => {
                 unreachable!()
             }
         }
@@ -2027,7 +2042,11 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     self.bind_pattern_to_value(*arg, element);
                 }
             }
-            Pat::Missing | Pat::Path(_) | Pat::Literal(_) | Pat::TupleStruct { .. } => {
+            Pat::Missing
+            | Pat::Path(_)
+            | Pat::Literal(_)
+            | Pat::Range { .. }
+            | Pat::TupleStruct { .. } => {
                 unreachable!("refutable patterns cannot appear in an irrefutable position")
             }
         }
@@ -3801,7 +3820,13 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
         let u32_type = self.context.i32_type();
         args.push(u32_type.const_int(u64::from(line), false).into());
         args.push(u32_type.const_int(u64::from(column), false).into());
-        self.gen_runtime_call(&intrinsics::panic, &args);
+        let call = self.gen_runtime_call(&intrinsics::panic, &args);
+        // A library that guards itself reports this one (`self_guard`).
+        call.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context
+                .create_string_attribute(crate::self_guard::PANIC_ATTRIBUTE, ""),
+        );
         self.builder
             .build_unreachable()
             .expect("failed to build unreachable after a panic");
@@ -4026,6 +4051,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 let negated = self.body.is_negated_pat(pat);
                 Some(self.gen_literal_test(literal, negated, value, ty))
             }
+            Pat::Range { start, end } => Some(self.gen_range_test(*start, *end, value, ty)),
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
@@ -4104,6 +4130,73 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
     }
 
     /// Compares `value` against a literal pattern.
+    fn gen_range_test(
+        &mut self,
+        start: PatId,
+        end: PatId,
+        value: BasicValueEnum<'ink>,
+        ty: &Ty,
+    ) -> IntValue<'ink> {
+        let body = self.body.clone();
+        match (&body[start], &body[end]) {
+            (Pat::Literal(Literal::Int(lo)), Pat::Literal(Literal::Int(hi))) => {
+                let int_value = value.into_int_value();
+                let int_type = int_value.get_type();
+                let to_const = |val: u128, negated: bool| {
+                    let bits = if negated {
+                        0u128.wrapping_sub(val)
+                    } else {
+                        val
+                    };
+                    if int_type.get_bit_width() > 64 {
+                        int_type.const_int_arbitrary_precision(&[bits as u64, (bits >> 64) as u64])
+                    } else {
+                        int_type.const_int(bits as u64, false)
+                    }
+                };
+                let lo_const = to_const(lo.value, self.body.is_negated_pat(start));
+                let hi_const = to_const(hi.value, self.body.is_negated_pat(end));
+                let signed = matches!(
+                    ty.interned(),
+                    TyKind::Int(int_ty) if int_ty.signedness == codira_hir::Signedness::Signed
+                );
+                let (ge_pred, le_pred) = if signed {
+                    (IntPredicate::SGE, IntPredicate::SLE)
+                } else {
+                    (IntPredicate::UGE, IntPredicate::ULE)
+                };
+                let ge = self
+                    .builder
+                    .build_int_compare(ge_pred, int_value, lo_const, "range_ge")
+                    .expect("failed to compare lower range bound");
+                let le = self
+                    .builder
+                    .build_int_compare(le_pred, int_value, hi_const, "range_le")
+                    .expect("failed to compare upper range bound");
+                self.builder
+                    .build_and(ge, le, "in_range")
+                    .expect("failed to combine range bounds")
+            }
+            (Pat::Literal(Literal::Float(lo)), Pat::Literal(Literal::Float(hi))) => {
+                let float_value = value.into_float_value();
+                let lo_const = float_value.get_type().const_float(lo.value);
+                let hi_const = float_value.get_type().const_float(hi.value);
+                let ge = self
+                    .builder
+                    .build_float_compare(FloatPredicate::OGE, float_value, lo_const, "range_ge")
+                    .expect("failed to compare lower float range bound");
+                let le = self
+                    .builder
+                    .build_float_compare(FloatPredicate::OLE, float_value, hi_const, "range_le")
+                    .expect("failed to compare upper float range bound");
+                self.builder
+                    .build_and(ge, le, "in_range")
+                    .expect("failed to combine float range bounds")
+            }
+            _ => self.context.bool_type().const_zero(),
+        }
+    }
+
     fn gen_literal_test(
         &mut self,
         literal: &Literal,
@@ -4230,7 +4323,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                     self.gen_pat_bind(arg, field, field_ty);
                 }
             }
-            Pat::Wild | Pat::Missing | Pat::Literal(_) | Pat::Path(_) => {}
+            Pat::Wild | Pat::Missing | Pat::Literal(_) | Pat::Range { .. } | Pat::Path(_) => {}
         }
     }
 

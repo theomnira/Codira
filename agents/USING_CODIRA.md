@@ -3130,11 +3130,16 @@ match n {
 
 match (a, b) { (0, _) -> 0, (1, y) -> y, (x, y) -> x + y }
 match name { "alice" -> 1, _ -> 2 }      // string literals compare bytes
+match byte { 48u8..=57u8 -> "digit", _ -> "other" } // both ends included
 match maybe { nil -> 0, 1 -> 10, v -> v } // other patterns match the value inside
 ```
 
-Patterns: literals (integer, float, `bool`, string, `nil`), names, `_`,
-tuples, and enum variants (`Shape.Circle(r)`, `Shape.Point`), nested. A
+Patterns: literals (integer, float, `bool`, string, `nil`), inclusive ranges
+of integers or floats (`a..=b`; there is no `a..b`), names, `_`,
+tuples, and enum variants (`Shape.Circle(r)`, `Shape.Point`), nested. A range
+does not count towards exhaustiveness, so an integer `match` still needs a
+`_`/name arm, and a range whose first bound is above its second matches
+nothing. A
 `match` must be exhaustive -- both `bool`s, `nil` plus the present values of
 an optional, every variant of an enum, and a `_`/name arm for integers,
 floats and strings -- and the error names a value that is not covered. A
@@ -7119,15 +7124,27 @@ after its hash, so `bun --hot` sees rebuilds. Underneath it uses
 `codira bindgen --runtime bun --module <file> --named-exports`, and
 `--print-library` to find the built library.
 
-`bun:ffi` calls a library with nothing around it, so a function that panics or
-allocates would end the whole process there. The plugin therefore calls such
-functions through the addon below (`codira bindgen --runtime bun --addon
-lib.node` does the same by hand): a panic is an exception, and the functions
-that can do neither keep the direct `bun:ffi` call. The addon needs clang and
-is not available on Windows; without it `codira bindgen` warns about each
-exported function that may, and a panic in one ends the process. To have no
-such function at all, prove them with contracts (`codira envelope` shows what
-is left).
+`bun:ffi` calls a library with nothing around it, with no Codira runtime, so
+on its own a panic or an allocation would end the whole process there.
+
+**A function that can only panic is guarded by the library itself.** If an
+exported function takes and returns scalars (or returns nothing) and does not
+allocate, block, spawn, perform an effect or call code the compiler cannot see,
+the library has a second entry for it, `codira_guarded_<name>`, and the
+bindings call that. A panic, or a violated `requires` of a `@runtime_checked`
+function, is an `Error` with `code` `"CODIRA_PANIC"` and the program goes on.
+No C compiler and no addon are involved. A host other than Bun can call the
+same entry: it takes the function's arguments and then a pointer to eight
+`u64`s, laid out as `GUARDED_EXPORT_PREFIX` in `crates/codira_abi` says. This
+is built for Linux and macOS, not Windows.
+
+**Anything else that needs a host goes through the addon below.** The plugin
+passes `--addon`, and `codira bindgen --runtime bun --addon lib.node` does the
+same by hand. The addon needs clang and is not available on Windows; without it
+`codira bindgen` warns about each exported function that needs one, and a
+panic or an allocation in it ends the process.
+
+A stack overflow ends the process in every case.
 
 ### Node.js, and Bun without `bun:ffi`
 

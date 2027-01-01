@@ -1,0 +1,8 @@
+# Copyright (c) 2027 Omnira CJSC. All rights reserved.
+# Author: Tunjay Akbarli
+# Date: January 1, 2027
+
+[package]
+name = "cache_service"
+authors = []
+version = "0.1.0"

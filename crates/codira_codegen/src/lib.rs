@@ -32,6 +32,7 @@ mod eidos_fold;
 mod eidos_options;
 pub mod gc_roots;
 pub mod rewrite;
+mod self_guard;
 #[macro_use]
 mod ir;
 mod assembly;

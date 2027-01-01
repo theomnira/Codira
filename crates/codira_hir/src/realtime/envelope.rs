@@ -51,7 +51,7 @@ use codira_syntax::{
 };
 
 use super::{Effect, EffectSet};
-use crate::{code_model::Function, HasSource, HirDatabase, Package};
+use crate::{code_model::Function, HasSource, HirDatabase, IntBitness, Package, Ty, TyKind};
 
 /// One checkable envelope key.
 struct Key {
@@ -336,6 +336,44 @@ pub struct FunctionEnvelope {
     /// `extern` function, whose declaration is trusted).
     pub violated: Vec<&'static str>,
     pub inferred: Vec<Dimension>,
+}
+
+/// Whether the library that defines `function` guards it itself: gives it a
+/// second entry that a panic returns from, for a host without the Codira
+/// runtime (`bun:ffi`).
+///
+/// That is an `@export("C")` function of scalars that can panic and needs
+/// nothing else of its host: it does not allocate, block, spawn, perform an
+/// effect or call code the analysis cannot see. Unix targets only.
+pub fn is_self_guarded(db: &dyn HirDatabase, function: Function) -> bool {
+    if function.export_abi(db).as_deref() != Some("C") {
+        return false;
+    }
+    let target = db.target();
+    if target.options.is_like_windows || target.arch.starts_with("wasm") {
+        return false;
+    }
+    let scalar = |ty: &Ty| match ty.interned() {
+        TyKind::Bool | TyKind::Float(_) => true,
+        TyKind::Int(int) => int.bitness != IntBitness::X128,
+        _ => false,
+    };
+    let result = function.ret_type(db);
+    let unit = matches!(result.interned(), TyKind::Tuple(0, _));
+    if !(unit || scalar(&result)) || !function.params(db).iter().all(|p| scalar(p.ty())) {
+        return false;
+    }
+    let effects = &db.effect_summary(function).effects;
+    effects.contains(Effect::Panic)
+        && ![
+            Effect::Alloc,
+            Effect::Block,
+            Effect::Foreign,
+            Effect::Spawn,
+            Effect::Perform,
+        ]
+        .into_iter()
+        .any(|effect| effects.contains(effect))
 }
 
 /// The envelope of every function in every package of `db`, in source
