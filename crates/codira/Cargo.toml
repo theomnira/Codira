@@ -49,6 +49,9 @@ serde_json = { workspace = true, features = ["std"] }
 flate2 = { workspace = true }
 
 [dev-dependencies]
+# Opens a built library as a host without the runtime does
+# (`tests/self_guard.rs`).
+libloading = { workspace = true }
 codira_ctcheck = { version = "0.6.0-dev", path = "../codira_ctcheck" }
 cargo-husky = { workspace = true, features = ["user-hooks"] }
 # The TLS tests (`tests/https_services.rs`): a certificate authority and
