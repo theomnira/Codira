@@ -49,15 +49,15 @@ fn a_range_includes_both_ends() {
     .expect("failed to build driver");
 
     for (x, expected) in [(-11, 0), (-10, 1), (-5, 1), (-4, 2), (4, 2), (5, 0)] {
-        assert_invoke_eq!(i32, expected, driver, "signed", x as i32);
+        assert_invoke_eq!(i32, expected, driver, "signed", x);
     }
-    for (x, expected) in [(199, 0), (200, 1), (255, 1), (0, 2), (9, 2), (10, 0)] {
-        assert_invoke_eq!(i32, expected, driver, "unsigned", x as u8);
+    for (x, expected) in [(199u8, 0), (200, 1), (255, 1), (0, 2), (9, 2), (10, 0)] {
+        assert_invoke_eq!(i32, expected, driver, "unsigned", x);
     }
     for (x, expected) in [(-2.5, 1), (-1.5, 1), (-1.0, 0), (1.5, 2), (2.6, 0)] {
-        assert_invoke_eq!(i32, expected, driver, "float", x as f64);
+        assert_invoke_eq!(i32, expected, driver, "float", x);
     }
     for (a, b, expected) in [(1, 4, 1), (3, 6, 1), (4, 4, 0), (1, 7, 0)] {
-        assert_invoke_eq!(i32, expected, driver, "nested", a as i32, b as i32);
+        assert_invoke_eq!(i32, expected, driver, "nested", a, b);
     }
 }

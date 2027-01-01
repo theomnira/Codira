@@ -4051,7 +4051,7 @@ impl<'db, 'ink, 't> BodyIrGenerator<'db, 'ink, 't> {
                 let negated = self.body.is_negated_pat(pat);
                 Some(self.gen_literal_test(literal, negated, value, ty))
             }
-            Pat::Range { start, end } => Some(self.gen_range_test(*start, *end, value, &ty)),
+            Pat::Range { start, end } => Some(self.gen_range_test(*start, *end, value, ty)),
             Pat::Tuple(args) => {
                 let TyKind::Tuple(_, elements) = ty.interned() else {
                     unreachable!("inference checked that a tuple pattern matches a tuple");
