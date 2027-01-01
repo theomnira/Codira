@@ -31,16 +31,17 @@ Still open:
   unwinds through structured exception handling unless the buffer says not to.
 - A stack overflow ends the process.
 
-## Hosted CI runners stop a job after six hours
+## Hosted CI runners stop a job after six hours (built, partly)
 
 A 72-hour load run does not fit one job on a hosted runner.
 
-Design: a relay. A workflow runs 5.5-hour segments one after another, each
-starting the services fresh, driving load with injected faults, and saving
-memory, latency and crash counts; a last job joins them.
+A relay runs it in pieces: the `Load relay` workflow runs segments of up to 5.5
+hours one after another, each starting the two services of
+[examples/services](../examples/services/README.md) fresh, driving load with
+injected faults (`scripts/loadrun.py`), and saving memory, latency and crash
+counts; a last job joins them.
 
-What it cannot show: no process in it lives longer than 5.5 hours, so a leak or
+What it cannot show: no process in it lives longer than a segment, so a leak or
 a counter overflow that needs longer would be missed. It is evidence about
 crash rate and memory slope, not a 72-hour run, and must not be reported as
-one. A real one needs a machine that stays up. Neither can start until the two
-services exist.
+one. A real one needs a machine that stays up.
