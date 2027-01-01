@@ -185,6 +185,7 @@ fn moved_objects_survive_relocation_on_fibers() {
     });
 }
 
+#[cfg(target_os = "linux")]
 const WAITING: &str = r#"
     func wait_one(ready: Channel[i64], go: Channel[i64], done: Channel[i64]) {
         ready <- 1
