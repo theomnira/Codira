@@ -21,10 +21,10 @@
 //
 // Calls go straight through `bun:ffi`'s JIT-compiled trampolines -- no
 // marshalling layer of our own sits between JavaScript and the native code.
-// The exception is a function that may panic, allocate or call another
-// library: `bun:ffi` would end the process on a panic, so those are called
-// through a Node-API addon that turns it into an exception (needs clang; not
-// on Windows, where the build warns instead).
+// A function that can only panic is guarded by the library itself: a panic is
+// an exception (not on Windows). A function that allocates or calls another
+// library is called through a Node-API addon (needs clang; not on Windows,
+// where the build warns instead).
 
 import type { BunPlugin } from "bun";
 import { existsSync, mkdirSync, readFileSync, copyFileSync } from "node:fs";
@@ -103,8 +103,8 @@ export function codira(options: CodiraPluginOptions = {}): BunPlugin {
         const copy = join(cacheDir, `${hash}${extension}`);
         if (!existsSync(copy)) copyFileSync(built, copy);
 
-        // Functions that may panic or allocate go through an addon, compiled
-        // beside the copy, where a panic is an exception.
+        // Functions that allocate or call out go through an addon, compiled
+        // beside the copy.
         const addon = join(cacheDir, `${hash}.node`);
         const contents = run(
           [...bindgen, "--library", copy, "--named-exports", "--addon", addon],
