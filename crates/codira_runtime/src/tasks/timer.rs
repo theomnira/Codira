@@ -28,8 +28,16 @@ type Ring = Box<dyn FnOnce() + Send>;
 /// the same deadline.
 #[derive(Default)]
 struct Timer {
-    alarms: Mutex<BTreeMap<(Instant, u64), Ring>>,
+    alarms: Mutex<Alarms>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct Alarms {
+    pending: BTreeMap<(Instant, u64), Ring>,
+    /// When the timer thread wakes by itself; `None` while it waits for the
+    /// first alarm.
+    until: Option<Instant>,
 }
 
 fn timer() -> &'static Timer {
@@ -47,16 +55,18 @@ fn timer() -> &'static Timer {
 fn run(timer: &Timer) {
     let mut alarms = timer.alarms.lock();
     loop {
-        let Some(&key) = alarms.keys().next() else {
+        let Some(&key) = alarms.pending.keys().next() else {
+            alarms.until = None;
             timer.changed.wait(&mut alarms);
             continue;
         };
         if Instant::now() < key.0 {
-            // An alarm set meanwhile may be sooner: look again either way.
+            // A sooner alarm set meanwhile wakes this: look again either way.
+            alarms.until = Some(key.0);
             let _ = timer.changed.wait_until(&mut alarms, key.0);
             continue;
         }
-        if let Some(ring) = alarms.remove(&key) {
+        if let Some(ring) = alarms.pending.remove(&key) {
             // Unlocked: ringing takes the waiter's lock.
             parking_lot::MutexGuard::unlocked(&mut alarms, ring);
         }
@@ -74,15 +84,18 @@ impl Alarm {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let key = (deadline, NEXT.fetch_add(1, Ordering::Relaxed));
         let timer = timer();
-        timer.alarms.lock().insert(key, Box::new(ring));
-        timer.changed.notify_one();
+        let mut alarms = timer.alarms.lock();
+        alarms.pending.insert(key, Box::new(ring));
+        if alarms.until.is_none_or(|until| deadline < until) {
+            timer.changed.notify_one();
+        }
         Alarm { key }
     }
 }
 
 impl Drop for Alarm {
     fn drop(&mut self) {
-        timer().alarms.lock().remove(&self.key);
+        timer().alarms.lock().pending.remove(&self.key);
     }
 }
 
