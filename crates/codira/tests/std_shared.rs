@@ -8,8 +8,84 @@
 //!   work on each at once, and the totals are exact only if no update is lost.
 //!   The programs also run with a collection every few hundred allocations,
 //!   which stops tasks while one of them holds a lock.
+//! - A run that does not end is killed well before the test runner's own limit,
+//!   and the failure shows every thread's stack where a debugger is installed:
+//!   such a hang has been seen once, on Windows.
 
-use std::process::Command;
+use std::{
+    io::Read,
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Several times what the slowest of these programs takes on any system.
+const HUNG_AFTER: Duration = Duration::from_secs(600);
+
+/// Every thread's stack of the running process `pid`, from the system's
+/// debugger: `cdb` on Windows, `gdb` elsewhere.
+fn stacks(pid: u32) -> String {
+    let pid = pid.to_string();
+    let mut debugger = if cfg!(windows) {
+        let kits = std::env::var("ProgramFiles(x86)").unwrap_or_default();
+        let mut cdb = Command::new(format!(r"{kits}\Windows Kits\10\Debuggers\x64\cdb.exe"));
+        // Attach without changing the process, print the stacks, detach.
+        cdb.args(["-pv", "-p", &pid, "-c", "~*kp 60; qd"]);
+        cdb
+    } else {
+        let mut gdb = Command::new("gdb");
+        gdb.args(["-batch", "-p", &pid, "-ex", "thread apply all bt 60"]);
+        gdb
+    };
+    match debugger.stdin(Stdio::null()).output() {
+        Ok(found) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&found.stdout),
+            String::from_utf8_lossy(&found.stderr)
+        ),
+        Err(error) => format!("no debugger: {error}"),
+    }
+}
+
+/// `Command::output`, for a program that must end within [`HUNG_AFTER`].
+fn output_or_stacks(command: &mut Command) -> Output {
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn codira");
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let deadline = Instant::now() + HUNG_AFTER;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let stacks = stacks(child.id());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "codira did not end within {HUNG_AFTER:?}\nstdout:\n{}\nstderr:\n{}\nstacks:\n{stacks}",
+                String::from_utf8_lossy(&stdout.join().unwrap()),
+                String::from_utf8_lossy(&stderr.join().unwrap()),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
 
 fn run(source: &str, gc_stress: bool) -> String {
     let dir = tempfile::tempdir().unwrap();
@@ -34,7 +110,7 @@ fn run(source: &str, gc_stress: bool) -> String {
     if gc_stress {
         command.env("CODIRA_GC_STRESS", "200");
     }
-    let output = command.output().expect("failed to spawn codira");
+    let output = output_or_stacks(&mut command);
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         output.status.success(),
