@@ -56,8 +56,9 @@
 //! worker's run-next slot (a fiber already there moves to the back of the
 //! ready queue), wherever the fiber last ran; if other workers sleep, one is
 //! woken to steal. A fiber readied by a thread that is not a fiber worker
-//! (an I/O thread, the host) goes to its owner's ready queue, which wakes
-//! the owner if it sleeps. A ping-pong pair -- two
+//! (the monitor of the I/O reactor, an I/O thread, the host) goes to its
+//! owner's ready queue, and a sleeping worker is woken to steal it in case
+//! the owner is busy. A ping-pong pair -- two
 //! fibers that keep readying each other -- would otherwise keep a worker to
 //! itself: after [`RUN_NEXT_STREAK`] picks from the slot in a row, or
 //! [`RUN_NEXT_SLICE`] of them, the next pick comes from the ready queue.
@@ -151,8 +152,9 @@ pub(super) const RUN_NEXT_SLICE: Duration = Duration::from_millis(1);
 const NEW_TASK_EVERY: u32 = 61;
 
 /// Whether tasks run as fibers: `CODIRA_TASK_FIBERS=1`, read once. Off by
-/// default, because a socket call on a fiber is handed to an I/O thread,
-/// which costs an HTTP server much of its throughput.
+/// default, because a task readied by a running one waits in that worker's
+/// run-next slot, even with other workers idle, until the running task waits
+/// or ends.
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -355,7 +357,7 @@ thread_local! {
 
 /// Whether code is running on a fiber on this thread.
 #[inline(never)]
-pub(super) fn on_fiber() -> bool {
+pub(crate) fn on_fiber() -> bool {
     !RUNNING_FIBER.with(Cell::get).is_null()
 }
 
@@ -467,8 +469,9 @@ pub(super) fn others_ready() -> bool {
     })
 }
 
-/// Marks this worker asleep (or awake): a push to its inbox must (need not)
-/// wake it. `SeqCst`, against the pusher's count-then-flag (see `schedule`).
+/// Marks this worker asleep (or awake): a fiber moved to it by force
+/// (`migrate`) must (need not) wake it. `SeqCst`, against the pusher's
+/// count-then-flag.
 pub(super) fn set_asleep(asleep: bool) {
     WORKER.with(|worker| {
         if let Some(worker) = worker.borrow().as_ref() {
@@ -727,9 +730,10 @@ fn schedule(fiber: Arc<Fiber>) {
                 place_anywhere(fiber);
                 return;
             }
-            if owner.asleep.load(Ordering::SeqCst) {
-                scheduler::scheduler().wake_sleepers();
-            }
+            // Wake a sleeper even if the owner is not one: the owner may be
+            // in the middle of a long computation, and then another worker
+            // has to steal. One sleeper is enough.
+            scheduler::scheduler().wake_one_sleeper();
         }
     }
 }
@@ -808,7 +812,7 @@ fn suspend() {
 /// (`select` with `default`, `cancelled()`), which would otherwise keep a
 /// worker from the tasks they wait for.
 #[inline(never)]
-pub(super) fn yield_now() {
+pub(crate) fn yield_now() {
     if on_fiber() && (others_ready() || scheduler::scheduler().has_queued()) {
         suspend();
     }

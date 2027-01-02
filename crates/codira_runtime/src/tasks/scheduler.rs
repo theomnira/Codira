@@ -103,13 +103,13 @@ use std::{
     cell::{Cell, RefCell},
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         OnceLock,
     },
 };
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::{fatal, Job};
 
@@ -224,6 +224,9 @@ pub(super) struct Scheduler {
     queued: AtomicUsize,
     sleep: Mutex<Sleep>,
     wake: Condvar,
+    /// A sleeping worker waits in the I/O reactor, not on `wake`. Changed
+    /// under `sleep`.
+    polling: AtomicBool,
     target: usize,
     counters: Counters,
 }
@@ -259,6 +262,7 @@ pub(super) fn scheduler() -> &'static Scheduler {
         queued: AtomicUsize::new(0),
         sleep: Mutex::new(Sleep { threads: 0 }),
         wake: Condvar::new(),
+        polling: AtomicBool::new(false),
         target: target_workers(),
         counters: Counters::default(),
     })
@@ -389,7 +393,7 @@ impl Scheduler {
         }
         if self.sleepers.load(Ordering::SeqCst) > 0 {
             let _sleep = self.sleep.lock();
-            self.wake.notify_one();
+            self.notify_sleeper();
             return;
         }
         if self.active.load(Ordering::SeqCst) < self.target {
@@ -481,6 +485,11 @@ impl Scheduler {
                     super::fiber::resume(&fiber);
                     continue;
                 }
+                // Nothing ready here, or time to look elsewhere: take what
+                // the sockets have, without waiting.
+                if super::reactor::active() {
+                    super::reactor::poll(false);
+                }
             }
             self.searching.fetch_add(1, Ordering::SeqCst);
             let job = self.find_job().or_else(|| self.spin_for_job());
@@ -532,7 +541,18 @@ impl Scheduler {
         sleep.threads -= 1;
         self.active.fetch_sub(1, Ordering::SeqCst);
         if self.queued.load(Ordering::SeqCst) > 0 {
+            self.notify_sleeper();
+        }
+    }
+
+    /// Wakes one sleeper: one waiting on `wake`, else the one in the reactor.
+    /// Called under the sleep lock.
+    fn notify_sleeper(&self) {
+        let polling = self.polling.load(Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) > usize::from(polling) {
             self.wake.notify_one();
+        } else if polling {
+            super::reactor::wake_poller();
         }
     }
 
@@ -571,12 +591,24 @@ impl Scheduler {
             return false;
         }
         self.sleepers.fetch_add(1, Ordering::SeqCst);
-        // A push to this worker's fiber inbox raises its count and then
-        // reads the flag; this sets the flag and then reads the count (both
+        // A push to a fiber inbox raises its count and then reads
+        // `sleepers`; this raised `sleepers` and reads the counts below (all
         // `SeqCst`), and the pusher wakes sleepers under the sleep lock.
         super::fiber::set_asleep(true);
-        while self.queued.load(Ordering::SeqCst) == 0 && !super::fiber::has_work() {
-            self.wake.wait(&mut sleep);
+        let idle = || self.queued.load(Ordering::SeqCst) == 0 && !super::fiber::has_work();
+        while idle() {
+            if super::reactor::active() && !self.polling.load(Ordering::SeqCst) {
+                // This sleeper waits for the sockets. A pusher notifies under
+                // the sleep lock, so it sees the flag, or its work is seen
+                // here.
+                self.polling.store(true, Ordering::SeqCst);
+                if idle() {
+                    MutexGuard::unlocked(&mut sleep, || super::reactor::poll(true));
+                }
+                self.polling.store(false, Ordering::SeqCst);
+            } else {
+                self.wake.wait(&mut sleep);
+            }
         }
         super::fiber::set_asleep(false);
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
@@ -589,7 +621,7 @@ impl Scheduler {
     pub(super) fn wake_one_sleeper(&self) {
         if self.sleepers.load(Ordering::SeqCst) > 0 {
             let _sleep = self.sleep.lock();
-            self.wake.notify_one();
+            self.notify_sleeper();
         }
     }
 
@@ -598,6 +630,9 @@ impl Scheduler {
     pub(super) fn wake_sleepers(&self) {
         let _sleep = self.sleep.lock();
         self.wake.notify_all();
+        if self.polling.load(Ordering::SeqCst) {
+            super::reactor::wake_poller();
+        }
     }
 
     /// Takes a task, by the weighted round robin.

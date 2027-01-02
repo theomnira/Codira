@@ -3843,9 +3843,11 @@ A task readied by another may move to that task's worker, and idle workers
 steal ready tasks.
 
 Foreign code that blocks its thread without going through `blocking_io`
-blocks the worker it runs on. A socket call on a fiber goes through an I/O
-thread, so an HTTP server answers far fewer requests than on threads: use
-fibers for programs with many tasks waiting on channels.
+blocks the worker it runs on. Use fibers for programs with many tasks
+waiting, on channels or sockets. It is not the default because of one case:
+a task that sends and then computes for a long time, without waiting, delays
+the receiver it woke until it is done, even with other cores idle (on
+threads the receiver runs at once).
 
 On Linux 6.13 and later, the number of waiting tasks is bounded by memory
 (each costs about 5 KiB of it). On older kernels each stack takes two of
@@ -3865,10 +3867,14 @@ the process's `vm.max_map_count` mappings, and the program stops at about
   waits for it, as for a parked thread). `codira_runtime/tests/fibers.rs`
   moves objects through fiber stages while collections relocate them, and
   refuses a reload while fibers are suspended mid-pipeline.
-- A blocking call (`blocking_io`: file and network operations, sleeps,
-  child processes) runs on an I/O thread while the task is suspended.
-  Foreign code that blocks without going through it still blocks the
-  worker -- and every task pinned to it.
+- A read or write on a TCP connection is made on the task's own worker.
+  Only when it would block does the task suspend: an idle worker waits in
+  `epoll` for every such socket and runs the tasks whose sockets became
+  ready. The connection's timeouts apply as on a thread.
+- Every other blocking call (`blocking_io`: files, `accept`, `connect`,
+  TLS, datagrams, sleeps, child processes) runs on an I/O thread while the
+  task is suspended. Foreign code that blocks without going through it still
+  blocks the worker -- and every task pinned to it.
 - A task that overflows its stack stops the process with the standard
   library's stack-overflow error, as on a thread (the fiber's guard page).
 - A task that polls (`select` with `default`, `cancelled()`) lets the

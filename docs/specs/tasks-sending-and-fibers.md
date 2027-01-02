@@ -187,9 +187,10 @@ public func main() {
 `CODIRA_TASK_FIBERS=1` in the environment, read once per process. It is
 honoured on Linux on x86-64 and AArch64 only; elsewhere the runtime logs
 "CODIRA_TASK_FIBERS=1 is not supported on this platform; tasks run on
-threads" and tasks run on threads. **Off by default:** every socket call on
-a fiber goes through an I/O thread, and an HTTP server answers far fewer
-requests than on threads.
+threads" and tasks run on threads. **Off by default:** a task readied by a
+running one waits in that worker's run-next slot, even with other workers
+idle, until the running task waits or ends, so a task that sends and then
+computes for long delays its receiver, which on threads runs at once.
 
 ### 3.2 Behaviour
 
@@ -204,9 +205,16 @@ requests than on threads.
 - For the collector a suspended task is a parked mutator of its own: its
   stack and frame records are scanned, it is never waited for, and it counts
   as inside Codira code (a reload or an update waits for it).
-- A blocking runtime call (file and network operations, sleeps, child
-  processes) runs on an I/O thread while the task is suspended. Foreign
-  code that blocks without going through it blocks the worker it runs on.
+- A read or write on a TCP connection is made on the task's own worker with
+  `MSG_DONTWAIT`. If it would block, the task suspends until an idle worker,
+  waiting in `epoll`, sees the socket ready; busy workers look without
+  waiting when their ready queue empties and every 61st pick, and a monitor
+  thread looks when nobody has for 10 ms. The connection's timeouts apply,
+  and closing or shutting it down ends the wait.
+- Every other blocking runtime call (files, `accept`, `connect`, TLS,
+  datagrams, sleeps, child processes) runs on an I/O thread while the task
+  is suspended. Foreign code that blocks without going through it blocks the
+  worker it runs on.
 - A stack overflow stops the process with the standard library's
   stack-overflow error (the fiber's guard page).
 - Per-task state that the runtime used to keep per thread (open scopes and

@@ -103,6 +103,17 @@
 mod fiber;
 mod group;
 mod in_flight;
+#[cfg(target_os = "linux")]
+mod reactor;
+/// Fibers, and so the sockets they wait on, are Linux only.
+#[cfg(not(target_os = "linux"))]
+mod reactor {
+    pub(super) fn active() -> bool {
+        false
+    }
+    pub(super) fn poll(_wait: bool) {}
+    pub(super) fn wake_poller() {}
+}
 mod ring;
 mod scheduler;
 mod timer;
@@ -118,7 +129,11 @@ use std::{
 
 use codira_memory::gc::safepoint::blocking;
 pub(crate) use fiber::{identity as fiber_identity, WaitQueue};
+#[cfg(target_os = "linux")]
+pub(crate) use fiber::{on_fiber, yield_now as fiber_yield};
 use parking_lot::Mutex;
+#[cfg(target_os = "linux")]
+pub(crate) use reactor::{Interest, Source};
 use scheduler::scheduler;
 pub use scheduler::{blocking_io, stats, with_priority, Priority, SchedulerStats};
 

@@ -38,12 +38,19 @@ use std::{
     cell::Cell,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
+#[cfg(target_os = "linux")]
+use std::{os::fd::AsRawFd, sync::OnceLock, time::Instant};
 
 use parking_lot::Mutex;
 
+#[cfg(target_os = "linux")]
+use crate::tasks::{Interest, Source};
 use crate::{
     native_handles::HandleTable, tasks::blocking_io, FunctionDefinition, IntoFunctionDefinition,
 };
@@ -86,8 +93,131 @@ pub const NET_SHUT_BOTH: u32 = 2;
 
 enum Socket {
     Listener(TcpListener),
-    Stream(TcpStream),
+    Stream(Stream),
     Udp(UdpSocket),
+}
+
+/// A connection. It derefs to the `TcpStream`.
+struct Stream {
+    /// Its registration with the I/O reactor, made when a fiber first has to
+    /// wait on it. Before `tcp`, so that it is dropped while the descriptor
+    /// is still open.
+    #[cfg(target_os = "linux")]
+    source: OnceLock<Option<Arc<Source>>>,
+    /// The read and write timeouts the socket has, in milliseconds (0: none),
+    /// by `Interest`: setting them again costs no call, and a fiber bounds its
+    /// own wait by them (the socket's bound only a call that blocks).
+    timeouts: [AtomicU64; 2],
+    tcp: TcpStream,
+}
+
+impl Stream {
+    fn socket(tcp: TcpStream) -> Socket {
+        Socket::Stream(Stream {
+            #[cfg(target_os = "linux")]
+            source: OnceLock::new(),
+            timeouts: [AtomicU64::new(0), AtomicU64::new(0)],
+            tcp,
+        })
+    }
+
+    /// Sets the socket's timeouts, which a server does before every request:
+    /// ones it already has cost no system call.
+    fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
+        let millis = |limit: Option<Duration>| limit.map_or(0, |limit| limit.as_millis() as u64);
+        let [held_read, held_write] = &self.timeouts;
+        if held_read.load(Ordering::Relaxed) != millis(read) {
+            self.tcp.set_read_timeout(read)?;
+            held_read.store(millis(read), Ordering::Relaxed);
+        }
+        if held_write.load(Ordering::Relaxed) != millis(write) {
+            self.tcp.set_write_timeout(write)?;
+            held_write.store(millis(write), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if crate::tasks::on_fiber() {
+            let fd = self.tcp.as_raw_fd();
+            // SAFETY: `buf` is writable for its length, and the socket is open.
+            if let Some(result) = self.on_reactor(Interest::Read, || unsafe {
+                libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+            }) {
+                return result;
+            }
+        }
+        blocking_io(|| (&self.tcp).read(buf))
+    }
+
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if crate::tasks::on_fiber() {
+            let fd = self.tcp.as_raw_fd();
+            let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            // SAFETY: `buf` is readable for its length, and the socket is open.
+            if let Some(result) = self.on_reactor(Interest::Write, || unsafe {
+                libc::send(fd, buf.as_ptr().cast(), buf.len(), flags)
+            }) {
+                return result;
+            }
+        }
+        blocking_io(|| (&self.tcp).write(buf))
+    }
+
+    /// Makes a call that does not block, suspending the fiber while it would.
+    /// `None` when the socket cannot be registered with the reactor.
+    #[cfg(target_os = "linux")]
+    fn on_reactor(
+        &self,
+        interest: Interest,
+        mut call: impl FnMut() -> isize,
+    ) -> Option<io::Result<usize>> {
+        let mut deadline = None;
+        loop {
+            if let Ok(count) = usize::try_from(call()) {
+                // A connection that is always ready must still let the other
+                // fibers of its worker run.
+                if count_call() % 64 == 63 {
+                    crate::tasks::fiber_yield();
+                }
+                return Some(Ok(count));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Some(Err(error));
+            }
+            let source = self
+                .source
+                .get_or_init(|| Source::register(self.tcp.as_raw_fd()))
+                .as_ref()?;
+            if deadline.is_none() {
+                let millis = self.timeouts[interest as usize].load(Ordering::Relaxed);
+                deadline = (millis > 0).then(|| Instant::now() + Duration::from_millis(millis));
+            }
+            if !source.wait(interest, deadline) {
+                return Some(Err(io::ErrorKind::WouldBlock.into()));
+            }
+        }
+    }
+}
+
+/// Counts the reactor calls of this thread that succeeded at once. Never
+/// inlined, as every thread-local on a fiber's path (`with_last_os_error`).
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn count_call() -> u32 {
+    thread_local!(static CALLS: Cell<u32> = const { Cell::new(0) });
+    CALLS.with(|calls| calls.replace(calls.get().wrapping_add(1)))
+}
+
+impl std::ops::Deref for Stream {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.tcp
+    }
 }
 
 static SOCKETS: Mutex<HandleTable<Arc<Socket>>> = Mutex::new(HandleTable::new(8));
@@ -216,7 +346,7 @@ pub extern "C" fn codira_net_tcp_connect(
             None => TcpStream::connect(addr),
         });
         match attempt {
-            Ok(stream) => return register(Socket::Stream(stream)),
+            Ok(stream) => return register(Stream::socket(stream)),
             Err(error) => last = error_code(&error),
         }
     }
@@ -256,7 +386,7 @@ pub extern "C" fn codira_net_tcp_accept(listener: i64) -> i64 {
         // listener that is closed by now is dropped, and the call fails as a
         // call on a closed handle does.
         Ok(_) if SOCKETS.lock().get(listener).is_none() => i64::from(refuse(NET_ERR_BAD_HANDLE)),
-        Ok((stream, _)) => register(Socket::Stream(stream)),
+        Ok((stream, _)) => register(Stream::socket(stream)),
         Err(error) => i64::from(error_code(&error)),
     }
 }
@@ -285,7 +415,7 @@ pub extern "C" fn codira_net_read(handle: i64, buf_addr: usize, len: usize) -> i
     // Safety: the program passes `len` writable bytes it keeps alive.
     let buf = unsafe { std::slice::from_raw_parts_mut(buf_addr as *mut u8, len) };
     loop {
-        match blocking_io(|| (&*stream).read(&mut *buf)) {
+        match stream.read(buf) {
             Ok(n) => return n as i64,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return i64::from(error_code(&error)),
@@ -312,7 +442,7 @@ pub extern "C" fn codira_net_write(handle: i64, buf_addr: usize, len: usize) -> 
     // Safety: the program passes `len` readable bytes it keeps alive.
     let buf = unsafe { std::slice::from_raw_parts(buf_addr as *const u8, len) };
     loop {
-        match blocking_io(|| (&*stream).write(buf)) {
+        match stream.write(buf) {
             Ok(n) => return n as i64,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return i64::from(error_code(&error)),
@@ -352,9 +482,7 @@ pub extern "C" fn codira_net_set_timeout(handle: i64, read_ms: i64, write_ms: i6
     };
     let (read, write) = (timeout_of(read_ms), timeout_of(write_ms));
     let result = match &*socket {
-        Socket::Stream(s) => s
-            .set_read_timeout(read)
-            .and_then(|()| s.set_write_timeout(write)),
+        Socket::Stream(s) => s.set_timeouts(read, write),
         Socket::Udp(s) => s
             .set_read_timeout(read)
             .and_then(|()| s.set_write_timeout(write)),
